@@ -58,61 +58,59 @@ pub fn soltar_inodo(ino: u64) {
     if ino == 0 || is_sosomfs(ino) {
         return;
     }
-    let ultimo = {
+    // Keep the final reference removal and orphan removal serialized with
+    // publication. Drop the potentially large buffer outside both locks.
+    let copia = {
         let mut en_uso = EN_USO.lock();
         match en_uso.get_mut(&ino) {
             Some(n) if *n > 1 => {
                 *n -= 1;
-                false
+                None
             }
             Some(_) => {
                 en_uso.remove(&ino);
-                true
+                let mut h = HUERFANOS.lock();
+                let copia = h.remove(&ino);
+                HAY_HUERFANOS.store(!h.is_empty(), core::sync::atomic::Ordering::Release);
+                copia
             }
-            None => false,
+            None => None,
         }
     };
-    if ultimo && HAY_HUERFANOS.load(core::sync::atomic::Ordering::Acquire) {
-        // Fuera del candado: soltar varios MiB no debe alargar la sección crítica.
-        let copia = {
-            let mut h = HUERFANOS.lock();
-            let copia = h.remove(&ino);
-            HAY_HUERFANOS.store(!h.is_empty(), core::sync::atomic::Ordering::Release);
-            copia
-        };
-        drop(copia);
-    }
+    drop(copia);
 }
 
 /// Si `name` en `dir` es un ejecutable en uso, guarda su contenido antes de
 /// que sosofs lo suelte. Se llama con el candado de sosofs cogido, así que no
 /// hay hueco entre la copia y el reemplazo.
-fn conservar_si_en_uso(fs: &mut crate::fs::Fs, dir: u64, name: &str) {
-    let Ok(ino) = fs.lookup(dir, name) else {
-        return;
+fn conservar_si_en_uso(fs: &mut crate::fs::Fs, dir: u64, name: &str) -> Result<(), SosoFsError> {
+    let ino = match fs.lookup(dir, name) {
+        Ok(ino) => ino,
+        Err(SosoFsError::NotFound) => return Ok(()),
+        Err(e) => return Err(e),
     };
     if !EN_USO.lock().contains_key(&ino) || HUERFANOS.lock().contains_key(&ino) {
-        return;
+        return Ok(());
     }
-    let Ok(st) = fs.stat_inode(ino) else {
-        return;
-    };
-    if st.file_type != FT_FILE || st.nlink()>1 {
-        return;
+    let st = fs.stat_inode(ino)?;
+    if st.file_type != FT_FILE || st.nlink() > 1 {
+        return Ok(());
     }
-    let size = st.size.get() as usize;
+    let size = usize::try_from(st.size.get()).map_err(|_| SosoFsError::Io)?;
     let mut copia = Vec::new();
-    if copia.try_reserve_exact(size).is_err() {
-        crate::println!("vfs: sin memoria para conservar el ejecutable en uso (ino={ino})");
-        return;
-    }
+    copia.try_reserve_exact(size).map_err(|_| SosoFsError::Io)?;
     copia.resize(size, 0);
-    if fs.read_file_range(ino, 0, size, &mut copia).is_err() {
-        crate::println!("vfs: no pude conservar el ejecutable en uso (ino={ino})");
-        return;
+    fs.read_file_range(ino, 0, size, &mut copia)?;
+    // The last address space may have exited during the disk read. Do not
+    // install an orphan that no address space can ever release. The lock
+    // order is FS -> EN_USO -> HUERFANOS; release never acquires FS.
+    let en_uso = EN_USO.lock();
+    if en_uso.contains_key(&ino) {
+        let mut h = HUERFANOS.lock();
+        h.insert(ino, copia);
+        HAY_HUERFANOS.store(true, core::sync::atomic::Ordering::Release);
     }
-    HUERFANOS.lock().insert(ino, copia);
-    HAY_HUERFANOS.store(true, core::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 /// Lectura desde la copia de un inodo que ya no está en sosofs.
@@ -423,11 +421,15 @@ pub fn read_file_range(ino: u64, offset: usize, len: usize, out: &mut [u8]) -> R
         return crate::drivers::usbfs::read_range(ino, offset, len, out);
     }
     if !is_sosomfs(ino) {
+        // Serialize the orphan lookup with rename/unlink: both publish
+        // the retained contents while holding FS. Otherwise a replacement
+        // can occur between a negative lookup and the on-disk read.
+        let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
+        let mut fs = fs.lock();
         if let Some(r) = leer_huerfano(ino, offset, len, out) {
             return r;
         }
-        let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
-        return fs.lock().read_file_range(ino, offset, len, out);
+        return fs.read_file_range(ino, offset, len, out);
     }
     let mfs = crate::fs::MODELS.get().ok_or(SosoFsError::Io)?;
     let mut mfs = mfs.lock();
@@ -520,7 +522,7 @@ pub fn create_file(dir: u64, name: &str, data: &[u8], mtime: u64) -> Result<u64,
     let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
     let mut fs = fs.lock();
     replaceable(&mut fs, dir, name)?;
-    conservar_si_en_uso(&mut fs, dir, name);
+    conservar_si_en_uso(&mut fs, dir, name)?;
     fs.create_file(dir, name, data, mtime)
 }
 
@@ -570,7 +572,7 @@ pub fn unlink(dir: u64, name: &str) -> Result<(), SosoFsError> {
     let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
     let mut fs = fs.lock();
     replaceable(&mut fs, dir, name)?;
-    conservar_si_en_uso(&mut fs, dir, name);
+    conservar_si_en_uso(&mut fs, dir, name)?;
     fs.unlink(dir, name)
 }
 
@@ -599,7 +601,7 @@ pub fn rename(
     let mut fs = fs.lock();
     replaceable(&mut fs, old_dir, old_name)?;
     replaceable(&mut fs, new_dir, new_name)?;
-    conservar_si_en_uso(&mut fs, new_dir, new_name);
+    conservar_si_en_uso(&mut fs, new_dir, new_name)?;
     fs.rename(old_dir, old_name, new_dir, new_name, mtime)
 }
 
@@ -685,9 +687,17 @@ pub fn link(ino:u64,dir:u64,name:&str)->Result<(),SosoFsError>{
 }
 /// Publish shared inode content without replacing one of its directory entries.
 pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),SosoFsError>{
+    publish_file_inode(ino,dir,name,data,mtime).map(|_| ())
+}
+
+/// Return the actual inode published, including the replacement inode
+/// when a retained executable required a separate copy. A streaming
+/// conversion must append to that identity rather than resolve the name
+/// again after releasing FS.
+pub fn publish_file_inode(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<u64,SosoFsError>{
     #[cfg(feature="drv-usb")]
     if crate::drivers::usbfs::es(ino)||crate::drivers::usbfs::es(dir){
-        return create_file(dir,name,data,mtime).map(|_|())
+        return create_file(dir,name,data,mtime)
     }
     if is_sosomfs(ino)||is_sosomfs(dir){return Err(SosoFsError::NotAFile)}
     let mut fs=crate::fs::FS.get().ok_or(SosoFsError::Io)?.lock();
@@ -696,12 +706,13 @@ pub fn publish_file(ino:u64,dir:u64,name:&str,data:&[u8],mtime:u64)->Result<(),S
     let st = fs.stat_inode(ino)?;
     if st.file_type != FT_FILE { return Err(SosoFsError::NotAFile); }
     if st.nlink() > 1 || st._pad[..4] != [0;4] || !EN_USO.lock().contains_key(&ino) {
-        return fs.replace_contents(ino, data, mtime);
+        fs.replace_contents(ino, data, mtime)?;
+        return Ok(ino);
     }
     // Preserve the existing executable snapshot behavior for a live ELF,
     // but only if the name still denotes the admitted inode.
     if fs.lookup(dir, name)? != ino { return Err(SosoFsError::NotFound); }
     replaceable(&mut fs,dir,name)?;
-    conservar_si_en_uso(&mut fs,dir,name);
-    fs.create_file(dir,name,data,mtime).map(|_|())
+    conservar_si_en_uso(&mut fs,dir,name)?;
+    fs.create_file(dir,name,data,mtime)
 }

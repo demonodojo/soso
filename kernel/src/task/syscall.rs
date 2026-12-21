@@ -1519,40 +1519,26 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
 /// publicar toca el VFS, y hacerlo con el candado de la caché cogido monta un
 /// abrazo mortal con cualquier otro camino que abra un fichero.
 fn volcar_si_es_el_ultimo(cuota: &CuotaDisco, inode: u64) -> Result<(), i64> {
-    if super::fcache::refs(inode) <= 1 {
-        if let Some((dir, name, mut datos)) = super::fcache::pendiente(inode) {
-            let mtime = crate::time::wall_secs();
-            // `name` vacío significa que la entrada se creó por un camino que
-            // no conocía la ruta; publicar ahí escribiría en el sitio
-            // equivocado, así que se prefiere no publicar y que se vea.
-            if !name.is_empty() {
-                // Cuota C4: el crecimiento neto de este fichero (lo nuevo
-                // menos lo que ya ocupaba en disco) es lo que se cobra.
-                // Si no cabe entero, se publica recortado al hueco que
-                // quede y el resto se pierde con su ENOSPC ya avisado en el
-                // `write`: truncar aquí sería peor que recortar, porque el
-                // fichero ya tenía contenido válido en disco.
-                let previo = with_vfs(|| crate::vfs::stat_inode(inode))
-                    .map(|st| st.size.get())
-                    .unwrap_or(0);
-                let extra = (datos.len() as u64).saturating_sub(previo);
-                if comprobar_cabe_disco(cuota, extra).is_err() {
-                    if let Some(hueco) = hueco_para(cuota, previo) {
-                        datos.truncate(hueco.min(datos.len()));
-                    }
-                }
-                let result = with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime));
-                if result.is_ok() { super::fcache::limpio(inode); }
-                if let Err(e) = result {
-                    // The FD was already removed. Release its cache reference
-                    // even if the original inode no longer exists.
-                    super::fcache::cerrar(inode);
-                    return Err(e);
+    let Some(mut cierre) = super::fcache::iniciar_cierre(inode) else {
+        return Ok(());
+    };
+    // The final-close guard removes the entry even on a failed publication.
+    // No CACHE lock is held during filesystem operations.
+    if let Some((dir, name, mut datos)) = cierre.pendiente.take() {
+        let mtime = crate::time::wall_secs();
+        if !name.is_empty() {
+            let previo = with_vfs(|| crate::vfs::stat_inode(inode))
+                .map(|st| st.size.get())
+                .unwrap_or(0);
+            let extra = (datos.len() as u64).saturating_sub(previo);
+            if comprobar_cabe_disco(cuota, extra).is_err() {
+                if let Some(hueco) = hueco_para(cuota, previo) {
+                    datos.truncate(hueco.min(datos.len()));
                 }
             }
+            with_vfs(|| crate::vfs::publish_file(inode,dir,&name,&datos,mtime))?;
         }
     }
-    super::fcache::cerrar(inode);
     Ok(())
 }
 
@@ -1567,24 +1553,26 @@ pub(super) fn defer_close_tcp_fd(p: &mut super::Process, fd: u64, expected_slot:
     if matches!(entry.as_ref(), Some(Fd::Tcp { slot }) if *slot == expected_slot) {
         if let Some(closed) = entry.take() {
             p.fds.set_legacy_cloexec(fd as usize, false);
-            aplazar_cierre(closed);
+            aplazar_cierre(closed, p.pid);
         }
     }
 }
 
 /// Cierra un fd y aplica efectos secundarios (commit, pipes).
 pub fn drop_fd(fd: Fd) -> Result<(), i64> {
-    drop_fd_con(&cuota_actual(), fd)
+    drop_fd_con(super::current_pid(), &cuota_actual(), fd)
 }
 
-/// Como [`drop_fd`], con la cuota ya fotografiada por el llamante. Los sitios
-/// que llegan aquí con `PROCS` cogido (`soltar_fds` al morir el proceso,
-/// drenado de aplazados) fotografían antes de entrar, o no hay foto que
-/// pasar y el volcado publica sin preguntar.
-fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
+/// Close using the descriptor owner's identity, not the current CPU's task.
+/// The caller supplies the quota snapshot; never reacquire PROCS here.
+fn drop_fd_con(owner_pid: u64, cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
     match fd {
         Fd::WriteBuf { inode, protegida, .. } => {
-            sigue_pudiendo_publicar(protegida)?;
+            if let Err(e) = sigue_pudiendo_publicar_de(owner_pid, protegida) {
+                // The descriptor has already been detached, even on EROFS.
+                super::fcache::cerrar(inode);
+                return Err(e);
+            }
             volcar_si_es_el_ultimo(cuota, inode)?;
         }
         Fd::StreamWrite {
@@ -1595,7 +1583,7 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
             protegida,
             ..
         } => {
-            sigue_pudiendo_publicar(protegida)?;
+            sigue_pudiendo_publicar_de(owner_pid, protegida)?;
             flush_stream_write(cuota, dir, &name, &mut inode, &mut buf)?;
         }
         Fd::File { inode, .. } => {
@@ -1618,10 +1606,23 @@ fn drop_fd_con(cuota: &CuotaDisco, fd: Fd) -> Result<(), i64> {
 /// Cierra todos los fds abiertos de un proceso (p. ej. al hacer exit).
 /// Descriptores de procesos muertos cuyo cierre se aplaza (ver
 /// [`aplazar_cierre_fds`]).
-// Exec closes carry the live process quota; teardown closes retain the legacy policy.
-static FDS_APLAZADOS: spin::Mutex<Vec<(Fd, Option<alloc::sync::Arc<CuotaDisco>>)>> = spin::Mutex::new(Vec::new());
+struct DeferredFd {
+    fd: Fd,
+    owner_pid: u64,
+    cuota: Option<alloc::sync::Arc<CuotaDisco>>,
+}
+static FDS_APLAZADOS: spin::Mutex<Vec<DeferredFd>> = spin::Mutex::new(Vec::new());
 static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+static DRAINING_FDS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct DeferredDrain;
+impl Drop for DeferredDrain {
+    fn drop(&mut self) {
+        DRAINING_FDS.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Saca los descriptores de la tabla para cerrarlos más tarde, en
 /// [`drenar_fds_aplazados`].
@@ -1632,10 +1633,14 @@ static HAY_FDS_APLAZADOS: core::sync::atomic::AtomicBool =
 /// varios, era un ABBA contra `kill`, que va PROCS → red). Hacía falta que
 /// sobreviviera al cierre de la sesión un proceso con un socket y fuera de la
 /// CPU — `soso-wm --prueba-web` o `--prueba-layout` desde SSH.
-pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
-    for slot in fds.iter_mut() {
+fn aplazar_cierre_fds(p: &mut super::Process) {
+    // Capture the dying owner's quota and identity while the process table
+    // is still locked. The scheduler/SSH drainer may run on another CPU.
+    let cuota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
+    let pid = p.pid;
+    for slot in p.fds.iter_mut() {
         if let Some(fd) = slot.take() {
-            aplazar_cierre(fd);
+            queue_fd_close(fd, pid, Some(cuota.clone()));
         }
     }
 }
@@ -1645,14 +1650,17 @@ pub fn aplazar_cierre_fds(fds: &mut Vec<Option<Fd>>) {
 /// que se desaloja), y la lista la vacía el planificador en el mismo core.
 pub(super) fn defer_exec_close(p: &super::Process, fd: Fd, cuota: &alloc::sync::Arc<CuotaDisco>) {
     release_last_flock(p, &fd);
-    queue_fd_close(fd, Some(cuota.clone()));
+    queue_fd_close(fd, p.pid, Some(cuota.clone()));
 }
 
-fn aplazar_cierre(fd: Fd) { queue_fd_close(fd, None); }
+// Only sockets without file publication use the no-quota queue path.
+fn aplazar_cierre(fd: Fd, pid: u64) { queue_fd_close(fd, pid, None); }
 
-fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
+fn queue_fd_close(fd: Fd, owner_pid: u64, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        FDS_APLAZADOS.lock().push((fd, cuota));
+        let mut pending = FDS_APLAZADOS.lock();
+        pending.push(DeferredFd { fd, owner_pid, cuota });
+        // The flag describes the queue under the same lock as its contents.
         HAY_FDS_APLAZADOS.store(true, core::sync::atomic::Ordering::Release);
     });
 }
@@ -1661,21 +1669,29 @@ fn queue_fd_close(fd: Fd, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
 /// Debe ejecutarse sin NET ni PROCS: el cierre TCP/UDP toma NET y
 /// SSH toma PROCS mientras mantiene NET.
 pub fn drenar_fds_aplazados() {
-    if !HAY_FDS_APLAZADOS.swap(false, core::sync::atomic::Ordering::AcqRel) {
+    use core::sync::atomic::Ordering;
+    if !HAY_FDS_APLAZADOS.load(Ordering::Acquire)
+        || DRAINING_FDS.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
         return;
     }
+    // A competing scheduler/syscall never spins for the drainer: it may be
+    // closing a socket or performing filesystem I/O. New work remains queued
+    // for the next pass. No queue mutex is held during any close callback.
+    let _drain = DeferredDrain;
     let lista = x86_64::instructions::interrupts::without_interrupts(|| {
-        core::mem::take(&mut *FDS_APLAZADOS.lock())
+        let mut pending = FDS_APLAZADOS.lock();
+        let lista = core::mem::take(&mut *pending);
+        HAY_FDS_APLAZADOS.store(false, Ordering::Release);
+        lista
     });
-    // Cuota C4: aquí el dueño ya murió; lo aplazado se publica sin
-    // preguntar (los `write` ya cortaron con ENOSPC al escribir).
     let sin_cuota: CuotaDisco = (0, alloc::string::String::new());
-    for (fd, cuota) in lista {
+    for DeferredFd { fd, owner_pid, cuota } in lista {
         if let Fd::PtyMaster(pty) = fd {
             super::pty::cerrar_master_diferido(pty);
             continue;
         }
-        let _ = drop_fd_con(cuota.as_deref().unwrap_or(&sin_cuota), fd);
+        let _ = drop_fd_con(owner_pid, cuota.as_deref().unwrap_or(&sin_cuota), fd);
     }
 }
 
@@ -1692,12 +1708,12 @@ pub fn drenar_fds_aplazados() {
 /// descriptores. Sólo el **último** que la usa la cierra ([`close_all_fds`]):
 /// un hilo que termina no puede cerrarle los sockets ni las tuberías a sus
 /// hermanos. Los demás se quedan con una tabla vacía, que ya no retiene nada.
-pub fn soltar_fds(fds: &mut super::TablaFds) {
+pub fn soltar_fds(fds: &mut super::TablaFds, owner_pid: u64) {
     if fds.es_la_ultima() {
         // Los cerrojos de `flock` son del proceso: mueren con su último hilo.
         // Uno que sobrevive a su dueño no es un candado, es un bloqueo.
         super::cerrojo::soltar_todos(fds.id());
-        close_all_fds(fds);
+        close_all_fds(fds, owner_pid);
     } else {
         *fds = super::TablaFds::nueva(Vec::new());
     }
@@ -1705,28 +1721,83 @@ pub fn soltar_fds(fds: &mut super::TablaFds) {
 
 /// Como [`soltar_fds`], pero aplazando todos los cierres
 /// ([`aplazar_cierre_fds`]): para quien tiene el candado de la red cogido.
-pub fn soltar_fds_aplazando(fds: &mut super::TablaFds) {
-    if fds.es_la_ultima() {
-        super::cerrojo::soltar_todos(fds.id());
-        aplazar_cierre_fds(fds);
+pub fn soltar_fds_aplazando(p: &mut super::Process) {
+    if p.fds.es_la_ultima() {
+        super::cerrojo::soltar_todos(p.fds.id());
+        aplazar_cierre_fds(p);
     } else {
-        *fds = super::TablaFds::nueva(Vec::new());
+        p.fds = super::TablaFds::nueva(Vec::new());
     }
 }
 
-pub fn close_all_fds(fds: &mut Vec<Option<Fd>>) {
-    // Cuota C4: la foto se toma antes de empezar; el proceso moribundo
-    // sigue en la tabla (sus llamantes tienen `PROCS` cogido, así que el
-    // `try_lock` de `disco_actual` dará «sin cuota» y el volcado publicará
-    // sin recortar — los `write` ya cortaron con ENOSPC al escribir).
-    let cuota = cuota_actual();
+/// Detach only legacy filesystem descriptors from the final table of a
+/// task exiting on its own CPU. Called with PROCS held, while the task is
+/// still Running. No other thread shares this table. Keep pipe, socket, PTY
+/// and protected v12 lease teardown on the existing path.
+pub(super) fn take_exit_files(p: &mut super::Process) -> Vec<Fd> {
+    let mut files = Vec::new();
+    if p.state != State::Running || !p.fds.es_la_ultima() {
+        return files;
+    }
+    // A failed allocation leaves all descriptors in the table for the
+    // existing synchronous close path.
+    if files.try_reserve_exact(p.fds.len()).is_err() {
+        return files;
+    }
+    for slot in p.fds.iter_mut() {
+        if matches!(slot.as_ref(), Some(Fd::File { .. } | Fd::WriteBuf { .. } | Fd::StreamWrite { .. })) {
+            if let Some(fd) = slot.take() {
+                files.push(fd);
+            }
+        }
+    }
+    files
+}
+
+/// Finish detached files synchronously, with no PROCS/NET guard. The
+/// exiting process remains Running until this returns; wait cannot yet
+/// report WAIT_EXIT. Retain the normal teardown quota policy.
+pub(super) fn close_exit_files(owner_pid: u64, files: Vec<Fd>) {
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
+    for fd in files {
+        let _ = drop_fd_con(owner_pid, &cuota, fd);
+    }
+}
+
+// These are the descriptor kinds that can publish legacy file data on
+// close. Check and detach only while PROCS owns the final descriptor table.
+fn legacy_file_close(fd: &Fd) -> bool {
+    matches!(fd, Fd::File { .. } | Fd::WriteBuf { .. } | Fd::StreamWrite { .. })
+}
+
+pub(super) fn has_death_files(p: &super::Process) -> bool {
+    p.fds.es_la_ultima() && p.fds.iter().flatten().any(legacy_file_close)
+}
+
+pub(super) fn take_death_file(p: &mut super::Process) -> Option<Fd> {
+    if !p.fds.es_la_ultima() { return None; }
+    let slot = p.fds.iter_mut().find(|slot| slot.as_ref().is_some_and(legacy_file_close))?;
+    slot.take()
+}
+
+pub(super) fn close_death_file(owner_pid: u64, fd: Fd) {
+    // Match the existing normal/remote teardown quota policy.
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
+    let _ = drop_fd_con(owner_pid, &cuota, fd);
+}
+
+fn close_all_fds(fds: &mut Vec<Option<Fd>>, owner_pid: u64) {
+    // Preserve synchronous publication before wait/exit and the existing
+    // teardown quota policy (writes already checked it). Do not recurse into
+    // PROCS to retrieve a quota while the caller owns the process table.
+    let cuota: CuotaDisco = (0, alloc::string::String::new());
     for slot in fds.iter_mut() {
         if let Some(fd) = slot.take() {
             match fd {
                 Fd::PtyMaster(pty) => super::pty::cerrar_master_diferido(pty),
-                Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd),
+                Fd::Tcp { .. } | Fd::Udp { .. } => aplazar_cierre(fd, owner_pid),
                 fd => {
-                    let _ = drop_fd_con(&cuota, fd);
+                    let _ = drop_fd_con(owner_pid, &cuota, fd);
                 }
             }
         }
@@ -2212,10 +2283,14 @@ fn puede_escribir(path: &str) -> Result<(), i64> {
 /// Se comprueba al publicar, que es cuando el contenido llega de verdad al
 /// disco.
 fn sigue_pudiendo_publicar(protegida: bool) -> Result<(), i64> {
+    sigue_pudiendo_publicar_de(super::current_pid(), protegida)
+}
+
+fn sigue_pudiendo_publicar_de(owner_pid: u64, protegida: bool) -> Result<(), i64> {
     if !protegida {
         return Ok(());
     }
-    crate::drivers::txnlock::comprobar_ruta_administrada(super::current_pid())
+    crate::drivers::txnlock::comprobar_ruta_administrada(owner_pid)
 }
 
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, i64> {
@@ -2358,9 +2433,8 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             let st=with_vfs(||crate::vfs::stat_inode(ino))?;
             if st.nlink()>1 || st._pad[..4]!=[0;4] {
                 if st.size.get()>1024*1024 {return Err(-abi::EINVAL)}
-                let data=with_vfs(||crate::vfs::read_file(ino))?;
-                let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
-                super::fcache::abrir(ino,dir,&name,||data);
+                super::fcache::abrir(ino,dir,&name,||with_vfs(||crate::vfs::read_file(ino)))?;
+                let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(0)} else {0};
                 if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
                 let fd=Fd::WriteBuf{inode:ino,dir,name,pos:alloc::sync::Arc::new(spin::Mutex::new(if flags & abi::O_TRUNC!=0{0}else{pos})),protegida:soso_update_core::es_administrada(&path)};
                 return super::with_current(|p|alloc_fd(p,fd));
@@ -2401,7 +2475,6 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             let ino = lookup.unwrap();
             let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
             if st.file_type == sosofs::layout::FT_FILE && st.size.get() <= CARGA_MAX {
-                data = with_vfs(|| crate::vfs::read_file(ino))?;
                 cargado = true;
             }
         }
@@ -2428,7 +2501,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             // streaming solo.
             {
                 let ino = lookup.unwrap();
-                super::fcache::abrir(ino, dir, &name, || data);
+                super::fcache::abrir(ino, dir, &name, || with_vfs(|| crate::vfs::read_file(ino)))?;
                 Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(pos)), protegida }
             }
         } else if (!exists || flags & abi::O_TRUNC != 0)
@@ -2453,7 +2526,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                     with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?
                 }
             };
-            super::fcache::abrir(ino, dir, &name, Vec::new);
+            super::fcache::abrir(ino, dir, &name, || Ok(Vec::new()))?;
             if exists {
                 // Si otro descriptor ya lo tenía en la caché, `abrir` conserva su
                 // contenido: `O_TRUNC` lo vacía igualmente.
@@ -2522,10 +2595,9 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                     pos: 0,
                 }
             } else {
-                let data = with_vfs(|| crate::vfs::read_file(ino))?;
                 {
                     let (pdir, pname) = resolve_parent(&path).unwrap_or((0, String::new()));
-                    super::fcache::abrir(ino, pdir, &pname, || data);
+                    super::fcache::abrir(ino, pdir, &pname, || with_vfs(|| crate::vfs::read_file(ino)))?;
                     Fd::File { inode: ino, pos: 0 }
                 }
             }
@@ -2548,7 +2620,7 @@ fn sys_close(fd: u64) -> Result<u64, i64> {
         p.fds.set_legacy_cloexec(fd as usize, false);
         Ok::<_, i64>(cerrado)
     })?;
-    drop_fd_con(&cuota_syscall(), cerrado)?;
+    drop_fd_con(super::current_pid(), &cuota_syscall(), cerrado)?;
     Ok(0)
 }
 
@@ -3418,10 +3490,16 @@ fn esperar_hijo(f: &mut SyscallFrame, pid: i64, flags: u64, nuevo: bool) -> Resu
         .iter()
         .position(|p| p.pid == me)
         .expect("wait sin proceso");
+    if procs[idx].kill_pending {
+        let code = procs[idx].kill_code;
+        drop(procs);
+        super::exit_current(code);
+    }
+    super::addrspace::activate_kernel();
     procs[idx].ctx = ctx_from_frame(f);
     procs[idx].state = State::WaitingChild { filtro, flags, nuevo, linux_status: None };
-    drop(procs);
     crate::arch::percpu::set_current_pid(0);
+    drop(procs);
     super::schedule();
 }
 
@@ -3969,6 +4047,8 @@ fn proc_state_abi(s: super::State) -> u8 {
         State::WaitingSocket { .. } | State::WaitingUdp { .. } => PROC_STATE_WAIT_SOCKET,
         State::WaitingEventos { .. } => abi::PROC_STATE_WAIT_EVENTOS,
         State::WaitingFlock { .. } => abi::PROC_STATE_WAIT_FLOCK,
+        // Internal teardown is not a reapable zombie; keep the public ABI unchanged.
+        State::Finishing { .. } => PROC_STATE_SLEEPING,
         State::Zombie(_) => PROC_STATE_ZOMBIE,
     }
 }
@@ -4146,67 +4226,42 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
 /// el destino es un único fichero pre-asignado, no un LBA a elección.
 #[cfg(feature = "drv-live-disk")]
 fn convert_writebuf_to_stream(cuota: &CuotaDisco, f: &mut Fd, data: &[u8]) -> Result<(), i64> {
-    let Fd::WriteBuf {
-        inode,
-        dir,
-        name,
-        pos,
-        protegida,
-    } = f
-    else {
-        return Ok(());
+    let Fd::WriteBuf { inode, pos, protegida, .. } = f else {
+        return Err(-abi::EINVAL);
     };
-    let dir_val = *dir;
-    let name_val = name.clone();
-    let protegida_val = *protegida;
     if alloc::sync::Arc::strong_count(pos) != 1 { return Err(-abi::ENOMEM); }
     let written = *pos.lock();
     let ino_val = *inode;
-    // El prefijo vive en la caché desde N-001. Se saca una copia y se suelta la
-    // entrada: a partir de aquí el fichero lo lleva `StreamWrite`.
-    let mut prefix = super::fcache::pendiente(ino_val)
-        .map(|(_, _, d)| d)
-        .unwrap_or_default();
-    prefix.truncate(written);
-    super::fcache::cerrar(ino_val);
-    // Cuota C4: el prefijo también se publica, y cuenta igual que el resto.
-    comprobar_cabe_disco(cuota, prefix.len() as u64)?;
-    let mtime = crate::time::wall_secs();
-    let inode = if prefix.is_empty() {
-        None
-    } else {
-        Some(with_vfs(|| crate::vfs::create_file(dir_val, &name_val, &prefix, mtime))?)
-    };
-    let new_pos = written + data.len();
-    let mut buf = alloc::vec::Vec::new();
+    let protegida_val = *protegida;
+    sigue_pudiendo_publicar(protegida_val)?;
+    let st = with_vfs(|| crate::vfs::stat_inode(ino_val))?;
+    if st.nlink() != 1 || st._pad[..4] != [0; 4] {
+        return Err(-abi::ENOMEM);
+    }
+
+    // Keep an exclusive reservation through all fallible operations.
+    // If any fails, Drop restores the original buffered descriptor.
+    let conversion = super::fcache::reservar_conversion(ino_val, written)?;
+    let new_pos = written.checked_add(data.len()).ok_or(-abi::EINVAL)?;
+    comprobar_cabe_disco(cuota, (new_pos as u64).saturating_sub(st.size.get()))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(data.len()).map_err(|_| -abi::ENOMEM)?;
     buf.extend_from_slice(data);
+    let name = conversion.name.clone();
+    let dir = conversion.dir;
+    let mtime = crate::time::wall_secs();
+    let published = with_vfs(|| crate::vfs::publish_file_inode(
+        ino_val, dir, &name, &conversion.data, mtime
+    ))?;
+
+    // No fallible operation between publishing the prefix and transferring
+    // ownership. The new input remains buffered (one bounded syscall's
+    // payload) and is flushed by subsequent writes, fsync or close.
     *f = Fd::StreamWrite {
-        dir: dir_val,
-        name: name_val,
-        inode,
-        pos: new_pos,
-        buf,
+        dir, name, inode: Some(published), pos: new_pos, buf,
         protegida: protegida_val,
     };
-    if let Fd::StreamWrite {
-        dir,
-        name,
-        inode,
-        buf,
-        ..
-    } = f
-    {
-        while buf.len() >= STREAM_FLUSH {
-            let chunk: Vec<u8> = buf.drain(..STREAM_FLUSH).collect();
-            let mtime = crate::time::wall_secs();
-            if let Some(ino) = *inode {
-                with_vfs(|| crate::vfs::append_file(ino, &chunk, mtime))?;
-            } else {
-                let ino = with_vfs(|| crate::vfs::create_file(*dir, name, &chunk, mtime))?;
-                *inode = Some(ino);
-            }
-        }
-    }
+    conversion.confirmar();
     Ok(())
 }
 
@@ -5049,8 +5104,13 @@ fn sys_fb_info(out: u64) -> Result<u64, i64> {
 }
 
 fn sys_fb_keepalive(plazo_ms: u64) -> Result<u64, i64> {
-    let pid = super::current_pid();
-    crate::drivers::fb::set_keepalive_for(pid, plazo_ms).map(|_| 0)
+    // poll_fb_watchdog observes the owner, timeout and last heartbeat under
+    // PROCS, both from the timer and the scheduler. Publish the entire
+    // renewal in the same critical section, including disarming it.
+    // set_keepalive_for only touches atomics; it does not acquire PROCS or FB.
+    super::with_current(|p| {
+        crate::drivers::fb::set_keepalive_for(p.pid, plazo_ms).map(|_| 0)
+    })
 }
 
 fn sys_fb_set_mode(mode: u64) -> Result<u64, i64> {
@@ -5624,7 +5684,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
                 fd @ (Fd::Tcp { .. } | Fd::Udp { .. } | Fd::PtyMaster(_)) => {
                     close_outside = Some(fd);
                 }
-                fd => drop_fd_con(&cuota, fd)?,
+                fd => drop_fd_con(p.pid, &cuota, fd)?,
             }
         }
         // Clone only after any fallible publication of the old target.
@@ -5637,7 +5697,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
     })?;
     // PROCS is released. Preserve synchronous close semantics for dup2.
     if let Some(fd) = close_outside {
-        drop_fd_con(&cuota, fd)?;
+        drop_fd_con(super::current_pid(), &cuota, fd)?;
     }
     Ok(result)
 }
@@ -5651,7 +5711,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
             // El hijo comparte el contenido con el padre: una referencia más,
             // no una copia. Antes se clonaba el `Vec` entero y los dos
             // descriptores quedaban desconectados.
-            super::fcache::abrir(*inode, 0, "", Vec::new);
+            super::fcache::retener(*inode);
             Fd::File {
                 inode: *inode,
                 pos: *pos,
@@ -5663,7 +5723,7 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
             pos: *pos,
         },
         Fd::WriteBuf { inode, dir, name, pos, protegida } => {
-            super::fcache::abrir(*inode, *dir, name, Vec::new);
+            super::fcache::retener(*inode);
             Fd::WriteBuf {
                 inode: *inode,
                 dir: *dir,
@@ -6021,7 +6081,8 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
     let cuota = cuota_syscall();
     with_fd(fd, |slot| {
         match slot {
-            Fd::WriteBuf { inode, .. } => {
+            Fd::WriteBuf { inode, protegida, .. } => {
+                sigue_pudiendo_publicar(*protegida)?;
                 // `fsync` publica aunque queden descriptores abiertos: el que
                 // lo pide quiere los bytes en disco ahora.
                 if let Some((dir, name, datos)) = super::fcache::pendiente(*inode) {
@@ -6041,8 +6102,10 @@ fn sys_fsync(fd: u64) -> Result<u64, i64> {
                 name,
                 inode,
                 buf,
+                protegida,
                 ..
             } => {
+                sigue_pudiendo_publicar(*protegida)?;
                 flush_stream_write(&cuota, *dir, name, inode, buf)?;
             }
             _ => {}
@@ -7315,10 +7378,16 @@ fn linux_wait4(f:&mut SyscallFrame,pid:i64,status:u64,flags:u64,rusage:u64)->Res
     let mut ctx=ctx_from_frame(f);
     ctx.rdi=f.rdi;ctx.rsi=f.rsi;ctx.rdx=f.rdx;ctx.r10=f.r10;ctx.r8=f.r8;ctx.r9=f.r9;
     ctx.rcx=f.rip;ctx.r11=f.rflags;
+    if procs[idx].kill_pending {
+        let code=procs[idx].kill_code;
+        drop(procs);
+        super::exit_current(code);
+    }
+    super::addrspace::activate_kernel();
     procs[idx].ctx=ctx;
     procs[idx].state=State::WaitingChild{filtro,flags,nuevo:false,linux_status:Some(status)};
-    drop(procs);
     crate::arch::percpu::set_current_pid(0);
+    drop(procs);
     super::schedule()
 }
 

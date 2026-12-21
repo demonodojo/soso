@@ -5,7 +5,8 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
-use talc::{ClaimOnOom, Span, Talc, Talck};
+use talc::{ClaimOnOom, Span, Talc};
+use crate::arch::percpu::{heap_diag, TrackedMutex, LOCK_TALC, LOCK_HEAP_NOTES};
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::structures::paging::mapper::{MapToError, Translate};
@@ -38,8 +39,11 @@ static HEAP_MAPEADO: core::sync::atomic::AtomicU64 =
 static BINS_PA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static BINS_ALIAS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-static TALC: Talck<Mutex<()>, ClaimOnOom> =
-    Talc::new(unsafe { ClaimOnOom::new(Span::empty()) }).lock();
+// Talc's raw malloc/free remain protected by one spin mutex, now visible
+// to the same diagnostic monitor as PROCS and FS.
+static TALC: TrackedMutex<Talc<ClaimOnOom>> = TrackedMutex::new(
+    Talc::new(unsafe { ClaimOnOom::new(Span::empty()) }), LOCK_TALC
+);
 
 /// Ocho bytes detrás de cada reserva de Rust (`Vec`, `Box`, smoltcp). El
 /// centinela de `lx_kmalloc` no cubre estas: un desbordamiento lineal pisa
@@ -66,6 +70,7 @@ const NOTAS_MAX: usize = 16384;
 struct Nota {
     ptr: usize,
     size: usize,
+    align: usize,
     ra: u64,
 }
 
@@ -76,15 +81,16 @@ struct Tabla {
     v: [Nota; NOTAS_MAX],
 }
 
-static TABLA: Mutex<Tabla> = Mutex::new(Tabla {
+static TABLA: TrackedMutex<Tabla> = TrackedMutex::new(Tabla {
     n: 0,
     cursor: 0,
     v: [Nota {
         ptr: 0,
         size: 0,
+        align: 0,
         ra: 0,
     }; NOTAS_MAX],
-});
+}, LOCK_HEAP_NOTES);
 
 static EN_REVISION: AtomicBool = AtomicBool::new(false);
 
@@ -97,6 +103,7 @@ struct Acceso {
     ra: u64,
 }
 
+#[derive(Clone, Copy)]
 struct RingAccesos {
     i: usize,
     v: [Acceso; ACCESOS_HIST],
@@ -124,20 +131,21 @@ static ULTIMOS_ALLOC: Mutex<RingAccesos> = Mutex::new(RingAccesos::new());
 static ULTIMOS_FREE: Mutex<RingAccesos> = Mutex::new(RingAccesos::new());
 
 pub fn imprimir_ultimos_accesos() {
-    crate::println!("heap: últimos {ACCESOS_HIST} alloc (ptr size ra):");
-    let a = ULTIMOS_ALLOC.lock();
-    for n in 0..ACCESOS_HIST {
-        let e = a.v[(a.i + n) % ACCESOS_HIST];
-        if e.ptr != 0 {
-            crate::println!("heap:   alloc {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
-        }
-    }
-    crate::println!("heap: últimos {ACCESOS_HIST} free (ptr size ra):");
-    let f = ULTIMOS_FREE.lock();
-    for n in 0..ACCESOS_HIST {
-        let e = f.v[(f.i + n) % ACCESOS_HIST];
-        if e.ptr != 0 {
-            crate::println!("heap:   free {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
+    // Fault reporting can interrupt an allocation. Never wait for its
+    // history mutex and never hold one while printing to the console.
+    let a = ULTIMOS_ALLOC.try_lock().map(|g| *g);
+    let f = ULTIMOS_FREE.try_lock().map(|g| *g);
+    for (label, snapshot) in [("alloc", a), ("free", f)] {
+        crate::println!("heap: últimos {ACCESOS_HIST} {label} (ptr size ra):");
+        if let Some(ring) = snapshot {
+            for n in 0..ACCESOS_HIST {
+                let e = ring.v[(ring.i + n) % ACCESOS_HIST];
+                if e.ptr != 0 {
+                    crate::println!("heap:   {label} {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
+                }
+            }
+        } else {
+            crate::println!("heap: historial ocupado");
         }
     }
 }
@@ -184,14 +192,12 @@ pub fn bins_alias() -> u64 {
     BINS_ALIAS.load(Ordering::Relaxed)
 }
 
-pub(super) fn with_talc_audit(f: impl FnOnce(&Talc<ClaimOnOom>)) {
-    // La auditoría también retiene talc: una IRQ que reserve memoria no
-    // puede interrumpir el recorrido aunque entrar aquí use try_lock.
+pub(super) fn with_talc_audit<R>(f: impl FnOnce(&Talc<ClaimOnOom>) -> R) -> Option<R> {
+    // Return only scalar audit evidence. The caller reports it after
+    // releasing Talc; no console, allocation or DMA inspection in the lock.
     without_interrupts(|| {
-        if let Some(guard) = TALC.try_lock() {
-            f(&*guard);
-        }
-    });
+        TALC.try_lock().map(|guard| f(&*guard))
+    })
 }
 
 struct ConCentinela;
@@ -238,7 +244,7 @@ fn con_cola(layout: Layout) -> Option<Layout> {
     Layout::from_size_align(total, layout.align()).ok()
 }
 
-fn anotar(ptr: usize, size: usize, ra: u64) {
+fn anotar(ptr: usize, size: usize, align: usize, ra: u64) {
     let mut t = TABLA.lock();
     let n = t.n;
     if n >= NOTAS_MAX {
@@ -275,7 +281,7 @@ fn anotar(ptr: usize, size: usize, ra: u64) {
         }
         panic!("heap: tabla de centinelas llena ({NOTAS_MAX})");
     }
-    t.v[n] = Nota { ptr, size, ra };
+    t.v[n] = Nota { ptr, size, align, ra };
     t.n = n + 1;
     escribir_indice(ptr, size, n);
 }
@@ -284,32 +290,41 @@ fn escribir_indice(ptr: usize, size: usize, i: usize) {
     unsafe { core::ptr::write_unaligned((ptr + size + 8) as *mut u64, i as u64) };
 }
 
-fn quitar(ptr: usize, size: usize) {
+// Verify ownership and exact original layout before handing a block back
+// to Talc. Never silently continue on an untracked or inconsistent free.
+// Report outside the note-table lock, leaving Talc untouched on failure.
+fn quitar(ptr: usize, layout: Layout) -> Result<(), &'static str> {
+    let size = layout.size();
+    let end = ptr.checked_add(size).and_then(|v| v.checked_add(COLA))
+        .ok_or("overflow in allocation extent")?;
+    if ptr < HEAP_START as usize || ptr % layout.align() != 0
+        || end > (HEAP_START + heap_mapeado_bytes()) as usize {
+        return Err("allocation extent outside heap");
+    }
     let mut t = TABLA.lock();
     let n = t.n;
     let guardado = unsafe { core::ptr::read_unaligned((ptr + size + 8) as *const u64) } as usize;
     let i = if guardado < n && t.v[guardado].ptr == ptr {
         guardado
     } else {
-        // El índice no cuadra (lo pisó un desbordamiento que el centinela no
-        // vio): se busca como antes.
-        let Some(i) = t.v[..n].iter().position(|nota| nota.ptr == ptr) else {
-            return;
-        };
-        i
+        t.v[..n].iter().position(|nota| nota.ptr == ptr).ok_or("no live allocation record")?
     };
+    let nota = t.v[i];
+    if nota.size != size || nota.align != layout.align() {
+        return Err("allocation layout mismatch");
+    }
+    if unsafe { core::ptr::read_unaligned((ptr + size) as *const u64) } != CENTINELA_RUST {
+        return Err("allocation canary mismatch");
+    }
     let last = n - 1;
     let moved = t.v[last];
     t.v[i] = moved;
     if i != last {
         escribir_indice(moved.ptr, moved.size, i);
     }
-    t.v[last] = Nota {
-        ptr: 0,
-        size: 0,
-        ra: 0,
-    };
+    t.v[last] = Nota { ptr: 0, size: 0, align: 0, ra: 0 };
     t.n = last;
+    Ok(())
 }
 
 /// Comprueba `REVISAR_TRAMO` reservas vivas, rotando. Si un centinela
@@ -365,42 +380,56 @@ unsafe impl GlobalAlloc for ConCentinela {
         // anotar(), quitar() o talc con su candado tomado, el mismo núcleo
         // vuelve a esperarlo sin poder reanudar a quien lo sostiene.
         without_interrupts(|| {
+            heap_diag(1, layout.size(), layout.align(), 0);
             revisar();
             let Some(grande) = con_cola(layout) else {
+                heap_diag(0, layout.size(), layout.align(), 0);
                 return core::ptr::null_mut();
             };
-            let p = unsafe { TALC.alloc(grande) };
+            heap_diag(2, layout.size(), layout.align(), 0);
+            let p = {
+                let mut talc = TALC.lock();
+                heap_diag(3, layout.size(), layout.align(), 0);
+                unsafe { talc.malloc(grande) }
+                    .map_or(core::ptr::null_mut(), |p| p.as_ptr())
+            };
+            heap_diag(4, layout.size(), layout.align(), p as usize);
             if !p.is_null() {
                 unsafe {
                     core::ptr::write_unaligned(p.add(layout.size()) as *mut u64, CENTINELA_RUST);
                 }
                 let ra = ra_de_quien_reserva();
-                anotar(p as usize, layout.size(), ra);
+                anotar(p as usize, layout.size(), layout.align(), ra);
                 registrar_alloc(p as usize, layout.size(), ra);
             }
+            heap_diag(0, layout.size(), layout.align(), p as usize);
             p
         })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         without_interrupts(|| {
+            heap_diag(6, layout.size(), layout.align(), ptr as usize);
             revisar();
             let Some(grande) = con_cola(layout) else {
+                heap_diag(0, layout.size(), layout.align(), ptr as usize);
                 return;
             };
-            // El bloque que se suelta se comprueba siempre, entero: es cuando
-            // un desbordamiento suyo todavía tiene culpable.
-            let visto = unsafe {
-                core::ptr::read_unaligned(ptr.add(layout.size()) as *const u64)
-            };
-            if visto != CENTINELA_RUST {
-                let nota = Nota { ptr: ptr as usize, size: layout.size(), ra: 0 };
-                desbordado(Some((nota, visto)));
+            heap_diag(7, layout.size(), layout.align(), ptr as usize);
+            if let Err(reason) = quitar(ptr as usize, layout) {
+                heap_diag(10, layout.size(), layout.align(), ptr as usize);
+                panic!("heap: rejected inconsistent free: {reason}");
             }
             let ra = ra_de_quien_reserva();
             registrar_free(ptr as usize, layout.size(), ra);
-            quitar(ptr as usize, layout.size());
-            unsafe { TALC.dealloc(ptr, grande) };
+            heap_diag(8, layout.size(), layout.align(), ptr as usize);
+            {
+                let mut talc = TALC.lock();
+                heap_diag(9, layout.size(), layout.align(), ptr as usize);
+                // GlobalAlloc::dealloc requires a non-null live allocation.
+                unsafe { talc.free(core::ptr::NonNull::new_unchecked(ptr), grande) };
+            }
+            heap_diag(0, layout.size(), layout.align(), ptr as usize);
         });
     }
 }

@@ -78,6 +78,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     arch::init();
     mm::init(boot_info);
+    arch::percpu::log_lock_diag_anchor();
 
     if let Some((start, info)) = fb {
         drivers::fb::init(start, info);

@@ -884,7 +884,21 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 espera += Duration::from_secs(180);
             }
             esperar_en_fichero(&slot.serial, "sosh —", espera)?;
-            esperar_red_guest(&slot.serial)
+            esperar_red_guest(&slot.serial)?;
+            if std::env::var("SOSO_LOCK_DIAG").as_deref() == Ok("1") {
+                let serial = fs::read(&slot.serial).map_err(|e| e.to_string())?;
+                let (phys, words, slots) = lock_diag_anchor(&String::from_utf8_lossy(&serial))
+                    .ok_or("diagnostic build missing SOSO_LOCK_DIAG anchor")?;
+                let path = slot.monitor.as_ref().ok_or("diagnostic build missing QEMU monitor")?;
+                let mut monitor = qemu_monitor_session(path)?;
+                let count = words * 10 + slots * 12 + 12;
+                let dump = dump_diag_words(&mut monitor, phys, count);
+                if diag_word_count(&dump, phys) != count {
+                    return Err("diagnostic page unreadable through physical QEMU monitor".into());
+                }
+                println!("      [{sid}] lock/heap diagnostic page readable ({count} words)");
+            }
+            Ok(())
         })
         .is_ok();
     if arrancado {
@@ -1500,10 +1514,17 @@ fn diagnostico_de_fallo(slot: &QemuSlot, sid: &str, nombre: &str) {
                 let _ = monitor.set_write_timeout(Some(Duration::from_secs(2)));
                 // Multiple snapshots distinguish a stable spin from a CPU
                 // that is still making progress. Collect before probing SSH.
+                let anchor = fs::read(&slot.serial).ok().and_then(|bytes|
+                    lock_diag_anchor(&String::from_utf8_lossy(&bytes)));
                 let mut samples = String::new();
                 for i in 0..3 {
                     if i != 0 { std::thread::sleep(Duration::from_millis(250)); }
                     samples.push_str(&format!("sample {i}\n{}\n", volcar_cpus(&mut monitor)));
+                    if let Some((phys, words, slots)) = anchor {
+                        samples.push_str(&volcar_lock_diag(&mut monitor, phys, words, slots));
+                    } else {
+                        samples.push_str("lock-diag: no valid anchor in this guest\n");
+                    }
                 }
                 samples
             }
@@ -3261,26 +3282,38 @@ fn ssh_tls_post_cuantico(key: &Path, ssh_port: u16) -> Result<(), String> {
         Ok((c, String::from_utf8_lossy(&out).into_owned()))
     };
     // Post-cuántico exigido contra un servidor que sólo habla ML-KEM.
-    let (c, t) = pide(format!("10.0.2.2:{p_pq} --pq"))?;
+    eprintln!("      [tls] stage=pq-required start");
+    let (c, t) = pide(format!("10.0.2.2:{p_pq} --pq"))
+        .map_err(|e| format!("tls stage=pq-required: {e}"))?;
     if c != 0 || !t.contains("X25519MLKEM768") || !t.contains("HTTP/1.0 200 ok") {
         return Err(format!("tls --pq contra servidor ML-KEM: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=pq-required ok");
     // Sin `--pq`, el mismo cliente se entiende con uno clásico, y lo dice.
-    let (c, t) = pide(format!("10.0.2.2:{p_cl}"))?;
+    eprintln!("      [tls] stage=classic start");
+    let (c, t) = pide(format!("10.0.2.2:{p_cl}"))
+        .map_err(|e| format!("tls stage=classic: {e}"))?;
     if c != 0 || !t.contains(" X25519 ") || !t.contains("HTTP/1.0 200 ok") {
         return Err(format!("tls contra servidor clásico: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=classic ok");
     // Con `--pq` el clásico se rechaza: nada de caer a X25519 sin avisar.
-    let (c, t) = pide(format!("10.0.2.2:{p_cl} --pq"))?;
+    eprintln!("      [tls] stage=reject-classic start");
+    let (c, t) = pide(format!("10.0.2.2:{p_cl} --pq"))
+        .map_err(|e| format!("tls stage=reject-classic: {e}"))?;
     if c != 1 || !t.contains("tls: 10.0.2.2") || t.contains("200 ok") {
         return Err(format!("tls --pq contra servidor clásico debía fallar: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=reject-classic ok");
     // Un certificado que no encadena con ninguna raíz: rechazado.
+    eprintln!("      [tls] stage=reject-untrusted start");
     let (c, t) = ssh_exec(key, ssh_port, "rm /etc/tls/raices.pem", b"", limite)
-        .and_then(|_| pide(format!("10.0.2.2:{p_pq}")))?;
+        .and_then(|_| pide(format!("10.0.2.2:{p_pq}")))
+        .map_err(|e| format!("tls stage=reject-untrusted: {e}"))?;
     if c != 1 || !t.contains("TLS") || t.contains("200 ok") {
         return Err(format!("sin la CA el certificado debía rechazarse: código {c}, salida {t:?}"));
     }
+    eprintln!("      [tls] stage=reject-untrusted ok");
     let _ = fs::remove_dir_all(&dir);
     // Contra Internet de verdad sólo si se pide: depende de la red del host.
     if std::env::var("SOSO_TLS_INTERNET").is_ok_and(|v| v == "1") {
@@ -7585,6 +7618,106 @@ fn volcar_cpus(mon: &mut std::os::unix::net::UnixStream) -> String {
     out
 }
 
+// The boot line contains a relocated virtual address and the fixed atomic
+// layout. Parse numbers only; never feed guest-provided strings to HMP.
+fn lock_diag_anchor(serial: &str) -> Option<(u64, usize, usize)> {
+    serial.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("SOSO_LOCK_DIAG addr=0x")?;
+        let mut fields = rest.split_whitespace();
+        let addr = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let phys = u64::from_str_radix(fields.next()?.strip_prefix("phys=0x")?, 16).ok()?;
+        let words: usize = fields.next()?.strip_prefix("words=")?.parse().ok()?;
+        let slots: usize = fields.next()?.strip_prefix("slots=")?.parse().ok()?;
+        if fields.next()? != "locks=10" || fields.next()? != "heap_words=6"
+            || fields.next()? != "fault_words=6" || fields.next()? != "io_words=6"
+            || fields.next()? != "io_devices=2"
+            || fields.next().is_some() || addr == 0 || addr % 4096 != 0
+            || phys == 0 || phys % 4096 != 0
+            || !(2..=33).contains(&slots) || words != slots + 4
+            || (words * 10 + slots * 12 + 12) * 8 > 4096
+            || phys.checked_add(4096).is_none()
+        {
+            return None;
+        }
+        Some((phys, words, slots))
+    })
+}
+
+// Physical reads are independent of the selected CPU's current CR3.
+fn volcar_lock_diag(
+    mon: &mut std::os::unix::net::UnixStream,
+    phys: u64,
+    words: usize,
+    slots: usize,
+) -> String {
+    let mut out = format!(
+        "lock-diag: words={words} slots={slots}; owner (CPU+1, 0=free/transition, {slots}=early), acquired, contended, try_misses, waiters[0..{}]\n",
+        slots - 1
+    );
+    let _ = mon.set_read_timeout(Some(Duration::from_millis(300)));
+    for (i, label) in ["PROCS", "FS", "CONSOLE", "TALC", "HEAP_NOTES", "NET", "BLK0", "BLK1", "VIRTIO_NIC", "DMA_FREE"].into_iter().enumerate() {
+        let base = phys + (i * words * 8) as u64;
+        out.push_str(&format!("lock-diag {label} physical {base:#x}:\n"));
+        out.push_str(&dump_diag_words(mon, base, words));
+    }
+    let base = phys + (10 * words * 8) as u64;
+    out.push_str("heap-diag: rows by CPU (last=early): sequence, phase, size, align, ptr, completed\n");
+    out.push_str("heap phases: 0=done,1=alloc-check,2=alloc-wait,3=malloc,4=alloc-note,6=free-check,7=free-note,8=free-wait,9=free,10=rejected-free\n");
+    out.push_str(&dump_diag_words(mon, base, slots * 6));
+    let fault_base = base + (slots * 6 * 8) as u64;
+    out.push_str("fault-diag: rows by CPU (last=early): count, first RIP, first RSP, first CR2, error, ready\n");
+    out.push_str(&dump_diag_words(mon, fault_base, slots * 6));
+    let io_base = fault_base + (slots * 6 * 8) as u64;
+    out.push_str("io-diag: BLK0/BLK1 rows: submitted-to-driver, op(0=idle,1=read,2=write,3=flush), sector, bytes, completed, errors\n");
+    out.push_str(&dump_diag_words(mon, io_base, 12));
+    out
+}
+
+// Count only consecutive addressed words, ignoring HMP echo/banner.
+// A missing page or partial response must not be mistaken for success.
+fn diag_word_count(dump: &str, base: u64) -> usize {
+    let mut count = 0usize;
+    for line in dump.lines() {
+        let Some((addr, values)) = line.trim().split_once(':') else { continue; };
+        let Ok(addr) = u64::from_str_radix(addr.trim_start_matches("0x"), 16) else { continue; };
+        if base.checked_add((count * 8) as u64) != Some(addr) { continue; }
+        for word in values.split_whitespace() {
+            if word.strip_prefix("0x").is_some_and(|v| v.len() == 16 && u64::from_str_radix(v, 16).is_ok()) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    count
+}
+
+fn dump_diag_words(
+    mon: &mut std::os::unix::net::UnixStream,
+    base: u64,
+    words: usize,
+) -> String {
+    if mon.write_all(format!("xp /{words}xg {base:#x}\n").as_bytes()).is_err() {
+        return "lock-diag: monitor write failed\n".into();
+    }
+    let mut buf = [0u8; 8192];
+    let mut raw = Vec::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end && raw.len() < 32768 {
+        match mon.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(_) if !raw.is_empty() => break,
+            Err(_) => {}
+        }
+    }
+    if raw.is_empty() {
+        "lock-diag: no monitor response\n".into()
+    } else {
+        format!("{}\n", String::from_utf8_lossy(&raw))
+    }
+}
+
 fn hmp_y_esperar(
     mon: &mut std::os::unix::net::UnixStream,
     cmd: &str,
@@ -7894,6 +8027,31 @@ fn usb_hotplug(
 #[cfg(test)]
 mod tests {
     use super::texto_generado_antes_de_resumen;
+
+    #[test]
+    fn lock_diag_anchor_validates_relocated_layout() {
+        use super::{diag_word_count, lock_diag_anchor};
+        assert_eq!(diag_word_count("echo xp\n0000000000200000: 0x0000000000000001 0x0000000000000002\n0000000000200010: 0x0000000000000003\n(qemu)", 0x200000), 3);
+        assert_eq!(diag_word_count("0000000000200000: Cannot access memory", 0x200000), 0);
+        assert_eq!(diag_word_count("0000000000200000: 0x0000000000000001\n0000000000200010: 0x0000000000000003", 0x200000), 1);
+        assert_eq!(
+            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2\n"),
+            Some((0x200000, 21, 17))
+        );
+        for malformed in [
+            "SOSO_LOCK_DIAG addr=0x1 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200001 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=20 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=9999 slots=9995 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0xfffffffffffff000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=9 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=5 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2 extra",
+            "boot without diagnostic marker",
+        ] {
+            assert_eq!(lock_diag_anchor(malformed), None, "{malformed}");
+        }
+    }
 
     #[test]
     fn q4k_ignora_el_aviso_gsp_del_dispositivo_software() {

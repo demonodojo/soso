@@ -11,7 +11,8 @@ pub const PAGE_SIZE: usize = 4096;
 /// Dirección física (igual que virtio-drivers::PhysAddr).
 pub type PhysAddr = usize;
 
-static DMA_FREE: Mutex<Vec<(PhysAddr, usize)>> = Mutex::new(Vec::new());
+static DMA_FREE: crate::arch::percpu::TrackedMutex<Vec<(PhysAddr, usize)>> =
+    crate::arch::percpu::TrackedMutex::new(Vec::new(), crate::arch::percpu::LOCK_DMA_FREE);
 /// Páginas liberadas por `lx_dma_free_coherent`: no se reutilizan (cuarentena).
 static DMA_QUARANTINE: Mutex<Vec<(PhysAddr, usize)>> = Mutex::new(Vec::new());
 
@@ -94,23 +95,27 @@ pub fn informar_valor_dma(valor: u64) {
         return;
     }
     let page = valor & !0xfff;
-    for (pa, pages) in DMA_QUARANTINE.lock().iter().copied() {
-        if en_rango_pa(valor, pa, pages) || en_rango_pa(page, pa, pages) {
-            crate::println!(
-                "dma: valor {valor:#x} cae en cuarentena pa={pa:#x} {} páginas",
-                pages
-            );
-            return;
-        }
+    // Fault reporting is opportunistic. Never wait for DMA bookkeeping
+    // owned by a stalled CPU, and never print while holding either lock.
+    let quarantine = DMA_QUARANTINE.try_lock().map(|q| {
+        q.iter().copied().find(|&(pa, pages)|
+            en_rango_pa(valor, pa, pages) || en_rango_pa(page, pa, pages))
+    });
+    let free = DMA_FREE.try_lock().map(|q| {
+        q.iter().copied().find(|&(pa, pages)|
+            en_rango_pa(valor, pa, pages) || en_rango_pa(page, pa, pages))
+    });
+    if let Some(Some((pa, pages))) = quarantine {
+        crate::println!("dma: valor {valor:#x} cae en cuarentena pa={pa:#x} {pages} páginas");
+        return;
     }
-    for (pa, pages) in DMA_FREE.lock().iter().copied() {
-        if en_rango_pa(valor, pa, pages) || en_rango_pa(page, pa, pages) {
-            crate::println!(
-                "dma: valor {valor:#x} cae en DMA_FREE pa={pa:#x} {} páginas",
-                pages
-            );
-            return;
-        }
+    if let Some(Some((pa, pages))) = free {
+        crate::println!("dma: valor {valor:#x} cae en DMA_FREE pa={pa:#x} {pages} páginas");
+        return;
+    }
+    if quarantine.is_none() || free.is_none() {
+        crate::println!("dma: diagnóstico incompleto, lista DMA ocupada");
+        return;
     }
     if let Some(phys) = crate::mm::virt_to_phys(valor) {
         crate::println!("dma: valor {valor:#x} traduce a phys {phys:#x}");

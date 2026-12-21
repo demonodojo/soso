@@ -119,7 +119,8 @@ fn nuevo_socket_dhcp() -> dhcpv4::Socket<'static> {
     s
 }
 
-static NET: Once<Mutex<NetStack>> = Once::new();
+use crate::arch::percpu::{TrackedMutex, LOCK_NET};
+static NET: Once<TrackedMutex<NetStack>> = Once::new();
 static LOCK_PERDIDO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// `/etc/red.conf` tal como estaba al arrancar. Se lee una vez en [`init`]: la
 /// pila se monta (y se rehace al aparecer una NIC) desde `poll`, que corre en
@@ -511,7 +512,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
     let estatica = ESTATICA_ARRANQUE.get().copied().flatten();
     let dhcp_started = if dhcp_now { now() } else { Instant::from_millis(0) };
     NET.call_once(|| {
-        Mutex::new(NetStack {
+        TrackedMutex::new(NetStack {
             dns: [None; 3],
             iface,
             sockets,
@@ -531,7 +532,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
             user_tcp: tcp_user::TcpTable::new(),
             user_udp: udp_user::UdpTable::new(),
             redes_contenedor: Vec::new(),
-        })
+        }, LOCK_NET)
     });
     // Sólo con enlace usable: una WiFi aún sin autorizar la recibirá en
     // `on_wifi_connected`, y sin NIC no hay a qué ponérsela.
@@ -609,7 +610,7 @@ pub fn attach_now() {
 
 /// Cambia el dispositivo de una pila ya montada (era `Ninguno`) por una NIC real.
 fn sustituir_nic(
-    net: &Mutex<NetStack>,
+    net: &TrackedMutex<NetStack>,
     mac: [u8; 6],
     dev: NicDev,
     backend: BackendKind,

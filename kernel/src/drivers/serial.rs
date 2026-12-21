@@ -6,7 +6,8 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::{Lazy, Mutex};
 
-static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+static CONSOLE_LOCK: crate::arch::percpu::TrackedMutex<()> =
+    crate::arch::percpu::TrackedMutex::new((), crate::arch::percpu::LOCK_CONSOLE);
 use uart_16550::SerialPort;
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::instructions::port::Port;

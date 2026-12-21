@@ -42,6 +42,34 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    if cmd == "cache-exit-write" {
+        let fd = sys::open("/tmp/init-cache-exit", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 || sys::write(fd as u64, b"exit-writeback") != 14 {
+            return 1;
+        }
+        // Deliberately leave the descriptor open. The parent must not see
+        // WAIT_EXIT until the kernel has finished publishing its contents.
+        return 0;
+    }
+    if cmd == "cache-kill-write" {
+        let fd = sys::open("/tmp/init-cache-kill", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if fd < 0 || sys::write(fd as u64, b"remote-writeback") != 16 {
+            return 1;
+        }
+        let extra = sys::open("/tmp/init-cache-kill-extra", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if extra < 0 || sys::write(extra as u64, b"second-dirty-file") != 17 {
+            return 2;
+        }
+        let ready = sys::open("/tmp/init-cache-kill-ready", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        if ready < 0 || sys::close(ready as u64) != 0 { return 2; }
+        // Keep the dirty descriptor open until the parent terminates us.
+        // Exercise both a blocked task and one executing on a different CPU.
+        if op == "running" {
+            loop { core::hint::spin_loop(); }
+        }
+        let _ = sys::sleep_ms(30_000);
+        return 3;
+    }
     if cmd == "tcp-backlog-server" {
         return tcp_backlog_server();
     }
@@ -1340,6 +1368,120 @@ fn suite() -> u8 {
     check!(n == 4 && &buf[..4] == b"abcd", "dup writer exact shared bytes");
     check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "dup writer cleanup");
 
+    // Exercise two simultaneous final-close candidates, a buffered writer
+    // and a reader on the same inode. The file must survive both closes and
+    // a fresh open, not merely be visible in the old in-memory buffer.
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use libsoso::thread;
+        static READY: AtomicU32 = AtomicU32::new(0);
+        static GO: AtomicU32 = AtomicU32::new(0);
+        static BAD: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn close_racer(fd: u64) -> ! {
+            READY.fetch_add(1, Ordering::Release);
+            while GO.load(Ordering::Acquire) == 0 {
+                let _ = sys::sleep_ms(1);
+            }
+            if sys::close(fd) != 0 {
+                BAD.fetch_add(1, Ordering::Relaxed);
+            }
+            sys::exit(0);
+        }
+
+        let name = "/tmp/init-cache-close-race";
+        let _ = sys::unlink(name);
+        let mut good = true;
+        for _ in 0..16 {
+            let writer = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+            check!(writer >= 0, "cache close race: writer open");
+            check!(sys::write(writer as u64, b"last-close") == 10, "cache close race: buffered write");
+            let reader = sys::open(name, abi::O_RDONLY);
+            check!(reader >= 0, "cache close race: reader open");
+            READY.store(0, Ordering::Relaxed);
+            GO.store(0, Ordering::Relaxed);
+            BAD.store(0, Ordering::Relaxed);
+            let one = thread::spawn(close_racer, writer as u64);
+            let two = thread::spawn(close_racer, reader as u64);
+            if let (Ok(one), Ok(two)) = (one, two) {
+                for _ in 0..1000 {
+                    if READY.load(Ordering::Acquire) == 2 { break; }
+                    let _ = sys::sleep_ms(1);
+                }
+                let ready = READY.load(Ordering::Acquire) == 2;
+                GO.store(1, Ordering::Release);
+                let _ = one.join();
+                let _ = two.join();
+                check!(ready && BAD.load(Ordering::Acquire) == 0, "cache close race: both closes complete");
+            } else {
+                GO.store(1, Ordering::Release);
+                check!(false, "cache close race: spawn both workers");
+            }
+            let fd = sys::open(name, abi::O_RDONLY);
+            check!(fd >= 0, "cache close race: reopen after both joins");
+            let n = sys::read(fd as u64, &mut buf);
+            good &= n == 10 && &buf[..10] == b"last-close";
+            check!(sys::close(fd as u64) == 0, "cache close race: close fresh reader");
+            check!(sys::unlink(name) == 0, "cache close race: cleanup");
+        }
+        check!(good, "cache close race: all 16 rounds persist exact bytes");
+    }
+
+    let name = "/tmp/init-cache-exit";
+    let _ = sys::unlink(name);
+    let child = sys::spawn("/bin/init", "cache-exit-write");
+    check!(child > 0, "cache exit: child spawned");
+    check!(esperar(child, 0) == Some((abi::WAIT_EXIT, 0)), "cache exit: child finished");
+    let fd = sys::open(name, abi::O_RDONLY);
+    check!(fd >= 0, "cache exit: open immediately after wait");
+    let n = sys::read(fd as u64, &mut buf);
+    check!(n == 14 && &buf[..14] == b"exit-writeback", "cache exit: data published before WAIT_EXIT");
+    check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache exit: cleanup");
+
+    for mode in ["blocked", "running", "stopped"] {
+        let name = "/tmp/init-cache-kill";
+        let extra = "/tmp/init-cache-kill-extra";
+        let ready = "/tmp/init-cache-kill-ready";
+        let _ = sys::unlink(name);
+        let _ = sys::unlink(extra);
+        let _ = sys::unlink(ready);
+        let child = sys::spawn("/bin/init", &alloc::format!("cache-kill-write {mode}"));
+        check!(child > 0, "cache remote exit: spawn {mode}");
+        let mut st = abi::Stat::default();
+        let start = sys::uptime_ms();
+        let mut prepared = false;
+        while sys::uptime_ms().saturating_sub(start) < 10_000 {
+            if sys::stat(ready, &mut st) == 0 {
+                prepared = true;
+                break;
+            }
+            let _ = sys::sleep_ms(5);
+        }
+        if !prepared {
+            let _ = sys::kill(child, abi::SIGKILL);
+            let _ = esperar(child, 0);
+            check!(false, "cache remote exit: child ready {mode}");
+        }
+        let _ = sys::sleep_ms(30);
+        if mode == "stopped" {
+            check!(sys::kill(child, abi::SIGSTOP) == 1, "cache remote exit: stop child");
+            check!(esperar(child, abi::WUNTRACED) == Some((abi::WAIT_STOP, abi::SIGSTOP as u8)), "cache remote exit: child stopped");
+        }
+        check!(sys::kill(child, abi::SIGKILL) == 1, "cache remote exit: signal {mode}");
+        check!(esperar(child, 0) == Some((abi::WAIT_EXIT, 137)), "cache remote exit: wait {mode}");
+        let fd = sys::open(name, abi::O_RDONLY);
+        check!(fd >= 0, "cache remote exit: reopen {mode}");
+        let n = sys::read(fd as u64, &mut buf);
+        check!(n == 16 && &buf[..16] == b"remote-writeback", "cache remote exit: exact data {mode}");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "cache remote exit: cleanup {mode}");
+        let fd = sys::open(extra, abi::O_RDONLY);
+        check!(fd >= 0, "cache remote exit: reopen second file {mode}");
+        let n = sys::read(fd as u64, &mut buf);
+        check!(n == 17 && &buf[..17] == b"second-dirty-file", "cache remote exit: second file published before wait {mode}");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(extra) == 0, "cache remote exit: extra cleanup {mode}");
+        check!(sys::unlink(ready) == 0, "cache remote exit: ready cleanup {mode}");
+    }
+
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
     check!(base > 0, "sbrk(+8192) (base {base:#x})");
@@ -1361,6 +1503,76 @@ fn suite() -> u8 {
             check!(sys::munmap(map as u64, st_big.size.next_multiple_of(4096) as u64) == 0, "munmap");
             sys::close(fd as u64);
         }
+    }
+
+    // Concurrent first touches of the same file mapping. Include an
+    // aligned 2 MiB interval, a 128 KiB interval, and a partial EOF page.
+    // Validate every page, not just that neither worker crashed.
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use libsoso::thread;
+        const LEN: usize = 2*1024*1024 + 128*1024 + 17;
+        const CHUNK: usize = 64*1024;
+        static READY: AtomicU32 = AtomicU32::new(0);
+        static GO: AtomicU32 = AtomicU32::new(0);
+        static OK: AtomicU32 = AtomicU32::new(0);
+        fn marker(off: usize) -> u8 {
+            ((off/4096*37 + off%4096*3) % 251) as u8
+        }
+        extern "C" fn fault_reader(base: u64) -> ! {
+            READY.fetch_add(1, Ordering::Release);
+            while GO.load(Ordering::Acquire) == 0 { let _ = sys::sleep_ms(1); }
+            let mut good = true;
+            for off in [0, 2*1024*1024, LEN-1, LEN.next_multiple_of(4096)-1] {
+                let v = unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) };
+                good &= v == if off < LEN { marker(off) } else { 0 };
+            }
+            for off in (0..LEN).step_by(4096) {
+                let v = unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) };
+                good &= v == marker(off);
+            }
+            if good { OK.fetch_add(1, Ordering::Release); }
+            sys::exit(0);
+        }
+        let name = "/tmp/init-mmap-fault-race";
+        let _ = sys::unlink(name);
+        let fd = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        check!(fd >= 0, "mmap race: create");
+        let mut chunk = alloc::vec![0u8; CHUNK];
+        let mut written = 0usize;
+        while written < LEN {
+            let n = (LEN-written).min(CHUNK);
+            for (i, v) in chunk[..n].iter_mut().enumerate() { *v = marker(written+i); }
+            let got = sys::write(fd as u64, &chunk[..n]);
+            check!(got == n as i64, "mmap race: write fixture at {written}");
+            written += n;
+        }
+        check!(sys::close(fd as u64) == 0, "mmap race: publish fixture");
+        let fd = sys::open(name, abi::O_RDONLY);
+        check!(fd >= 0, "mmap race: reopen");
+        let map = sys::mmap(0, LEN as u64, fd as u64, 0);
+        check!(map > 0, "mmap race: map fixture");
+        READY.store(0, Ordering::Relaxed);
+        GO.store(0, Ordering::Relaxed);
+        OK.store(0, Ordering::Relaxed);
+        let one = thread::spawn(fault_reader, map as u64);
+        let two = thread::spawn(fault_reader, map as u64);
+        if let (Ok(one), Ok(two)) = (one, two) {
+            for _ in 0..1000 {
+                if READY.load(Ordering::Acquire) == 2 { break; }
+                let _ = sys::sleep_ms(1);
+            }
+            let ready = READY.load(Ordering::Acquire) == 2;
+            GO.store(1, Ordering::Release);
+            let _ = one.join();
+            let _ = two.join();
+            check!(ready && OK.load(Ordering::Acquire) == 2, "mmap race: both workers read exact contents and zero tail");
+        } else {
+            GO.store(1, Ordering::Release);
+            check!(false, "mmap race: spawn both readers");
+        }
+        check!(sys::munmap(map as u64, LEN.next_multiple_of(4096) as u64) == 0, "mmap race: unmap");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "mmap race: cleanup");
     }
 
     // El heap de alloc (sbrk) también funciona.
@@ -1432,6 +1644,22 @@ fn suite() -> u8 {
     }
     check!(interrumpidos == 2, "wait de ambos del grupo (130)");
 
+    // Exercise delivery while children are still Running or transitioning
+    // into sleep, and after they have blocked. Use exact waits so that an
+    // unrelated child cannot accidentally satisfy the regression.
+    for delay in [0u64, 1, 5, 20, 0, 1, 5, 20] {
+        let leader = sys::spawn("/bin/init", "sleep 30000");
+        let member = sys::spawn("/bin/init", "sleep 30000");
+        check!(leader > 0 && member > 0, "group handoff: spawn pair");
+        check!(sys::setpgid(leader as u64, leader as u64) == 0, "group handoff: leader");
+        check!(sys::setpgid(member as u64, leader as u64) == 0, "group handoff: member");
+        if delay != 0 { let _ = sys::sleep_ms(delay); }
+        check!(sys::kill(-leader, abi::SIGINT) == 2, "group handoff: two targets, delay={delay}");
+        let expected = Some((abi::WAIT_EXIT, abi::exit_by_signal(abi::SIGINT as u8)));
+        check!(esperar(leader, 0) == expected, "group handoff: wait leader, delay={delay}");
+        check!(esperar(member, 0) == expected, "group handoff: wait member, delay={delay}");
+    }
+
     if suite_senales() != 0 {
         return 1;
     }
@@ -1442,13 +1670,21 @@ fn suite() -> u8 {
     // escritorio). Sin pantalla (`fb_set_mode` falla) no hay nada que probar.
     if sys::fb_set_mode(abi::FB_MODE_GRAPHICS).is_ok() {
         let h = sys::spawn("/bin/init", "sleep 30000");
+        check!(h > 0, "framebuffer: spawn del hijo independiente ({h})");
         let _ = sys::sleep_ms(100);
-        let _ = sys::kill(h, abi::SIGKILL);
-        let _ = esperar(h, 0);
-        let sigue = sys::fb_keepalive(5_000);
-        let _ = sys::fb_keepalive(0);
+        check!(sys::kill(h, abi::SIGKILL) == 1, "framebuffer: terminar solo el hijo");
+        check!(esperar(h, 0) == Some((abi::WAIT_EXIT, 137)), "framebuffer: recoger el hijo terminado");
+        // Exercise repeated arm/renew/disarm transitions while other CPUs
+        // are polling the watchdog. A stale timestamp must not kill us.
+        for _ in 0..64 {
+            let sigue = sys::fb_keepalive(5_000);
+            check!(sigue.is_ok(), "framebuffer: sigue siendo dueño tras morir otro proceso ({sigue:?})");
+            let renueva = sys::fb_keepalive(5_000);
+            check!(renueva.is_ok(), "framebuffer: renovar vigilante ({renueva:?})");
+            let apaga = sys::fb_keepalive(0);
+            check!(apaga.is_ok(), "framebuffer: desarmar vigilante ({apaga:?})");
+        }
         let suelta = sys::fb_set_mode(abi::FB_MODE_CONSOLE);
-        check!(sigue.is_ok(), "framebuffer: sigue siendo dueño tras morir otro proceso ({sigue:?})");
         check!(suelta.is_ok(), "framebuffer: el dueño devuelve la consola ({suelta:?})");
     }
 
@@ -1481,19 +1717,33 @@ fn suite() -> u8 {
     // mismo). `/bin/init` pasa del umbral de carga perezosa.
     match copiar_fichero("/bin/init", "/tmp/init-copia") {
         Ok(n) if n as u64 > abi::LAZY_FILE_THRESHOLD => {
-            let h = sys::spawn("/tmp/init-copia", "leer-texto");
-            check!(h > 0, "spawn de la copia de init ({h})");
+            // Multiple live address spaces retain the same inode while the
+            // parent replaces it. Every reader must finish successfully.
+            let hijos = [
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+            ];
+            check!(hijos.iter().all(|&h| h > 0), "spawn de las copias de init ({hijos:?})");
             let _ = sys::sleep_ms(100);
             let fd = sys::open("/tmp/init-copia", abi::O_WRONLY);
             let reemplazo = fd >= 0
                 && sys::write(fd as u64, b"reemplazado") == 11
                 && sys::close(fd as u64) == 0;
             check!(reemplazo, "reemplazar el ejecutable en marcha");
-            let fin = esperar(h, 0);
-            check!(
-                fin == Some((abi::WAIT_EXIT, 0)),
-                "el proceso sobrevive a que reemplacen su ejecutable ({fin:?})"
-            );
+            let mut pendientes = hijos;
+            for _ in 0..hijos.len() {
+                let fin = sys::wait();
+                let correcto = match fin {
+                    Ok((pid, 0)) => match pendientes.iter_mut().find(|h| **h > 0 && **h as u64 == pid) {
+                        Some(h) => { *h = 0; true }
+                        None => false,
+                    },
+                    _ => false,
+                };
+                check!(correcto, "el proceso sobrevive a que reemplacen su ejecutable ({fin:?})");
+            }
+            check!(pendientes.iter().all(|&h| h == 0), "todas las copias terminaron");
             let _ = sys::unlink("/tmp/init-copia");
         }
         r => check!(false, "copiar /bin/init: {r:?}"),

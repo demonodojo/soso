@@ -30,6 +30,9 @@ struct Entrada {
     data: Vec<u8>,
     /// Cuántos descriptores lo tienen abierto. A cero, se vuelca y se quita.
     refs: usize,
+    // Initial load or last close owns this entry until I/O finishes.
+    // No new open may attach while the entry is reserved.
+    closing: bool,
     /// Si hay cambios sin escribir al disco.
     sucio: bool,
     /// Dónde republicarlo: `create_file` necesita padre y nombre, no el inodo.
@@ -45,37 +48,62 @@ static CACHE: Mutex<BTreeMap<u64, Entrada>> = Mutex::new(BTreeMap::new());
 /// El contenido se pide por closure y no por valor para no leer el fichero
 /// cuando ya está en la caché — que es justo el caso que hace falta que sea
 /// barato, porque es el del segundo descriptor.
-pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) {
-    let mut c = CACHE.lock();
-    match c.get_mut(&ino) {
-        Some(e) => {
+pub fn abrir(
+    ino: u64,
+    dir: u64,
+    name: &str,
+    cargar: impl FnOnce() -> Result<Vec<u8>, i64>,
+) -> Result<(), i64> {
+    {
+        let mut c = CACHE.lock();
+        if let Some(e) = c.get_mut(&ino) {
+            if e.closing { return Err(-soso_abi::EAGAIN); }
             e.refs += 1;
-            // Si la entrada nació sin ruta —por un clonado de descriptor, que
-            // no la conoce— y ahora sí se sabe, se completa: sin ella el
-            // volcado no sabría adónde escribir.
             if e.name.is_empty() && !name.is_empty() {
                 e.dir = dir;
                 e.name = String::from(name);
             }
+            return Ok(());
         }
-        None => {
-            c.insert(
-                ino,
-                Entrada {
-                    data: cargar(),
-                    refs: 1,
-                    sucio: false,
-                    dir,
-                    name: String::from(name),
-                },
-            );
-        }
+        // Reserve this inode before reading the backing file. An open that
+        // raced with the previous final writeback must not install bytes
+        // read before that writeback completed. Do not hold CACHE across FS.
+        c.insert(ino, Entrada {
+            data: Vec::new(),
+            refs: 1,
+            closing: true,
+            sucio: false,
+            dir,
+            name: String::from(name),
+        });
     }
+    let data = match cargar() {
+        Ok(data) => data,
+        Err(e) => {
+            let retired = CACHE.lock().remove(&ino);
+            drop(retired);
+            return Err(e);
+        }
+    };
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).expect("reserved cache load disappeared");
+    debug_assert!(e.closing && e.refs == 1);
+    e.data = data;
+    e.closing = false;
+    Ok(())
+}
+
+/// A dup always starts from a live descriptor and cannot be the final close.
+pub fn retener(ino: u64) {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).expect("cache reference missing on dup");
+    assert!(!e.closing && e.refs > 0);
+    e.refs += 1;
 }
 
 /// Longitud actual, o `None` si no está.
 pub fn largo(ino: u64) -> Option<usize> {
-    CACHE.lock().get(&ino).map(|e| e.data.len())
+    CACHE.lock().get(&ino).filter(|e| !e.closing).map(|e| e.data.len())
 }
 
 /// Copia hasta `dst.len()` bytes desde `pos`. Devuelve cuántos.
@@ -137,7 +165,7 @@ pub fn truncar(ino: u64, len: usize) -> Option<()> {
 pub fn pendiente(ino: u64) -> Option<(u64, String, Vec<u8>)> {
     let c = CACHE.lock();
     let e = c.get(&ino)?;
-    if !e.sucio {
+    if !e.sucio || e.closing {
         return None;
     }
     Some((e.dir, e.name.clone(), e.data.clone()))
@@ -159,6 +187,7 @@ pub fn cerrar(ino: u64) -> bool {
     let Some(e) = c.get_mut(&ino) else {
         return false;
     };
+    if e.closing { return false; }
     e.refs = e.refs.saturating_sub(1);
     if e.refs == 0 {
         c.remove(&ino);
@@ -170,4 +199,104 @@ pub fn cerrar(ino: u64) -> bool {
 /// Cuántos descriptores quedan sobre ese inodo. Para diagnóstico.
 pub fn refs(ino: u64) -> usize {
     CACHE.lock().get(&ino).map(|e| e.refs).unwrap_or(0)
+}
+
+
+/// Exclusive responsibility for a final close. Keep the inode registered
+/// during the I/O, but never retain the CACHE lock during that I/O.
+/// Drop releases the final reference on success or on any error.
+pub struct UltimoCierre {
+    ino: u64,
+    pub pendiente: Option<(u64, String, Vec<u8>)>,
+}
+
+impl Drop for UltimoCierre {
+    fn drop(&mut self) {
+        let retired = {
+            let mut c = CACHE.lock();
+            debug_assert!(c.get(&self.ino).is_some_and(|e| e.closing && e.refs == 1));
+            c.remove(&self.ino)
+        };
+        drop(retired);
+    }
+}
+
+/// Decrement a non-final reference, or claim the final reference and its
+/// dirty data, in one critical section. Two simultaneous closes cannot
+/// both decide that the other one will write the file.
+pub fn iniciar_cierre(ino: u64) -> Option<UltimoCierre> {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino)?;
+    debug_assert!(!e.closing && e.refs > 0);
+    if e.closing || e.refs == 0 { return None; }
+    if e.refs > 1 {
+        e.refs -= 1;
+        return None;
+    }
+    // A clean final close needs no disk publication or reopen exclusion.
+    // Drop its buffer after releasing the cache lock.
+    if !e.sucio {
+        let retired = c.remove(&ino);
+        drop(c);
+        drop(retired);
+        return None;
+    }
+    e.closing = true;
+    let pendiente = Some((e.dir, core::mem::take(&mut e.name), core::mem::take(&mut e.data)));
+    Some(UltimoCierre { ino, pendiente })
+}
+
+
+/// Reserve an exclusive buffered writer during transition to streaming.
+/// On error the original data and descriptor remain valid, with no copy
+/// of the potentially large buffer and no cache lock held during I/O.
+pub struct ReservaConversion {
+    ino: u64,
+    pub dir: u64,
+    pub name: String,
+    pub data: Vec<u8>,
+    confirmada: bool,
+}
+
+impl ReservaConversion {
+    pub fn confirmar(mut self) {
+        self.confirmada = true;
+    }
+}
+
+impl Drop for ReservaConversion {
+    fn drop(&mut self) {
+        let retired = {
+            let mut c = CACHE.lock();
+            if self.confirmada {
+                c.remove(&self.ino)
+            } else {
+                let e = c.get_mut(&self.ino).expect("reserved conversion disappeared");
+                debug_assert!(e.closing && e.refs == 1);
+                e.data = core::mem::take(&mut self.data);
+                e.closing = false;
+                None
+            }
+        };
+        drop(retired);
+    }
+}
+
+/// A streaming writer cannot represent a hole, a non-final cursor or the
+/// shared state of other opens. Refuse conversion without mutating them.
+pub fn reservar_conversion(ino: u64, pos: usize) -> Result<ReservaConversion, i64> {
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).ok_or(-soso_abi::EIO)?;
+    if e.closing || e.refs != 1 || e.data.len() != pos || e.name.is_empty() {
+        return Err(-soso_abi::ENOMEM);
+    }
+    let name = e.name.clone();
+    e.closing = true;
+    Ok(ReservaConversion {
+        ino,
+        dir: e.dir,
+        name,
+        data: core::mem::take(&mut e.data),
+        confirmada: false,
+    })
 }

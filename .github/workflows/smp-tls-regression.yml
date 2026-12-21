@@ -4,6 +4,18 @@ on:
   pull_request:
     paths:
       - 'kernel/src/main.rs'
+      - 'kernel/src/vfs.rs'
+      - 'kernel/src/fs.rs'
+      - 'kernel/src/drivers/serial.rs'
+      - 'kernel/src/drivers/fb.rs'
+      - 'kernel/src/drivers/txnlock.rs'
+      - 'kernel/src/drivers/virtio*.rs'
+      - 'kernel/src/drivers/dma.rs'
+      - 'kernel/src/arch/percpu.rs'
+      - 'kernel/src/task/addrspace.rs'
+      - 'kernel/src/task/mmap.rs'
+      - 'kernel/src/task/futex.rs'
+      - 'kernel/src/mm/**'
       - 'kernel/src/net/**'
       - 'kernel/src/arch/interrupts.rs'
       - 'kernel/src/task/mod.rs'
@@ -13,16 +25,30 @@ on:
       - 'xtask/src/test.rs'
       - '.github/workflows/smp-tls-regression.yml'
   workflow_dispatch:
+    inputs:
+      lock_diag:
+        description: 'Normal (0), instrumented (1), or both builds'
+        type: choice
+        options: ['0', '1', 'both']
+        default: 'both'
 
 jobs:
+  diagnostic-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test -p xtask lock_diag_anchor_validates_relocated_layout
   reproduce-107:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        cpus: [2, 4]
+        cpus: [1, 2, 4, 8]
         suite: [combined, tls-only, scheduler-only]
+        diag: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.lock_diag == '0' && '["0"]' || github.event_name == 'workflow_dispatch' && inputs.lock_diag == '1' && '["1"]' || '["0","1"]') }}
         include:
           - suite: combined
             only: 'init,tls: servicio,tcp-lock,probe: hilos'
@@ -38,6 +64,8 @@ jobs:
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
+      # Validate accumulated VirtIO, remote teardown and mmap fixes in both modes.
+      SOSO_LOCK_DIAG: ${{ matrix.diag }}
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
       SOSO_INIT_TEST_TIMEOUT_SECS: ${{ matrix.suite == 'scheduler-only' && '900' || '420' }}
@@ -53,17 +81,35 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/smp-107
+          failures=0
           for n in $(seq 1 "$SOSO_DIAG_REPEATS"); do
-            rm -f target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log
-            echo "SMP ${SOSO_QEMU_SMP}, repetition $n"
+            # Never attribute a previous guest's diagnostics to this run.
+            rm -f target/test-sys-serial.log target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log \
+              target/test-sys-serial.qemu-reset.log target/test-sys-serial.qemu-stderr.log
+            echo "SMP ${SOSO_QEMU_SMP}, repetition $n, SOSO_LOCK_DIAG=${SOSO_LOCK_DIAG}"
             rc=0
             cargo xtask test -- --guest sys --only "$SOSO_DIAG_ONLY" 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
+            # Verify that a successful normal-build repetition really booted
+            # without the telemetry anchor, rather than a stale instrumented ELF.
+            if [ "$rc" -eq 0 ] && [ "$SOSO_LOCK_DIAG" = "0" ]; then
+              if [ ! -s target/test-sys-serial.log ]; then
+                echo "Missing guest serial log for normal-build verification"
+                rc=1
+              elif grep -q 'SOSO_LOCK_DIAG addr=' target/test-sys-serial.log; then
+                echo "Unexpected instrumented guest in normal-build matrix"
+                rc=1
+              else
+                echo "Normal guest: no lock/heap telemetry anchor"
+              fi
+            fi
             cp -f target/test-sys-serial.log "target/smp-107/serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu.log "target/smp-107/cpu-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu-serial.log "target/smp-107/cpu-serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-reset.log "target/smp-107/qemu-reset-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.qemu-stderr.log "target/smp-107/qemu-stderr-$n.log" 2>/dev/null || true
+            printf 'repetition=%s exit=%s\n' "$n" "$rc" | tee -a target/smp-107/results.log
             if [ "$rc" -ne 0 ]; then
+              failures=$((failures+1))
               elf="${SOSO_KERNEL_ELF:-target/kernel/x86_64-soso/debug/kernel}"
               snapshot="target/smp-107/cpu-$n.log"
               if [ -f "$elf" ] && [ -f "$snapshot" ]; then
@@ -72,7 +118,8 @@ jobs:
                   readelf -lW "$elf" || true
                   serial="target/smp-107/cpu-serial-$n.log"
                   runtime=$(sed -n 's/.*SOSO_KERNEL_SYMBOL kernel_main=0x\([0-9a-fA-F]*\).*/\1/p' "$serial" | tail -1 || true)
-                  link=$(nm -n "$elf" | awk '$3 ~ /kernel_main/ && $2 ~ /^[tT]$/ && $3 !~ /closure/ {print $1; exit}')
+                  # Read the full nm stream: early awk exit can trip pipefail.
+                  link=$(nm -n "$elf" | awk '$3 ~ /kernel_main/ && $2 ~ /^[tT]$/ && $3 !~ /closure/ && !found {print $1; found=1}' || true)
                   if [[ -n "$runtime" && -n "$link" ]]; then
                     bias=$((16#$runtime - 16#$link))
                     printf 'kernel relocation bias: 0x%x\n' "$bias"
@@ -87,15 +134,16 @@ jobs:
                   else
                     echo "Missing kernel relocation anchor; cannot resolve runtime RIP reliably"
                   fi
-                } 2>&1 | tee "target/smp-107/symbols-$n.log"
+                } 2>&1 | tee "target/smp-107/symbols-$n.log" || echo "Symbol collection failed for repetition $n"
               fi
-              exit "$rc"
             fi
           done
+          echo "Failed repetitions: $failures/$SOSO_DIAG_REPEATS" | tee -a target/smp-107/results.log
+          test "$failures" -eq 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smp-107-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
+          name: smp-107-diag-${{ matrix.diag }}-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
           path: |
             target/smp-107/
             target/panico-*.log
