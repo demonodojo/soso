@@ -42,6 +42,76 @@ fn tamano_destino(live_bytes: u64, live_p2_bytes: u64) -> u64 {
     (live_bytes + TARGET_MARGIN_BYTES).max(4 * live_p2_bytes + 4 * GIB)
 }
 
+/// Build a compact but load-equivalent ELF fixture for the terminal OTA
+/// rehearsal. Debug sections are not part of any PT_LOAD segment; removing
+/// them keeps the test kernel within the fixed 64 MiB ESP slot.
+fn terminal_rehearsal_kernel_elf(root: &Path, dir: &Path) -> Result<Vec<u8>, String> {
+    fn load_signature(bytes: &[u8]) -> Result<(u64, Vec<(u32,u32,u64,u64,u64,u64,u64,u64)>), String> {
+        if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+            return Err("terminal rehearsal input is not ELF64 little-endian".into());
+        }
+        let u16at = |o: usize| -> Result<u16,String> {
+            let b=bytes.get(o..o+2).ok_or("truncated ELF header")?;
+            Ok(u16::from_le_bytes([b[0],b[1]]))
+        };
+        let u32at = |o: usize| -> Result<u32,String> {
+            let b=bytes.get(o..o+4).ok_or("truncated ELF program header")?;
+            Ok(u32::from_le_bytes([b[0],b[1],b[2],b[3]]))
+        };
+        let u64at = |o: usize| -> Result<u64,String> {
+            let b=bytes.get(o..o+8).ok_or("truncated ELF program header")?;
+            Ok(u64::from_le_bytes(b.try_into().map_err(|_|"invalid ELF integer")?))
+        };
+        let entry=u64at(24)?;
+        let phoff=usize::try_from(u64at(32)?).map_err(|_|"ELF program header offset overflow")?;
+        let entsize=usize::from(u16at(54)?);
+        let count=usize::from(u16at(56)?);
+        if entsize < 56 || count == 0 || count > 128 {
+            return Err("invalid ELF program header table".into());
+        }
+        let mut loads=Vec::new();
+        for i in 0..count {
+            let o=phoff.checked_add(i.checked_mul(entsize).ok_or("ELF header overflow")?)
+                .ok_or("ELF header overflow")?;
+            let kind=u32at(o)?;
+            if kind != 1 { continue; }
+            let flags=u32at(o+4)?;
+            let offset=u64at(o+8)?;
+            let vaddr=u64at(o+16)?;
+            let paddr=u64at(o+24)?;
+            let filesz=u64at(o+32)?;
+            let memsz=u64at(o+40)?;
+            let align=u64at(o+48)?;
+            if offset.checked_add(filesz).is_none_or(|end|end>bytes.len() as u64) {
+                return Err("ELF PT_LOAD exceeds file bounds".into());
+            }
+            loads.push((kind,flags,offset,vaddr,paddr,filesz,memsz,align));
+        }
+        if loads.is_empty() { return Err("ELF has no PT_LOAD segments".into()); }
+        Ok((entry,loads))
+    }
+    let source=root.join("target/kernel/x86_64-soso/debug/kernel");
+    let original=std::fs::read(&source).map_err(|e|format!("read rehearsal ELF: {e}"))?;
+    let signature=load_signature(&original)?;
+    let compact=dir.join(format!("terminal-rehearsal-{}.elf",std::process::id()));
+    let output=std::process::Command::new("objcopy")
+        .arg("--strip-debug").arg(&source).arg(&compact)
+        .output().map_err(|e|format!("run objcopy --strip-debug: {e}"))?;
+    if !output.status.success() {
+        let _=std::fs::remove_file(&compact);
+        return Err(format!("objcopy --strip-debug failed: {}",String::from_utf8_lossy(&output.stderr)));
+    }
+    let bytes=std::fs::read(&compact).map_err(|e|format!("read compact rehearsal ELF: {e}"))?;
+    let _=std::fs::remove_file(&compact);
+    if load_signature(&bytes)? != signature {
+        return Err("stripping debug data changed ELF entry point or PT_LOAD segments".into());
+    }
+    if bytes.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err(format!("stripped terminal rehearsal ELF is still too large: {} > {}",bytes.len(),soso_update_core::UPD_KERNEL_SLOT_SIZE));
+    }
+    Ok(bytes)
+}
+
 pub fn run(test_v12: bool) {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
@@ -1711,11 +1781,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // The test boot disk is independent of the installed target.
             // Compare the actual artifact packaged by this build, not a
             // digest obtained from the guest or the target ESP.
-            let elf=std::fs::read(root.join("target/kernel/x86_64-soso/debug/kernel"))
-                .map_err(|e|e.to_string())?;
-            if !elf.starts_with(b"\x7fELF") || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
-                return Err("invalid terminal rehearsal ELF".into());
-            }
+            let elf=terminal_rehearsal_kernel_elf(root,&dir)
+                .map_err(|e|format!("invalid terminal rehearsal ELF: {e}"))?;
             let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
             let payload=b"native OTA terminal fixture\n";
             let old_payload=b"previous OTA fixture contents\n";
