@@ -1737,14 +1737,20 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
     if current_pid() == 0 {
         return false;
     }
-    with_current_memoria(|p, available| {
+    // Keep quota and address-space decisions under PROCS, but capture only
+    // scalar diagnostic data there. Printing and allocator/reclaim statistics
+    // must not extend the process-table critical section on a failed fault.
+    let mut reason = None;
+    let mut neighbors: [Option<mmap::MmapRegion>; 2] = [None, None];
+    let mut file_detail: Option<(u64, usize, u64, Option<usize>)> = None;
+    let resolved = with_current_memoria(|p, available| {
         let space = p.space.as_ref().unwrap().clone();
         // Crecimiento de la pila principal: debajo de los 64 KiB iniciales.
         // Tope C1: una página más, o el proceso muere donde está (el fault
         // no tiene errno que devolver); los mapeos explícitos sí dan ENOMEM.
         if addr < STACK_TOP - STACK_SIZE && addr >= STACK_TOP - STACK_MAX {
             if available < 1 {
-                mmap_fault_fail(addr, is_write, "tope de memoria (pila)");
+                reason = Some((is_write, "tope de memoria (pila)"));
                 return false;
             }
             return space.ensure_mapped(addr & !0xfff).is_some();
@@ -1752,7 +1758,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         let region = match space.find_mmap_region(addr) {
             Some(r) => r,
             None => {
-                mmap_fault_fail(addr, is_write, "sin región mmap");
+                reason = Some((is_write, "sin región mmap"));
                 // Las regiones vecinas: sin ellas no se distingue «nunca se
                 // mapeó» de «se perdió al partir un munmap/mprotect».
                 space.with_mmap_mut(|book| {
@@ -1766,14 +1772,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                             alto = Some(r);
                         }
                     }
-                    for (e, r) in [("anterior", bajo), ("siguiente", alto)] {
-                        if let Some(r) = r {
-                            crate::println!(
-                                "mmap-fault:   {e}: {:#x}+{:#x} w={} sin_acceso={} inode={}",
-                                r.virt_start, r.len, r.writable as u8, r.sin_acceso as u8, r.inode
-                            );
-                        }
-                    }
+                    neighbors = [bajo.cloned(), alto.cloned()];
                 });
                 return false;
             }
@@ -1917,15 +1916,15 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         if region.v12_snapshot {
             // These pages were populated eagerly and are never reclaimable
             // file pages. A fault is not permission to reload or remap them.
-            mmap_fault_fail(addr, is_write, "v12 snapshot fault");
+            reason = Some((is_write, "v12 snapshot fault"));
             return false;
         }
         if region.sin_acceso {
-            mmap_fault_fail(addr, is_write, "región sin acceso (PROT_NONE)");
+            reason = Some((is_write, "región sin acceso (PROT_NONE)"));
             return false;
         }
         if is_write && !region.writable {
-            mmap_fault_fail(addr, true, "escritura en región RO");
+            reason = Some((true, "escritura en región RO"));
             return false;
         }
         if space.is_mapped(addr & !0xfff) {
@@ -1938,12 +1937,12 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
                     .translate_flags(addr & !0xfff)
                     .is_some_and(|f| f.contains(PageTableFlags::NO_EXECUTE))
                 {
-                    mmap_fault_fail(addr, false, "ejecución en página no ejecutable");
+                    reason = Some((false, "ejecución en página no ejecutable"));
                     return false;
                 }
             }
             if is_write && !space.range_ok(addr, 1, true) {
-                mmap_fault_fail(addr, true, "mprotect sin permiso de escritura");
+                reason = Some((true, "mprotect sin permiso de escritura"));
                 return false;
             }
             return true;
@@ -1952,13 +1951,13 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         // de 2 MiB son 512 de 4 KiB en el contador) y el de racimo, las que
         // falten; si no cabe la página de 4 KiB, no cabe ninguno.
         if available < 1 {
-            mmap_fault_fail(addr, is_write, "tope de memoria (mmap)");
+            reason = Some((is_write, "tope de memoria (mmap)"));
             return false;
         }
         // Presión de memoria: evictar pesos mmap RO antes de pedir frames nuevos.
         if !region.writable && region.inode != 0 {
             if !crate::mm::reclaim::ensure_free_frames(1) {
-                mmap_fault_fail(addr, is_write, "sin frames tras reclaim");
+                reason = Some((is_write, "sin frames tras reclaim"));
                 return false;
             }
         }
@@ -2039,7 +2038,7 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
         let file_off = (region.file_offset + page_off) as usize;
         let allocated = crate::mm::FRAME_ALLOC.get().unwrap().lock().allocate_frame();
         let Some(frame) = allocated else {
-            mmap_fault_fail(addr, is_write, "allocate_frame vacío");
+            reason = Some((is_write, "allocate_frame vacío"));
             return false;
         };
         // rellenar el frame directamente (sin buffer de 4 KiB en la pila);
@@ -2054,27 +2053,16 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             let avail = (region.file_len as usize).saturating_sub(file_off).min(4096);
             if avail == 0 {
                 free_frame(frame);
-                crate::println!(
-                    "mmap-fault: pid={} va={addr:#x} offset de fichero fuera de rango \
-                     (ino={} file_off={file_off} file_len={})",
-                    current_pid(),
-                    region.inode,
-                    region.file_len
-                );
-                mmap_fault_fail(addr, is_write, "offset fuera del fichero");
+                file_detail = Some((region.inode, file_off, region.file_len, None));
+                reason = Some((is_write, "offset fuera del fichero"));
                 return false;
             }
             if crate::vfs::read_file_range_mmap(region.inode, file_off, avail, &mut dst[..avail])
                 .is_err()
             {
                 free_frame(frame);
-                crate::println!(
-                    "mmap-fault: pid={} va={addr:#x} lectura FS falló (ino={} file_off={file_off} \
-                     avail={avail})",
-                    current_pid(),
-                    region.inode
-                );
-                mmap_fault_fail(addr, is_write, "lectura FS falló");
+                file_detail = Some((region.inode, file_off, region.file_len, Some(avail)));
+                reason = Some((is_write, "lectura FS falló"));
                 return false;
             }
         }
@@ -2083,14 +2071,38 @@ pub fn handle_mmap_fault_bits(addr: u64, error_bits: u64) -> bool {
             .is_none()
         {
             free_frame(frame);
-            mmap_fault_fail(addr, is_write, "map_page falló");
+            reason = Some((is_write, "map_page falló"));
             return false;
         }
         if !region.writable && region.inode != 0 {
             crate::mm::reclaim::register(&space, page_va, false);
         }
         true
-    })
+    });
+    if let Some((inode, file_off, file_len, avail)) = file_detail {
+        match avail {
+            Some(avail) => crate::println!(
+                "mmap-fault: pid={} va={addr:#x} lectura FS falló (ino={inode} file_off={file_off} avail={avail})",
+                current_pid()
+            ),
+            None => crate::println!(
+                "mmap-fault: pid={} va={addr:#x} offset de fichero fuera de rango (ino={inode} file_off={file_off} file_len={file_len})",
+                current_pid()
+            ),
+        }
+    }
+    if let Some((write, reason)) = reason {
+        mmap_fault_fail(addr, write, reason);
+    }
+    for (e, r) in ["anterior", "siguiente"].into_iter().zip(neighbors) {
+        if let Some(r) = r {
+            crate::println!(
+                "mmap-fault:   {e}: {:#x}+{:#x} w={} sin_acceso={} inode={}",
+                r.virt_start, r.len, r.writable as u8, r.sin_acceso as u8, r.inode
+            );
+        }
+    }
+    resolved
 }
 
 pub fn init() {
