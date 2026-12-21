@@ -361,22 +361,25 @@ fn verify_pair_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
     let forward=matches!(record.decision,Decision::Confirmado|Decision::Probando);
     verify_pair(record,journal,release,active_kernel,|path,max|
         checked_metadata_read(metadata,forward,path,max,&mut read))?;
-    verify_release_kernel_identity(release,active_kernel)
+    verify_release_kernel_identity(release,active_kernel,forward)
 }
 
-/// A2's release identity must describe the exact measured kernel generation,
-/// not merely the right rootfs version. This is deliberately scoped to the
-/// metadata-bound A2 path; legacy/A1 publication keeps its older contract.
-fn verify_release_kernel_identity(release:&[u8],active_kernel:&super::journal::Contenido)
-    ->Result<(),PublishError> {
+/// A2's new release identity must describe the exact measured kernel.
+/// Rollback may restore a pre-A2 A1 identity that predates the kernel field;
+/// the kernel pair and durable journal still bind that predecessor to the
+/// measured retained kernel. If a legacy identity contains the field, it
+/// must match just as strictly as a new release.
+fn verify_release_kernel_identity(release:&[u8],active_kernel:&super::journal::Contenido,
+    require_binding:bool)->Result<(),PublishError> {
     let text=core::str::from_utf8(release).map_err(|_|PublishError::ActiveRoot)?;
     let mut fields=text.lines().filter_map(|line|line.strip_prefix("kernel="));
-    let kernel=fields.next().filter(|value|!value.is_empty())
-        .ok_or(PublishError::ActiveRoot)?;
-    if fields.next().is_some() || kernel!=active_kernel.hash {
-        return Err(PublishError::ActiveRoot);
+    let kernel=fields.next();
+    if fields.next().is_some() {return Err(PublishError::ActiveRoot);}
+    match kernel {
+        Some(value) if !value.is_empty() && value==active_kernel.hash=>Ok(()),
+        None if !require_binding=>Ok(()),
+        _=>Err(PublishError::ActiveRoot),
     }
-    Ok(())
 }
 
 fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
@@ -861,6 +864,21 @@ mod tests {
             assert_eq!(path,"bin/app"); assert_eq!(max,3); Ok(Some(b"new".to_vec()))
         }).is_ok());
     }
+    #[test]
+    fn a2_new_release_binds_kernel_but_rollback_accepts_legacy_a1_identity() {
+        let kernel=Contenido{size:7,hash:crate::hex_sha256(b"kernel")};
+        let legacy=b"version=1.0.0\nbuild=a1\nfecha=2026-12-20\n";
+        let bound=alloc::format!("version=1.1.0\nkernel={}\n",kernel.hash);
+        let wrong=alloc::format!("version=1.0.0\nkernel={}\n",crate::hex_sha256(b"other"));
+        let duplicate=alloc::format!("kernel={}\nkernel={}\n",kernel.hash,kernel.hash);
+
+        assert!(verify_release_kernel_identity(legacy,&kernel,false).is_ok());
+        assert_eq!(verify_release_kernel_identity(legacy,&kernel,true),Err(PublishError::ActiveRoot));
+        assert!(verify_release_kernel_identity(bound.as_bytes(),&kernel,true).is_ok());
+        assert_eq!(verify_release_kernel_identity(wrong.as_bytes(),&kernel,false),Err(PublishError::ActiveRoot));
+        assert_eq!(verify_release_kernel_identity(duplicate.as_bytes(),&kernel,false),Err(PublishError::ActiveRoot));
+    }
+
     #[test]
     fn metadata_terminal_and_trial_require_complete_file_images() {
         use alloc::collections::BTreeMap;
