@@ -101,6 +101,7 @@ struct Acceso {
     ra: u64,
 }
 
+#[derive(Clone, Copy)]
 struct RingAccesos {
     i: usize,
     v: [Acceso; ACCESOS_HIST],
@@ -128,20 +129,21 @@ static ULTIMOS_ALLOC: Mutex<RingAccesos> = Mutex::new(RingAccesos::new());
 static ULTIMOS_FREE: Mutex<RingAccesos> = Mutex::new(RingAccesos::new());
 
 pub fn imprimir_ultimos_accesos() {
-    crate::println!("heap: últimos {ACCESOS_HIST} alloc (ptr size ra):");
-    let a = ULTIMOS_ALLOC.lock();
-    for n in 0..ACCESOS_HIST {
-        let e = a.v[(a.i + n) % ACCESOS_HIST];
-        if e.ptr != 0 {
-            crate::println!("heap:   alloc {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
-        }
-    }
-    crate::println!("heap: últimos {ACCESOS_HIST} free (ptr size ra):");
-    let f = ULTIMOS_FREE.lock();
-    for n in 0..ACCESOS_HIST {
-        let e = f.v[(f.i + n) % ACCESOS_HIST];
-        if e.ptr != 0 {
-            crate::println!("heap:   free {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
+    // Fault reporting can interrupt an allocation. Never wait for its
+    // history mutex and never hold one while printing to the console.
+    let a = ULTIMOS_ALLOC.try_lock().map(|g| *g);
+    let f = ULTIMOS_FREE.try_lock().map(|g| *g);
+    for (label, snapshot) in [("alloc", a), ("free", f)] {
+        crate::println!("heap: últimos {ACCESOS_HIST} {label} (ptr size ra):");
+        if let Some(ring) = snapshot {
+            for n in 0..ACCESOS_HIST {
+                let e = ring.v[(ring.i + n) % ACCESOS_HIST];
+                if e.ptr != 0 {
+                    crate::println!("heap:   {label} {:#x} {} B ra={:#x}", e.ptr, e.size, e.ra);
+                }
+            }
+        } else {
+            crate::println!("heap: historial ocupado");
         }
     }
 }
