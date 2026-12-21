@@ -104,6 +104,34 @@ ni reservar memoria en sus caminos críticos.
 - b1cd37e: pruebas de terminación remota de un hijo bloqueado o activo
   con un archivo sucio abierto, verificando los bytes tras wait.
 
+## Auditoría de Talc (4.4.3)
+La matriz 50763161458 terminó con 10/12 jobs SMP correctos y el job host
+correcto. Los otros cinco workflows sobre e181869 pasaron. Combined 4,
+job 156647290606, falla 1/5 en reject-classic, igual que TLS-only 4
+(1/3). En combined 4 aparecen espera en Talc::dealloc y recorrido
+llist::IterMut::next. Las lecturas virtuales del monitor fallan con
+Cannot access memory; no inferir propietarios de esa captura.
+
+- fbe8f5d, 0e2fe80: extender seguimiento de locks a TALC y HEAP_NOTES.
+  Se mantiene una sola exclusión para malloc/free/claim y auditoría.
+  No se sustituye la versión del asignador.
+- e1eec9f, 73ac733, beb975b, f30c63b: página alineada de telemetría
+  física, ancla tras mm::init, contadores y progreso por CPU. Fases:
+  0=terminado, 1=validación de alloc, 2=espera de Talc, 3=malloc,
+  4=registro, 6=validación de free, 7=retirada de nota,
+  8=espera de Talc, 9=free, 10=free rechazado.
+  Las observaciones no son una fotografía global atómica.
+- ed06ce8: recorrido acotado y comprobación de nodos y ciclos de listas
+  libres sin imprimir ni consultar DMA bajo Talc. Una lista demasiado
+  larga no equivale por sí sola a corrupción. El layout inspeccionado
+  corresponde a Talc 4.4.3 de Cargo.lock; revisar antes de actualizarlo.
+- b5701c8: historial de alloc/free copiado con try_lock y mostrado fuera
+  de sus locks.
+- 970dd69: comprobar registro vivo, extensión, tamaño, alineación y
+  centinela antes de free; ante incoherencia se detiene sin mutar Talc.
+- 02a70c3: prueba host del formato y recuento de palabras y verificación
+  de lectura de la página física completa al arrancar cada guest.
+
 Los cambios posteriores a e181869 requieren nueva validación en CI.
 
 ## Pendiente
@@ -137,8 +165,12 @@ Los cambios posteriores a e181869 requieren nueva validación en CI.
   ante fallo de admisión de FD. No cambiar cuotas ni relajar la exclusión.
 - [x] Hacer reversible la conversión a streaming ante error previo a commit.
 - [ ] Validar conversión (éxito, fallo, cuota, reapertura y lectores activos).
-- [ ] Analizar Talc y el orden de locks del heap a partir de las capturas.
-  Añadir diagnóstico del heap y distinguir espera de corrupción.
+- [x] Auditar rutas de Talc y añadir seguimiento de propietario, espera y
+  progreso alloc/free, con captura física y comprobación de registros.
+- [ ] Validar CI instrumentado del nuevo HEAD; si hay bloqueo, comparar
+  fase y contadores por CPU con propietarios de TALC/HEAP_NOTES/PROCS/FS.
+- [ ] Confirmar causa raíz; comparar ejecución sin instrumentación y
+  revisar los límites de la auditoría y posibles rutas de IRQ/DMA.
 - [x] Identificar etapas TLS clásica/PQ y añadir controles de 1 y 8 CPU.
 - [ ] Ejecutar matriz ampliada y confirmar resultados; si persiste el fallo,
   aislar la etapa en un guest independiente.
