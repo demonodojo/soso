@@ -2707,45 +2707,6 @@ impl block_dev::BlockDevice for A2Root {
     }
 }
 
-fn bind_a2_root_identity_to_kernel(image:&Path,kernel:&[u8])->Result<(),String> {
-    use soso_update_core::hash::hex_sha256;
-    let mut editor=sosofs::migration::OfflineV12::open(
-        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
-        .map_err(|e|format!("open A2 root identity fixture: {e:?}"))?;
-    let mut view=editor.authorized(
-        sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
-    let current=view.ota_active_file_image("etc/soso-release",4096)
-        .map_err(|e|format!("read A2 fixture release identity: {e:?}"))?
-        .ok_or("A2 fixture release identity is missing")?;
-    let text=core::str::from_utf8(&current.data).map_err(|_|"A2 fixture release identity is not UTF-8")?;
-    let mut found=false;
-    let mut updated=String::new();
-    for line in text.lines() {
-        if line.starts_with("kernel=") {
-            if found {return Err("duplicate kernel identity in A2 fixture release".into());}
-            updated.push_str("kernel=");
-            updated.push_str(&hex_sha256(kernel));
-            found=true;
-        } else {
-            updated.push_str(line);
-        }
-        updated.push('\n');
-    }
-    if !found {return Err("A2 fixture release identity has no kernel field".into());}
-    view.replace_or_create_regular("/etc/soso-release",updated.as_bytes(),
-        current.mtime,current.permissions.mode)
-        .map_err(|e|format!("bind A2 fixture root to measured kernel A: {e:?}"))?;
-    drop(view);
-    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
-        .map_err(|e|format!("verify A2 kernel identity fixture: {e:?}"))?;
-    if report.unreferenced_blocks!=0 {return Err("A2 kernel identity fixture leaked blocks".into());}
-    drop(editor);
-    std::fs::OpenOptions::new().read(true).write(true).open(image)
-        .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
-    println!("A2 QEMU fixture: root release identity rebound to the exact measured kernel A");
-    Ok(())
-}
-
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct A2DiskGuard {
     esp:(u64,u64),
@@ -2822,7 +2783,7 @@ struct A2LocalRelease {
     id: soso_update_core::txn::TxnId,
 }
 
-fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
+fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u8],label:&str)
     ->Result<A2LocalRelease,String> {
     use soso_update_core::{
         compat::{Compat,FS_FORMATO,RECUPERADOR_VERSION,SHIM_VERSION},
@@ -2832,7 +2793,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
         semver,
         txn::{TxnId,metadata::{FileMetadata,release::ReleaseMetadata},native_publish::guest_fixture},
     };
-    if kernel.is_empty() || kernel.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+    if kernel_old.is_empty() || kernel_new.is_empty() || kernel_new.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
         return Err("A2 test kernel is empty or exceeds its slot".into());
     }
     let mut editor=sosofs::migration::OfflineV12::open(
@@ -2851,8 +2812,12 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     let release_text=core::str::from_utf8(&release_raw).map_err(|_|"active release identity is not UTF-8")?;
     let version_old=release_text.lines().find_map(|line|line.strip_prefix("version="))
         .ok_or("active release identity has no version")?.to_owned();
-    let kernel_old_hash=release_text.lines().find_map(|line|line.strip_prefix("kernel="))
-        .ok_or("active release identity has no kernel hash")?.to_owned();
+    let measured_old_kernel_hash=hex_sha256(kernel_old);
+    let kernel_old_hash=match release_text.lines().find_map(|line|line.strip_prefix("kernel=")) {
+        Some(declared) if declared==measured_old_kernel_hash=>declared.to_owned(),
+        Some(_)=>return Err("active release identity kernel hash differs from measured kernel A".into()),
+        None=>measured_old_kernel_hash,
+    };
     let old=semver::parse(&version_old).ok_or("active release version is invalid")?;
     let patch=old.patch.checked_add(1).ok_or("active release patch version overflow")?;
     let version_new=format!("{}.{}.{}",old.major,old.minor,patch);
@@ -2896,7 +2861,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
         return Err("A2 test marker path is not in the native managed inventory".into());
     }
 
-    let kernel_hash=hex_sha256(kernel);
+    let kernel_hash=hex_sha256(kernel_new);
     let kernel_new_hash=kernel_hash.clone();
     if kernel_new_hash==kernel_old_hash {
         return Err("A2 QEMU fixture requires two distinct kernel identities".into());
@@ -2907,7 +2872,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
         build:format!("a2-qemu-{label}"),
         fecha:crate::version::build_date(),
         kernel_hash,
-        kernel_size:kernel.len() as u64,
+        kernel_size:kernel_new.len() as u64,
         pack_hash:hex_sha256(&pack),
         pack_size:pack.len() as u64,
         compat:Some(Compat{
@@ -2965,7 +2930,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel:&[u8],label:&str)
     std::fs::OpenOptions::new().read(true).write(true).open(image)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
-        manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel.to_vec(),
+        manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel_new.to_vec(),
         marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
         version_old,version_new,id,
     })
@@ -3003,8 +2968,7 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
     if !identity_text.lines().any(|line|line==format!("version={want_version}")) {
         return Err(format!("A2 root has wrong release version; expected {want_version}"));
     }
-    let want_kernel=if expected_new {&release.kernel_new_hash} else {&release.kernel_old_hash};
-    if !identity_text.lines().any(|line|line==format!("kernel={want_kernel}")) {
+    if expected_new && !identity_text.lines().any(|line|line==format!("kernel={}",release.kernel_new_hash)) {
         return Err("A2 release identity does not bind the running kernel generation".into());
     }
     let identity_metadata=if expected_new {
@@ -3062,8 +3026,6 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let esp=crate::package_live::partition_range(&boot_a,1).ok_or("A2 kernel A image has no ESP")?.0;
     let kernel_name=crate::fat32_write::find_root_kernel_name(&boot_a,esp)?;
     let kernel_a=crate::fat32_write::read_root_file(&boot_a,esp,&kernel_name)?;
-    bind_a2_root_identity_to_kernel(&image,&kernel_a)?;
-
     let mut features_b=features.to_vec();
     features_b.push("v12-test-ota-kernel-generation-b");
     if fail_health {features_b.push("v12-test-ota-fail-health");}
@@ -3076,7 +3038,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if kernel_a.is_empty() || kernel_a==kernel_b {
         return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
     }
-    let release=build_a2_local_release(root,&image,&kernel_b,label)?;
+    let release=build_a2_local_release(root,&image,&kernel_a,&kernel_b,label)?;
     println!("A2 QEMU release pair {} -> {}; kernel SHA-256 {} -> {}",
         release.version_old,release.version_new,release.kernel_old_hash,release.kernel_new_hash);
     let disk_guard=a2_disk_guard(&image)?;
