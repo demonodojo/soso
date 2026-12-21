@@ -3,7 +3,8 @@
 use crate::drivers::virtio_hal::HalImpl;
 use crate::klogln;
 use alloc::vec::Vec;
-use spin::{Mutex, Once};
+use spin::Once;
+use crate::arch::percpu::{TrackedMutex, LOCK_BLK0, LOCK_BLK1, io_begin, io_end};
 use virtio_drivers::device::blk::{SECTOR_SIZE, VirtIOBlk};
 use virtio_drivers::transport::DeviceType;
 use virtio_drivers::transport::pci::bus::{Cam, Command, MmioCam, PciRoot};
@@ -11,8 +12,8 @@ use virtio_drivers::transport::pci::{PciTransport, virtio_device_type};
 
 type BlkDev = VirtIOBlk<HalImpl, PciTransport>;
 
-pub static BLK0: Once<Mutex<BlkDev>> = Once::new();
-pub static BLK1: Once<Mutex<BlkDev>> = Once::new();
+pub static BLK0: Once<TrackedMutex<BlkDev>> = Once::new();
+pub static BLK1: Once<TrackedMutex<BlkDev>> = Once::new();
 
 pub fn init() {
     let (ecam_base, ecam_size) = crate::drivers::pci::ecam_mmio();
@@ -44,9 +45,9 @@ pub fn init() {
             blk.capacity() * SECTOR_SIZE as u64 / (1024 * 1024)
         );
         if slot == 0 {
-            BLK0.call_once(|| Mutex::new(blk));
+            BLK0.call_once(|| TrackedMutex::new(blk, LOCK_BLK0));
         } else if slot == 1 {
-            BLK1.call_once(|| Mutex::new(blk));
+            BLK1.call_once(|| TrackedMutex::new(blk, LOCK_BLK1));
         } else {
             klogln!("blk: disco extra ignorado (slot {slot})");
         }
@@ -57,15 +58,40 @@ pub fn init() {
     }
 }
 
+fn device(slot: u32) -> Result<&'static TrackedMutex<BlkDev>, &'static str> {
+    match slot {
+        0 => BLK0.get().ok_or("no hay disco 0"),
+        1 => BLK1.get().ok_or("no hay disco 1"),
+        _ => Err("slot inválido"),
+    }
+}
+
+// One common path for rootfs, models and live-disk access. Record progress
+// only after acquiring the device lock; never free DMA on a software timeout.
+pub fn read_blocks_slot(slot: u32, sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    if buf.is_empty() || buf.len() % SECTOR_SIZE != 0 {
+        return Err("longitud no alineada a sector");
+    }
+    let mut blk = device(slot)?.lock();
+    io_begin(slot, 1, sector, buf.len());
+    let result = blk.read_blocks(sector as usize, buf).map_err(|_| "error de lectura");
+    io_end(slot, result.is_ok());
+    result
+}
+
+pub fn write_blocks_slot(slot: u32, sector: u64, buf: &[u8]) -> Result<(), &'static str> {
+    if buf.is_empty() || buf.len() % SECTOR_SIZE != 0 {
+        return Err("longitud no alineada a sector");
+    }
+    let mut blk = device(slot)?.lock();
+    io_begin(slot, 2, sector, buf.len());
+    let result = blk.write_blocks(sector as usize, buf).map_err(|_| "error de escritura");
+    io_end(slot, result.is_ok());
+    result
+}
+
 fn read_sector_slot(slot: u32, sector: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), &'static str> {
-    let blk = match slot {
-        0 => BLK0.get().ok_or("no hay disco 0")?,
-        1 => BLK1.get().ok_or("no hay disco 1")?,
-        _ => return Err("slot inválido"),
-    };
-    blk.lock()
-        .read_blocks(sector as usize, buf)
-        .map_err(|_| "error de lectura")
+    read_blocks_slot(slot, sector, buf)
 }
 
 fn write_sector_slot(slot: u32, sector: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), &'static str> {
@@ -73,28 +99,16 @@ fn write_sector_slot(slot: u32, sector: u64, buf: &[u8; SECTOR_SIZE]) -> Result<
     flush_slot(slot)
 }
 
-fn write_sector_slot_nosync(
-    slot: u32,
-    sector: u64,
-    buf: &[u8; SECTOR_SIZE],
-) -> Result<(), &'static str> {
-    let blk = match slot {
-        0 => BLK0.get().ok_or("no hay disco 0")?,
-        1 => BLK1.get().ok_or("no hay disco 1")?,
-        _ => return Err("slot inválido"),
-    };
-    blk.lock()
-        .write_blocks(sector as usize, buf)
-        .map_err(|_| "error de escritura")
+fn write_sector_slot_nosync(slot: u32, sector: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), &'static str> {
+    write_blocks_slot(slot, sector, buf)
 }
 
-fn flush_slot(slot: u32) -> Result<(), &'static str> {
-    let blk = match slot {
-        0 => BLK0.get().ok_or("no hay disco 0")?,
-        1 => BLK1.get().ok_or("no hay disco 1")?,
-        _ => return Err("slot inválido"),
-    };
-    blk.lock().flush().map_err(|_| "error de flush")
+pub fn flush_slot(slot: u32) -> Result<(), &'static str> {
+    let mut blk = device(slot)?.lock();
+    io_begin(slot, 3, 0, 0);
+    let result = blk.flush().map_err(|_| "error de flush");
+    io_end(slot, result.is_ok());
+    result
 }
 
 pub fn read_sector(sector: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), &'static str> {
@@ -105,14 +119,7 @@ pub fn read_sector(sector: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), &'sta
 /// El camino live (partición GPT sobre virtio-blk 0) lo necesita para no partir
 /// cada bloque de 4 KiB en ocho peticiones.
 pub fn read_sectors(sector: u64, buf: &mut [u8]) -> Result<(), &'static str> {
-    if buf.is_empty() || buf.len() % SECTOR_SIZE != 0 {
-        return Err("longitud no alineada a sector");
-    }
-    BLK0.get()
-        .ok_or("no hay disco 0")?
-        .lock()
-        .read_blocks(sector as usize, buf)
-        .map_err(|_| "error de lectura")
+    read_blocks_slot(0, sector, buf)
 }
 
 pub fn write_sector(sector: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), &'static str> {
