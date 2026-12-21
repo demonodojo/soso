@@ -932,6 +932,23 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     let kernel_elf = std::env::var_os("SOSO_KERNEL_ELF")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target/kernel/x86_64-soso/debug/kernel"));
+    // The disposable OTA writer builds must measure the exact compact ELF
+    // placed in the ESP. Strip before packaging, never after booting.
+    let kernel_elf = if feats.iter().any(|f| f == "v12-test-ota-guest-write"
+        || f == "v12-native-ota-writer-dev") {
+        assert!(std::env::var_os("SOSO_KERNEL_ELF").is_none(),
+            "A2 fixture requires the freshly built development ELF");
+        let dir = root.join("target");
+        let bytes = test_install::terminal_rehearsal_kernel_elf(&root, &dir)
+            .expect("compact A2 boot ELF");
+        let compact = dir.join("a2-boot-kernel.elf");
+        std::fs::write(&compact, &bytes).expect("write compact A2 boot ELF");
+        println!("A2 boot ELF: {} bytes, SHA-256 {}", bytes.len(),
+            soso_update_core::hex_sha256(&bytes));
+        compact
+    } else {
+        kernel_elf
+    };
     let mut builder = bootloader::DiskImageBuilder::new(kernel_elf);
 
     // Shim UEFI de diagnóstico (boot-shim/): el loader real viaja como
