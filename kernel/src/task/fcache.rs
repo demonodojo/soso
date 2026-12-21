@@ -30,8 +30,8 @@ struct Entrada {
     data: Vec<u8>,
     /// Cuántos descriptores lo tienen abierto. A cero, se vuelca y se quita.
     refs: usize,
-    // Last close owns this entry until publication finishes. No new open
-    // may attach to a snapshot while it is being written to disk.
+    // Initial load or last close owns this entry until I/O finishes.
+    // No new open may attach while the entry is reserved.
     closing: bool,
     /// Si hay cambios sin escribir al disco.
     sucio: bool,
@@ -48,34 +48,48 @@ static CACHE: Mutex<BTreeMap<u64, Entrada>> = Mutex::new(BTreeMap::new());
 /// El contenido se pide por closure y no por valor para no leer el fichero
 /// cuando ya está en la caché — que es justo el caso que hace falta que sea
 /// barato, porque es el del segundo descriptor.
-pub fn abrir(ino: u64, dir: u64, name: &str, cargar: impl FnOnce() -> Vec<u8>) -> Result<(), i64> {
-    let mut c = CACHE.lock();
-    match c.get_mut(&ino) {
-        Some(e) => {
+pub fn abrir(
+    ino: u64,
+    dir: u64,
+    name: &str,
+    cargar: impl FnOnce() -> Result<Vec<u8>, i64>,
+) -> Result<(), i64> {
+    {
+        let mut c = CACHE.lock();
+        if let Some(e) = c.get_mut(&ino) {
             if e.closing { return Err(-soso_abi::EAGAIN); }
             e.refs += 1;
-            // Si la entrada nació sin ruta —por un clonado de descriptor, que
-            // no la conoce— y ahora sí se sabe, se completa: sin ella el
-            // volcado no sabría adónde escribir.
             if e.name.is_empty() && !name.is_empty() {
                 e.dir = dir;
                 e.name = String::from(name);
             }
+            return Ok(());
         }
-        None => {
-            c.insert(
-                ino,
-                Entrada {
-                    data: cargar(),
-                    refs: 1,
-                    closing: false,
-                    sucio: false,
-                    dir,
-                    name: String::from(name),
-                },
-            );
-        }
+        // Reserve this inode before reading the backing file. An open that
+        // raced with the previous final writeback must not install bytes
+        // read before that writeback completed. Do not hold CACHE across FS.
+        c.insert(ino, Entrada {
+            data: Vec::new(),
+            refs: 1,
+            closing: true,
+            sucio: false,
+            dir,
+            name: String::from(name),
+        });
     }
+    let data = match cargar() {
+        Ok(data) => data,
+        Err(e) => {
+            let retired = CACHE.lock().remove(&ino);
+            drop(retired);
+            return Err(e);
+        }
+    };
+    let mut c = CACHE.lock();
+    let e = c.get_mut(&ino).expect("reserved cache load disappeared");
+    debug_assert!(e.closing && e.refs == 1);
+    e.data = data;
+    e.closing = false;
     Ok(())
 }
 
