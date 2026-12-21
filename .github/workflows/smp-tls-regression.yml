@@ -8,6 +8,7 @@ on:
       - 'kernel/src/fs.rs'
       - 'kernel/src/drivers/serial.rs'
       - 'kernel/src/drivers/fb.rs'
+      - 'kernel/src/drivers/txnlock.rs'
       - 'kernel/src/arch/percpu.rs'
       - 'kernel/src/task/addrspace.rs'
       - 'kernel/src/task/mmap.rs'
@@ -23,6 +24,13 @@ on:
   workflow_dispatch:
 
 jobs:
+  diagnostic-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test -p xtask lock_diag_anchor_validates_relocated_layout
   reproduce-107:
     runs-on: ubuntu-latest
     timeout-minutes: 90
