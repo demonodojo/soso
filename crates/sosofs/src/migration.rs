@@ -1460,6 +1460,15 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     }
 }
 
+/// Complete image of one unaliased regular file for offline OTA maintenance.
+#[cfg(feature = "std")]
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OfflineFileImage {
+    pub data:Vec<u8>,
+    pub permissions:InodePermissions,
+    pub mtime:u64,
+}
+
 /// Explicit, trusted offline editor; never used by the normal boot mount.
 /// The caller must exclusively own the device and retain a backup.
 #[cfg(feature = "std")]
@@ -1514,6 +1523,22 @@ impl<D: BlockDevice> OfflineV12<D> {
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
     }
+    /// Maintenance primitives for the caller-authenticated OTA inventory.
+    /// These are deliberately absent from the mounted/kernel view. The
+    /// caller must enforce the managed-file policy and own an offline copy.
+    pub fn ota_file_image(&mut self,relative:&str,max:usize)
+        -> core::result::Result<Option<OfflineFileImage>,crate::permissions::AuthorizationError> {
+        let id=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        self.authorized(id,0o077).offline_ota_file_image(relative,max)
+    }
+
+    pub fn ota_publish_file_image(&mut self,relative:&str,expected:Option<&OfflineFileImage>,
+        target:Option<(&[u8],InodePermissions,u64)>)
+        ->core::result::Result<(),crate::permissions::AuthorizationError> {
+        let id=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        self.authorized(id,0o077).offline_ota_publish_file_image(relative,expected,target)
+    }
+
     pub fn set_permissions(&mut self, ino: u64, perms: InodePermissions) -> Result<(), FsError> {
         self.0.set_permissions_offline(ino, perms)
     }
@@ -2624,6 +2649,234 @@ mod tests {
                         assert_eq!(view.read("/destination").unwrap(), b"new");
                     }
                 }
+            }
+        }
+    }
+
+    fn ota_offline_fixture()->OfflineV12<MemBlockDevice> {
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,1024,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,1024).unwrap();
+        let root=crate::permissions::Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(root,0);
+            view.create("/bin",&[],0,0o755,true).unwrap();
+            view.create("/etc",&[],0,0o755,true).unwrap();
+            view.create("/bin/file",b"old",1,0o600,false).unwrap();
+            view.create("/bin/aliased",b"alias",1,0o600,false).unwrap();
+            view.link_file("/bin/aliased","/bin/second").unwrap();
+            view.symlink("/bin/link","/bin/file",1).unwrap();
+            view.symlink("/lib","/bin",1).unwrap();
+            view.create("/bin/writable",&[],0,0o777,true).unwrap();
+            view.create("/etc/soso-release",b"version=1.0.0\n",1,0o600,false).unwrap();
+        }
+        editor
+    }
+
+    #[test]
+    fn v12_offline_ota_images_reject_aliases_and_wrong_expected_state() {
+        let mut editor=ota_offline_fixture();
+        let original=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+        let target=InodePermissions{uid:42,gid:7,mode:0o751};
+        let generation=editor.fs().generation();
+        let mut stale=original.clone();
+        stale.mtime+=1;
+        assert!(editor.ota_publish_file_image("bin/file",Some(&stale),Some((b"new",target,2))).is_err());
+        for path in ["bin/aliased","bin/second","bin/link","lib/file","bin/absent/x",
+            "bin/writable/x","bin/../etc/soso-release","models/file","var/lib/soso-update/x"] {
+            assert!(editor.ota_file_image(path,1024).is_err(),"{path}");
+            assert!(editor.ota_publish_file_image(path,None,Some((b"new",target,2))).is_err(),"{path}");
+        }
+        assert!(editor.ota_publish_file_image("bin/file",Some(&original),
+            Some((b"new",InodePermissions{mode:0o4755,..target},2))).is_err());
+        let release=editor.ota_file_image("etc/soso-release",1024).unwrap().unwrap();
+        assert!(editor.ota_publish_file_image("etc/soso-release",Some(&release),None).is_err());
+        assert_eq!(editor.fs().generation(),generation);
+        assert_eq!(editor.ota_file_image("bin/file",1024).unwrap(),Some(original));
+        assert!(editor.ota_file_image("bin/new",1024).unwrap().is_none());
+    }
+
+    #[test]
+    fn v12_offline_ota_file_images_are_atomic_at_every_write_and_flush() {
+        let mut editor=ota_offline_fixture();
+        let old=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+        let original_ino=editor.fs().resolve("/bin/file").unwrap();
+        let generation=editor.fs().generation();
+        let before=editor.into_device();
+        let perms=InodePermissions{uid:42,gid:7,mode:0o751};
+        for op in 0..4 {
+            let (path,expected,target)=match op {
+                0=>("bin/new",None,Some((&b"created"[..],perms,2))),
+                1=>("bin/file",Some(&old),Some((&b"replaced"[..],perms,3))),
+                2=>("bin/file",Some(&old),None),
+                _=>("bin/file",Some(&old),Some((old.data.as_slice(),perms,4))),
+            };
+            let attempt=|disk:CrashDisk| {
+                let mut editor=OfflineV12::open(disk,1024).unwrap();
+                let result=editor.ota_publish_file_image(path,expected,target);
+                (result,editor.into_device())
+            };
+            let make=|cut,torn|CrashDisk{durable:before.clone(),pending:alloc::collections::BTreeMap::new(),
+                ops:0,cut,torn};
+            let (ok,complete)=attempt(make(usize::MAX,false));
+            ok.unwrap();
+            let final_report=check_v12(complete.durable.clone(),1024).unwrap();
+            assert_eq!(final_report.generation,generation+1);
+            let final_image=target.map(|(data,permissions,mtime)|OfflineFileImage{data:data.to_vec(),permissions,mtime});
+            for torn in [false,true] {
+                for cut in 0..complete.ops {
+                    let (result,disk)=attempt(make(cut,torn));
+                    assert!(result.is_err(),"op {op}, cut {cut}");
+                    let report=check_v12(disk.durable.clone(),1024).unwrap();
+                    assert!(report.generation==generation || report==final_report,"op {op}, cut {cut}");
+                    let mut recovered=OfflineV12::open(disk.durable,1024).unwrap();
+                    let committed=report.generation==generation+1;
+                    let want=if committed {final_image.as_ref()} else {expected};
+                    assert_eq!(recovered.ota_file_image(path,1024).unwrap().as_ref(),want,
+                        "op {op}, cut {cut}, torn {torn}");
+                    if path=="bin/file" && want.is_some() {
+                        assert_eq!(recovered.fs().resolve("/bin/file").unwrap(),original_ino);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v12_native_ota_metadata_applicator_on_real_offline_cow() {
+        use alloc::collections::BTreeMap;
+        use soso_update_core::txn::{self,TxnId,TxnState,bootrec::{BootRecord,Decision},
+            journal::{Journal,Entrada,Accion,Contenido,Progreso},punto::Punto,
+            history::{self,HistoryError},metadata::{NativeMetadata,FileMetadata},
+            native_apply::{self,Direction,FileImage}};
+        use crate::permissions::Identity;
+
+        // Test-only adapter: no kernel, physical device, or CLI authority.
+        struct Store<'a> {
+            editor:&'a mut OfflineV12<MemBlockDevice>,
+            fenced:bool,
+        }
+        impl history::Reader for Store<'_> {
+            fn directories(&mut self)->core::result::Result<Vec<alloc::string::String>,HistoryError> {
+                self.editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077)
+                    .ota_history_list().map_err(|_|HistoryError::Io)
+            }
+            fn read(&mut self,path:&str,max:usize)->core::result::Result<Option<Vec<u8>>,HistoryError> {
+                self.editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077)
+                    .ota_history_read(path,max).map_err(|_|HistoryError::Io)
+            }
+        }
+        impl native_apply::Store for Store<'_> {
+            fn active(&mut self,path:&str,max:usize)->core::result::Result<Option<Vec<u8>>,()> {
+                self.editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077)
+                    .ota_active_read(path,max).map_err(|_|())
+            }
+            fn replace_existing(&mut self,_:&str,_:&[u8])->core::result::Result<(),()> {Err(())}
+            fn save_copy(&mut self,path:&str,data:&[u8])->core::result::Result<(),()> {
+                if self.fenced {return Err(());}
+                self.editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077)
+                    .ota_save_journal_copy(path,data,0).map_err(|_|())
+            }
+            fn fence_uncertain(&mut self) {self.fenced=true;}
+            fn active_image(&mut self,path:&str,max:usize)->core::result::Result<Option<FileImage>,()> {
+                if !soso_update_core::es_administrada(path) && path!="etc/soso-release" {return Err(());}
+                self.editor.ota_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|FileImage{
+                    data:i.data,metadata:FileMetadata{uid:i.permissions.uid,gid:i.permissions.gid,
+                        mode:i.permissions.mode,mtime:i.mtime},
+                }))
+            }
+            fn publish_image(&mut self,path:&str,expected:Option<&FileImage>,
+                target:Option<(&[u8],FileMetadata)>)->core::result::Result<(),()> {
+                if self.fenced || (!soso_update_core::es_administrada(path) && path!="etc/soso-release") {
+                    return Err(());
+                }
+                let expected=expected.map(|i|OfflineFileImage{data:i.data.clone(),
+                    permissions:InodePermissions{uid:i.metadata.uid,gid:i.metadata.gid,mode:i.metadata.mode},
+                    mtime:i.metadata.mtime});
+                let target=target.map(|(data,m)|(data,InodePermissions{uid:m.uid,gid:m.gid,mode:m.mode},m.mtime));
+                self.editor.ota_publish_file_image(path,expected.as_ref(),target).map_err(|_|())
+            }
+        }
+        let content=|bytes:&[u8]|Contenido{size:bytes.len() as u64,hash:soso_update_core::hex_sha256(bytes)};
+        let mut editor=ota_offline_fixture();
+        let id=TxnId::from_manifest(b"a2 offline cow fixture");
+        let base=alloc::format!("{}/{}",history::BASE,id.dir());
+        let old_kernel=content(b"old kernel");
+        let new_kernel=content(b"new kernel");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        j.kernel_anterior=Some(old_kernel.clone());j.kernel_nuevo=Some(new_kernel.clone());
+        let old_m=FileMetadata{uid:0,gid:0,mode:0o600,mtime:1};
+        let new_m=FileMetadata{uid:42,gid:7,mode:0o751,mtime:2};
+        let release_m=FileMetadata{mtime:2,..old_m};
+        let mut before=BTreeMap::new();
+        let mut after=BTreeMap::new();
+        {
+            let mut view=editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077);
+            view.create("/bin/remove",b"remove",1,0o600,false).unwrap();
+            for dir in ["/var","/var/lib",history::BASE] {
+                view.create(dir,&[],0,0o700,true).unwrap();
+            }
+            for suffix in ["","/etapa","/respaldo","/etapa/bin","/etapa/etc",
+                "/respaldo/bin","/respaldo/etc"] {
+                view.create(&alloc::format!("{base}{suffix}"),&[],0,0o700,true).unwrap();
+            }
+            let entries=[
+                ("bin/file",Accion::Reemplazar,Some((&b"old"[..],old_m)),Some((&b"new"[..],new_m))),
+                ("bin/add",Accion::Crear,None,Some((&b"add"[..],new_m))),
+                ("bin/remove",Accion::Borrar,Some((&b"remove"[..],old_m)),None),
+                ("etc/soso-release",Accion::Reemplazar,
+                    Some((&b"version=1.0.0\n"[..],old_m)),Some((&b"version=1.1.0\n"[..],release_m))),
+            ];
+            for (path,accion,old,new) in entries {
+                for (side,image,map) in [("respaldo",old,&mut before),("etapa",new,&mut after)] {
+                    if let Some((data,metadata))=image {
+                        view.create(&alloc::format!("{base}/{side}/{path}"),data,0,0o600,false).unwrap();
+                        map.insert(path.into(),metadata);
+                    }
+                }
+                j.entradas.push(Entrada{path:path.into(),accion,progreso:Progreso::Respaldado,
+                    respaldo:old.map(|(data,_)|content(data)),nuevo:new.map(|(data,_)|content(data))});
+            }
+            let mut point_entries=j.entradas.clone();
+            for e in &mut point_entries {e.nuevo=None;}
+            let point=Punto::nuevo(id,"1.0.0","fixture","esp",old_kernel.clone(),point_entries);
+            view.create(&alloc::format!("{base}/punto.rec"),&point.format(),0,0o600,false).unwrap();
+            view.ota_save_journal_copy(&alloc::format!("{base}/diario.1"),&j.format(),0).unwrap();
+        }
+        let meta=NativeMetadata::new(&j,before,after).unwrap();
+        editor.authorized(Identity{uid:0,gid:0,groups:&[]},0o077)
+            .create(&alloc::format!("{base}/metadata.native.rec"),&meta.format(&j).unwrap(),0,0o600,false).unwrap();
+        let mut rec=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        let original=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+        let removed=editor.ota_file_image("bin/remove",1024).unwrap().unwrap();
+        let ino=editor.fs().resolve("/bin/file").unwrap();
+        for direction in [Direction::Apply,Direction::Revert] {
+            if direction==Direction::Revert {rec.decision=Decision::Revertir;rec.seq+=1;}
+            let active_kernel=if direction==Direction::Apply {&new_kernel} else {&old_kernel};
+            {
+                let mut store=Store{editor:&mut editor,fenced:false};
+                let result=native_apply::run_with_metadata(&mut store,&rec,"esp",
+                    active_kernel,&old_kernel,direction,&meta).unwrap();
+                assert_eq!(result.estado,if direction==Direction::Apply {TxnState::Probando} else {TxnState::Revertido});
+                assert!(!store.fenced);
+            }
+            editor=OfflineV12::open(editor.into_device(),1024).unwrap();
+            assert_eq!(editor.fs().resolve("/bin/file").unwrap(),ino);
+            let report=editor.verify_integrity(1024).unwrap();
+            assert_eq!(report.unreferenced_blocks,0);
+            let file=editor.ota_file_image("bin/file",1024).unwrap().unwrap();
+            if direction==Direction::Apply {
+                assert_eq!(file.data,b"new");
+                assert_eq!(file.permissions,InodePermissions{uid:42,gid:7,mode:0o751});
+                assert_eq!(file.mtime,2);
+                assert!(editor.ota_file_image("bin/remove",1024).unwrap().is_none());
+                assert_eq!(editor.ota_file_image("bin/add",1024).unwrap().unwrap().data,b"add");
+            } else {
+                assert_eq!(file,original);
+                assert_eq!(editor.ota_file_image("bin/remove",1024).unwrap(),Some(removed.clone()));
+                assert!(editor.ota_file_image("bin/add",1024).unwrap().is_none());
             }
         }
     }

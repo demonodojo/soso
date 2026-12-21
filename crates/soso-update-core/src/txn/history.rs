@@ -1,7 +1,8 @@
 //! Read-only native history admission. A terminal decision alone cannot
 //! prove that another operation directory is not pending.
 use alloc::{format, string::String, vec::Vec, collections::BTreeSet};
-use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto};
+use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto,
+    metadata::NativeMetadata};
 use super::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
 
 pub const BASE: &str = "/var/lib/soso-update";
@@ -12,7 +13,7 @@ const MAX_DIRS: usize = 64;
 const MAX_ENTRIES: usize = 16384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup }
+pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup, Metadata }
 
 /// Implementations must not follow symlinks, accept special files or
 /// allocate more than max bytes. None means a genuinely absent path.
@@ -33,7 +34,7 @@ pub struct Report {
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
     -> Result<Report, HistoryError>
 {
-    inspect_inner(reader,record,guid,false)
+    inspect_inner(reader,record,guid,false,false,None)
 }
 
 /// Only the prospective trial record may have a pending journal. This
@@ -44,14 +45,57 @@ pub fn inspect_trial<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str)
     if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
         return Err(HistoryError::Decision);
     }
-    inspect_inner(reader,Some(record),guid,true)
+    inspect_inner(reader,Some(record),guid,true,false,None)
 }
-fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool)
-    ->Result<Report,HistoryError>
+
+/// Metadata-aware history admission. The caller supplies independently
+/// authenticated inventories for every retained point, not just the current
+/// transaction. Legacy retained points must be explicitly migrated or
+/// retired before using this entry point. The policy never auto-downgrades
+/// when a sidecar is missing; selecting it from durable boot evidence is a
+/// separate A2 integration requirement.
+pub fn inspect_with_metadata<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    inspect_inner(reader,record,guid,false,false,Some(expected))
+}
+
+pub fn inspect_trial_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    if record.decision!=super::bootrec::Decision::Probando || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,true,false,Some(expected))
+}
+
+/// Recovery admission for a bound format-4 decision. It permits a pending
+/// current journal only when the durable EFI decision and journal form a
+/// non-diagnostic recovery action. Other operation directories remain
+/// terminal-only and must carry their own authenticated metadata inventory.
+pub fn inspect_recovery_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord,guid:&str,
+    expected:&[NativeMetadata])->Result<Report,HistoryError> {
+    if !matches!(record.decision,super::bootrec::Decision::Armado|super::bootrec::Decision::Probando
+        |super::bootrec::Decision::Revertir|super::bootrec::Decision::Confirmado
+        |super::bootrec::Decision::Revertido) || record.punto!=Some(record.id) {
+        return Err(HistoryError::Decision);
+    }
+    inspect_inner(reader,Some(record),guid,false,true,Some(expected))
+}
+
+fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool,
+    recovery:bool,expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
 {
     let dirs = reader.directories()?;
     if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
     if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
+    if let Some(inventories)=expected {
+        if inventories.len()>MAX_DIRS {return Err(HistoryError::Limit);}
+        let mut ids=BTreeSet::new();
+        // Full ID, not merely the abbreviated directory.
+        for m in inventories {
+            if !ids.insert(m.id().to_hex()) {return Err(HistoryError::Metadata);}
+        }
+    }
+    let mut matched_metadata=0usize;
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
     let mut found_point = false;
@@ -69,7 +113,12 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         if j.id.dir() != dir { return Err(HistoryError::Journal); }
         let current_trial=trial && j.estado==TxnState::Probando
             && record.is_some_and(|r|r.id==j.id && r.dir==dir);
-        if !current_trial && !matches!(j.estado, TxnState::Confirmado | TxnState::Revertido | TxnState::Descartado) {
+        let current_recovery=recovery && record.is_some_and(|r|r.id==j.id && r.dir==dir)
+            && !matches!(reconcile(&EstadoEsp::Registro(record.unwrap().clone()),
+                &EstadoJournal::Diario(j.clone())),
+                Recuperacion::Normal|Recuperacion::Descartar(_)|Recuperacion::Diagnostico(_));
+        if !current_trial && !current_recovery
+            && !matches!(j.estado,TxnState::Confirmado|TxnState::Revertido|TxnState::Descartado) {
             return Err(HistoryError::Pending);
         }
         entries = entries.checked_add(j.entradas.len()).ok_or(HistoryError::Limit)?;
@@ -77,13 +126,33 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         report.journals += 1;
         if let Some(r) = record.filter(|r| r.dir == dir) {
             if r.id != j.id || r.version_nueva != j.version_nueva || r.version_anterior != j.version_anterior
-                || (!current_trial && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
+                || (!current_trial && !current_recovery
+                    && reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Diario(j.clone())) != Recuperacion::Normal) {
                 return Err(HistoryError::Decision);
             }
             found_current = true;
         }
         let point = reader.read(&format!("{base}/punto.rec"), MAX_RECORD)?;
         let referenced = record.is_some_and(|r| r.punto == Some(j.id));
+        let metadata=reader.read(&format!("{base}/metadata.native.rec"),MAX_RECORD)?;
+        match expected {
+            None if metadata.is_some()=>return Err(HistoryError::Metadata),
+            None=>{},
+            Some(inventories)=>{
+                let inventory=inventories.iter().find(|m|m.id()==j.id);
+                match (point.is_some(),metadata.as_deref(),inventory) {
+                    (true,Some(raw),Some(m))=>{
+                        let actual=NativeMetadata::parse(raw,&j).map_err(|_|HistoryError::Metadata)?;
+                        if actual!=*m {return Err(HistoryError::Metadata);}
+                        matched_metadata+=1;
+                    }
+                    // A discarded operation without a retained point
+                    // needs no rollback inventory.
+                    (false,None,None) if j.estado==TxnState::Descartado=>{},
+                    _=>return Err(HistoryError::Metadata),
+                }
+            }
+        }
         if let Some(bytes) = point {
             let p = Punto::parse(&bytes).map_err(|_| HistoryError::Point)?;
             p.validar_inventario_nativo(&j, guid).map_err(|_| HistoryError::Point)?;
@@ -115,6 +184,9 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
         if !found_current && (trial || reconcile(&EstadoEsp::Registro(r.clone()), &EstadoJournal::Ausente) != Recuperacion::Normal) {
             return Err(HistoryError::Decision);
         }
+    }
+    if expected.is_some_and(|inventories|matched_metadata!=inventories.len()) {
+        return Err(HistoryError::Metadata);
     }
     // Kernel backup bytes live in EFI. The expectation is exported to the
     // caller for independent readback; it is not evidence of restoration.
@@ -157,6 +229,74 @@ mod tests {
         m.files.insert(format!("{base}/respaldo/bin/app"), b"old".to_vec());
         (m, BootRecord::nuevo(Decision::Confirmado,id,"1.1.0","1.0.0",5).con_punto(id), j)
     }
+    fn metadata_fixture()->(Memory,BootRecord,Journal,NativeMetadata) {
+        use super::super::metadata::FileMetadata;
+        let (mut m,r,j)=fixture();
+        let old=FileMetadata{uid:7,gid:9,mode:0o640,mtime:10};
+        let new=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),old)]),
+            BTreeMap::from([("bin/app".into(),new)])).unwrap();
+        m.files.insert(format!("{BASE}/{}/metadata.native.rec",r.dir),meta.format(&j).unwrap());
+        (m,r,j,meta)
+    }
+
+    #[test]
+    fn metadata_history_rejects_missing_unexpected_and_corrupt_inventory() {
+        let (mut m,r,j,meta)=metadata_fixture();
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_with_metadata(&mut m,Some(&r),"esp",expected).is_ok());
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Err(HistoryError::Metadata));
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",&[]),Err(HistoryError::Metadata));
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",&[meta.clone(),meta.clone()]),Err(HistoryError::Metadata));
+        let path=format!("{BASE}/{}/metadata.native.rec",r.dir);
+        let raw=m.files.remove(&path).unwrap();
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        let mut corrupt=raw.clone();corrupt[0]^=1;
+        m.files.insert(path.clone(),corrupt);
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        // A CRC-valid but different owner/mode is also rejected against
+        // the independently supplied inventory.
+        let mut changed=*meta.after("bin/app").unwrap();changed.mode=0o600;
+        let alternate=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),*meta.before("bin/app").unwrap())]),
+            BTreeMap::from([("bin/app".into(),changed)])).unwrap();
+        m.files.insert(path.clone(),alternate.format(&j).unwrap());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Metadata));
+        m.files.insert(path,raw);
+        m.files.insert(format!("{BASE}/{}/respaldo/bin/app",r.dir),b"bad".to_vec());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Backup));
+    }
+
+    #[test]
+    fn metadata_recovery_admits_only_a_consistent_pending_current_journal() {
+        let (mut m,mut r,mut j,meta)=metadata_fixture();
+        j.estado=TxnState::Probando;
+        j.seq=5;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        r.decision=Decision::Armado;
+        r.seq=6;
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_recovery_with_metadata(&mut m,&r,"esp",expected).is_ok());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Pending));
+        j.estado=TxnState::Descargando;
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        assert!(inspect_recovery_with_metadata(&mut m,&r,"esp",expected).is_err());
+    }
+
+    #[test]
+    fn metadata_trial_keeps_pending_and_point_admission_strict() {
+        let (mut m,mut r,mut j,meta)=metadata_fixture();
+        r.decision=Decision::Probando;j.estado=TxnState::Probando;
+        let base=format!("{BASE}/{}",r.dir);
+        m.files.insert(format!("{base}/diario.1"),j.format());
+        let expected=core::slice::from_ref(&meta);
+        assert!(inspect_trial_with_metadata(&mut m,&r,"esp",expected).is_ok());
+        assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Pending));
+        assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Metadata));
+        m.files.remove(&format!("{base}/punto.rec"));
+        assert!(inspect_trial_with_metadata(&mut m,&r,"esp",expected).is_err());
+    }
+
     #[test]
     fn history_requires_terminal_matching_and_complete_backups() {
         let (mut m,r,mut j)=fixture();

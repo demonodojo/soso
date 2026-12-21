@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::test::{esperar_en_fichero, ssh_guion, ssh_guion_hasta};
+use crate::test::{esperar_en_fichero, ssh_exec, ssh_guion, ssh_guion_hasta};
 
 const SSH_PORT: u16 = 2242;
 const MAC: &str = "52:54:00:12:34:42";
@@ -40,6 +40,76 @@ const TARGET_MARGIN_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 fn tamano_destino(live_bytes: u64, live_p2_bytes: u64) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     (live_bytes + TARGET_MARGIN_BYTES).max(4 * live_p2_bytes + 4 * GIB)
+}
+
+/// Build a compact but load-equivalent ELF fixture for the terminal OTA
+/// rehearsal. Debug sections are not part of any PT_LOAD segment; removing
+/// them keeps the test kernel within the fixed 64 MiB ESP slot.
+pub(super) fn terminal_rehearsal_kernel_elf(root: &Path, dir: &Path) -> Result<Vec<u8>, String> {
+    fn load_signature(bytes: &[u8]) -> Result<(u64, Vec<(u32,u32,u64,u64,u64,u64,u64,u64)>), String> {
+        if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+            return Err("terminal rehearsal input is not ELF64 little-endian".into());
+        }
+        let u16at = |o: usize| -> Result<u16,String> {
+            let b=bytes.get(o..o+2).ok_or("truncated ELF header")?;
+            Ok(u16::from_le_bytes([b[0],b[1]]))
+        };
+        let u32at = |o: usize| -> Result<u32,String> {
+            let b=bytes.get(o..o+4).ok_or("truncated ELF program header")?;
+            Ok(u32::from_le_bytes([b[0],b[1],b[2],b[3]]))
+        };
+        let u64at = |o: usize| -> Result<u64,String> {
+            let b=bytes.get(o..o+8).ok_or("truncated ELF program header")?;
+            Ok(u64::from_le_bytes(b.try_into().map_err(|_|"invalid ELF integer")?))
+        };
+        let entry=u64at(24)?;
+        let phoff=usize::try_from(u64at(32)?).map_err(|_|"ELF program header offset overflow")?;
+        let entsize=usize::from(u16at(54)?);
+        let count=usize::from(u16at(56)?);
+        if entsize < 56 || count == 0 || count > 128 {
+            return Err("invalid ELF program header table".into());
+        }
+        let mut loads=Vec::new();
+        for i in 0..count {
+            let o=phoff.checked_add(i.checked_mul(entsize).ok_or("ELF header overflow")?)
+                .ok_or("ELF header overflow")?;
+            let kind=u32at(o)?;
+            if kind != 1 { continue; }
+            let flags=u32at(o+4)?;
+            let offset=u64at(o+8)?;
+            let vaddr=u64at(o+16)?;
+            let paddr=u64at(o+24)?;
+            let filesz=u64at(o+32)?;
+            let memsz=u64at(o+40)?;
+            let align=u64at(o+48)?;
+            if offset.checked_add(filesz).is_none_or(|end|end>bytes.len() as u64) {
+                return Err("ELF PT_LOAD exceeds file bounds".into());
+            }
+            loads.push((kind,flags,offset,vaddr,paddr,filesz,memsz,align));
+        }
+        if loads.is_empty() { return Err("ELF has no PT_LOAD segments".into()); }
+        Ok((entry,loads))
+    }
+    let source=root.join("target/kernel/x86_64-soso/debug/kernel");
+    let original=std::fs::read(&source).map_err(|e|format!("read rehearsal ELF: {e}"))?;
+    let signature=load_signature(&original)?;
+    let compact=dir.join(format!("terminal-rehearsal-{}.elf",std::process::id()));
+    let output=std::process::Command::new("objcopy")
+        .arg("--strip-debug").arg(&source).arg(&compact)
+        .output().map_err(|e|format!("run objcopy --strip-debug: {e}"))?;
+    if !output.status.success() {
+        let _=std::fs::remove_file(&compact);
+        return Err(format!("objcopy --strip-debug failed: {}",String::from_utf8_lossy(&output.stderr)));
+    }
+    let bytes=std::fs::read(&compact).map_err(|e|format!("read compact rehearsal ELF: {e}"))?;
+    let _=std::fs::remove_file(&compact);
+    if load_signature(&bytes)? != signature {
+        return Err("stripping debug data changed ELF entry point or PT_LOAD segments".into());
+    }
+    if bytes.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err(format!("stripped terminal rehearsal ELF is still too large: {} > {}",bytes.len(),soso_update_core::UPD_KERNEL_SLOT_SIZE));
+    }
+    Ok(bytes)
 }
 
 pub fn run(test_v12: bool) {
@@ -1711,10 +1781,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // The test boot disk is independent of the installed target.
             // Compare the actual artifact packaged by this build, not a
             // digest obtained from the guest or the target ESP.
-            let elf=std::fs::read(root.join("target/kernel/x86_64-soso/debug/kernel"))
-                .map_err(|e|e.to_string())?;
-            if !elf.starts_with(b"\x7fELF") || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
-                return Err("invalid terminal rehearsal ELF".into());
+            let boot_esp=crate::package_live::partition_range(&boot,1)
+                .ok_or("terminal rehearsal boot image has no ESP")?.0;
+            let name=crate::fat32_write::find_root_kernel_name(&boot,boot_esp)?;
+            let elf=crate::fat32_write::read_root_file(&boot,boot_esp,&name)?;
+            if elf.is_empty() || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+                return Err("terminal rehearsal boot ELF is outside the retained slot limit".into());
             }
             let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
             let payload=b"native OTA terminal fixture\n";
@@ -1738,21 +1810,28 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let release=std::str::from_utf8(&release).map_err(|e|e.to_string())?
                     .lines().find_map(|l|l.strip_prefix("version=")).ok_or("missing release")?;
                 if create {
-                    for path in ["/var/lib/soso-update",base.as_str()] {
+                    // Minimal installed roots need not contain /var/lib.
+                    // SosoFS creates one directory at a time; create every
+                    // missing ancestor in order before the transaction tree.
+                    for path in ["/var","/var/lib","/var/lib/soso-update",base.as_str()] {
                         match view.path_metadata(path,false) {
                             Ok((_,st,_)) if path!=base.as_str() && st.file_type==sosofs::layout::FT_DIR=>{},
                             Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
-                                view.create(path,&[],0,0o700,true).map_err(|e|format!("{e:?}"))?,
+                                view.create(path,&[],0,0o700,true)
+                                    .map_err(|e|format!("create terminal fixture directory {path}: {e:?}"))?,
                             _=>return Err(format!("unexpected fixture directory {path}")),
                         }
                     }
                     for suffix in ["respaldo","respaldo/var","respaldo/var/lib"] {
-                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
-                            .map_err(|e|format!("{e:?}"))?;
+                        let path=format!("{base}/{suffix}");
+                        view.create(&path,&[],0,0o700,true)
+                            .map_err(|e|format!("create terminal fixture directory {path}: {e:?}"))?;
                     }
-                    view.create(active,payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
-                    view.create(&format!("{base}/respaldo/{}",active.trim_start_matches('/')),
-                        old_payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    view.create(active,payload,0,0o600,false)
+                        .map_err(|e|format!("create terminal fixture file {active}: {e:?}"))?;
+                    let backup_path=format!("{base}/respaldo/{}",active.trim_start_matches('/'));
+                    view.create(&backup_path,old_payload,0,0o600,false)
+                        .map_err(|e|format!("create terminal fixture backup {backup_path}: {e:?}"))?;
                 }
                 let mut j=Journal::nuevo(id,release,release);
                 j.seq=5;
@@ -1760,7 +1839,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if !create {
                     let contents=if reverse && !bad_content {old_payload.as_slice()} else {payload.as_slice()};
                     view.replace_or_create_regular(active,contents,0,0o600)
-                        .map_err(|e|format!("{e:?}"))?;
+                        .map_err(|e|format!("replace terminal fixture file {active}: {e:?}"))?;
                 }
                 let mut k=kernel.clone();
                 if bad_kernel { k.hash="0".repeat(64); }
@@ -1793,25 +1872,19 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
                 Ok(BootRecord::nuevo(if reverse {Decision::Revertir} else {Decision::Probando},id,release,release,1).con_punto(id))
             };
-            let disk_hash=|| -> Result<Vec<String>,String> {
-                let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
-                let mut left=f.metadata().map_err(|e|e.to_string())?.len();
-                let mut buf=vec![0;1024*1024];
-                let mut hashes=Vec::new();
-                while left!=0 {
-                    let n=left.min(buf.len() as u64) as usize;
-                    f.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
-                    hashes.push(soso_update_core::hex_sha256(&buf[..n]));
-                    left-=n as u64;
-                }
-                Ok(hashes)
+            let disk_hash=|| -> Result<String,String> {
+                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let len=file.metadata().map_err(|e|e.to_string())?.len();
+                crate::ota_image::hash_sparse_range(&file,0,len)
             };
+            println!("A2 terminal rehearsal: checking four rejected/valid read-only decision fixtures.");
             for (name,bad_kernel,bad_content,bad_backup,marker) in [
                 ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
                 ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
                 ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
                 ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
             ] {
+                println!("A2 terminal rehearsal: booting fixture {name}.");
                 let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;
                 if bad_backup {
                     let mut bad=elf.clone();
@@ -1836,6 +1909,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     return Err(format!("terminal rehearsal modified disk or allowed init: {name}"));
                 }
             }
+            println!("A2 terminal rehearsal: all four fixtures rejected/accepted without guest writes.");
             // Restore valid durable evidence after the negative cases.
             // QEMU is stopped; exercise publication on this regular
             // disposable image from the host, never on a real device.
@@ -1874,8 +1948,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
                 Ok(())
             };
+            println!("A2 terminal publication: exercising six persisted write/flush/readback cuts.");
             for fault in [FixtureFault::Prefix(0),FixtureFault::Prefix(64),FixtureFault::Prefix(512),
                 FixtureFault::Prefix(4096),FixtureFault::FlushAck,FixtureFault::Readback] {
+                println!("A2 terminal publication: fault {fault:?}.");
                 install_record(&rec)?;
                 let selected=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,fault)?;
                 if matches!(fault,FixtureFault::Prefix(0)|FixtureFault::Prefix(64)) && selected!=rec {
@@ -1894,6 +1970,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     return Err(format!("duplicate publication after fault: {fault:?}"));
                 }
             }
+            println!("A2 terminal publication: all six confirmation cut cases passed.");
             // Reversal is already durable on root; the pending EFI
             // decision must not authorize normal boot until published.
             let reverse=write_journal(false,true,false,true)?;
@@ -2024,6 +2101,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if closed.decision!=Decision::Revertido {return Err("native applicator reversal did not close".into());}
             }
             if guest_write {
+                println!("A2 QEMU fixture: disposable kernel-pair rehearsal; production OTA remains disabled");
                 let set_marker=|correct:bool|->Result<(),String> {
                     let file=std::fs::OpenOptions::new().read(true).write(true)
                         .open(&expanded).map_err(|e|e.to_string())?;
@@ -2258,7 +2336,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                             if tagged {"tagged-"} else {""});
                         let guest=launch_disk(&expanded,&serial,&name)?;
                         esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
-                        esperar_en_fichero(&serial,"V12_OTA_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
                         drop(guest);
                         if disk_hash()?!=before {return Err(format!("unselected guest wrote: {case}"));}
                     }
@@ -2287,6 +2365,84 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                         return Err(format!("guest repeated publication during reboot: {label}"));
                     }
                 }
+            }
+
+            if guest_write {
+                println!("A2 kernel-pair fixture: verifying generation B and retained generation A.");
+                let set_marker=|correct:bool|->Result<(),String> {
+                    let file=std::fs::OpenOptions::new().read(true).write(true)
+                        .open(&expanded).map_err(|e|e.to_string())?;
+                    let mut editor=sosofs::migration::OfflineV12::open(CandidateRoot{
+                        file,offset,blocks:length/BLOCK_SIZE as u64,writable:true,
+                    },sosofs::migration::OFFLINE_LIMIT).map_err(|e|format!("{e:?}"))?;
+                    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+                    use soso_update_core::txn::native_publish::guest_fixture;
+                    let selected=if correct {id} else {TxnId::from_manifest(b"wrong fixture")};
+                    let body=guest_fixture::marker(&guid,selected);
+                    let path=format!("/{}",guest_fixture::ROOT_MARKER);
+                    view.replace_or_create_regular(&path,body.as_bytes(),0,0o600)
+                        .map_err(|e|format!("{e:?}"))
+                };
+            // Full disposable-ESP kernel-pair rehearsal. The B image is
+            // deliberately a different ELF; the failed first trial must
+            // cause the next shim boot to restore the retained A kernel.
+            let boot_a=dir.join("soso-uefi.img");
+            let _=std::fs::remove_file(&boot_a);
+            crate::copy_sparse(&boot,&boot_a);
+            crate::ota_image::install_a1_fixture_boot(&expanded,&boot_a,&crate::version::read_version(root))?;
+            let mut features_b=features.clone();
+            features_b.push("v12-test-ota-kernel-generation-b");
+            let boot_b=crate::build_image_with_extra_features(
+                &crate::drivers::profile_from_env_or_args(),false,&features_b);
+            let boot_b_esp=crate::package_live::partition_range(&boot_b,1)
+                .ok_or("A2 QEMU generation-B image has no ESP")?.0;
+            let kernel_b_name=crate::fat32_write::find_root_kernel_name(&boot_b,boot_b_esp)?;
+            let kernel_b=crate::fat32_write::read_root_file(&boot_b,boot_b_esp,&kernel_b_name)?;
+            let (kernel_a,kernel_b,_,_)=prepare_a2_kernel_pair_fixture(&expanded,&boot_a,first,&kernel_b,id)?;
+            set_marker(true)?;
+            println!("A2 QEMU: booting generation B with deliberately unauthenticated history; expect root quarantine.");
+            let serial_b=dir.join("boot-v12-a2-kernel-b.log");
+            let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_b,
+                "OVMF_VARS-v12-a2-kernel-b.fd")?;
+            esperar_en_fichero(&serial_b,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_b,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_b,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            drop(guest);
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
+                soso_update_core::txn::kernel_pair::Phase::Installed,
+                soso_update_core::txn::bootrec::Decision::Armado)?;
+            println!("A2 QEMU: B is installed and A is retained; rebooting to exercise failed-trial rollback.");
+            let serial_a=dir.join("boot-v12-a2-kernel-a-restored.log");
+            let guest=launch_a2_kernel_pair_direct(&expanded,&boot_a,&serial_a,
+                "OVMF_VARS-v12-a2-kernel-a-restored.fd")?;
+            esperar_en_fichero(&serial_a,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_a,"V12_OTA_A2_HISTORY_REJECTED",Duration::from_secs(240))?;
+            esperar_en_fichero(&serial_a,"V12_OTA_ROOT_QUARANTINED",Duration::from_secs(240))?;
+            drop(guest);
+            verify_a2_kernel_pair_fixture(&expanded,first,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
+                soso_update_core::txn::kernel_pair::Phase::Restored,
+                soso_update_core::txn::bootrec::Decision::Revertir)?;
+            println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
+            // Restore the ordinary A build for subsequent install checks.
+            let _=std::fs::remove_file(&boot);
+            crate::copy_sparse(&boot_a,&boot);
+            std::fs::write(root.join("target/kernel/x86_64-soso/debug/kernel"),&kernel_a)
+                .map_err(|e|e.to_string())?;
+            let _=std::fs::remove_file(&boot_a);
+            println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
+            }
+            // Exercise the real updater and kernel path twice on fresh copies:
+            // a successful PID-1 confirmation, then a rejected health gate
+            // that must restore both the retained kernel and rootfs.
+            if guest_write {
+                println!("A2 end-to-end: starting independent confirmation and failed-health rollback release lifecycles.");
+                let a2_boot_source=dir.join("soso-uefi-a2-kernel-a.img");
+                crate::copy_sparse(&boot,&a2_boot_source);
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&a2_boot_source,&features,"confirm",false)?;
+                run_native_a2_qemu_lifecycle(root,dir,&candidate,&a2_boot_source,&features,"rollback",true)?;
+                let _=std::fs::remove_file(&boot);
+                crate::copy_sparse(&a2_boot_source,&boot);
+                std::fs::remove_file(&a2_boot_source).map_err(|e|e.to_string())?;
             }
         }
         std::fs::remove_file(&expanded).map_err(|e|e.to_string())?;
@@ -2500,3 +2656,677 @@ fn comprobar_migracion_gpt(root: &Path, dir: &Path, target: &Path, test_v12: boo
     std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+
+
+struct A2Root {
+    file: std::fs::File,
+    offset: u64,
+    blocks: u64,
+    writable: bool,
+}
+impl A2Root {
+    fn open(image:&Path,writable:bool)->Result<Self,String> {
+        let (first,last)=crate::package_live::partition_range(image,2)
+            .ok_or("A2 image has no root partition")?;
+        let offset=first.checked_mul(512).ok_or("A2 root offset overflow")?;
+        let length=last.checked_sub(first).and_then(|n|n.checked_add(1))
+            .and_then(|n|n.checked_mul(512)).ok_or("A2 root length overflow")?;
+        if offset%block_dev::BLOCK_SIZE as u64!=0 || length%block_dev::BLOCK_SIZE as u64!=0 {
+            return Err("A2 root is not block aligned".into());
+        }
+        let file=(if writable {
+            std::fs::OpenOptions::new().read(true).write(true).open(image)
+        } else { std::fs::File::open(image) }).map_err(|e|e.to_string())?;
+        Ok(Self{file,offset,blocks:length/block_dev::BLOCK_SIZE as u64,writable})
+    }
+    fn position(&self,b:u64)->Result<u64,block_dev::BlockError> {
+        if b>=self.blocks {return Err(block_dev::BlockError::OutOfRange);}
+        b.checked_mul(block_dev::BLOCK_SIZE as u64).and_then(|n|self.offset.checked_add(n))
+            .ok_or(block_dev::BlockError::OutOfRange)
+    }
+}
+impl block_dev::BlockDevice for A2Root {
+    fn block_count(&self)->u64 {self.blocks}
+    fn read_block(&mut self,b:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError> {
+        use std::io::{Read,Seek,SeekFrom};
+        let at=self.position(b)?;
+        self.file.seek(SeekFrom::Start(at)).and_then(|_|self.file.read_exact(out))
+            .map_err(|_|block_dev::BlockError::Io)
+    }
+    fn write_block(&mut self,b:u64,data:&block_dev::Block)->Result<(),block_dev::BlockError> {
+        use std::io::{Seek,SeekFrom,Write};
+        if !self.writable {return Err(block_dev::BlockError::Io);}
+        let at=self.position(b)?;
+        self.file.seek(SeekFrom::Start(at)).and_then(|_|self.file.write_all(data))
+            .map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError> {
+        if !self.writable {return Err(block_dev::BlockError::Io);}
+        self.file.sync_all().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct A2DiskGuard {
+    esp:(u64,u64),
+    root:(u64,u64),
+    outside:Vec<(u64,u64,String)>,
+}
+
+fn a2_hash_disk_range(image:&Path,start:u64,len:u64)->Result<String,String> {
+    let file=std::fs::File::open(image).map_err(|e|e.to_string())?;
+    crate::ota_image::hash_sparse_range(&file,start,len)
+}
+
+fn a2_partition_bytes(image:&Path,index:u32)->Result<(u64,u64),String> {
+    let (first,last)=crate::package_live::partition_range(image,index)
+        .ok_or_else(||format!("A2 disk is missing partition {index}"))?;
+    let start=first.checked_mul(512).ok_or("A2 partition offset overflow")?;
+    let len=last.checked_sub(first).and_then(|n|n.checked_add(1))
+        .and_then(|n|n.checked_mul(512)).ok_or("A2 partition length overflow")?;
+    Ok((start,len))
+}
+
+fn a2_disk_guard(image:&Path)->Result<A2DiskGuard,String> {
+    let disk_len=std::fs::metadata(image).map_err(|e|e.to_string())?.len();
+    let esp=a2_partition_bytes(image,1)?;
+    let root=a2_partition_bytes(image,2)?;
+    // Hash every byte outside the two authorized OTA partitions, including
+    // GPT headers, unallocated gaps and any additional partition. Guarding
+    // only GPT + partition numbers 3..8 missed arbitrary gaps between them.
+    let mut targets=vec![esp,root];
+    targets.sort_by_key(|range|range.0);
+    let mut cursor=0u64;
+    let mut outside=Vec::new();
+    for (start,len) in targets {
+        let end=start.checked_add(len).ok_or("A2 target partition range overflow")?;
+        if len==0 || start<cursor || end>disk_len {
+            return Err("A2 ESP/root ranges overlap or exceed the disk image".into());
+        }
+        if start>cursor {
+            let gap=start-cursor;
+            outside.push((cursor,gap,a2_hash_disk_range(image,cursor,gap)?));
+        }
+        cursor=end;
+    }
+    if cursor<disk_len {
+        let len=disk_len-cursor;
+        outside.push((cursor,len,a2_hash_disk_range(image,cursor,len)?));
+    }
+    if outside.is_empty() {
+        return Err("A2 disk guard has no bytes outside ESP/root".into());
+    }
+    Ok(A2DiskGuard{esp,root,outside})
+}
+
+fn a2_verify_disk_guard(image:&Path,expected:&A2DiskGuard)->Result<(),String> {
+    let actual=a2_disk_guard(image)?;
+    if actual!=*expected {
+        return Err("A2 OTA modified GPT or a partition outside ESP/rootfs".into());
+    }
+    Ok(())
+}
+
+struct A2LocalRelease {
+    manifest: Vec<u8>,
+    release_metadata: Vec<u8>,
+    pack: Vec<u8>,
+    kernel: Vec<u8>,
+    marker: Vec<u8>,
+    release_old: Vec<u8>,
+    release_old_metadata: soso_update_core::txn::metadata::FileMetadata,
+    kernel_old_hash: String,
+    kernel_new_hash: String,
+    version_old: String,
+    version_new: String,
+    id: soso_update_core::txn::TxnId,
+}
+
+fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u8],label:&str)
+    ->Result<A2LocalRelease,String> {
+    use soso_update_core::{
+        compat::{Compat,FS_FORMATO,RECUPERADOR_VERSION,SHIM_VERSION},
+        hash::hex_sha256,
+        manifest::{FileEntry,Manifest},
+        pack::pack_rootfs_con,
+        semver,
+        txn::{TxnId,metadata::{FileMetadata,release::ReleaseMetadata},native_publish::guest_fixture},
+    };
+    if kernel_old.is_empty() || kernel_new.is_empty() || kernel_new.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err("A2 test kernel is empty or exceeds its slot".into());
+    }
+    let mut editor=sosofs::migration::OfflineV12::open(
+        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("open A2 release root: {e:?}"))?;
+    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+    let mut view=editor.authorized(identity,0o077);
+    let release_image=view.ota_active_file_image("etc/soso-release",4096)
+        .map_err(|e|format!("read active release identity: {e:?}"))?
+        .ok_or("active release identity is missing")?;
+    let release_raw=release_image.data.clone();
+    let release_old_metadata=FileMetadata{
+        uid:release_image.permissions.uid,gid:release_image.permissions.gid,
+        mode:release_image.permissions.mode,mtime:release_image.mtime,
+    };
+    let release_text=core::str::from_utf8(&release_raw).map_err(|_|"active release identity is not UTF-8")?;
+    let version_old=release_text.lines().find_map(|line|line.strip_prefix("version="))
+        .ok_or("active release identity has no version")?.to_owned();
+    let measured_old_kernel_hash=hex_sha256(kernel_old);
+    let kernel_old_hash=match release_text.lines().find_map(|line|line.strip_prefix("kernel=")) {
+        Some(declared) if declared==measured_old_kernel_hash=>declared.to_owned(),
+        Some(_)=>return Err("active release identity kernel hash differs from measured kernel A".into()),
+        None=>measured_old_kernel_hash,
+    };
+    let old=semver::parse(&version_old).ok_or("active release version is invalid")?;
+    let patch=old.patch.checked_add(1).ok_or("active release patch version overflow")?;
+    let version_new=format!("{}.{}.{}",old.major,old.minor,patch);
+    if version_new==version_old {
+        return Err("A2 QEMU fixture requires two distinct release versions".into());
+    }
+
+    let (mut pack,mut files)=pack_rootfs_con(&root.join("rootfs"),|path|path!="bin/soso-update")
+        .map_err(|e|format!("pack A2 target rootfs: {e}"))?;
+    let marker_path="bin/0-a2-ota-e2e";
+    if files.iter().any(|entry|entry.path==marker_path)
+        || view.ota_active_file_image(marker_path,4096)
+            .map_err(|e|format!("inspect active A2 marker: {e:?}"))?.is_some() {
+        return Err("A2 test marker already exists in the release or active root".into());
+    }
+    let model_path="bin/v12-linux-models";
+    let model=view.ota_active_file_image(model_path,128*1024*1024)
+        .map_err(|e|format!("read installed Linux fixture: {e:?}"))?
+        .ok_or("installed Linux fixture is missing from A2 root")?;
+    if let Some(entry)=files.iter().find(|entry|entry.path==model_path) {
+        let start=usize::try_from(entry.offset).map_err(|_|"model pack offset overflow")?;
+        let end=start.checked_add(model.data.len()).ok_or("model pack range overflow")?;
+        if end>pack.len() || &pack[start..end]!=model.data.as_slice()
+            || entry.hash_hex!=hex_sha256(&model.data) {
+            return Err("rootfs pack model fixture differs from the installed candidate".into());
+        }
+    } else {
+        let offset=pack.len() as u64;
+        let size=model.data.len() as u64;
+        let hash_hex=hex_sha256(&model.data);
+        pack.extend_from_slice(&model.data);
+        files.push(FileEntry{path:model_path.into(),offset,size,hash_hex});
+    }
+    let marker=format!("SosoFS v12 A2 OTA end-to-end fixture: {label}\n").into_bytes();
+    let marker_offset=pack.len() as u64;
+    let marker_size=marker.len() as u64;
+    let marker_hash=hex_sha256(&marker);
+    pack.extend_from_slice(&marker);
+    files.push(FileEntry{path:marker_path.into(),offset:marker_offset,size:marker_size,hash_hex:marker_hash});
+    if !soso_update_core::es_administrada(marker_path) {
+        return Err("A2 test marker path is not in the native managed inventory".into());
+    }
+
+    let kernel_hash=hex_sha256(kernel_new);
+    let kernel_new_hash=kernel_hash.clone();
+    if kernel_new_hash==kernel_old_hash {
+        return Err("A2 QEMU fixture requires two distinct kernel identities".into());
+    }
+    let manifest=Manifest{
+        version:semver::parse(&version_new).ok_or("generated A2 version is invalid")?,
+        version_raw:version_new.clone(),
+        build:format!("a2-qemu-{label}"),
+        fecha:crate::version::build_date(),
+        kernel_hash,
+        kernel_size:kernel_new.len() as u64,
+        pack_hash:hex_sha256(&pack),
+        pack_size:pack.len() as u64,
+        compat:Some(Compat{
+            arch:"x86_64".into(),perfil:"a2-qemu-test".into(),
+            drivers:vec!["nvme".into()],abi:soso_abi::ABI_VERSION,
+            fs:FS_FORMATO.into(),min_shim:SHIM_VERSION,min_recuperador:RECUPERADOR_VERSION,
+        }),
+        files,
+    };
+    manifest.validate().map_err(|e|format!("A2 test manifest rejected: {e:?}"))?;
+    let manifest=manifest.format();
+    let id=TxnId::from_manifest(manifest.as_bytes());
+
+    let mut native_files=std::collections::BTreeMap::new();
+    for entry in &Manifest::parse(&manifest).map_err(|e|format!("parse A2 test manifest: {e:?}"))?
+        .files {
+        if !soso_update_core::es_administrada(&entry.path) {continue;}
+        let metadata=if entry.path==marker_path {
+            FileMetadata{uid:0,gid:0,mode:0o644,mtime:0}
+        } else {
+            let max=usize::try_from(entry.size).map_err(|_|"A2 file size is not representable")?
+                .checked_add(1).ok_or("A2 file size overflow")?;
+            let active=view.ota_active_file_image(&entry.path,max)
+                .map_err(|e|format!("read active metadata {}: {e:?}",entry.path))?
+                .ok_or_else(||format!("managed release path is absent from active root: {}",entry.path))?;
+            if active.data.len() as u64!=entry.size || hex_sha256(&active.data)!=entry.hash_hex {
+                return Err(format!("host release and active root differ at {}",entry.path));
+            }
+            FileMetadata{uid:active.permissions.uid,gid:active.permissions.gid,
+                mode:active.permissions.mode,mtime:active.mtime}
+        };
+        native_files.insert(entry.path.clone(),metadata);
+    }
+    native_files.insert("etc/soso-release".into(),FileMetadata{
+        uid:0,gid:0,mode:0o644,mtime:0,
+    });
+    let sidecar=ReleaseMetadata::new(manifest.as_bytes(),native_files)
+        .map_err(|e|format!("A2 release metadata rejected: {e:?}"))?
+        .format(manifest.as_bytes())
+        .map_err(|e|format!("serialize A2 release metadata: {e:?}"))?;
+
+    let guid=guid_particion(image,1).ok_or("A2 disk has no ESP GUID")?;
+    let fixture=guest_fixture::marker(&guid,id);
+    drop(view);
+    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+    let mut view=editor.authorized(identity,0o077);
+    view.replace_or_create_regular(&format!("/{}",guest_fixture::ROOT_MARKER),
+        fixture.as_bytes(),0,0o600)
+        .map_err(|e|format!("write A2 guest fixture marker: {e:?}"))?;
+    drop(view);
+    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("verify A2 release fixture root: {e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("A2 release fixture leaked root blocks".into());}
+    drop(editor);
+    std::fs::OpenOptions::new().read(true).write(true).open(image)
+        .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
+    Ok(A2LocalRelease{
+        manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel_new.to_vec(),
+        marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
+        version_old,version_new,id,
+    })
+}
+
+fn launch_a2_update_guest(image:&Path,firmware_image:&Path,serial:&Path,firmware_name:&str)
+    ->Result<Matar,String> {
+    let _=std::fs::remove_file(serial);
+    let mut qemu=Command::new("qemu-system-x86_64");
+    qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+    crate::apply_qemu_accel(&mut qemu);
+    crate::apply_firmware_named(&mut qemu,firmware_image,firmware_name);
+    qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",image.display())])
+        .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0"]);
+    crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
+    qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+}
+
+fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
+    expected_state:soso_update_core::txn::TxnState)->Result<(),String> {
+    use soso_update_core::txn::{history, journal::Journal};
+    let mut editor=sosofs::migration::OfflineV12::open(
+        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("open A2 verification root: {e:?}"))?;
+    let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    let marker=view.ota_active_read("bin/0-a2-ota-e2e",4096)
+        .map_err(|e|format!("read A2 root marker: {e:?}"))?;
+    let identity=view.ota_active_file_image("etc/soso-release",4096)
+        .map_err(|e|format!("read A2 release identity: {e:?}"))?
+        .ok_or("A2 release identity disappeared")?;
+    let identity_text=core::str::from_utf8(&identity.data).map_err(|_|"A2 release identity is not UTF-8")?;
+    let want_version=if expected_new {&release.version_new} else {&release.version_old};
+    if !identity_text.lines().any(|line|line==format!("version={want_version}")) {
+        return Err(format!("A2 root has wrong release version; expected {want_version}"));
+    }
+    if expected_new && !identity_text.lines().any(|line|line==format!("kernel={}",release.kernel_new_hash)) {
+        return Err("A2 release identity does not bind the running kernel generation".into());
+    }
+    let identity_metadata=if expected_new {
+        soso_update_core::txn::metadata::FileMetadata{uid:0,gid:0,mode:0o644,mtime:0}
+    } else {release.release_old_metadata};
+    if identity.permissions.uid!=identity_metadata.uid || identity.permissions.gid!=identity_metadata.gid
+        || identity.permissions.mode!=identity_metadata.mode || identity.mtime!=identity_metadata.mtime {
+        return Err("A2 release identity metadata was not applied or restored exactly".into());
+    }
+    if !expected_new && identity.data!=release.release_old {
+        return Err("A2 rollback did not restore the exact previous release identity".into());
+    }
+    if expected_new {
+        if marker.as_deref()!=Some(release.marker.as_slice()) {
+            return Err("A2 root did not receive the staged marker payload".into());
+        }
+        let marker_image=view.ota_active_file_image("bin/0-a2-ota-e2e",4096)
+            .map_err(|e|format!("read A2 marker metadata: {e:?}"))?
+            .ok_or("A2 marker image missing")?;
+        if marker_image.permissions.uid!=0 || marker_image.permissions.gid!=0
+            || marker_image.permissions.mode!=0o644 || marker_image.mtime!=0 {
+            return Err("A2 marker metadata was not published exactly".into());
+        }
+    } else if marker.is_some() {
+        return Err("A2 rollback left the new root marker installed".into());
+    }
+    let base=format!("{}/{}",history::BASE,release.id.dir());
+    let a=view.ota_history_read(&format!("{base}/diario.0"),history::MAX_RECORD)
+        .map_err(|e|format!("read A2 journal 0: {e:?}"))?;
+    let b=view.ota_history_read(&format!("{base}/diario.1"),history::MAX_RECORD)
+        .map_err(|e|format!("read A2 journal 1: {e:?}"))?;
+    let journal=Journal::pick_native([a.as_deref(),b.as_deref()])
+        .map_err(|e|format!("parse terminal A2 journal: {e:?}"))?;
+    if journal.id!=release.id || journal.estado!=expected_state {
+        return Err(format!("A2 journal terminal state mismatch: {:?}, expected {expected_state:?}",journal.estado));
+    }
+    drop(view);
+    let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("verify terminal A2 root: {e:?}"))?;
+    if report.unreferenced_blocks!=0 {return Err("A2 terminal root leaked blocks".into());}
+    Ok(())
+}
+
+fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
+    features:&[&str],label:&str,fail_health:bool)->Result<(),String> {
+    use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
+    println!("A2 QEMU {label}: preparing independent disk and kernel generations A/B.");
+    let work=dir.join(format!("a2-e2e-{label}"));
+    std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
+    let image=work.join("nvme-v12-ota-native-layout.img");
+    crate::ota_image::prepare_copy(candidate,&image)?;
+    let boot_a=work.join("soso-uefi.img");
+    crate::copy_sparse(boot,&boot_a);
+    crate::ota_image::install_a1_fixture_boot(&image,&boot_a,&crate::version::read_version(root))?;
+    let esp=crate::package_live::partition_range(&boot_a,1).ok_or("A2 kernel A image has no ESP")?.0;
+    let kernel_name=crate::fat32_write::find_root_kernel_name(&boot_a,esp)?;
+    let kernel_a=crate::fat32_write::read_root_file(&boot_a,esp,&kernel_name)?;
+    let mut features_b=features.to_vec();
+    features_b.push("v12-test-ota-kernel-generation-b");
+    if fail_health {features_b.push("v12-test-ota-fail-health");}
+    let boot_b=crate::build_image_with_extra_features(
+        &crate::drivers::profile_from_env_or_args(),false,&features_b);
+    let boot_b_esp=crate::package_live::partition_range(&boot_b,1)
+        .ok_or("A2 kernel B image has no ESP")?.0;
+    let kernel_b_name=crate::fat32_write::find_root_kernel_name(&boot_b,boot_b_esp)?;
+    let kernel_b=crate::fat32_write::read_root_file(&boot_b,boot_b_esp,&kernel_b_name)?;
+    if kernel_a.is_empty() || kernel_a==kernel_b {
+        return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
+    }
+    let release=build_a2_local_release(root,&image,&kernel_a,&kernel_b,label)?;
+    println!("A2 QEMU release pair {} -> {}; kernel SHA-256 {} -> {}",
+        release.version_old,release.version_new,release.kernel_old_hash,release.kernel_new_hash);
+    let disk_guard=a2_disk_guard(&image)?;
+    let key=root.join("target/soso_test_key");
+    let serial=work.join("boot-a2-update.log");
+    let guest=launch_a2_update_guest(&image,&boot_a,&serial,&format!("OVMF_VARS-v12-a2-{label}-update.fd"))?;
+    esperar_en_fichero(&serial,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+
+    let (code,out)=ssh_exec(&key,SSH_PORT,"mkdir -p /tmp/a2-release",b"",Duration::from_secs(60))?;
+    if code!=0 {return Err(format!("create local A2 release directory: {code} {:?}",String::from_utf8_lossy(&out)));}
+    for (name,data,timeout) in [
+        ("manifest.txt",release.manifest.as_slice(),120),
+        ("metadata.release.rec",release.release_metadata.as_slice(),120),
+        ("kernel-x86_64",release.kernel.as_slice(),600),
+        ("rootfs.pack",release.pack.as_slice(),1200),
+    ] {
+        let command=format!("cat > /tmp/a2-release/{name}");
+        let (code,out)=ssh_exec(&key,SSH_PORT,&command,data,Duration::from_secs(timeout))?;
+        if code!=0 {return Err(format!("upload A2 {name}: {code} {:?}",String::from_utf8_lossy(&out)));}
+    }
+    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/soso-update comprobar --local /tmp/a2-release",
+        b"",Duration::from_secs(900))?;
+    let preflight=String::from_utf8_lossy(&out);
+    if code!=0 || !preflight.contains("Hay una versión nueva.") {
+        return Err(format!("A2 local release preflight failed ({code}): {preflight}"));
+    }
+    println!("A2 QEMU {label}: real soso-update preflight accepted release {} before any rootfs/ESP mutation",
+        release.version_new);
+    let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
+        b"",Duration::from_secs(1200))?;
+    let cut_out=String::from_utf8_lossy(&cut_out);
+    if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_BEFORE_RENAME") {
+        return Err(format!("A2 pre-rename crash cut was not reached ({cut_code}): {cut_out}"));
+    }
+    let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
+        b"",Duration::from_secs(1200))?;
+    let cut_out=String::from_utf8_lossy(&cut_out);
+    if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
+        return Err(format!("A2 post-rename/pre-arm crash cut was not reached ({cut_code}): {cut_out}"));
+    }
+    // The final ordinary apply must first remove both kinds of unarmed orphan,
+    // then publish a fresh complete transaction and arm it.
+    let (code,out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        b"",Duration::from_secs(1200))?;
+    let apply=String::from_utf8_lossy(&out);
+    if code!=0 || !apply.contains("operación A2 durable y armada")
+        || !(apply.contains("plan A2 +1 -0 contenido 1 metadatos 0")
+            || apply.contains("plan A2 +1 -0 contenido 1 metadatos 1")) {
+        return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
+    }
+    let (reapply_code,reapply_out)=ssh_exec(&key,SSH_PORT,
+        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        b"",Duration::from_secs(1200))?;
+    let reapply_out=String::from_utf8_lossy(&reapply_out);
+    if reapply_code==0 || !reapply_out.contains("no puedo bloquear la operación A2") {
+        return Err(format!("updater did not refuse a second writer while the A2 decision was armed ({reapply_code}): {reapply_out}"));
+    }
+    drop(guest);
+
+    let esp_lba=crate::package_live::partition_range(&image,1).ok_or("A2 disk has no ESP")?.0;
+    let decision=crate::fat32_write::read_root_file(&image,esp_lba,b"SOSOTXN BIN")?;
+    let bound=BoundBootRecord::pick(&decision).map_err(|e|format!("A2 staged bound decision: {e:?}"))?;
+    if bound.decision().decision!=Decision::Armado || bound.decision().id!=release.id {
+        return Err("real updater did not publish the matching A2 Armado decision".into());
+    }
+    let pair=crate::fat32_write::read_root_file(&image,esp_lba,b"SOSONXT MET")?;
+    if kernel_pair::pick(&pair).map_err(|e|format!("A2 staged kernel pair: {e:?}"))?.phase!=kernel_pair::Phase::Staged {
+        return Err("real updater did not stage the kernel pair".into());
+    }
+
+    a2_verify_disk_guard(&image,&disk_guard)?;
+    println!("A2 QEMU {label}: update armed; rebooting into generation B to apply rootfs.");
+
+    let serial_b=work.join("boot-a2-generation-b-root-apply.log");
+    let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_b,
+        &format!("OVMF_VARS-v12-a2-{label}-root-apply.fd"))?;
+    esperar_en_fichero(&serial_b,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_b,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_b,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+    drop(guest);
+    let journal_state=TxnState::Probando;
+    a2_verify_root(&image,&release,true,journal_state)?;
+    a2_verify_disk_guard(&image,&disk_guard)?;
+    verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
+        kernel_pair::Phase::Booted,Decision::Probando)?;
+    println!("A2 QEMU {label}: rootfs B applied with kernel B; starting health/trial boot.");
+
+    let serial_trial=work.join("boot-a2-generation-b-trial.log");
+    let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_trial,
+        &format!("OVMF_VARS-v12-a2-{label}-trial.fd"))?;
+    esperar_en_fichero(&serial_trial,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_trial,"V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_trial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+    if fail_health {
+        esperar_en_fichero(&serial_trial,"V12_OTA_A2_TEST_HEALTH_REJECTED",Duration::from_secs(120))?;
+        drop(guest);
+        let serial_revert=work.join("boot-a2-generation-b-revert-decision.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_revert,
+            &format!("OVMF_VARS-v12-a2-{label}-revert-decision.fd"))?;
+        esperar_en_fichero(&serial_revert,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_revert,"V12_OTA_A2_TRIAL_ALREADY_CONSUMED_REVERTING",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_revert,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+        drop(guest);
+        let serial_restore=work.join("boot-a2-generation-a-restore.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_restore,
+            &format!("OVMF_VARS-v12-a2-{label}-restore.fd"))?;
+        esperar_en_fichero(&serial_restore,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_restore,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_restore,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
+            kernel_pair::Phase::Restored,Decision::Revertido)?;
+        a2_verify_root(&image,&release,false,TxnState::Revertido)?;
+        let serial_restored_boot=work.join("boot-a2-generation-a-restored-shell.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_restored_boot,
+            &format!("OVMF_VARS-v12-a2-{label}-restored-shell.fd"))?;
+        esperar_en_fichero(&serial_restored_boot,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_restored_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,&kernel_b,&kernel_a,
+            kernel_pair::Phase::Restored,Decision::Revertido)?;
+        a2_verify_root(&image,&release,false,TxnState::Revertido)?;
+        a2_verify_disk_guard(&image,&disk_guard)?;
+        println!("A2 QEMU {label}: failed PID-1 health gate, rootfs/kernel rollback and restored A boot OK");
+    } else {
+        esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
+            kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
+        a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
+        let serial_confirmed_boot=work.join("boot-a2-generation-b-confirmed-shell.log");
+        let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_confirmed_boot,
+            &format!("OVMF_VARS-v12-a2-{label}-confirmed-shell.fd"))?;
+        esperar_en_fichero(&serial_confirmed_boot,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_confirmed_boot,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+        drop(guest);
+        verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
+            kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
+        a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
+        a2_verify_disk_guard(&image,&disk_guard)?;
+        println!("A2 QEMU {label}: rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
+    }
+    Ok(())
+}
+
+fn prepare_a2_kernel_pair_fixture(
+    image:&Path, boot_a:&Path, esp:u64, kernel_b:&[u8],
+    id:soso_update_core::txn::TxnId,
+)->Result<(Vec<u8>,Vec<u8>,String,String),String> {
+    use soso_update_core::txn::{
+        bootrec::{BootLayout,BootRecord,BoundBootRecord,BoundBootPublication,Decision},
+        journal::Contenido,
+        kernel_pair::{self,Record as PairRecord,Publication as PairPublication},
+    };
+    if kernel_b.is_empty() || kernel_b.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+        return Err("A2 QEMU new kernel is outside the staged slot limit".into());
+    }
+    let boot_esp=crate::package_live::partition_range(boot_a,1)
+        .ok_or("A2 QEMU source image has no ESP")?.0;
+    let kernel_name=crate::fat32_write::find_root_kernel_name(boot_a,boot_esp)?;
+    let kernel_a=crate::fat32_write::read_root_file(boot_a,boot_esp,&kernel_name)?;
+    if kernel_a.is_empty() || kernel_a==kernel_b {
+        return Err("A2 QEMU fixture requires two different non-empty kernel images".into());
+    }
+    let decision_before=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    if decision_before.len()!=BootLayout::Native.size() {
+        return Err("A2 QEMU native decision slot has the wrong size".into());
+    }
+    let current=BootRecord::pick_layout(BootLayout::Native,&decision_before)
+        .map_err(|e|format!("A2 QEMU predecessor decision: {e:?}"))?;
+    if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido) {
+        return Err("A2 QEMU fixture requires a closed predecessor decision".into());
+    }
+    let version_old=current.version_efectiva().to_owned();
+    let version_new="999.0.0".to_owned();
+    let floor=current.version_minima.clone().unwrap_or_else(||version_old.clone());
+    let mut next=current.clone();
+    next.decision=Decision::Armado;
+    next.id=id;
+    next.seq=current.seq.checked_add(1).ok_or("A2 QEMU decision sequence overflow")?;
+    next.version_nueva=version_new.clone();
+    next.version_anterior=version_old.clone();
+    next.dir=id.dir();
+    next.punto=Some(id);
+    next.version_minima=Some(floor);
+    next.formato=3;
+    let bound=BoundBootRecord::new(next,
+        soso_update_core::sha256(b"A2 QEMU release metadata fixture"),
+        soso_update_core::sha256(b"A2 QEMU transaction metadata fixture"))
+        .map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?;
+    let bound_slot=bound.format().map_err(|e|format!("A2 QEMU bound slot: {e:?}"))?;
+    let decision_offset=bound.decision().ranura()*BootLayout::Native.slot_size();
+    let publication=BoundBootPublication::prepare_first(&decision_before,decision_offset,&bound_slot)
+        .map_err(|e|format!("A2 QEMU first bound publication: {e:?}"))?;
+    let mut decision_after=decision_before;
+    decision_after[publication.offset()..publication.offset()+bound_slot.len()]
+        .copy_from_slice(&bound_slot);
+
+    let old=Contenido{size:kernel_a.len() as u64,hash:soso_update_core::hex_sha256(&kernel_a)};
+    let new=Contenido{size:kernel_b.len() as u64,hash:soso_update_core::hex_sha256(kernel_b)};
+    let pair=PairRecord::new(id,&version_new,&version_old,new,old)
+        .map_err(|e|format!("A2 QEMU kernel pair: {e:?}"))?;
+    let pair_before=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    let pair_publication=PairPublication::prepare_first(&pair_before,pair)
+        .map_err(|e|format!("A2 QEMU first pair publication: {e:?}"))?;
+    let mut pair_after=pair_before;
+    pair_after[pair_publication.offset()..pair_publication.offset()+pair_publication.slot().len()]
+        .copy_from_slice(pair_publication.slot());
+
+    let mut staged=vec![0u8;soso_update_core::UPD_KERNEL_SLOT_SIZE as usize];
+    staged[..kernel_b.len()].copy_from_slice(kernel_b);
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT BIN",&staged)?;
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSONXT MET",&pair_after)?;
+    crate::fat32_write::overwrite_in_dir(image,esp,&[],b"SOSOTXN BIN",&decision_after)?;
+    let reread=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    BoundBootRecord::pick(&reread).map_err(|e|format!("A2 QEMU bound decision reread: {e:?}"))?;
+    let reread_pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    if kernel_pair::pick(&reread_pair).map_err(|e|format!("A2 QEMU pair reread: {e:?}"))?.phase
+        !=kernel_pair::Phase::Staged {
+        return Err("A2 QEMU pair did not persist in Staged".into());
+    }
+    std::fs::OpenOptions::new().read(true).write(true).open(image)
+        .and_then(|f|f.sync_all()).map_err(|e|e.to_string())?;
+    Ok((kernel_a,kernel_b.to_vec(),version_old,version_new))
+}
+
+fn launch_a2_kernel_pair_direct(
+    image:&Path, firmware_image:&Path, serial:&Path, firmware_name:&str,
+)->Result<Matar,String> {
+    let _=std::fs::remove_file(serial);
+    let mut qemu=Command::new("qemu-system-x86_64");
+    qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
+    crate::apply_qemu_accel(&mut qemu);
+    crate::apply_firmware_named(&mut qemu,firmware_image,firmware_name);
+    qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",image.display())])
+        .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0"]);
+    qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(Matar(qemu.spawn().map_err(|e|e.to_string())?))
+}
+
+fn verify_a2_kernel_pair_fixture(
+    image:&Path, esp:u64, expected_active:&[u8], expected_backup:&[u8],
+    expected_new_kernel:&[u8], expected_old_kernel:&[u8],
+    expected_phase:soso_update_core::txn::kernel_pair::Phase,
+    expected_decision:soso_update_core::txn::bootrec::Decision,
+)->Result<(),String> {
+    use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair,journal::Contenido};
+    let name=crate::fat32_write::find_root_kernel_name(image,esp)?;
+    let active=crate::fat32_write::read_root_file(image,esp,&name)?;
+    if active!=expected_active {return Err("A2 QEMU active kernel differs from expected generation".into());}
+    let backup=crate::fat32_write::read_root_file(image,esp,b"SOSOKRN BIN")?;
+    if backup.len()<expected_backup.len() || backup.get(..expected_backup.len())!=Some(expected_backup) {
+        return Err("A2 QEMU retained kernel backup differs from the previous generation".into());
+    }
+    let pair=crate::fat32_write::read_root_file(image,esp,b"SOSONXT MET")?;
+    let pair=kernel_pair::pick(&pair).map_err(|e|format!("A2 QEMU pair record: {e:?}"))?;
+    if pair.phase!=expected_phase {
+        return Err("A2 QEMU kernel-pair phase differs from expected state".into());
+    }
+    if expected_new_kernel.is_empty() || expected_old_kernel.is_empty()
+        || expected_new_kernel==expected_old_kernel {
+        return Err("A2 QEMU verification requires two distinct non-empty kernel generations".into());
+    }
+    let expected_new=Contenido{size:expected_new_kernel.len() as u64,
+        hash:soso_update_core::hex_sha256(expected_new_kernel)};
+    let expected_old=Contenido{size:expected_old_kernel.len() as u64,
+        hash:soso_update_core::hex_sha256(expected_old_kernel)};
+    if pair.new_kernel!=expected_new || pair.old_kernel!=expected_old {
+        return Err("A2 QEMU kernel-pair record does not bind the exact A/B kernel images".into());
+    }
+    let decision=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+    let decision=BoundBootRecord::pick(&decision)
+        .map_err(|e|format!("A2 QEMU bound decision: {e:?}"))?;
+    if decision.decision().decision!=expected_decision {
+        return Err("A2 QEMU EFI decision differs from expected state".into());
+    }
+    if pair.id!=decision.decision().id
+        || pair.version_new!=decision.decision().version_nueva
+        || pair.version_old!=decision.decision().version_anterior {
+        return Err("A2 QEMU kernel pair and EFI decision refer to different release generations".into());
+    }
+    println!("A2 QEMU kernel pair verified: {:?}, new={} old={}",
+        expected_phase,expected_new.hash,expected_old.hash);
+    Ok(())
+}
+

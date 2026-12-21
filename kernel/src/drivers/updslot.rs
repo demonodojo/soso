@@ -9,7 +9,10 @@ use soso_abi as abi;
 static MAILBOX: Once<Option<Slot>> = Once::new();
 static KERNEL: Once<Option<Slot>> = Once::new();
 static META: Once<Option<Slot>> = Once::new();
+static NEXT_KERNEL: Once<Option<Slot>> = Once::new();
+static NEXT_META: Once<Option<Slot>> = Once::new();
 static TXN: Once<Option<Slot>> = Once::new();
+static NATIVE_TXN: Once<Option<Slot>> = Once::new();
 static MODE: Once<Option<Slot>> = Once::new();
 // Serialize the read/validate/write/flush sequence for boot decisions.
 static TXN_WRITE: spin::Mutex<()> = spin::Mutex::new(());
@@ -49,6 +52,12 @@ pub fn init() {
     // Keep the installed identity available read-only, without exposing
     // a legacy-size transaction view of the expanded file.
     if native_layout_detected() {
+        NATIVE_TXN.call_once(|| espfat::locate(b"SOSOTXN ",b"BIN",soso_update_core::UPD_BOOTREC_NATIVE_SIZE));
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ",b"TXT",abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
+        META.call_once(|| espfat::locate(b"SOSOKRN ",b"MET",abi::UPD_KERNEL_META_SIZE));
+        NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ",b"BIN",abi::UPD_KERNEL_SLOT_SIZE as usize));
+        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ",b"MET",abi::UPD_KERNEL_STAGE_META_SIZE));
         MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         return;
     }
@@ -61,6 +70,21 @@ pub fn init() {
         MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
         META.call_once(|| espfat::locate(b"SOSOKRN ", b"MET", abi::UPD_KERNEL_META_SIZE));
         crate::println!("V12_OTA_ESP_READ_ONLY");
+        return;
+    }
+    // A live USB (or a live image on virtio) is a source medium, not
+    // the installed system being updated. Never provision/rewrite its ESP
+    // during boot: on USB MSC this can block boot for minutes and mutates the
+    // installer itself. Existing entries remain discoverable read-only.
+    if !crate::drivers::live_disk::es_instalado() {
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ", b"TXT", abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        TXN.call_once(|| espfat::locate(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE));
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
+        META.call_once(|| espfat::locate(b"SOSOKRN ", b"MET", abi::UPD_KERNEL_META_SIZE));
+        NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE));
+        crate::println!("V12_OTA_LIVE_ESP_READ_ONLY: no se provisiona el medio live");
         return;
     }
     // Los huecos imprescindibles se reponen aquí, en la máquina instalada.
@@ -84,6 +108,16 @@ pub fn init() {
         );
     } else {
         crate::println!("updslot: SOSOKRN.BIN no se pudo reponer; sin actualización de kernel");
+    }
+    if let Some(slot) = hueco(b"SOSONXT ", b"BIN", ksize, "SOSONXT.BIN") {
+        NEXT_KERNEL.call_once(|| Some(slot));
+    } else {
+        crate::println!("updslot: SOSONXT.BIN no se pudo reponer; A2 desactivada");
+    }
+    if let Some(slot) = hueco(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE, "SOSONXT.MET") {
+        NEXT_META.call_once(|| Some(slot));
+    } else {
+        crate::println!("updslot: SOSONXT.MET no se pudo reponer; A2 desactivada");
     }
     // Huecos de la transacción (U5a) y de la identidad (U2). Que falten no es
     // fatal: sólo desactiva esa vía, como el resto.
@@ -140,7 +174,9 @@ fn nombre_83(which: u64) -> (&'static [u8; 8], &'static [u8; 3]) {
         abi::UPD_WHICH_MAILBOX => (b"SOSOUPD ", b"TXT"),
         abi::UPD_WHICH_KERNEL => (b"SOSOKRN ", b"BIN"),
         abi::UPD_WHICH_META => (b"SOSOKRN ", b"MET"),
-        abi::UPD_WHICH_TXN => (b"SOSOTXN ", b"BIN"),
+        abi::UPD_WHICH_KERNEL_STAGE => (b"SOSONXT ", b"BIN"),
+        abi::UPD_WHICH_KERNEL_STAGE_META => (b"SOSONXT ", b"MET"),
+        abi::UPD_WHICH_TXN | abi::UPD_WHICH_TXN_NATIVE => (b"SOSOTXN ", b"BIN"),
         _ => (b"SOSOMODE", b"TXT"),
     }
 }
@@ -150,8 +186,11 @@ fn slot_for(which: u64) -> Result<Slot, i64> {
         abi::UPD_WHICH_MAILBOX => MAILBOX.get().and_then(|s| *s),
         abi::UPD_WHICH_KERNEL => KERNEL.get().and_then(|s| *s),
         abi::UPD_WHICH_TXN => TXN.get().and_then(|s| *s),
+        abi::UPD_WHICH_TXN_NATIVE => NATIVE_TXN.get().and_then(|s| *s),
         abi::UPD_WHICH_MODE => MODE.get().and_then(|s| *s),
         abi::UPD_WHICH_META => META.get().and_then(|s| *s),
+        abi::UPD_WHICH_KERNEL_STAGE => NEXT_KERNEL.get().and_then(|s| *s),
+        abi::UPD_WHICH_KERNEL_STAGE_META => NEXT_META.get().and_then(|s| *s),
         _ => return Err(-abi::EINVAL),
     };
     encontrado.ok_or_else(|| {
@@ -165,7 +204,10 @@ fn max_size(which: u64) -> Result<usize, i64> {
         abi::UPD_WHICH_MAILBOX => abi::UPD_MAILBOX_SIZE,
         abi::UPD_WHICH_KERNEL => abi::UPD_KERNEL_SLOT_SIZE as usize,
         abi::UPD_WHICH_META => abi::UPD_KERNEL_META_SIZE,
+        abi::UPD_WHICH_KERNEL_STAGE => abi::UPD_KERNEL_SLOT_SIZE as usize,
+        abi::UPD_WHICH_KERNEL_STAGE_META => abi::UPD_KERNEL_STAGE_META_SIZE,
         abi::UPD_WHICH_TXN => soso_update_core::UPD_BOOTREC_SIZE,
+        abi::UPD_WHICH_TXN_NATIVE => soso_update_core::UPD_BOOTREC_NATIVE_SIZE,
         abi::UPD_WHICH_MODE => soso_update_core::UPD_MODE_SIZE,
         _ => return Err(-abi::EINVAL),
     })
@@ -175,10 +217,12 @@ fn max_size(which: u64) -> Result<usize, i64> {
 fn nombre(which: u64) -> &'static str {
     match which {
         abi::UPD_WHICH_MAILBOX => "SOSOUPD.TXT",
-        abi::UPD_WHICH_TXN => "SOSOTXN.BIN",
+        abi::UPD_WHICH_TXN | abi::UPD_WHICH_TXN_NATIVE => "SOSOTXN.BIN",
         abi::UPD_WHICH_MODE => "SOSOMODE.TXT",
         abi::UPD_WHICH_KERNEL => "SOSOKRN.BIN",
         abi::UPD_WHICH_META => "SOSOKRN.MET",
+        abi::UPD_WHICH_KERNEL_STAGE => "SOSONXT.BIN",
+        abi::UPD_WHICH_KERNEL_STAGE_META => "SOSONXT.MET",
         _ => "?",
     }
 }
@@ -189,8 +233,32 @@ pub(crate) fn ota_disabled() -> bool {
         || crate::task::v12_io::root_test()
 }
 
+/// Only the disposable A2 guest may write the separate kernel staging slots.
+/// The caller must own the update exclusion; production and installed hardware
+/// remain read-only even when these files are provisioned.
+pub(crate) fn native_stage_write_allowed(which:u64)->bool {
+    if !matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META) {
+        return false;
+    }
+    #[cfg(feature="v12-test-ota-guest-write")]
+    {
+        native_layout_detected()
+            && crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::txnlock::estado(crate::task::current_pid())==abi::TXN_LOCK_MIA
+            && NEXT_KERNEL.get().and_then(|s|*s).is_some()
+            && NEXT_META.get().and_then(|s|*s).is_some()
+    }
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    { false }
+}
+
 pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
-    if ota_disabled() {
+    if which==abi::UPD_WHICH_TXN_NATIVE {return Err(-abi::EROFS);}
+    let staging=matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META);
+    if staging {
+        if !native_stage_write_allowed(which) {return Err(-abi::EROFS);}
+    } else if ota_disabled() {
         return Err(-abi::EROFS);
     }
     if data.is_empty() {
@@ -231,8 +299,8 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
         }
         // A successful publication must survive loss of power, not merely
         // reach the controller's volatile write cache.
-        if which == abi::UPD_WHICH_TXN {
-            return crate::drivers::live_disk::disk_flush().is_ok();
+        if which == abi::UPD_WHICH_TXN || staging {
+            if crate::drivers::live_disk::disk_flush().is_err() {return false;}
         }
         true
     });
@@ -248,6 +316,9 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
             crate::println!("updslot: decision publication uncertain; reboot for recovery");
         }
         verified
+    } else if staging && which==abi::UPD_WHICH_KERNEL_STAGE_META {
+        let mut after=alloc::vec![0u8;data.len()];
+        ok && read(which,offset,&mut after).ok()==Some(after.len()) && after==data
     } else { ok };
     // Los huecos pequeños son las decisiones durables de la actualización, así
     // que se registran enteros. El kernel llega en miles de trozos: sólo se

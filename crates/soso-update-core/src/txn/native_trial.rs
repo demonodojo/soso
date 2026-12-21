@@ -55,6 +55,67 @@ impl Binding {
     }
 }
 
+/// Format-4 trial binding. Unlike the legacy binding, this receipt includes
+/// both publisher and installation metadata digests and hashes the complete
+/// canonical A2 decision record.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct BoundBinding {
+    base:String,
+    receipt:Vec<u8>,
+    id:super::TxnId,
+    boot_seq:u64,
+    transaction_digest:crate::Hash256,
+}
+impl BoundBinding {
+    pub fn new(record:&super::bootrec::BoundBootRecord,journal:&Journal,guid:&str,
+        transaction_raw:&[u8])->Result<Self,Error> {
+        let r=record.decision();
+        if r.decision!=Decision::Probando || r.punto!=Some(r.id) || r.dir!=r.id.dir()
+            || r.seq.checked_add(2).is_none_or(|n|n==u64::MAX)
+            || !r.permite_version(&r.version_anterior) || !r.permite_version(&r.version_nueva) {
+            return Err(Error::Decision);
+        }
+        if journal.id!=r.id || journal.estado!=TxnState::Probando
+            || journal.version_nueva!=r.version_nueva || journal.version_anterior!=r.version_anterior
+            || journal.kernel_anterior.is_none() {
+            return Err(Error::Journal);
+        }
+        journal.validate_native().map_err(|_|Error::Journal)?;
+        record.verify_inventory(journal,transaction_raw).map_err(|_|Error::Identity)?;
+        if guid.is_empty() || guid.len()>64 || !guid.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-') {
+            return Err(Error::Identity);
+        }
+        let j=journal.format();
+        if j.len()>history::MAX_RECORD {return Err(Error::Limit);}
+        let raw=record.format().map_err(|_|Error::Decision)?;
+        let receipt=format!("SOSO-OTA-A2-TRIAL-ATTEMPT v1\nesp={guid}\nid={}\nboot_seq={}\njournal_seq={}\nrelease_metadata={}\ntransaction_metadata={}\nrecord={}\njournal={}\n",
+            r.id.to_hex(),r.seq,journal.seq,crate::hex_of(record.release_metadata_digest()),
+            crate::hex_of(record.transaction_metadata_digest()),crate::hex_sha256(&raw),crate::hex_sha256(&j)).into_bytes();
+        if receipt.len()>MAX_RECEIPT {return Err(Error::Limit);}
+        Ok(Self{base:format!("{}/{}",history::BASE,r.dir),receipt,id:r.id,
+            boot_seq:r.seq,transaction_digest:record.transaction_metadata_digest()})
+    }
+    pub fn path(&self)->String {format!("{}/{}",self.base,ATTEMPT_NAME)}
+    pub fn receipt(&self)->&[u8] {&self.receipt}
+    pub fn digest(&self)->crate::Hash256 {crate::sha256(&self.receipt)}
+    pub fn id(&self)->super::TxnId {self.id}
+    pub fn boot_seq(&self)->u64 {self.boot_seq}
+    pub fn transaction_digest(&self)->crate::Hash256 {self.transaction_digest}
+    pub fn inspect(&self,existing:Option<&[u8]>)->Result<Status,Error> {
+        match existing {
+            None=>Ok(Status::Available),
+            Some(bytes) if bytes==self.receipt.as_slice()=>Ok(Status::Consumed),
+            Some(_)=>Err(Error::Foreign),
+        }
+    }
+}
+
+#[must_use]
+pub struct BoundLaunchPermit { binding:BoundBinding }
+impl BoundLaunchPermit {
+    pub fn binding(&self)->&BoundBinding {&self.binding}
+}
+
 /// Caller holds exclusive root ownership; create must be a durable CoW
 /// create-if-absent, never replacement. Even malformed/empty prior
 /// receipts block reuse. Failure after submitting a write fences storage.
@@ -101,6 +162,20 @@ pub struct ConfirmationStep {
     pub bytes:Vec<u8>,
 }
 
+pub fn consume_bound(store:&mut impl Store,binding:BoundBinding)->Result<BoundLaunchPermit,Error> {
+    let path=binding.path();
+    let before=store.read(&path,MAX_RECEIPT).map_err(|_|Error::Read)?;
+    if binding.inspect(before.as_deref())?!=Status::Available {return Err(Error::AlreadyConsumed);}
+    if store.create_once(&path,binding.receipt()).is_err() {
+        store.fence_uncertain();
+        return Err(Error::Write);
+    }
+    match store.read(&path,MAX_RECEIPT) {
+        Ok(Some(bytes)) if bytes==binding.receipt()=>Ok(BoundLaunchPermit{binding}),
+        _=>{store.fence_uncertain();Err(Error::Verify)}
+    }
+}
+
 pub fn consume(store:&mut impl Store,binding:Binding)->Result<LaunchPermit,Error> {
     let path=binding.path();
     let before=store.read(&path,MAX_RECEIPT).map_err(|_|Error::Read)?;
@@ -142,6 +217,44 @@ mod tests {
         }
         fn fence_uncertain(&mut self){self.fenced=true;}
     }
+    #[test]
+    fn bound_trial_receipt_is_one_shot_and_binds_both_metadata_digests() {
+        use alloc::collections::BTreeMap;
+        use super::super::{bootrec::BoundBootRecord,metadata::{NativeMetadata,FileMetadata},
+            journal::{Accion,Entrada,Progreso}};
+        let id=TxnId::from_manifest(b"bound trial");
+        let mut j=Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Probando;j.seq=9;
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        let new=Contenido{size:3,hash:crate::hex_sha256(b"new")};
+        j.kernel_anterior=Some(old.clone());j.kernel_nuevo=Some(new.clone());
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),respaldo:Some(old),nuevo:Some(new)});
+        let before=FileMetadata{uid:0,gid:0,mode:0o644,mtime:1};
+        let after=FileMetadata{uid:0,gid:0,mode:0o755,mtime:2};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),before)]),
+            BTreeMap::from([("bin/app".into(),after)])).unwrap();
+        let transaction=meta.format(&j).unwrap();
+        let mut r=BootRecord::nuevo(Decision::Probando,id,"1.1.0","1.0.0",7).con_punto(id);
+        r.elevar_suelo("1.0.0").unwrap();
+        let bound=BoundBootRecord::new(r.clone(),[3;32],crate::sha256(&transaction)).unwrap();
+        let binding=BoundBinding::new(&bound,&j,"abcd",&transaction).unwrap();
+        let mut store=Mem::default();
+        let permit=consume_bound(&mut store,binding.clone()).unwrap();
+        assert_eq!(permit.binding(),&binding);
+        drop(permit);
+        let mut reboot=Mem{bytes:store.bytes,..Default::default()};
+        assert!(matches!(consume_bound(&mut reboot,binding.clone()),Err(Error::AlreadyConsumed)));
+        assert_eq!(reboot.writes,0);
+        let mut changed=r.clone();changed.seq+=1;
+        let changed=BoundBootRecord::new(changed,[3;32],crate::sha256(&transaction)).unwrap();
+        assert_eq!(BoundBinding::new(&changed,&j,"abcd",&transaction).unwrap()
+            .inspect(Some(binding.receipt())),Err(Error::Foreign));
+        let changed=BoundBootRecord::new(r,[4;32],crate::sha256(&transaction)).unwrap();
+        assert_eq!(BoundBinding::new(&changed,&j,"abcd",&transaction).unwrap()
+            .inspect(Some(binding.receipt())),Err(Error::Foreign));
+    }
+
     #[test]
     fn only_one_launch_per_durable_attempt_even_after_restart() {
         let (r,j)=fixture();

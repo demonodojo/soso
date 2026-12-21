@@ -615,7 +615,7 @@ impl espfat_core::Sectores for PinnedEspRead {
 impl NativeOtaDecision {
     pub(crate) fn certify() -> Result<Self, &'static str> {
         if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
-            || crate::task::current_pid() != 0
+            || !native_io_pid_allowed()
         {
             return Err("not early installed native recovery");
         }
@@ -644,9 +644,13 @@ impl NativeOtaDecision {
     }
 
     pub(crate) fn layout(&self) -> soso_update_core::txn::bootrec::BootLayout { self.layout }
+    pub(crate) fn decision_start_bytes(&self)->Option<u64> {
+        self.part.first_lba.checked_add(self.slot.data_lba)
+            .and_then(|lba|lba.checked_mul(SECTOR as u64))
+    }
 
     pub(crate) fn read(&self) -> Result<alloc::vec::Vec<u8>, BlockError> {
-        if !crate::task::v12_io::root_candidate() || crate::task::current_pid() != 0
+        if !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
             || current_part(GPT_ESP) != Some(self.part)
         {
             return Err(BlockError::Io);
@@ -654,6 +658,12 @@ impl NativeOtaDecision {
         let mut bytes = alloc::vec![0; self.layout.size()];
         self.part.read_sectors(self.slot.data_lba, &mut bytes)?;
         Ok(bytes)
+    }
+
+    pub(crate) fn verify_native_idle_pair(&self)->Result<(), &'static str> {
+        let (mailbox,metadata)=self.read_native_pair()?;
+        soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata)
+            .map_err(|_|"native mailbox or kernel metadata is not idle")
     }
 
     /// Independently inspect the kernel mailbox and metadata on the same
@@ -665,6 +675,28 @@ impl NativeOtaDecision {
         // A transitional installed v12 disk may still have the legacy
         // physical decision layout. Even there the kernel mailbox must
         // be idle; legacy decision/release reconciliation follows below.
+        if self.layout==BootLayout::Native {
+            // Format 4 is understood only by this A2-capable kernel. A1
+            // kernels keep rejecting it through native_readonly.
+            if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(decision) {
+                let r=bound.decision();
+                if !matches!(r.decision,soso_update_core::txn::bootrec::Decision::Confirmado
+                    |soso_update_core::txn::bootrec::Decision::Revertido) {
+                    return Err("decision or release floor");
+                }
+                boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+                    .map_err(|e|match e {
+                        boot_guard::GuardError::Mailbox=>"native mailbox not idle",
+                        boot_guard::GuardError::Metadata=>"native metadata not idle",
+                        _=>"unreadable decision",
+                    })?;
+                let release=crate::task::v12_io::boot_native_release()
+                    .map_err(|_|"native root release unreadable")?
+                    .ok_or("native root release unreadable")?;
+                return boot_guard::native_root_release(Some(r),&release)
+                    .map_err(|_|"decision or release floor");
+            }
+        }
         let guard=if self.layout==BootLayout::Native {
             boot_guard::native_readonly(decision,&raw_mailbox,&raw_meta)
         } else {
@@ -680,9 +712,107 @@ impl NativeOtaDecision {
         }
     }
 
-    fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
+    pub(crate) fn read_kernel_pair_record(&self)
+        ->Result<soso_update_core::txn::kernel_pair::Record,&'static str> {
+        use soso_update_core::txn::kernel_pair;
+        if self.layout!=soso_update_core::txn::bootrec::BootLayout::Native
+            || !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
+            || current_part(GPT_ESP)!=Some(self.part) {
+            return Err("native kernel-pair context changed");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let meta=volume.certificar_exclusivo(b"SOSONXT ",b"MET",kernel_pair::IMAGE_SIZE,self.part.sectors)
+            .map_err(|_|"A2 kernel-pair metadata certificate")?;
+        if meta.size as usize!=kernel_pair::IMAGE_SIZE {
+            return Err("A2 kernel-pair metadata size mismatch");
+        }
+        let start=self.part.first_lba.checked_add(meta.data_lba).ok_or("kernel-pair LBA overflow")?;
+        if start%8!=0 {return Err("A2 kernel-pair metadata is not 4 KiB aligned");}
+        let mut raw=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(meta.data_lba,&mut raw).map_err(|_|"A2 kernel-pair metadata read")?;
+        kernel_pair::pick(&raw).map_err(|_|"A2 kernel-pair metadata invalid")
+    }
+
+    pub(crate) fn verify_staged_kernel(&self,expected:&soso_update_core::txn::journal::Contenido)
+        ->Result<(), &'static str> {
+        if self.layout!=soso_update_core::txn::bootrec::BootLayout::Native
+            || !crate::task::v12_io::root_candidate() || !native_io_pid_allowed()
+            || current_part(GPT_ESP)!=Some(self.part)
+            || expected.size==0 || expected.size>soso_update_core::UPD_KERNEL_SLOT_SIZE as u64 {
+            return Err("A2 staged-kernel context or size invalid");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let staged=volume.certificar_exclusivo(b"SOSONXT ",b"BIN",
+            soso_update_core::UPD_KERNEL_SLOT_SIZE,self.part.sectors)
+            .map_err(|_|"A2 staged-kernel certificate")?;
+        if staged.size as usize!=soso_update_core::UPD_KERNEL_SLOT_SIZE {
+            return Err("A2 staged-kernel slot size mismatch");
+        }
+        let mut hasher=soso_update_core::Hasher::new();
+        let mut buffer=alloc::vec![0u8;64*1024];
+        let mut remaining=expected.size;
+        let mut offset=0u64;
+        while remaining>0 {
+            let take=(remaining as usize).min(buffer.len());
+            let read_len=(take+511)&!511;
+            let lba=staged.data_lba.checked_add(offset/512).ok_or("staged-kernel LBA overflow")?;
+            self.part.read_sectors(lba,&mut buffer[..read_len]).map_err(|_|"A2 staged-kernel read")?;
+            hasher.update(&buffer[..take]);
+            remaining-=take as u64;
+            offset+=read_len as u64;
+        }
+        if hasher.finish_hex()!=expected.hash {
+            return Err("A2 staged-kernel hash mismatch");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature="v12-test-ota-guest-write")]
+    pub(crate) fn mark_kernel_pair_booted(&self,bound:&soso_update_core::txn::bootrec::BoundBootRecord,
+        lease:&crate::drivers::nvme::OtaNamespaceLease)->Result<(), &'static str> {
+        use soso_update_core::txn::{bootrec::Decision,kernel_pair::{self,Phase}};
+        if !native_recovery_open() || crate::task::current_pid()!=0
+            || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
+            || !super::nvme::is_ota_guest_fixture() || current_part(GPT_ESP)!=Some(self.part)
+            || bound.decision().decision!=Decision::Armado {
+            return Err("A2 kernel boot marker is not authorized");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let slot=volume.certificar_exclusivo(b"SOSONXT ",b"MET",kernel_pair::IMAGE_SIZE,self.part.sectors)
+            .map_err(|_|"A2 kernel-pair metadata certificate")?;
+        if slot.size as usize!=kernel_pair::IMAGE_SIZE {return Err("A2 kernel-pair metadata size mismatch");}
+        let start=self.part.first_lba.checked_add(slot.data_lba).ok_or("kernel-pair LBA overflow")?;
+        if start%8!=0 {return Err("A2 kernel-pair metadata is not 4 KiB aligned");}
+        let mut before=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(slot.data_lba,&mut before).map_err(|_|"A2 kernel-pair metadata read")?;
+        let pair=kernel_pair::pick(&before).map_err(|_|"A2 kernel-pair metadata invalid")?;
+        pair.validate_for(bound).map_err(|_|"A2 kernel-pair metadata does not match decision")?;
+        if pair.phase==Phase::Booted {return Ok(());}
+        if pair.phase!=Phase::Installed {return Err("A2 kernel was not installed before boot");}
+        let measured=crate::ota_boot_identity::measured().ok_or("A2 running kernel identity unavailable")?;
+        if measured.size!=pair.new_kernel.size || measured.hash!=pair.new_kernel.hash {
+            return Err("A2 running kernel differs from staged kernel");
+        }
+        let next=pair.advance(Phase::Booted).map_err(|_|"invalid A2 kernel boot transition")?;
+        let publication=kernel_pair::Publication::prepare(&before,next)
+            .map_err(|_|"cannot prepare A2 kernel boot marker")?;
+        let page:&[u8;4096]=publication.slot().try_into().map_err(|_|"A2 kernel marker page size")?;
+        let absolute=start.checked_add((publication.offset()/512) as u64)
+            .ok_or("A2 kernel marker LBA overflow")?;
+        if absolute%8!=0 {return Err("A2 kernel marker is not a native page");}
+        crate::drivers::nvme::write_ota_page_fua(lease,absolute/8,page)
+            .map_err(|_|"A2 kernel boot marker write failed")?;
+        let mut after=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        self.part.read_sectors(slot.data_lba,&mut after).map_err(|_|"A2 kernel marker readback failed")?;
+        publication.verify(&after).map_err(|_|"A2 kernel boot marker readback mismatch")
+    }
+
+    pub(crate) fn read_native_pair(&self) -> Result<(alloc::vec::Vec<u8>, [u8; soso_update_core::boot_guard::META_SIZE]), &'static str> {
         use soso_update_core::boot_guard;
-        if !crate::task::v12_io::installed_root() || crate::task::current_pid() != 0
+        if !crate::task::v12_io::installed_root() || !native_io_pid_allowed()
             || current_part(GPT_ESP) != Some(self.part)
         { return Err("native ESP context changed"); }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
@@ -709,7 +839,7 @@ impl NativeOtaDecision {
     {
         use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
         if self.layout != BootLayout::Native || !crate::task::v12_io::root_candidate()
-            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(self.part) {
+            || !native_io_pid_allowed() || current_part(GPT_ESP) != Some(self.part) {
             return Err("native backup context changed");
         }
         let mut volume = espfat_core::Volumen::abrir(PinnedEspRead(self.part))
@@ -746,6 +876,72 @@ impl NativeOtaDecision {
 #[cfg(feature = "v12-native-ota-writer-dev")]
 static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_CONFIRMATION_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_ARM_PHASE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "v12-native-ota-writer-dev")]
+static NATIVE_ARM_OWNER: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeArmWindow { _private: () }
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeArmWindow {
+    fn drop(&mut self) {
+        NATIVE_ARM_OWNER.store(0,Ordering::Release);
+        NATIVE_ARM_PHASE.store(2,Ordering::Release);
+    }
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
+    let pid=crate::task::current_pid();
+    if pid<=1 || !protected_root() || !crate::task::v12_io::installed_root()
+        || crate::task::v12_io::ota_quarantined() || crate::task::current_credentials().uid()!=0
+        || !super::nvme::is_ota_guest_fixture()
+        || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA {
+        return None;
+    }
+    NATIVE_ARM_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
+    NATIVE_ARM_OWNER.store(pid,Ordering::Release);
+    Some(NativeArmWindow{_private:()})
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_arm_open(pid:u64)->bool {
+    NATIVE_ARM_PHASE.load(Ordering::Acquire)==1
+        && NATIVE_ARM_OWNER.load(Ordering::Acquire)==pid
+}
+
+
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) struct NativeConfirmationWindow { _private: () }
+#[cfg(feature = "v12-native-ota-writer-dev")]
+impl Drop for NativeConfirmationWindow {
+    fn drop(&mut self) { NATIVE_CONFIRMATION_PHASE.store(2,Ordering::Release); }
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn begin_native_confirmation()->Option<NativeConfirmationWindow> {
+    if !protected_root() || !crate::task::v12_io::installed_root()
+        || crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=1
+        || !super::nvme::is_ota_guest_fixture() {return None;}
+    NATIVE_CONFIRMATION_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
+    Some(NativeConfirmationWindow{_private:()})
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_confirmation_open()->bool {
+    NATIVE_CONFIRMATION_PHASE.load(Ordering::Acquire)==1
+}
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn native_io_pid_allowed()->bool {
+    let pid=crate::task::current_pid();
+    pid==0 || (pid==1 && native_confirmation_open()) || native_arm_open(pid)
+}
+#[cfg(not(feature = "v12-native-ota-writer-dev"))]
+fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
+
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 pub(crate) struct NativeRecoveryWindow { _private: () }
@@ -794,6 +990,131 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
     #[cfg(feature = "v12-test-ota-guest-write")]
     if super::nvme::is_ota_guest_fixture() {
+        if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(before) {
+            if crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id) {
+                let initial=crate::task::v12_io::boot_history_bound(&bound,&guid)
+                    .map_err(|e| {
+                        crate::println!("V12_OTA_A2_HISTORY_REJECTED: {e:?}");
+                        "A2 history rejected"
+                    })?;
+                if matches!(bound.decision().decision,
+                    soso_update_core::txn::bootrec::Decision::Armado|
+                    soso_update_core::txn::bootrec::Decision::Probando|
+                    soso_update_core::txn::bootrec::Decision::Revertir) {
+                    crate::drivers::txnlock::tomar_por_el_kernel();
+                }
+                let pair=slot.read_kernel_pair_record()?;
+                pair.validate_for(&bound).map_err(|_|"A2 kernel-pair metadata mismatch")?;
+                if let Some(expected)=&initial.referenced_kernel {
+                    if expected!=&pair.old_kernel {return Err("A2 old kernel differs from retained history");}
+                    slot.verify_retained_kernel(expected)?;
+                }
+                let measured=crate::ota_boot_identity::measured().ok_or("A2 running kernel identity absent")?;
+                match bound.decision().decision {
+                    soso_update_core::txn::bootrec::Decision::Armado
+                    |soso_update_core::txn::bootrec::Decision::Probando
+                    |soso_update_core::txn::bootrec::Decision::Confirmado=>{
+                        if measured.size!=pair.new_kernel.size || measured.hash!=pair.new_kernel.hash {
+                            return Err("A2 running kernel is not the new kernel");
+                        }
+                        if bound.decision().decision==soso_update_core::txn::bootrec::Decision::Armado {
+                            if pair.phase==soso_update_core::txn::kernel_pair::Phase::Installed {
+                                slot.verify_staged_kernel(&pair.new_kernel)?;
+                                slot.mark_kernel_pair_booted(&bound,&lease)?;
+                            } else if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Booted {
+                                return Err("A2 kernel boot marker is missing");
+                            }
+                        } else if !matches!(pair.phase,
+                            soso_update_core::txn::kernel_pair::Phase::Booted
+                            |soso_update_core::txn::kernel_pair::Phase::Confirmed) {
+                            return Err("A2 trial kernel-pair phase mismatch");
+                        }
+                    }
+                    soso_update_core::txn::bootrec::Decision::Revertir
+                    |soso_update_core::txn::bootrec::Decision::Revertido=>{
+                        if measured.size!=pair.old_kernel.size || measured.hash!=pair.old_kernel.hash {
+                            return Err("A2 running kernel is not the retained kernel");
+                        }
+                        if !matches!(pair.phase,soso_update_core::txn::kernel_pair::Phase::Reverting
+                            |soso_update_core::txn::kernel_pair::Phase::Restored) {
+                            return Err("A2 rollback kernel-pair phase mismatch");
+                        }
+                    }
+                    _=>return Err("A2 decision not supported by kernel-pair recovery"),
+                }
+                let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+                let part=pinned.part;
+                let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                    || current_part(GPT_ROOT)!=Some(part) {
+                    return Err("invalid A2 root window geometry");
+                }
+                if let Some((direction,retained))=crate::task::v12_io::boot_root_work_a2(&bound)
+                    .map_err(|_|"invalid A2 root work")? {
+                    slot.verify_retained_kernel(&retained)?;
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let result=crate::task::v12_io::boot_apply_root_a2(&bound,&guid,&retained,direction);
+                    drop(window);
+                    if let Err(e)=result {
+                        lease.poison();
+                        crate::println!("V12_OTA_A2_ROOT_FAILED: {e:?}");
+                        return Err("A2 root application failed");
+                    }
+                    let fresh=NativeOtaDecision::certify()?;
+                    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                        || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                        || fresh.read_native_pair()? != (mailbox.clone(),meta) {
+                        lease.poison();
+                        return Err("ESP changed during A2 root work");
+                    }
+                    crate::println!("V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED");
+                }
+                if bound.decision().decision==soso_update_core::txn::bootrec::Decision::Probando {
+                    let window=lease.root_window(part.first_lba/8,end/8)?;
+                    let attempt=crate::task::v12_io::boot_consume_trial_a2(&bound,&guid);
+                    drop(window);
+                    match attempt {
+                        Ok(Some(true))=>{
+                            crate::println!("V12_OTA_A2_TRIAL_LAUNCH_PERMITTED seq={}",bound.decision().seq);
+                            return Ok(false);
+                        }
+                        Ok(Some(false))=>crate::println!("V12_OTA_A2_TRIAL_ALREADY_CONSUMED_REVERTING"),
+                        Ok(None)=>{},
+                        Err(_)=>return Err("A2 trial receipt rejected"),
+                    }
+                }
+                let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(
+                    before,start,4096,&guid).map_err(|e| {
+                        crate::println!("V12_OTA_A2_PLAN_REJECTED: {e:?}");
+                        "A2 terminal evidence rejected"
+                    })?;
+                if let Some(expected)=&report.referenced_kernel {
+                    slot.verify_retained_kernel(expected)?;
+                }
+                let fresh=NativeOtaDecision::certify()?;
+                if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+                    || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
+                    || fresh.read_native_pair()? != (mailbox.clone(),meta) {
+                    return Err("ESP changed during A2 publication rehearsal");
+                }
+                let mut writer=NativeDecisionWriter {
+                    capability:fresh,lease:&lease,certified_failure_unit:4096,
+                    allowed_index:plan.slot_index(),owner_pid:0,wrote:false,fixture:true,
+                };
+                let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+                session.publish(&plan,&mut writer).map_err(|e| {
+                    crate::println!("V12_OTA_A2_PUBLISH_FAILED: {e:?}");
+                    "A2 guest decision publication failed"
+                })?;
+                crate::println!("V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED state={:?} seq={}",
+                    plan.prospective_record().decision().decision,
+                    plan.prospective_record().decision().seq);
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(feature = "v12-test-ota-guest-write")]
+    if super::nvme::is_ota_guest_fixture() {
         use soso_update_core::txn::bootrec::BootRecord;
         let record=BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|"invalid guest decision")?;
         if crate::task::v12_io::ota_guest_fixture_matches(&guid,&record.id) {
@@ -808,7 +1129,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 let fresh=NativeOtaDecision::certify()?;
                 if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                     || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                    || fresh.read_native_pair()? != (mailbox,meta) {
+                    || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                     return Err("ESP changed during trial observation");
                 }
                 crate::println!("V12_OTA_TEST_TRIAL_PAIR_OBSERVED seq={}",record.seq);
@@ -873,7 +1194,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     let fresh=NativeOtaDecision::certify()?;
                     if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
                         || fresh.read().map_err(|_|"decision reread failed")?.as_slice()!=before
-                        || fresh.read_native_pair()? != (mailbox,meta) {
+                        || fresh.read_native_pair()? != (mailbox.clone(),meta) {
                         return Err("ESP changed during root work");
                     }
                     Ok(())
@@ -913,7 +1234,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     {
         let mut writer=NativeDecisionWriter {
             capability:fresh, lease:&lease, certified_failure_unit:4096,
-            allowed_index:plan.slot_index(), wrote:false, fixture:true,
+            allowed_index:plan.slot_index(), owner_pid:0,wrote:false, fixture:true,
         };
         let mut session=soso_update_core::txn::native_publish::Session::default();
         session.publish(&plan,&mut writer).map_err(|e| {
@@ -935,6 +1256,48 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     Ok(false)
 }
 
+/// Early boot entry point for the disposable native-A2 coordinator.
+/// A return value of false means that a durable decision was published or
+/// the evidence is ambiguous: do not start userspace before a fresh boot.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+pub(crate) fn recuperar_native()->bool {
+    if !protected_root() || !crate::task::v12_io::installed_root() {
+        return true;
+    }
+    if crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=0 {
+        return false;
+    }
+    let Some(_window)=begin_native_recovery() else {
+        crate::println!("V12_OTA_RECOVERY_WINDOW_DENIED");
+        return false;
+    };
+    let slot=match NativeOtaDecision::certify() {
+        Ok(slot)=>slot,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_SLOT_REJECTED: {e}");
+            return false;
+        }
+    };
+    let before=match slot.read() {
+        Ok(bytes)=>bytes,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_DECISION_READ_FAILED: {e:?}");
+            return false;
+        }
+    };
+    match rehearse_native_terminal(&slot,&before) {
+        Ok(true)=>{
+            crate::println!("V12_OTA_RECOVERY_DECISION_PUBLISHED_REBOOT_REQUIRED");
+            false
+        }
+        Ok(false)=>true,
+        Err(e)=>{
+            crate::println!("V12_OTA_RECOVERY_QUARANTINED: {e}");
+            false
+        }
+    }
+}
+
 /// Private development backend. Only the certified decision allocation
 /// may be addressed. Only the disposable-QEMU test has a constructor;
 /// there is no production or syscall activation.
@@ -948,6 +1311,7 @@ struct NativeDecisionWriter<'a> {
     // Required even when the device reports logical 4 KiB sectors.
     certified_failure_unit: u64,
     allowed_index: usize,
+    owner_pid: u64,
     wrote: bool,
     #[cfg(feature = "v12-test-ota-guest-write")]
     fixture: bool,
@@ -958,10 +1322,15 @@ impl NativeDecisionWriter<'_> {
     fn check(&self) -> Result<(), ()> {
         use soso_update_core::txn::bootrec::BootLayout;
         let c = &self.capability;
-        if !native_recovery_open() || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+        let phase_ok=match self.owner_pid {
+            0=>native_recovery_open(),
+            1=>native_confirmation_open(),
+            pid=>native_arm_open(pid),
+        };
+        if !phase_ok || crate::task::current_pid()!=self.owner_pid
+            || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
             || !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
-            || crate::task::current_pid() != 0 || current_part(GPT_ESP) != Some(c.part)
-            || !c.independent_logical_slots() {
+            || current_part(GPT_ESP) != Some(c.part) || !c.independent_logical_slots() {
             return Err(());
         }
         let start = c.part.first_lba.checked_add(c.slot.data_lba)
@@ -992,6 +1361,188 @@ impl NativeDecisionWriter<'_> {
         }
         Ok(())
     }
+}
+
+/// Arm a fully staged native A2 transaction. Only the lock owner may call
+/// this disposable-guest entry point; all staging evidence and the old active
+/// root are re-read and certified before a single EFI slot is published.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn arm_a2()->Result<(), &'static str> {
+    use soso_update_core::txn::bootrec::BootLayout;
+    let pid=crate::task::current_pid();
+    let _arm=begin_native_arm().ok_or("A2 arm lease unavailable")?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let slot=NativeOtaDecision::certify()?;
+    if slot.layout!=BootLayout::Native {return Err("A2 requires the native 16 KiB decision file");}
+    let before=slot.read().map_err(|_|"A2 decision read failed")?;
+    let (mailbox,kernel_meta)=slot.read_native_pair()?;
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&kernel_meta)
+        .map_err(|_|"kernel mailbox and metadata must be idle before arming")?;
+    let guid=alloc::string::ToString::to_string(&slot.part.guid);
+    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+    let part=pinned.part;
+    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+        || current_part(GPT_ROOT)!=Some(part) {
+        return Err("invalid A2 root window geometry");
+    }
+    let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
+    let root_window=lease.root_window(part.first_lba/8,end/8)?;
+    let plan=crate::task::v12_io::boot_prepare_arm_a2(&before,&guid,start,4096)
+        .map_err(|e| {
+            crate::println!("V12_OTA_A2_ARM_REJECTED: {e:?}");
+            "A2 staged evidence rejected"
+        })?;
+    let journal=plan.journal();
+    let pair=slot.read_kernel_pair_record()?;
+    pair.validate_for(plan.prospective_record()).map_err(|_|"A2 staged kernel-pair identity mismatch")?;
+    if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
+        || journal.kernel_nuevo.as_ref()!=Some(&pair.new_kernel)
+        || journal.kernel_anterior.as_ref()!=Some(&pair.old_kernel)
+        || journal.version_nueva!=pair.version_new || journal.version_anterior!=pair.version_old {
+        return Err("A2 staged kernel-pair differs from the durable journal");
+    }
+    slot.verify_staged_kernel(&pair.new_kernel)?;
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+        || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before
+        || fresh.read_native_pair()? != (mailbox,kernel_meta)
+        || fresh.read_kernel_pair_record()? != pair
+        || fresh.verify_staged_kernel(&pair.new_kernel).is_err() {
+        lease.poison();
+        return Err("A2 EFI evidence changed during arm");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(&plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_ARM_PUBLISH_FAILED: {e:?}");
+        "A2 arm publication failed"
+    })?;
+    if crate::drivers::txnlock::armado(pid).is_err() {
+        crate::drivers::txnlock::tomar_por_el_kernel();
+        crate::task::v12_io::quarantine_ota_root();
+        return Err("A2 decision published but transaction lock could not be armed");
+    }
+    drop(root_window);
+    crate::println!("V12_OTA_A2_ARMED seq={}",plan.prospective_record().decision().seq);
+    Ok(())
+}
+
+/// Full PID-1 A2 confirmation transaction. The root window and EFI namespace
+/// lease span the health recheck, durable journal advance and format-4 slot
+/// publication so managed files cannot change between certification steps.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
+    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
+    use soso_update_core::RecordError;
+    if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture()
+        || crate::drivers::txnlock::estado(crate::task::current_pid())!=soso_abi::TXN_LOCK_ARMADA {
+        return Err("A2 confirmation is PID-1 guest-only and requires the armed transaction lock");
+    }
+    let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let slot=NativeOtaDecision::certify()?;
+    if slot.layout!=BootLayout::Native {return Ok(false);}
+    let before=slot.read().map_err(|_|"A2 decision read failed")?;
+    let bound=match BoundBootRecord::pick(&before) {
+        Ok(bound)=>bound,
+        Err(_)=>match BootRecord::pick_layout(BootLayout::Native,&before) {
+            Err(BootRecError::Registro(RecordError::Vacia))=>return Ok(true),
+            Ok(old)=>return Ok(matches!(old.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)),
+            _=>return Ok(false),
+        },
+    };
+    match bound.decision().decision {
+        Decision::Confirmado|Decision::Revertido=>return Ok(true),
+        Decision::Probando=>{},
+        _=>return Ok(false),
+    }
+    let guid=alloc::string::ToString::to_string(&slot.part.guid);
+    if !crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id)
+        || !crate::task::v12_io::a2_trial_permit_active(&bound) {
+        return Ok(false);
+    }
+    let (mailbox,metadata)=slot.read_native_pair()?;
+    soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata)
+        .map_err(|_|"A2 confirmation requires idle kernel mailbox and metadata")?;
+    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
+    let part=pinned.part;
+    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+        || current_part(GPT_ROOT)!=Some(part) {
+        return Err("invalid A2 confirmation root geometry");
+    }
+    let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
+    let root_window=lease.root_window(part.first_lba/8,end/8)?;
+    crate::task::v12_io::boot_confirm_trial_a2(&bound,&guid)
+        .map_err(|_|"A2 trial health evidence rejected")?;
+    let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(&before,start,4096,&guid)
+        .map_err(|e| {
+            crate::println!("V12_OTA_A2_CONFIRM_PLAN_REJECTED: {e:?}");
+            "A2 confirmation plan rejected"
+        })?;
+    if report.referenced_kernel.as_ref().is_none_or(|k|slot.verify_retained_kernel(k).is_err()) {
+        return Err("A2 retained kernel evidence rejected");
+    }
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
+        || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before
+        || fresh.read_native_pair()? != (mailbox,metadata) {
+        lease.poison();
+        return Err("A2 EFI evidence changed during confirmation");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(&plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
+        "A2 confirmation publication failed"
+    })?;
+    drop(root_window);
+    crate::drivers::txnlock::liberar_del_kernel();
+    crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
+    Ok(true)
+}
+
+/// PID-1-only format-4 confirmation publication. The certified plan must
+/// have been built after the init health gate and the durable journal
+/// transition. This remains available only in the disposable guest feature.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn publish_a2_confirmation(
+    plan:&soso_update_core::txn::native_publish::BoundCertifiedPublication)
+    ->Result<(), &'static str> {
+    use soso_update_core::txn::bootrec::{BoundBootRecord,Decision,BootLayout};
+    if !native_confirmation_open() || crate::task::current_pid()!=1
+        || !super::nvme::is_ota_guest_fixture()
+        || plan.current_record().decision!=Decision::Probando
+        || plan.prospective_record().decision().decision!=Decision::Confirmado
+        || plan.current_record().id!=plan.prospective_record().decision().id {
+        return Err("invalid A2 confirmation capability");
+    }
+    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let fresh=NativeOtaDecision::certify()?;
+    if fresh.layout!=BootLayout::Native {return Err("A2 confirmation requires native decision layout");}
+    fresh.verify_native_idle_pair()?;
+    let before=fresh.read().map_err(|_|"A2 decision read failed")?;
+    let current=BoundBootRecord::pick(&before).map_err(|_|"A2 current decision invalid")?;
+    if current.decision().decision!=Decision::Probando
+        || current.decision().id!=plan.prospective_record().decision().id {
+        return Err("A2 decision changed before confirmation");
+    }
+    let mut writer=NativeDecisionWriter{
+        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
+    };
+    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
+    session.publish(plan,&mut writer).map_err(|e| {
+        crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
+        "A2 confirmation publication failed"
+    })
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]

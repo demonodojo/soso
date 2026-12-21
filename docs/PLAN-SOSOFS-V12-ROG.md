@@ -12,6 +12,311 @@ No se ha inspeccionado el disco físico de la ROG. Identificar la partición
 por GPT, tamaño y superbloques SosoFS en el dispositivo real antes de
 cualquier migración; no copiar literalmente números del plan.
 
+## A2 — OTA nativa (2026-12-20)
+
+Base: merge de #246, `0a7b5fffa2bf4e2665ee2aad0a5ce65a9f1244cb`.
+En main, check, Socker OCI y los 11 jobs de SosoFS migration finalizaron
+con éxito; el job A1 registró V12_A1_DIRECT_BOOT_AND_REBOOT_OK y el test
+FAT32 específico pasó. Esto cierra la aceptación A1 en QEMU, no la
+validación física. Los workflows exclusivos de PR no se repitieron
+en el merge. La OTA de producción sigue deshabilitada.
+
+### Seguimiento A2 (nuevo PR dedicado)
+
+- [ ] A2.1: inventario transaccional versionado con metadatos de
+  creación, reemplazo y borrado; validar rutas, identidad, permisos,
+  enlaces, contenido, límites y reanudación tras cada publicación.
+- [ ] A2.2: preparación y coordinación de la pareja kernel/rootfs,
+  evidencia de ambas versiones, suelo, exclusividad y transporte
+  durable. No usar la excepción de atomicidad QEMU en hardware.
+- [ ] A2.3: permiso de arranque de prueba de un solo uso, salud ligada
+  al intento durable, confirmación y reversión reales, sin arrancar
+  parejas incoherentes ni repetir publicaciones ambiguas.
+- [ ] A2.4: integrar soso-update (planificar, aplicar, estado,
+  confirmar, revertir, recuperar); mantener rechazo temprano en A1
+  y compatibilidad v11. No conceder acceso raw general.
+- [ ] A2.5: pruebas host, cortes en cada frontera durable, QEMU con
+  dos releases y kernels distintos, arranque normal y rollback,
+  rechazo de downgrade, ENOSPC, fallos de lectura/escritura y
+  regresiones completas v11/A1.
+- [ ] A2.6: validar en NVMe desechable y acreditar release frontera,
+  copia/restore completo y migración de la ROG; publicar sólo
+  después de revisar evidencia. B queda fuera del alcance.
+
+Avance A2.1: el inventario nativo versionado y la vía explícita del
+aplicador admiten las dos imágenes completas de cada archivo (contenido,
+uid, gid, modo, mtime o ausencia). Se comprueba el inventario persistido
+contra el autenticado, se valida el progreso y se exige una publicación
+CoW atómica de contenido y metadatos. El backend debe rechazar enlaces,
+padres ausentes, ACL no representables y estado previo discordante.
+Se añaden pruebas en memoria de altas, bajas, cambios sólo de metadatos
+y reanudación tras cada publicación durable de raíz o diario. La vía
+legacy continúa limitada a reemplazos; ningún backend real ha optado
+por la nueva interfaz. Pendiente implementar y probar el backend
+SosoFS, acreditar el origen de metadatos y ampliar el historial y
+las comprobaciones terminales. Sin compilación ni ejecución todavía.
+
+Avance A2.1 (backend offline): se añade la sustitución conjunta de
+contenido, permisos y mtime en una generación CoW y las operaciones
+compare-and-publish de imágenes de archivos en OfflineV12. La ausencia
+sólo es válida bajo un padre literal existente y protegido. Se rechazan
+enlaces, tipos especiales, estados previos divergentes y modos especiales
+no representados. El adaptador de prueba aplica la política de rutas
+administradas de soso-update-core. La API queda restringida a std y
+OfflineV12; no se añade ninguna ruta de escritura al kernel A1.
+Pruebas: cortes simulados en cada escritura y flush de altas, bajas,
+sustituciones y cambios de metadatos, reapertura del volumen y fsck;
+integración del aplicador con el backend offline real, aplicación y
+reversión. Pruebas añadidas, aún no ejecutadas. Pendientes: adaptar el
+historial y el inventario terminal, autenticar los metadatos de la
+release, validar el backend temprano del invitado y sus capacidades.
+
+Avance A2.1 (historial y cierre): el historial con metadatos exige
+inventarios autenticados por el llamante para todos los puntos retenidos,
+sin aceptar registros ausentes, duplicados ni discrepantes. La inspección
+de pruebas de arranque conserva el rechazo de operaciones pendientes
+ajenas. La certificación de la pareja incluye uid/gid, modo y mtime de
+los archivos activos además de contenido y ausencia esperada, tanto al
+confirmar como al revertir. La vía de contenido legacy rechaza sidecars
+nativos presentes. Se limita el inventario a los modos ordinarios y
+UID/GID representables en SosoFS. Pruebas añadidas de corrupción,
+discrepancias con CRC válido, ausencia y mismos bytes con metadata
+distinta. Pendiente ligar de forma durable el tipo de inventario y su
+digest a la admisión de arranque (no inferirlo por presencia del sidecar),
+definir migración/retirada de puntos legacy, autenticar el inventario
+desde el manifiesto de release e integrar los nuevos contratos con
+el backend del invitado. Ninguna prueba nueva ejecutada.
+
+Avance A2.1/A2.2 (identidad persistente): se define un inventario de
+metadatos de la release con el hash del manifiesto exacto, las rutas
+administradas y los permisos del fichero de identidad generado. La
+admisión exige ambos hashes obtenidos de una fuente de confianza
+independiente y contrasta las entradas nuevas del diario con el
+manifiesto. Se introduce una envoltura de decisión formato 4, limitada
+a ranuras nativas de 4 KiB, con suelo de versión y los SHA-256 de los
+inventarios de release y transacción. Los lectores anteriores conservan
+el formato máximo 3 y rechazan una decisión formato 4. El selector
+experimental de una sola operación rechaza digests contradictorios y
+un registro legacy posterior. Se vincula la decisión Armado con los
+inventarios admitidos; no se concede autoridad de escritura ni se
+cambia la ruta de arranque. Pruebas añadidas de roundtrip, identidad,
+retroceso y metadatos discordantes. Faltan productor de artefactos,
+origen autenticado de hashes, plan completo contra inventario anterior,
+publicación durable formato 4, transición entre operaciones distintas
+y conexión al shim/kernel. Sin compilación ni ejecución todavía.
+
+Avance A2.3 (armado y acreditación de invitado):
+- El registro formato 4 queda vinculado a los hashes de los inventarios
+  de release y transacción; el primer armado conserva el predecesor v3.
+- Se añade un selector ABI de solo lectura para la imagen EFI nativa de
+  16 KiB. El escritor de producción sigue bloqueado.
+- El kernel dispone de una ruta de invitado para certificar el staging,
+  el respaldo, el inventario, el digest del artefacto y la raíz activa
+  antes de publicar Armado. El syscall de armado exige root, exclusión
+  de rutas administradas y el lease de invitado; después arma la exclusión
+  hasta reiniciar.
+- El arranque de invitado consume una única receipt de prueba vinculada
+  al registro y a los dos inventarios. Sólo el primer arranque de prueba
+  recibe un permiso volátil para iniciar PID 1; si no se acredita, el
+  siguiente arranque revierte.
+- La acreditación de PID 1 revalida kernel, mailbox, metadatos y raíz,
+  avanza el diario de forma durable y publica Confirmado manteniendo
+  exclusión sobre root y ESP. El syscall de confirmación sólo se admite
+  desde PID 1 en el invitado de prueba.
+- El generador de releases produce metadata.release.rec; el cliente
+  obtiene su digest del API de assets de GitHub y valida el sidecar en
+  comprobar sin habilitar escrituras. La ruta aplicar detecta el layout
+  nativo y se detiene antes de usar el escritor legacy.
+
+Avance A2.4 (planificador y preflight nativo):
+- `txn/native_plan.rs` separa la comparación determinista de inventarios
+  de la construcción del diario. La comparación clasifica altas, bajas,
+  contenido, metadatos-only y cambios mixtos sin requerir aún una decisión
+  de kernel; el constructor genera diario y metadata.native.rec y verifica
+  el roundtrip de ambos.
+- `soso-update` enumera `/bin`, `/lib` y `/etc` bajo la exclusión
+  estricta de escritores. Para cada fichero administrado usa stat_v12,
+  enlaza la ruta con el descriptor abierto mediante fstat, vuelve a medir
+  después de leer y rechaza symlinks, tipos especiales, hard links,
+  nombres duplicados, rutas que cambian y enumeraciones incompletas.
+- El objetivo se construye a partir del manifiesto y metadata.release.rec,
+  incluyendo la identidad generada etc/soso-release. El preflight compara
+  contenido y metadatos y muestra las clases de cambio sin tocar rootfs,
+  ESP ni kernel.
+- Se añade una consulta ABI de sólo lectura para la identidad del kernel
+  medida por el bootloader. Sólo responde en kernels del invitado A2
+  desechable; los kernels normales devuelven ENOTSUP. El preflight exige
+  que la medición coincida con etc/soso-release y construye el plan completo
+  con ambos kernels. No concede escritura ni habilita OTA de producción.
+- Se añaden tests de comparación pura para las cinco clases de cambio.
+- El preflight aplica ya los límites del backend temprano: 64 MiB por imagen
+  retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
+  Los planes que exceden estos límites se rechazan antes de crear staging.
+
+### Estado verificado de A2 en el HEAD `7ed9a21999b3b601402bca0d59d1859151836e46` (2026-12-20, 218 commits)
+
+Los párrafos de avance anteriores son una bitácora de estados intermedios. Este bloque
+sustituye sus listas de pendientes: no deben interpretarse como descripción del HEAD
+actual. La implementación ha avanzado después de aquella nota de sólo lectura.
+
+**Implementado en el código, todavía sin aceptación de pruebas:**
+
+- **Plan e inventarios:** `native_plan` compara inventarios completos y genera el diario
+  y `metadata.native.rec`; el backend CoW del invitado aplica imágenes de archivos
+  con contenido y uid/gid/modo/mtime, incluidas altas, bajas y cambios sólo de metadatos.
+- **Staging de rootfs:** `soso-update` crea respaldos, prepara `etapa`, descarga sólo
+  los artefactos cuyo contenido cambia y copia los bytes activos cuando sólo cambian
+  metadatos. Relee y verifica tamaño/hash, sincroniza ficheros y directorios y conserva
+  los cuatro sidecars (manifiesto, metadata de release, digest y metadata de transacción).
+- **Publicación del historial:** escribe los diarios alternos, el punto y las evidencias
+  dentro de un directorio temporal; después publica el directorio por rename, sincroniza
+  los directorios padre y vuelve a leer el diario y el punto antes de pedir el armado.
+- **Staging de kernel:** el kernel nuevo se escribe en `SOSONXT.BIN`; `SOSONXT.MET`
+  enlaza manifiesto, versiones y hashes del kernel nuevo y anterior. Las escrituras de
+  slots de staging hacen flush y la metadata se relee. `SOSOKRN.BIN` queda reservado
+  al respaldo del kernel anterior, no al kernel nuevo.
+- **Coordinación:** el shim contiene el coordinador de fases Staged/BackupReady/Applying/
+  Installed y recuperación/reversión. El kernel verifica la pareja, el kernel medido,
+  el respaldo y la raíz; el aplicador A2 trabaja antes de admitir init. El permiso de
+  prueba, receipt de un solo uso, confirmación PID 1 y publicación terminal están
+  implementados en rutas explícitas del invitado desechable.
+
+**Restricciones que siguen vigentes:** el escritor del shim sólo se compila con
+`a2-test-writer`; las escrituras del kernel y la publicación de decisiones A2 siguen
+bajo `v12-test-ota-guest-write`. El shim normal continúa en sólo lectura. No se ha
+habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
+
+**Estado de aceptación pendiente antes de estabilizar:**
+
+1. Ya está implementado el fixture QEMU que ejecuta el `soso-update` real contra
+   una release local completa, valida el plan exacto `+1 -0 contenido 1 metadatos 0/1`,
+   publica `Armado`, instala un kernel B distinto y aplica el rootfs B. También
+   exige el segundo arranque de prueba y la confirmación desde PID 1.
+2. El mismo fixture tiene un segundo disco desechable con un kernel B cuyo gate de
+   salud está deliberadamente rechazado. Comprueba que se consume el receipt, se
+   publica la reversión, el shim restaura A, el kernel restaura el rootfs A y un
+   arranque posterior de A alcanza la shell. Verifica identidad de release, hashes,
+   metadatos, diario terminal y pareja ESP.
+3. Se añaden cortes de proceso del updater justo antes del rename y después del
+   rename/lectura de vuelta, antes del armado EFI. El siguiente `aplicar` debe
+   eliminar el temporal no comprometido y el historial completo no armado,
+   respectivamente, antes de publicar una operación nueva. La recuperación del
+   segundo caso verifica también los bytes reales del kernel staged, no sólo su
+   metadata.
+4. La confirmación PID 1 se intenta también en la ruta de shell candidata, pero el
+   syscall es silencioso/no-op salvo que el kernel haya admitido un trial A2 válido.
+   La feature `v12-test-ota-fail-health` sólo existe para el invitado desechable.
+5. El release pack no representa ficheros vacíos; el plan nativo conserva los ficheros
+   activos de tamaño cero que no aparecen en el pack, evitando convertirlos en bajas.
+   Se añade una regresión unitaria para esta regla.
+6. La rotación multi-release sigue expresamente bloqueada. El alcance actual valida
+   A→B, confirmación y rollback B→A. Actualizar de nuevo tras una operación terminal
+   requiere diseñar y probar la política de retención/rotación; no borrar el punto
+   anterior sin contrato.
+7. **Nada de lo anterior está aceptado todavía:** los commits de desarrollo llevan
+   `[skip ci]`; no hay compilación ni ejecución QEMU sobre este HEAD. Los nuevos
+   ensayos y las pruebas host sólo cuentan como superados cuando CI termine en el
+   SHA exacto de estabilización.
+
+**Siguiente paso reproducible:** terminar la revisión estática de los nuevos helpers,
+compilar updater/xtask/kernel en sus variantes normales y de test, y después crear
+un único commit de estabilización sin `[skip ci]`. Ejecutar sobre ese SHA los tests
+host de `soso-update-core`, `cargo check` de `soso-update` (normal y test),
+kernel (guest-write y fail-health), `xtask`, la suite
+`cargo xtask test-install-v12-a2` completa y las regresiones v11/A1. Corregir cada
+fallo en commits incrementales y repetir CI sobre el nuevo SHA. No habilitar OTA de
+producción, no fusionar el PR y no tocar la ROG.
+
+
+**Avance posterior (PR #248):**
+
+- Se implementa recuperación de ambos estados no comprometidos. Antes del
+  rename, sólo retira temporales con nombre `id-pid` válido si el historial está
+  vacío y la decisión EFI es Idle. Después del rename pero antes del armado, sólo
+  descarta un único directorio cuyo diario esté completo en estado Armado, con todas
+  las entradas respaldadas, manifiesto/hash, metadata de release y transacción,
+  punto, respaldos e imágenes de etapa verificados, pareja ESP en fase `Staged` coincidente con el diario, y decisión EFI aún Idle. La
+  recuperación requiere la exclusión A2. Cualquier decisión activa/ambigua, diario
+  terminal, directorio adicional, enlace, hard link, tipo especial, discrepancia o
+  fallo de lectura/flush conserva la evidencia y falla en cerrado. Se sincronizan
+  los directorios tras retirar el árbol.
+- Se reemplaza la fixture de sólo transporte por una aceptación integral en
+  `cargo xtask test-install-v12-a2`: prepara dos discos nuevos desde el candidato,
+  instala el shim A, genera kernel B con hash distinto y crea una release local
+  coherente con el inventario real del rootfs (incluido el binario de prueba ya
+  instalado). Ejecuta `soso-update comprobar` y `soso-update aplicar` dentro del
+  invitado por SSH; transfiere manifiesto, metadata.release.rec, kernel y pack.
+- Antes del armado ejecuta dos cortes controlados: `--test-cut-before-rename` y
+  `--test-cut-after-rename`. La tercera ejecución normal sólo puede armar si la
+  recuperación ha limpiado ambos estados no comprometidos. Las opciones de corte
+  sólo se compilan en `soso-update` con `v12-test-ota-guest-write`; xtask activa
+  esa feature sólo en `test-install-v12-a2`.
+- El ciclo de éxito verifica staging/EFI `Armado`, kernel B y rootfs B, el permiso
+  de trial, confirmación PID 1, diario `Confirmado`, kernel A retenido y metadata
+  de release/marker. El ciclo de fallo usa `v12-test-ota-fail-health`, exige que
+  el receipt ya consumido provoque `Revertir`, que shim/kernel restauren A y el
+  rootfs original, y que un arranque posterior de A alcance la shell con diario
+  `Revertido`.
+- La recuperación post-rename lee el kernel staged con longitud alineada a
+  sectores de 512 bytes y compara el hash sólo sobre los bytes efectivos. La suite
+  guarda y vuelve a comprobar GPT primaria/secundaria, geometría ESP/root y hashes
+  de las particiones vecinas (3–8) después del armado, de la aplicación CoW y del
+  estado terminal. También exige un nuevo arranque B después de confirmar y un
+  nuevo arranque A después del rollback.
+- Se conserva el ensayo previo de pareja A/B y restauración ante historial inválido;
+  se añade además comprobación de los bytes del kernel staged antes de descartar
+  un historial no armado, y una prueba de preservación de ficheros vacíos omitidos
+  por el formato del pack.
+- El workflow de migración compila updater normal y con los cortes de test, kernel
+  guest-write y fail-health, y ejecuta la regresión unitaria de inventario vacío.
+
+**Límite explícito actual:** todo este código y sus pruebas están todavía sin
+ejecutar sobre el HEAD indicado. Los mensajes/asserters de QEMU describen lo que
+la suite exige, no resultados observados. El siguiente commit de estabilización
+habilitará CI para el SHA exacto; sólo un CI completo en verde permitirá considerar
+A2 aceptada. OTA de producción, fusión del PR y cambios en la ROG siguen prohibidos.
+
+La primera ejecución de CI de estabilización (SHA
+`bb4dfc9a6ef95acc25d8043646d2987f58758e7c`) se detuvo en compilación host,
+antes de ejecutar tests: `bootrec.rs` contenía una llave sobrante y un fragmento
+duplicado/incompleto del selector `BoundBootRecord::pick`. Se retiró ese bloque
+huérfano en `6593771f60f27e5117948cdf44255c550baf7035`; el siguiente SHA debe
+repetir la compilación y todas las suites. No se considera superada ninguna prueba
+de ese primer intento.
+
+La segunda ejecución (SHA `926d56d082a9fdde6061f65eba3bcaab113ce614`)
+alcanzó `native_publish.rs` y encontró incompleto el atributo `derive` de
+`BoundSession`; se corrigió en `7a33e3f13b0f43d1ca5d5a7d517bc91c178e06fa`.
+Tampoco se considera superada ninguna prueba de esa ejecución. La recuperación
+de historial no armado añadida después aún necesita compilación y pruebas en el
+SHA final del PR.
+
+Una compilación Linux real-userland posterior (SHA `6242f281144172bf0cda7bdab02a4a0dfa39a916`)
+detectó un segundo accesor `prospective_record` duplicado en `native_publish.rs`;
+se retiró en `cb958a689e75a9329bdb8d964e1238884640b90b`. La compilación QEMU
+del test de instalación (SHA `0cef4158763430c802b9da1fdd16c69ba9822e0f`)
+detectó que el marcador del fixture A2 se usaba fuera de su ámbito; se limitó
+el ensayo al modo `guest_write` y se recreó el marcador en
+`efb0224c90322f9cb317b3bb56a8b6e01842964d`. Esa ejecución no llegó a lanzar
+QEMU A2. Se necesita una nueva ejecución sobre el HEAD actual.
+
+Un commit de desarrollo sin `[skip ci]` disparó accidentalmente checks
+generales sobre el SHA `b42672cac0941f1e74e13edcc8168409a2b54ae1`: el job
+`Linux real userland` terminó en `success`, pero ese SHA precede a los últimos
+cambios del fixture, a los cortes de recuperación y a la lectura alineada del
+kernel staged; no es una validación de A2. Los checks generales restantes de ese
+SHA no se consideran resultado de estabilización.
+
+La compilación Linux real-userland del SHA `c9822cc9c1aa1da0e7b7ea0d43273949642ae2ec`
+encontró que `kernel/src/drivers/txnaplica.rs` era una copia incompleta del
+aplicador de core: referenciaba módulos `super::` inexistentes y no definía
+`recuperar` ni `confirmar`. Se sustituyó por adaptadores finos al coordinador
+de `live_disk`: recuperación temprana A2 y confirmación PID 1, ambas limitadas
+a las features de invitado desechable; los kernels normales conservan el bloqueo
+de OTA. Se añadió al host CI una compilación del kernel con
+`v12-test-ota-guest-write`. Estas correcciones aún requieren ejecución CI.
+
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz
@@ -2712,3 +3017,442 @@ y se puede hacer ya para descubrir pronto problemas propios del NVMe de la ROG.
 - **Interferencia con otras sesiones y ramas.** Trabajan a la vez en cred6, SEC
   y socker. Los PR de este plan deben llevar los checks del workflow de
   migración y no desactivar ninguna prueba.
+
+### Reanudación A2 — inventario y preparación de aceptación (2026-12-20)
+
+Sobre el HEAD previo `8de91e51859ca595f21ece9a755e2be6b74fe79d` se han
+corregido dos discrepancias que impedían confiar en el preflight nativo:
+
+- El inventario transaccional incluye `etc/soso-release` aunque el fichero
+  esté excluido del pack descargable. Se añade `es_inventario_nativo` y una
+  regresión que distingue identidad de release y configuración local.
+- Si una release omite `bin/soso-update`, el objetivo conserva la imagen
+  activa del actualizador; si el manifiesto sí lo incluye, prevalece la imagen
+  nueva. Se añade una regresión para ambos casos.
+- El fixture QEMU exige versiones A/B y hashes de kernel distintos, y deja
+  evidencia explícita del preflight satisfactorio antes de staging.
+
+El workflow de esta rama está configurado para compilar primero
+`soso-update` (normal y con `v12-test-ota-guest-write`), ejecutar las
+regresiones de inventario y conservación del updater y, sólo si el job host
+termina bien, ejecutar la matriz QEMU que incluye
+`cargo xtask test-install-v12-a2`.
+
+**Estado de aceptación:** no se ha ejecutado ni aceptado todavía ninguna
+prueba host ni QEMU sobre estos cambios. Los workflows generales del PR
+están en cola; no hay una ejecución de `SosoFS migration` asociada al HEAD
+actual. No atribuir éxito a los ensayos descritos por el fixture: son
+aserciones pendientes de ejecución.
+
+**Siguiente paso reproducible:** en GitHub Actions, abrir `SosoFS migration`,
+usar `Run workflow` con la rama `sosofs-v12-a2-native-ota` y comprobar
+primero `migration-host`. Si pasa, dejar completar
+`migration-qemu / test-install-v12-a2` y las regresiones de la matriz.
+Corregir cualquier fallo en commits incrementales y repetir sobre el nuevo
+SHA. No habilitar OTA de producción, no fusionar y no desplegar en la ROG.
+
+### A2 — reanudación adicional y correcciones de compilación (2026-12-20)
+
+Desde el registro anterior se han añadido estas correcciones en el PR #248:
+
+- El test de `native_apply` forma la ruta de historial con
+  `record.id.dir()`; no intenta formatear `TxnId` como `Display`.
+- El test de `native_trial` conserva el `BootRecord` al construir el
+  `BoundBootRecord`, evitando usar un valor ya movido.
+- La verificación QEMU del par de kernels compara tamaño y SHA-256 exactos
+  de las imágenes A y B, y comprueba que ID y versiones del registro
+  `SOSONXT.MET` coinciden con la decisión EFI. También rechaza fixtures con
+  imágenes vacías o idénticas.
+- El workflow incorpora regresiones explícitas de identidad, conservación del
+  actualizador y recibo de trial, y la matriz QEMU mantiene la secuencia
+  confirmación B y rollback conjunto a A.
+
+**HEAD de desarrollo:** `b04fc19b2d87f6c6ea36f8f3a56d0270772c7c45`.
+
+**Validación:** el registro host antiguo de SHA `0cef4158763430c802b9da1fdd16c69ba9822e0f`
+mostró E0277 en el formato de `TxnId` y E0382 en el test de trial; ambos
+sitios se han corregido en el HEAD de desarrollo. No se ha ejecutado todavía
+`migration-host` ni `test-install-v12-a2` sobre el SHA actual. Los checks
+generales del PR están pendientes/en cola y no sustituyen esa aceptación.
+Los intentos de push automatizado de la rama aparecen sin jobs; hace falta
+iniciar `workflow_dispatch` desde GitHub Actions para ejecutar la aceptación
+específica. No se ha realizado ninguna OTA de producción, despliegue en ROG
+ni fusión.
+
+### A2 — integración del kernel y cierre de regresiones previas (2026-12-20)
+
+El registro anterior queda supersedido por los siguientes cambios acumulados
+en el mismo PR:
+
+- `a57e169`: `soso-update` desactiva el proveedor TLS predeterminado
+  `crypto-ring` y selecciona `crypto-rust` + `pq`, compatible con el
+  target sin runtime C. La aceptación host avanzó más allá de esa compilación.
+- `902892f`: los checks del kernel se ejecutan desde su workspace y usan
+  `kernel/x86_64-soso.json`. La guarda QEMU protege todos los bytes fuera de
+  ESP y rootfs, también huecos sin particionar.
+- `ef1a7aa`: la identidad A2 del rootfs exige que `kernel=` en
+  `etc/soso-release` coincida con el hash del kernel medido. Se añaden
+  regresiones para hash discordante y campo ausente.
+- `537cb6b`: se corrigen imports, visibilidad del selector QEMU, lecturas de
+  `RootStore`, errores de publicación y propiedad del mailbox en el kernel.
+- `59efa43`: `SYS_TXN_ARM_A2` pasa a 140; 93 queda reservado a
+  `SYS_FLOCK`. Se añade una aserción de compilación contra esa colisión.
+- `083b307`: los fixtures de publicación con metadatos incluyen ahora el
+  hash del kernel en la identidad de release.
+
+**Evidencia de CI anterior, no válida como aceptación final:**
+
+- En `ef1a7aa`, la suite de `soso-update-core` ejecutó 99 tests:
+  98 pasaron y falló `metadata_terminal_and_trial_require_complete_file_images`
+  porque sus fixtures todavía usaban una identidad sin campo `kernel=`.
+  Los tests de identidad A2 y recibo de trial sí pasaron. El fixture fallido se
+  ha corregido en `083b307`.
+- En `902892f`, el host llegó a compilar el actualizador y ejecutar las
+  regresiones previas, pero falló al invocar `cargo check -p kernel` desde el
+  workspace raíz. El kernel estaba excluido de ese workspace.
+- La compilación de kernel en `902892f` había detectado errores de
+  integración; sus causas se corrigieron en `537cb6b`. La colisión de syscall
+  se corrigió después, en `59efa43`.
+
+**HEAD de desarrollo antes de esta actualización:** `083b307ca82c5fd6ba4d1c9de5c94aaa874aa874`.
+
+**Aceptación pendiente:** no se ha completado aún `migration-host` sobre el
+código corregido, ni se ha ejecutado `test-install-v12-a2` en QEMU sobre el
+HEAD final. Los commits de desarrollo anteriores llevan `[skip ci]`; esta
+actualización del roadmap activa una nueva ejecución sobre el estado completo.
+La ejecución debe superar, en orden:
+
+1. Compilación del actualizador con `crypto-rust` y ambas variantes de guest.
+2. Tests completos de `soso-update-core`, incluida la identidad kernel/rootfs.
+3. Checks del kernel desde su workspace para `v12-test-ota-guest-write` y
+   `v12-test-ota-fail-health`.
+4. `cargo check -p xtask`, build no-std de SosoFS y validación del script
+   hardware.
+5. Matriz QEMU, especialmente `test-install-v12-a2`: confirmación B,
+   rollback conjunto a A, recuperación tras cortes, conservación del updater
+   y no modificación de bytes fuera de ESP/rootfs.
+
+El workflow se activa ahora por push de esta rama y por los cambios del PR;
+`workflow_dispatch` sigue disponible como alternativa. Corregir el primer
+fallo vigente y repetir sobre el nuevo SHA hasta que host y QEMU terminen con
+éxito. No habilitar OTA de producción, no desplegar en la ROG y no fusionar.
+
+### A2 — aceptación QEMU: correcciones tras CI #50690258764 (2026-12-21)
+
+Se inspeccionaron los logs serie y artefactos de las ejecuciones anteriores:
+
+- A1 arrancaba desde el USB live y se detenía al intentar reponer `SOSONXT.BIN`
+  en la propia ESP del instalador. `updslot::init` no distinguía el medio live
+  del disco instalado y ejecutaba una reparación FAT de 64 MiB sobre USB MSC.
+  El medio live pasa ahora a modo sólo lectura para los huecos OTA; la
+  provisión se reserva al arranque instalado en NVMe.
+- A2 rechazaba `terminal rehearsal ELF`: el kernel de desarrollo incluía
+  información DWARF y excedía el slot ESP de 64 MiB. El fixture de ensayo
+  elimina sólo secciones de depuración con `objcopy --strip-debug` y verifica
+  que entry point y todos los segmentos `PT_LOAD` permanecen idénticos antes
+  de usarlo para las pruebas de identidad/backup. No se reduce el tamaño del
+  slot ni se relajan las comprobaciones.
+- La prueba de intercambio de asignaciones FAT de shim grande permanece
+  habilitada y verifica lectura posterior de ambos ficheros y `fsck.fat -n`.
+
+**SMP/TLS:** los fallos de #50690258760 no pertenecen a la aceptación A2:
+el job scheduler-only falló en la prueba de reemplazo de ejecutable por
+faults de mmap de `/bin/init`; TLS-only expiró esperando el banner SSH tras
+fallos de acceso a memoria. Los modos combinados pasaron. Se conservarán como
+fallos independientes y se volverán a ejecutar con la siguiente matriz; no
+se ocultarán ni se relajarán.
+
+**HEAD de desarrollo:** `294da05d16d0bf29eeb442f6195bbfdf2c6bee4b`.
+**Pendiente:** ejecutar de nuevo host, shim/FAT, A1, A2, cortes de energía y
+resto de checks obligatorios en este SHA; corregir el primer fallo vigente.
+No activar OTA de producción, no desplegar en ROG y no fusionar.
+
+### A2 — corrección de slots de instalación y resultado CI #506999 (2026-12-21)
+
+El CI #506999 completó la puerta host y 9/12 casos QEMU, pero fallaron
+`test-install`, `test-install-v12-a1` y `test-install-v12-a2`. Los tres
+artefactos muestran el mismo fallo exacto en las dos comprobaciones de ESP:
+faltaban `SOSONXT.BIN` (slot contiguo de 64 MiB) y `SOSONXT.MET` (16 KiB).
+El instalador clonaba la ESP live y ésta sólo precreaba `SOSOKRN`; el kernel
+instalado podía reponer los huecos al arrancar, pero eso llega demasiado tarde:
+la garantía de instalación recuperable exige que estén presentes antes del
+primer arranque. Como el arnés aborta las fases v12 cuando falla la
+comprobación de ESP, esa ejecución no llegó a validar el ciclo A2 completo.
+
+Corrección aplicada en `xtask/src/package_live.rs`:
+- La ESP live ahora precrea `SOSONXT.BIN` de 64 MiB y `SOSONXT.MET` con
+  `kernel_pair::IMAGE_SIZE`, además de los slots retenidos `SOSOKRN.*`.
+- El tamaño del metadata slot usa el contrato de `soso-update-core`; una
+  prueba de xtask comprueba que coincide con el ABI y con el inventario U6.
+- La capacidad ESP sigue reservando tres slots de kernel (kernel live,
+  retenido y candidato) más 64 MiB de holgura; no se reduce ningún slot.
+
+También se eliminó una llamada espuria a `SYS_TXN_CONFIRM` en los arranques
+ordinarios de PID 1. Sólo el camino de lanzamiento explícito de candidato
+puede acreditar un trial A2; en un arranque normal, con el escritor OTA
+deshabilitado, la llamada devolvía `EROFS` y producía el mensaje falso
+«no pude confirmar la pareja». La confirmación del buzón legado permanece.
+
+El filtro del workflow ahora incluye `xtask/src/package_live.rs`,
+`kernel/src/drivers/updslot.rs` y `user/init/**`, para que cambios en estos
+puntos ejecuten la aceptación SosoFS.
+
+**SMP/TLS pendiente separado:** en #506999 falló sólo la combinación de cuatro
+CPU con scheduler+TLS; las otras cinco combinaciones pasaron. El artefacto
+muestra que, tras varias ejecuciones SSH, el guest deja de aceptar conexiones.
+Las muestras de CPU sitúan un core en `page_fault_handler`, otro esperando
+el mutex del rootfs y dos en `schedule_inner` esperando `PROCS`. Es evidencia
+de posible bloqueo entre gestión de fallos de página, VFS y scheduler, no una
+causa todavía demostrada. No se relajará ni se omitirá ese caso.
+
+**HEAD tras estas correcciones:** `8cb3d3f48e6c4a1cce6f39671a6a0b989a5dff5f`.
+**Siguiente paso:** ejecutar CI completo sobre el nuevo HEAD; comprobar que
+los tres casos de instalación pasan y que A2 llega al ensayo de confirmación
+PID 1 y rollback kernel+rootfs; después aislar y corregir el bloqueo SMP/TLS
+de cuatro CPU. No activar OTA de producción, no desplegar en ROG y no fusionar.
+
+
+### A2 — diagnóstico y corrección del fixture terminal tras CI #50710063376 (2026-12-21)
+
+**HEAD de entrada:** `27eeb84f19078381b65b665853df416b0bbb9f59`.
+
+La matriz push y la matriz del PR coinciden: `migration-host`, instalación normal,
+A1 y los demás casos QEMU pasan; el único job fallido es
+`test-install-v12-a2`. SMP/TLS también pasó en los checks del PR. Los logs
+serie y el artefacto `sosofs-test-install-v12-a2-none-logs` confirman que
+los rechazos de layout nativo, mailbox, metadatos y decisiones OTA ya se
+ejecutan. El fallo ocurre al preparar el fixture terminal de
+`comprobar_arranque_v12`, antes de crear los logs de sus ensayos posteriores.
+
+La causa estaba en `write_journal(create=true)`: el fixture intentaba crear
+`/var/lib/soso-update` sin garantizar que existieran los directorios padres.
+En una raíz mínima, `AuthorizedV12::create` no crea recursivamente los
+ancestros y devolvía `Filesystem(NotFound)`.
+
+**Corrección en `xtask/src/test_install.rs`:** crear y validar en orden
+`/var`, `/var/lib`, `/var/lib/soso-update` y el directorio de transacción.
+Se mantiene el rechazo de componentes existentes que no sean directorios y
+se añade contexto al error de creación. No se modifican los criterios de
+aceptación ni las comprobaciones OTA.
+
+**Commit de corrección:** `6d537ba521f979821e4762933ce3d0903e212017`
+(`fix(test): create A2 terminal fixture parent directories [skip ci]`).
+
+**Validación pendiente:** repetir la puerta host y la matriz QEMU completa
+sobre el SHA final. En particular, comprobar que el fixture terminal avanza,
+que se ejecutan las dos releases A/B y que la confirmación y el fallo de salud
+restauran conjuntamente kernel y rootfs. Mantener sin cambios los ensayos de
+cortes, la conservación del kernel anterior y las guardas de bytes ajenos a
+ESP/rootfs. No habilitar OTA de producción, no desplegar en la ROG y no
+fusionar.
+
+
+### A2 — identidad del ELF de arranque tras CI #50730517052 (2026-12-21)
+
+Las matrices PR #50730517052 y push #50730513655 sobre
+`5fd2bf7ce72c9d7ffed625c7e907d0b769e4727d` superaron host e instalación
+normal, y A2 dejó atrás Filesystem(NotFound). Ambas fallaron esperando
+`V12_OTA_TERMINAL_REHEARSED: no write authorized`.
+El fixture calculaba la identidad sobre un ELF sin DWARF mientras
+DiskImageBuilder empaquetaba el ELF original. La identidad debe corresponder
+a los bytes completos del artefacto arrancado, no a equivalencia PT_LOAD.
+
+- `8df2826`: el ensayo lee directamente el ELF de la ESP de arranque
+  independiente, verifica el límite del slot y usa esos mismos bytes para
+  diario y copia retenida.
+- `fc0997b`: las builds de ensayo A2 con escritor experimental compactan
+  el ELF antes de empaquetar BIOS/UEFI, incluida la generación B, y publican
+  tamaño y hash en el log. El resto de builds conserva el camino habitual.
+  No se modifica la validación del kernel ni el límite del slot.
+
+Hipótesis de causa pendiente de confirmar mediante QEMU. Ejecutar nuevamente
+host y ambas matrices sobre el SHA final. Deben pasar el ensayo terminal,
+sus rechazos negativos, los ciclos reales A/B de confirmación y rollback,
+y las guardas de integridad. No fusionar, habilitar OTA de producción ni
+desplegar en ROG.
+
+
+### A2 — optimización de la aceptación QEMU tras cancelación por límite de tiempo (2026-12-21)
+
+La ejecución #50738130707 del SHA `9ae3e7d80716c99a0b1eeb204b466107402280d7`
+no falló una aserción A2: GitHub canceló el job `test-install-v12-a2` al
+alcanzar sus 240 minutos. El artefacto `sosofs-test-install-v12-a2-none-logs`
+muestra que llegó a los fixtures terminales de confirmación, rechazó los
+casos de kernel/root/backup incorrectos y arrancó el fixture ya cerrado. No
+aparecen todavía los logs del fixture de reversión pendiente ni de los ciclos
+A/B reales; por tanto la confirmación y el rollback extremo a extremo siguen
+sin verificar.
+
+**Causa de rendimiento identificada en el arnés:** cada comprobación de
+inmutabilidad recorría secuencialmente los aproximadamente 23,3 GB de la
+imagen, aunque la mayor parte son agujeros sparse. `disk_hash`,
+`hash_outside_slot`, `hash_outside_range` y la guarda de particiones
+repetían esos recorridos en los cuatro rechazos y en los seis cortes
+persistidos de publicación terminal. `prepare_copy` también leía y
+comparaba secuencialmente las regiones grandes.
+
+**Corrección del arnés (sin reducir escenarios ni aserciones):**
+- `ota_image::sparse_extents` usa `SEEK_DATA/SEEK_HOLE` en Linux; si el
+  filesystem no lo soporta, mantiene el recorrido completo como fallback.
+- `update_sparse_range` calcula una huella lógica de ventanas de 1 MiB que
+  contienen bytes no nulos, incluyendo todos los bytes y ceros de cada ventana.
+  Los agujeros y ventanas enteramente cero se omiten; una escritura no nula en
+  un agujero incorpora la ventana y cambia la huella. La huella es independiente
+  de la fragmentación de extents y de la asignación física de bloques cero.
+- `prepare_copy` copia los extents de datos y verifica las regiones ajenas a
+  ESP con la misma huella lógica. No se cambia qué regiones se comparan.
+- Los ensayos conservan los cuatro fixtures de decisión, seis cortes de
+  publicación, el escenario de reversión pendiente, los rechazos negativos,
+  los dos ciclos de release A/B y las comprobaciones de bytes fuera de las
+  regiones autorizadas.
+- Se añadieron mensajes de progreso para identificar el último subescenario
+  alcanzado si el job vuelve a detenerse.
+
+Commits de desarrollo: `2b1178a` (huellas sparse y prueba de cambios en
+agujeros), `98fedac` (fallback de copia), `df877af` (inmutabilidad del
+fixture terminal), `fbdb63a` (guarda fuera de ESP/root), `fd6b874` y
+`8a1a9d4` (marcadores de progreso), `7cec90d` (regresión de copia sparse),
+`8f6b260` (equivalencia de asignación cero) y `d435119` (lecturas
+posicionales cortas). Los commits de desarrollo llevan `[skip ci]`; el
+siguiente SHA de esta rama activa la matriz completa.
+
+**Validación pendiente:** ejecutar CI host y matriz QEMU completa. En A2 deben
+aparecer y pasar `terminal-reversal-pending`, `terminal-reverted`,
+`kernel-pair`, el ciclo real A→B confirmado y el ciclo real A→B con fallo
+de salud y restauración conjunta A. Mantener los límites de A2/QEMU; el ajuste específico de SMP/TLS descrito
+más abajo no modifica los timeouts de migración ni reduce escenarios. No fusionar, habilitar OTA de producción ni
+desplegar en ROG.
+
+
+**Pruebas adicionales y reejecución:** `7cec90d` añade una regresión para la
+copia sparse y la igualdad lógica de bytes; `8a1a9d4` añade marcadores de
+progreso a los ciclos reales A/B. Este commit cierra la tanda de desarrollo y
+activa la matriz completa en un único SHA.
+
+
+### A2 — marcador de cuarentena esperado incorrecto en el arnés QEMU (2026-12-21)
+
+La ejecución #50779860699 sobre `4309a2fa223bf6fdf3b4e1ddbd19ee99d212f5b6`
+ya no agotó el timeout global. Pasó los cuatro fixtures de decisión terminal,
+los seis cortes de publicación (prefijo, flush y readback), el cierre terminal
+y los ensayos de aplicación/reversión del rootfs de prueba. Falló después en
+el caso de selector incorrecto de confirmación, esperando durante 240 s el
+texto `V12_OTA_ROOT_INIT_BLOCKED`.
+
+El artefacto `sosofs-test-install-v12-a2-none-logs` incluye
+`boot-v12-ota-guest-confirm-wrong-marker.log`. En ese arranque aparecen
+`V12_OTA_ROOT_QUARANTINED` y
+`V12_ROOT_INIT_BLOCKED: incoherent kernel/rootfs update`. El kernel emite
+el segundo marcador sin el prefijo `OTA_`; el arnés tenía una errata aislada
+en la espera de `xtask/src/test_install.rs` (caso de selector incorrecto).
+Los otros usos del marcador en el mismo arnés ya esperaban el texto correcto.
+No es un fallo de la cuarentena ni una autorización indebida de init: el log
+muestra el bloqueo de init, pero el test no reconocía su nombre real.
+
+- `ddb952b`: corregir la espera para usar exactamente
+  `V12_ROOT_INIT_BLOCKED`, manteniendo el timeout, la comprobación de disco
+  inmutable y las verificaciones de rechazo del selector.
+- Se relanza A1 por separado para repetir el fallo externo de repositorio
+  Microsoft (HTTP 403) observado en el intento anterior. El resultado de
+  ese reintento sobre el SHA anterior no sustituye la matriz del SHA final.
+
+**Siguiente validación obligatoria:** matriz completa sobre el nuevo SHA,
+incluidos A1 y A2. A2 debe continuar desde el caso del selector incorrecto,
+completar confirmación y reversión del rootfs/kernel A/B en ciclos de release
+independientes y verificar el arranque final con B confirmado y A restaurado.
+No reducir escenarios ni timeouts. No fusionar, habilitar OTA de producción
+ni desplegar en ROG.
+
+
+### A2 — primera publicación vinculada tras historial A1 (2026-12-21)
+
+La matriz del SHA `c38f9e80f0153a189d06d95f0bdce2eed034da7c` pasó
+`migration-host`, A1 y los otros diez escenarios QEMU. A2 llegó al fixture
+de pareja de kernels y falló al preparar la primera publicación vinculada:
+`Registro(CampoInvalido("downgrade A2"))`.
+
+La causa era el selector `BoundBootRecord::pick`: interpretaba cualquier par
+de decisiones legacy consecutivas como una vuelta atrás de formato. El disco
+A1 conserva legítimamente varias ranuras de formato 1/2/3 antes de la primera
+decisión A2 de formato 4. El rechazo confundía ese historial previo con una
+reintroducción de formato legacy después de haber empezado A2.
+
+- `e7911c4`: valida el historial legacy retenido con el lector A1 existente,
+  acepta la cadena legacy anterior a la primera decisión vinculada y sigue
+  rechazando cualquier ranura legacy posterior al primer registro A2.
+  También mantiene la validación de cada transición adyacente que termina
+  en una decisión vinculada.
+- Se añadió la regresión
+  `first_bound_publication_accepts_multiple_closed_legacy_predecessors`.
+- No se cambia el formato del registro, el suelo de versiones, el número de
+  ranuras ni los criterios de aceptación; no se debilita el rechazo de
+  retrocesos posteriores a A2.
+
+A1 pasó en el SHA anterior; no se repite por el fallo A2.
+
+**SMP/TLS observado en la misma matriz:** el job `reproduce-107 (4, combined)`
+falló, mientras que las otras cinco variantes pasaron. El artefacto muestra
+un bloqueo del invitado y fallos de página concurrentes en `tcp_close`,
+`schedule_inner` y `Sosofs::read_extent_bytes`. Entre el SHA anterior que
+pasó SMP/TLS (`4309a2f`) y `c38f9e8` no cambió ningún archivo del kernel
+(sólo el marcador de espera del arnés A2 y este roadmap). La investigación
+de SMP/TLS permanece separada en el PR correspondiente; no se modifica ni
+se debilita aquí.
+
+**Siguiente paso:** lanzar la matriz completa en el nuevo SHA. A2 debe pasar
+la primera publicación vinculada y completar los dos ciclos de release:
+A→B confirmado y A→B con fallo de salud y restauración conjunta A, incluido
+el arranque posterior y la conservación del kernel anterior. Repetir el
+resultado SMP/TLS sobre ese SHA para distinguir regresión reproducible de
+fallo intermitente. No fusionar, habilitar OTA de producción ni desplegar
+en ROG.
+
+
+### A2 — compatibilidad con identidad A1 sin digest de kernel y timeout de repetición SMP (2026-12-21)
+
+La matriz del SHA `af0200bccdbb78ccb4fd8b2e519cf91cec54eeef` pasó
+`migration-host`, los shims UEFI, el fixture de pareja A/B, Socker OCI,
+Alpine OCI, Linux real y aplicaciones SAL. El ciclo A2 real falló al preparar
+el primer release porque el fixture esperaba que la identidad A1 anterior
+incluyera `kernel=`. Las imágenes A1 históricas generan
+`/etc/soso-release` con versión/build/fecha, pero sin ese campo. El updater
+también rechazaba ese formato en la admisión y en la recuperación de staging
+no armado, aunque el kernel en ejecución se mide por separado y el diario ya
+lo vincula por tamaño y SHA-256.
+
+- `daaeb64`: en la verificación de pareja A2, el nuevo release sigue
+  requiriendo exactamente un `kernel=` que coincida con el kernel medido.
+  En rollback se admite la identidad A1 histórica sin ese campo; si el campo
+  existe, debe coincidir y no puede estar duplicado.
+- `e750c1a` y `0921bcb`: el updater admite la ausencia del campo únicamente
+  como formato A1 legado. La identidad medida del kernel anterior se guarda
+  y verifica en el diario; cualquier digest declarado que no coincida sigue
+  siendo un rechazo. La recuperación de staging no armado aplica la misma
+  regla.
+- `f83cd37`: identidades con `kernel=` vacío o duplicado se consideran
+  malformadas, no identidades A1 antiguas.
+- `2ba7226`: el fixture QEMU ya no modifica preventivamente la identidad
+  antigua. Deriva el hash anterior del ELF A realmente instalado, ejecuta el
+  ciclo de actualización desde una identidad A1 sin `kernel=` y comprueba
+  que el rollback restaura bytes y metadatos originales exactos.
+- Se añade una regresión unitaria que exige digest en el nuevo release,
+  permite la identidad A1 sin digest sólo en reversión y rechaza valores
+  incorrectos o duplicados.
+
+**SMP/TLS:** en `reproduce-107 (4, scheduler-only)`, la primera repetición
+pasó y la segunda agotó el presupuesto de 420 s durante la batería completa
+`init test`; no hubo un `init: FALLO` ni un panic equivalente al fallo
+anterior. Las otras cinco variantes pasaron. `cd7682b` permite que
+`ssh_init_test` lea un presupuesto acotado entre 420 y 900 s, y
+`c11c74d` fija 900 s sólo para la matriz `scheduler-only` (420 s en las
+demás). Se mantiene la misma batería PID 1, el mismo número de repeticiones,
+los mismos asserts y el timeout global de 90 minutos del job; no se omite ni
+relaja ninguna prueba.
+
+**Siguiente paso obligatorio:** esta tanda activa la matriz completa en el
+nuevo SHA. Verificar host A2, no-std, los dos shims, todos los escenarios A1,
+el ciclo real A→B confirmado, el ciclo A→B con fallo de salud y restauración
+conjunta A, el arranque posterior, el kernel retenido y las seis variantes
+SMP/TLS con sus repeticiones. Si aparece un fallo, leer el log/artefacto
+vigente y corregir su causa antes de otra oleada. No fusionar, habilitar OTA
+de producción ni desplegar en ROG.

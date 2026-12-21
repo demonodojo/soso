@@ -2,7 +2,8 @@
 //! The caller owns an exclusive, certified file and has independently
 //! accredited the power-loss failure unit and durable flush.
 use alloc::vec::Vec;
-use super::{bootrec::{BootLayout, BootPublication, BootRecord, Decision, NATIVE_SLOT_SIZE},
+use super::{bootrec::{BootLayout, BootPublication, BootRecord, BoundBootRecord,
+        BoundBootPublication, Decision, NATIVE_SLOT_SIZE},
     journal::Journal, reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +96,223 @@ impl TerminalPublication {
         verify_pair(&self.next,&self.journal,release,active_kernel,read)?;
         Ok(CertifiedPublication(self))
     }
+
+    /// A2 caller must select this path from authenticated durable evidence
+    /// and maintain exclusivity. The metadata inventory has already passed
+    /// strict history admission; verify the active file images as well.
+    pub fn certify_pair_with_metadata(self,release:&[u8],
+        active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+        ->Result<CertifiedPublication,PublishError> {
+        verify_pair_with_metadata(&self.next,&self.journal,release,active_kernel,metadata,read)?;
+        Ok(CertifiedPublication(self))
+    }
+}
+
+/// A2 decision transition. These are deliberately separate from the
+/// A1/legacy publisher: format-4 records bind both metadata digests.
+pub struct BoundPublication {
+    before:Vec<u8>,
+    publication:BoundBootPublication,
+    next:BoundBootRecord,
+    journal:Journal,
+    metadata:super::metadata::NativeMetadata,
+    verify_record:BootRecord,
+}
+impl BoundPublication {
+    pub fn prospective_record(&self)->&BoundBootRecord {&self.next}
+    pub fn journal(&self)->&Journal {&self.journal}
+    pub fn metadata(&self)->&super::metadata::NativeMetadata {&self.metadata}
+
+    fn evidence(current:&BoundBootRecord,journal:&Journal,manifest:&[u8],
+        release_raw:&[u8],transaction_raw:&[u8])
+        ->Result<super::metadata::NativeMetadata,PublishError> {
+        if current.decision().id!=journal.id
+            || current.decision().version_nueva!=journal.version_nueva
+            || current.decision().version_anterior!=journal.version_anterior {
+            return Err(PublishError::Journal);
+        }
+        // The user-space release admission parsed and validated the publisher
+        // sidecar before arming. Early boot rechecks the exact durable hashes
+        // bound into format 4, then validates the local before/after inventory.
+        // This keeps the kernel on the txn-only feature set (no manifest parser).
+        if crate::sha256(manifest)!=journal.id.0
+            || crate::sha256(release_raw)!=current.release_metadata_digest() {
+            return Err(PublishError::Journal);
+        }
+        current.verify_inventory(journal,transaction_raw)
+            .map_err(|_|PublishError::Journal)
+    }
+
+    /// Initial A2 arm from either a closed legacy format-3 decision or a
+    /// previous closed format-4 decision. The caller supplies the independently
+    /// authenticated publisher digest; no filesystem or EFI I/O occurs here.
+    pub fn prepare_arm(before:&[u8],copies:[Option<&[u8]>;2],manifest:&[u8],
+        release_raw:&[u8],expected_release_digest:crate::Hash256,
+        transaction_raw:&[u8],start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        if !BootLayout::Native.independent_slots(start_bytes,failure_unit) || start_bytes%4096!=0 {
+            return Err(PublishError::Geometry);
+        }
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        journal.validate_native().map_err(|_|PublishError::Journal)?;
+        if journal.estado!=super::TxnState::Armado || journal.kernel_anterior.is_none()
+            || journal.kernel_nuevo.is_none() || crate::sha256(manifest)!=journal.id.0
+            || crate::sha256(release_raw)!=expected_release_digest {
+            return Err(PublishError::Journal);
+        }
+        let metadata=super::metadata::NativeMetadata::parse(transaction_raw,&journal)
+            .map_err(|_|PublishError::Journal)?;
+        let current_bound=BoundBootRecord::pick(before).ok();
+        let current=if let Some(bound)=&current_bound {bound.decision().clone()}
+            else {BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?};
+        if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
+            || current.seq==u64::MAX || current.version_efectiva()!=journal.version_anterior.as_str()
+            || journal.version_anterior.is_empty() || !current.permite_version(&journal.version_nueva) {
+            return Err(PublishError::Decision);
+        }
+        let seq=current.seq.checked_add(1).filter(|n|*n<u64::MAX).ok_or(PublishError::Sequence)?;
+        let floor=current.version_minima.clone().unwrap_or_else(||current.version_efectiva().into());
+        let mut next_record=BootRecord::nuevo(Decision::Armado,journal.id,&journal.version_nueva,
+            current.version_efectiva(),seq).con_punto(journal.id);
+        next_record.elevar_suelo(&floor).map_err(|_|PublishError::Decision)?;
+        let next=BoundBootRecord::new(next_record,expected_release_digest,
+            crate::sha256(transaction_raw)).map_err(|_|PublishError::Decision)?;
+        let bytes=next.format().map_err(|_|PublishError::Decision)?;
+        let publication=if current_bound.is_some() {
+            BoundBootPublication::prepare(before,next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+        } else {
+            BoundBootPublication::prepare_first(before,next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+        }.map_err(|_|PublishError::Decision)?;
+        Ok(Self{before:before.to_vec(),publication,next,journal,metadata,verify_record:current})
+    }
+
+    fn finish(before:&[u8],current:&BoundBootRecord,journal:&Journal,
+        metadata:super::metadata::NativeMetadata,next_decision:Decision,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        if !BootLayout::Native.independent_slots(start_bytes,failure_unit)
+            || start_bytes%4096!=0 {
+            return Err(PublishError::Geometry);
+        }
+        let mut next=current.decision().clone();
+        next.decision=next_decision;
+        next.seq=next.seq.checked_add(1).filter(|n|*n<u64::MAX)
+            .ok_or(PublishError::Sequence)?;
+        let next=BoundBootRecord::new(next,current.release_metadata_digest(),
+            current.transaction_metadata_digest()).map_err(|_|PublishError::Decision)?;
+        let bytes=next.format().map_err(|_|PublishError::Decision)?;
+        let publication=BoundBootPublication::prepare(before,
+            next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
+            .map_err(|_|PublishError::Decision)?;
+        let verify_record=next.decision().clone();
+        Ok(Self{before:before.to_vec(),publication,next,journal:journal.clone(),metadata,verify_record})
+    }
+
+    /// The root apply has completed durably (journal Probando), but the
+    /// EFI decision is still Armado. This publishes only the trial state.
+    pub fn prepare_trial(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Armado || journal.estado!=super::TxnState::Probando
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::PublicarProbando(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        Self::finish(before,current,&journal,metadata,Decision::Probando,start_bytes,failure_unit)
+    }
+
+    /// Publish Confirmado only after userspace health has independently
+    /// advanced the durable journal to Confirmado.
+    pub fn prepare_confirm(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Probando || journal.estado!=super::TxnState::Confirmado
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::CompletarConfirmacion(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        Self::finish(before,current,&journal,metadata,Decision::Confirmado,start_bytes,failure_unit)
+    }
+
+    /// Request rollback from Armado, Probando or Confirmado. The currently
+    /// active pair must still match its own metadata before the request is
+    /// durably published; no root file is changed by this method.
+    pub fn prepare_revert_request(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],active_release:&[u8],
+        active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if !matches!(current.decision().decision,Decision::Armado|Decision::Probando|Decision::Confirmado)
+            || journal.estado!=match current.decision().decision {
+                Decision::Armado=>super::TxnState::Armado,
+                Decision::Probando=>super::TxnState::Probando,
+                Decision::Confirmado=>super::TxnState::Confirmado,
+                _=>return Err(PublishError::Decision),
+            } {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        verify_pair_with_metadata(current.decision(),&journal,active_release,
+            active_kernel,&metadata,read)?;
+        let mut plan=Self::finish(before,current,&journal,metadata,Decision::Revertir,start_bytes,failure_unit)?;
+        plan.verify_record=current.decision().clone();
+        Ok(plan)
+    }
+
+    /// Complete rollback publication after every old file and its metadata
+    /// has been restored and the journal is durably Revertido.
+    pub fn prepare_revert_complete(before:&[u8],copies:[Option<&[u8]>;2],current:&BoundBootRecord,
+        manifest:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        active_release:&[u8],active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>,
+        start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
+        if current.decision().decision!=Decision::Revertir || journal.estado!=super::TxnState::Revertido
+            || !matches!(reconcile(&EstadoEsp::Registro(current.decision().clone()),
+                &EstadoJournal::Diario(journal.clone())),Recuperacion::CompletarReversion(_)) {
+            return Err(PublishError::Decision);
+        }
+        let metadata=Self::evidence(current,&journal,manifest,release_raw,transaction_raw)?;
+        let mut next=current.decision().clone();
+        next.decision=Decision::Revertido;
+        next.seq=next.seq.checked_add(1).filter(|n|*n<u64::MAX).ok_or(PublishError::Sequence)?;
+        verify_pair_with_metadata(&next,&journal,active_release,active_kernel,&metadata,read)?;
+        Self::finish(before,current,&journal,metadata,Decision::Revertido,start_bytes,failure_unit)
+    }
+
+    /// Trial/confirmation certification is intentionally separate from
+    /// preparation so the caller can verify the actual mounted root under
+    /// the same exclusive session immediately before EFI publication.
+    pub fn certify_pair(self,active_release:&[u8],active_kernel:&super::journal::Contenido,
+        read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+        ->Result<BoundCertifiedPublication,PublishError> {
+        verify_pair_with_metadata(&self.verify_record,&self.journal,active_release,
+            active_kernel,&self.metadata,read)?;
+        Ok(BoundCertifiedPublication(self))
+    }
+
+    pub fn slot_index(&self)->usize {self.publication.offset()/NATIVE_SLOT_SIZE}
+}
+
+/// A2 trial observation. This proves that the currently running kernel,
+/// release bytes and every managed file image match the bound inventory;
+/// it is not itself a health signal. PID 1 may advance the journal only
+/// after its shell-readiness policy has succeeded.
+pub fn observe_bound_trial(record:&BoundBootRecord,journal:&Journal,manifest:&[u8],
+    release_raw:&[u8],transaction_raw:&[u8],active_release:&[u8],
+    active_kernel:&super::journal::Contenido,
+    read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    if record.decision().decision!=Decision::Probando || journal.estado!=super::TxnState::Probando
+        || record.decision().punto!=Some(record.decision().id) {
+        return Err(PublishError::Decision);
+    }
+    let metadata=BoundPublication::evidence(record,journal,manifest,release_raw,transaction_raw)?;
+    verify_pair_with_metadata(record.decision(),journal,active_release,active_kernel,&metadata,read)
 }
 
 /// Observe an already-published trial without creating any publication
@@ -113,6 +331,55 @@ pub fn observe_trial(record:&BootRecord,journal:&Journal,release:&[u8],
         return Err(PublishError::Decision);
     }
     verify_pair(record,journal,release,active_kernel,read)
+}
+
+pub fn observe_trial_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+    mut read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    metadata.validate(journal).map_err(|_|PublishError::Journal)?;
+    observe_trial(record,journal,release,active_kernel,|path,max|
+        checked_metadata_read(metadata,true,path,max,&mut read))
+}
+
+fn checked_metadata_read(metadata:&super::metadata::NativeMetadata,forward:bool,
+    path:&str,max:usize,read:&mut impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<Option<Vec<u8>>,()> {
+    let want=if forward {metadata.after(path)} else {metadata.before(path)};
+    match (read(path,max)?,want) {
+        (None,None)=>Ok(None),
+        (Some(image),Some(m)) if image.metadata==*m && image.data.len()<=max=>Ok(Some(image.data)),
+        _=>Err(()),
+    }
+}
+
+fn verify_pair_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+    mut read:impl FnMut(&str,usize)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    metadata.validate(journal).map_err(|_|PublishError::Journal)?;
+    let forward=matches!(record.decision,Decision::Confirmado|Decision::Probando);
+    verify_pair(record,journal,release,active_kernel,|path,max|
+        checked_metadata_read(metadata,forward,path,max,&mut read))?;
+    verify_release_kernel_identity(release,active_kernel,forward)
+}
+
+/// A2's new release identity must describe the exact measured kernel.
+/// Rollback may restore a pre-A2 A1 identity that predates the kernel field;
+/// the kernel pair and durable journal still bind that predecessor to the
+/// measured retained kernel. If a legacy identity contains the field, it
+/// must match just as strictly as a new release.
+fn verify_release_kernel_identity(release:&[u8],active_kernel:&super::journal::Contenido,
+    require_binding:bool)->Result<(),PublishError> {
+    let text=core::str::from_utf8(release).map_err(|_|PublishError::ActiveRoot)?;
+    let mut fields=text.lines().filter_map(|line|line.strip_prefix("kernel="));
+    let kernel=fields.next();
+    if fields.next().is_some() {return Err(PublishError::ActiveRoot);}
+    match kernel {
+        Some(value) if !value.is_empty() && value==active_kernel.hash=>Ok(()),
+        None if !require_binding=>Ok(()),
+        _=>Err(PublishError::ActiveRoot),
+    }
 }
 
 fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
@@ -195,6 +462,42 @@ pub mod guest_fixture {
     }
 }
 
+/// Format-4 publication capability. It cannot be constructed without
+/// the bound inventory, release manifest and active root evidence.
+pub struct BoundCertifiedPublication(BoundPublication);
+impl BoundCertifiedPublication {
+    pub fn prospective_record(&self)->&BoundBootRecord {&self.0.next}
+    pub fn current_record(&self)->&BootRecord {&self.0.verify_record}
+    pub fn journal(&self)->&Journal {&self.0.journal}
+    pub fn metadata(&self)->&super::metadata::NativeMetadata {&self.0.metadata}
+    pub fn slot_index(&self)->usize {self.0.slot_index()}
+}
+
+#[derive(Default)]
+pub struct BoundSession { uncertain:bool }
+impl BoundSession {
+    pub fn uncertain(&self)->bool {self.uncertain}
+    pub fn publish(&mut self,plan:&BoundCertifiedPublication,io:&mut impl DecisionIo)
+        ->Result<(),PublishError> {
+        if self.uncertain {return Err(PublishError::Uncertain);}
+        let plan=&plan.0;
+        let before=io.read_image().map_err(|_|PublishError::Read)?;
+        if before!=plan.before {return Err(PublishError::Changed);}
+        let slot:&[u8;NATIVE_SLOT_SIZE]=plan.publication.slot().try_into()
+            .map_err(|_|PublishError::Geometry)?;
+        self.uncertain=true;
+        let result=(||{
+            io.write_slot(plan.publication.offset()/NATIVE_SLOT_SIZE,slot)
+                .map_err(|_|PublishError::Write)?;
+            io.flush().map_err(|_|PublishError::Flush)?;
+            let after=io.read_image().map_err(|_|PublishError::Read)?;
+            plan.publication.verify(&after).map_err(|_|PublishError::Verify)
+        })();
+        if result.is_err(){io.fence_uncertain();}else{self.uncertain=false;}
+        result
+    }
+}
+
 /// A plan without active pair evidence cannot reach the I/O session.
 pub struct CertifiedPublication(TerminalPublication);
 impl CertifiedPublication {
@@ -244,7 +547,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::txn::{TxnId, TxnState, journal::Contenido};
+    use crate::txn::{TxnId, TxnState, journal::{Contenido,Progreso}};
     struct Disk { image: Vec<u8>, writes: usize, fail: u8, fenced: bool }
     impl DecisionIo for Disk {
         fn read_image(&mut self) -> Result<Vec<u8>, ()> {
@@ -274,6 +577,224 @@ mod tests {
         journal.kernel_nuevo=Some(Contenido{size:1,hash:"a".repeat(64)});
         (Disk{image,writes:0,fail:0,fenced:false},journal)
     }
+    struct A2Fixture {
+        image:Vec<u8>, record:BoundBootRecord, journal:Journal,
+        manifest:Vec<u8>, release_raw:Vec<u8>, transaction_raw:Vec<u8>,
+        metadata:super::super::metadata::NativeMetadata,
+        old_kernel:Contenido, new_kernel:Contenido,
+        old_release:Vec<u8>, new_release:Vec<u8>,
+        old_file:super::super::native_apply::FileImage,
+        new_file:super::super::native_apply::FileImage,
+    }
+    fn a2_fixture()->A2Fixture {
+        use alloc::collections::BTreeMap;
+        use super::super::{metadata::{FileMetadata,NativeMetadata,release::ReleaseMetadata},
+            journal::{Accion,Entrada,Progreso}};
+        let old_kernel=Contenido{size:10,hash:crate::hex_sha256(b"old-kernel")};
+        let new_kernel=Contenido{size:10,hash:crate::hex_sha256(b"new-kernel")};
+        let old_release=alloc::format!("version=1.0.0\nkernel={}\n",old_kernel.hash).into_bytes();
+        let new_release=alloc::format!("version=1.1.0\nkernel={}\n",new_kernel.hash).into_bytes();
+        let kernel_hash=new_kernel.hash.clone();
+        let file_hash=crate::hex_sha256(b"new");
+        let manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=a2-test\nfecha=2026-12-20\nkernel {kernel_hash} 10\npack {file_hash} 3\nf {file_hash} 0 3 bin/app\n").into_bytes();
+        let id=TxnId::from_manifest(&manifest);
+        let mut journal=Journal::nuevo(id,"1.1.0","1.0.0");
+        journal.estado=TxnState::Probando;journal.seq=5;
+        journal.kernel_anterior=Some(old_kernel.clone());
+        journal.kernel_nuevo=Some(new_kernel.clone());
+        let old_meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:10};
+        let new_meta=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        journal.entradas=alloc::vec![
+            Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                path:"bin/app".into(),respaldo:Some(Contenido{size:3,hash:crate::hex_sha256(b"old")}),
+                nuevo:Some(Contenido{size:3,hash:file_hash.clone()})},
+            Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+                path:"etc/soso-release".into(),respaldo:Some(Contenido{size:old_release.len() as u64,
+                    hash:crate::hex_sha256(&old_release)}),
+                nuevo:Some(Contenido{size:new_release.len() as u64,hash:crate::hex_sha256(&new_release)})},
+        ];
+        let release_new_meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:20};
+        let before=BTreeMap::from([("bin/app".into(),old_meta),("etc/soso-release".into(),old_meta)]);
+        let after=BTreeMap::from([("bin/app".into(),new_meta),("etc/soso-release".into(),release_new_meta)]);
+        let metadata=NativeMetadata::new(&journal,before,after.clone()).unwrap();
+        let transaction_raw=metadata.format(&journal).unwrap();
+        let release=ReleaseMetadata::new(&manifest,after).unwrap();
+        let release_raw=release.format(&manifest).unwrap();
+        let mut old=BootRecord::nuevo(Decision::Idle,id,"1.1.0","1.0.0",1);
+        old.elevar_suelo("1.0.0").unwrap();
+        let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",2).con_punto(id);
+        armed.elevar_suelo("1.0.0").unwrap();
+        let record=BoundBootRecord::new(armed,crate::sha256(&release_raw),
+            crate::sha256(&transaction_raw)).unwrap();
+        let mut image=alloc::vec![0;BootLayout::Native.size()];
+        let at=old.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&old.format_layout(BootLayout::Native).unwrap());
+        let at=record.decision().ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+        A2Fixture{image,record,journal,manifest,release_raw,transaction_raw,metadata,
+            old_kernel,new_kernel,old_release,new_release,
+            old_file:super::super::native_apply::FileImage{data:b"old".to_vec(),metadata:old_meta},
+            new_file:super::super::native_apply::FileImage{data:b"new".to_vec(),metadata:new_meta}}
+    }
+    fn a2_read<'a>(f:&'a A2Fixture,forward:bool,path:&str,_max:usize)
+        ->Result<Option<super::super::native_apply::FileImage>,()> {
+        if path=="bin/app" {return Ok(Some(if forward {f.new_file.clone()} else {f.old_file.clone()}));}
+        if path=="etc/soso-release" {
+            return Ok(Some(super::super::native_apply::FileImage{
+                data:if forward {f.new_release.clone()} else {f.old_release.clone()},
+                metadata:if forward {
+                    super::super::metadata::FileMetadata{uid:0,gid:0,mode:0o644,mtime:20}
+                } else {f.old_file.metadata},
+            }));
+        }
+        Err(())
+    }
+
+    #[test]
+    fn a2_trial_observation_requires_exact_root_metadata_and_kernel_identity() {
+        let f=a2_fixture();
+        let mut decision=f.record.decision().clone();
+        decision.seq+=1;
+        decision.decision=Decision::Probando;
+        let bound=BoundBootRecord::new(decision,f.record.release_metadata_digest(),
+            f.record.transaction_metadata_digest()).unwrap();
+        assert!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,&f.new_release,&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)).is_ok());
+        let wrong=|path:&str,max:usize| {
+            if path=="bin/app" {
+                Ok(Some(super::super::native_apply::FileImage{
+                    data:b"new".to_vec(),metadata:f.old_file.metadata,
+                }))
+            } else {a2_read(&f,true,path,max)}
+        };
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,&f.new_release,&f.new_kernel,wrong),Err(PublishError::ActiveRoot));
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,b"version=1.0.0\n",&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+        let mismatched=alloc::format!("version=1.1.0\nkernel={}\n",f.old_kernel.hash);
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,mismatched.as_bytes(),&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+        assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
+            &f.transaction_raw,b"version=1.1.0\n",&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+    }
+
+    #[test]
+    fn first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root() {
+        use alloc::collections::BTreeMap;
+        use super::super::{bootrec::BootRecord,metadata::{NativeMetadata,FileMetadata},
+            journal::Progreso};
+        let f=a2_fixture();
+        let mut journal=f.journal.clone();
+        journal.estado=TxnState::Armado;
+        journal.seq=3;
+        for entry in &mut journal.entradas {entry.progreso=Progreso::Respaldado;}
+        let before=BTreeMap::from([
+            ("bin/app".into(),*f.metadata.before("bin/app").unwrap()),
+            ("etc/soso-release".into(),*f.metadata.before("etc/soso-release").unwrap()),
+        ]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),*f.metadata.after("bin/app").unwrap()),
+            ("etc/soso-release".into(),*f.metadata.after("etc/soso-release").unwrap()),
+        ]);
+        let metadata=NativeMetadata::new(&journal,before,after).unwrap();
+        let transaction=metadata.format(&journal).unwrap();
+        let old_id=TxnId::from_manifest(b"previous stable release");
+        let mut old=BootRecord::nuevo(Decision::Idle,old_id,"1.0.0","1.0.0",1);
+        old.elevar_suelo("1.0.0").unwrap();
+        let mut image=alloc::vec![0;BootLayout::Native.size()];
+        let at=old.ranura()*NATIVE_SLOT_SIZE;
+        image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&old.format_layout(BootLayout::Native).unwrap());
+        let raw=journal.format();
+        let plan=BoundPublication::prepare_arm(&image,[None,Some(raw.as_slice())],
+            &f.manifest,&f.release_raw,crate::sha256(&f.release_raw),&transaction,4096,4096)
+            .unwrap().certify_pair(&f.old_release,&f.old_kernel,
+                |p,m|a2_read(&f,false,p,m)).unwrap();
+        let mut disk=Disk{image,writes:0,fail:0,fenced:false};
+        BoundSession::default().publish(&plan,&mut disk).unwrap();
+        let armed=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(armed.decision().decision,Decision::Armado);
+        assert_eq!(armed.decision().seq,2);
+        assert_eq!(armed.decision().version_anterior,"1.0.0");
+        assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image),Err(
+            super::super::bootrec::BootRecError::Registro(crate::RecordError::FormatoDesconocido(4))));
+    }
+
+    #[test]
+    fn bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps() {
+        let f=a2_fixture();
+        let jraw=f.journal.format();
+        let copies=[None,Some(jraw.as_slice())];
+        let plan=BoundPublication::prepare_trial(&f.image,copies,&f.record,&f.manifest,
+            &f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        let mut disk=Disk{image:f.image.clone(),writes:0,fail:0,fenced:false};
+        let mut session=BoundSession::default();
+        session.publish(&plan,&mut disk).unwrap();
+        let trial=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(trial.decision().decision,Decision::Probando);
+
+        let mut confirmed_j=f.journal.clone();
+        confirmed_j.estado=TxnState::Confirmado;confirmed_j.seq+=1;
+        let confirmed_raw=confirmed_j.format();
+        let confirm_copies=[Some(confirmed_raw.as_slice()),Some(jraw.as_slice())];
+        let confirm=BoundPublication::prepare_confirm(&disk.image,confirm_copies,&trial,
+            &f.manifest,&f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        session.publish(&confirm,&mut disk).unwrap();
+        let stable=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(stable.decision().decision,Decision::Confirmado);
+
+        let request=BoundPublication::prepare_revert_request(&disk.image,confirm_copies,&stable,
+            &f.manifest,&f.release_raw,&f.transaction_raw,&f.new_release,&f.new_kernel,
+            |p,m|a2_read(&f,true,p,m),4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        session.publish(&request,&mut disk).unwrap();
+        let reverting=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!(reverting.decision().decision,Decision::Revertir);
+
+        let mut reverting_j=confirmed_j.clone();
+        reverting_j.estado=TxnState::Revirtiendo;reverting_j.seq+=1;
+        let mut restored_one=reverting_j.clone();
+        restored_one.seq+=1;restored_one.entradas[0].progreso=Progreso::Restaurado;
+        let mut restored_two=restored_one.clone();
+        restored_two.seq+=1;restored_two.entradas[1].progreso=Progreso::Restaurado;
+        let mut reverted=restored_two.clone();
+        reverted.seq+=1;reverted.estado=TxnState::Revertido;
+        let raw_reverting=reverting_j.format();
+        let raw_one=restored_one.format();
+        let raw_two=restored_two.format();
+        let raw_reverted=reverted.format();
+        let rollback_copies=[Some(raw_reverted.as_slice()),Some(raw_two.as_slice())];
+        assert!(Journal::pick_native(rollback_copies).is_ok());
+        let finish=BoundPublication::prepare_revert_complete(&disk.image,rollback_copies,&reverting,
+            &f.manifest,&f.release_raw,&f.transaction_raw,&f.old_release,&f.old_kernel,
+            |p,m|a2_read(&f,false,p,m),4096,4096).unwrap()
+            .certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+        session.publish(&finish,&mut disk).unwrap();
+        assert_eq!(BoundBootRecord::pick(&disk.image).unwrap().decision().decision,Decision::Revertido);
+        assert_eq!(disk.writes,4);
+    }
+
+    #[test]
+    fn bound_publication_fences_every_uncertain_efi_write_boundary() {
+        let f=a2_fixture();
+        let raw=f.journal.format();
+        let plan=BoundPublication::prepare_trial(&f.image,[None,Some(&raw)],&f.record,
+            &f.manifest,&f.release_raw,&f.transaction_raw,4096,4096).unwrap()
+            .certify_pair(&f.new_release,&f.new_kernel,|p,m|a2_read(&f,true,p,m)).unwrap();
+        for fail in [1,2,3,4] {
+            let mut disk=Disk{image:f.image.clone(),writes:0,fail,fenced:false};
+            let mut session=BoundSession::default();
+            assert!(session.publish(&plan,&mut disk).is_err());
+            assert!(disk.fenced);
+            assert!(session.uncertain());
+        }
+    }
+
     #[test]
     fn only_terminal_evidence_and_native_alignment_authorize_plan() {
         let (mut disk,mut j)=fixture();
@@ -343,6 +864,63 @@ mod tests {
             assert_eq!(path,"bin/app"); assert_eq!(max,3); Ok(Some(b"new".to_vec()))
         }).is_ok());
     }
+    #[test]
+    fn a2_new_release_binds_kernel_but_rollback_accepts_legacy_a1_identity() {
+        let kernel=Contenido{size:7,hash:crate::hex_sha256(b"kernel")};
+        let legacy=b"version=1.0.0\nbuild=a1\nfecha=2026-12-20\n";
+        let bound=alloc::format!("version=1.1.0\nkernel={}\n",kernel.hash);
+        let wrong=alloc::format!("version=1.0.0\nkernel={}\n",crate::hex_sha256(b"other"));
+        let duplicate=alloc::format!("kernel={}\nkernel={}\n",kernel.hash,kernel.hash);
+
+        assert!(verify_release_kernel_identity(legacy,&kernel,false).is_ok());
+        assert_eq!(verify_release_kernel_identity(legacy,&kernel,true),Err(PublishError::ActiveRoot));
+        assert!(verify_release_kernel_identity(bound.as_bytes(),&kernel,true).is_ok());
+        assert_eq!(verify_release_kernel_identity(wrong.as_bytes(),&kernel,false),Err(PublishError::ActiveRoot));
+        assert_eq!(verify_release_kernel_identity(duplicate.as_bytes(),&kernel,false),Err(PublishError::ActiveRoot));
+    }
+
+    #[test]
+    fn metadata_terminal_and_trial_require_complete_file_images() {
+        use alloc::collections::BTreeMap;
+        use crate::txn::{journal::{Accion,Entrada,Progreso},
+            metadata::{FileMetadata,NativeMetadata},native_apply::FileImage};
+        let (disk,mut j)=fixture();
+        let k=j.kernel_nuevo.clone().unwrap();
+        j.kernel_anterior=Some(k.clone());
+        let new_release=alloc::format!("version=1.1.0\nkernel={}\n",k.hash);
+        let old_release=alloc::format!("version=1.0.0\nkernel={}\n",k.hash);
+        let content=Contenido{size:3,hash:crate::hex_sha256(b"sam")};
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),nuevo:Some(content.clone()),respaldo:Some(content)});
+        let old=FileMetadata{uid:7,gid:9,mode:0o640,mtime:10};
+        let new=FileMetadata{uid:0,gid:0,mode:0o755,mtime:20};
+        let meta=NativeMetadata::new(&j,BTreeMap::from([("bin/app".into(),old)]),
+            BTreeMap::from([("bin/app".into(),new)])).unwrap();
+        let plan=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        let image=|metadata|Ok(Some(FileImage{data:b"sam".to_vec(),metadata}));
+        for wrong in [old,FileMetadata{uid:7,..new},FileMetadata{gid:9,..new},
+            FileMetadata{mode:0o700,..new},FileMetadata{mtime:21,..new}] {
+            assert!(matches!(plan().certify_pair_with_metadata(new_release.as_bytes(),&k,&meta,
+                |_,_|image(wrong)),Err(PublishError::ActiveRoot)));
+        }
+        assert!(plan().certify_pair_with_metadata(new_release.as_bytes(),&k,&meta,
+            |_,_|image(new)).is_ok());
+        let mut r=BootRecord::pick_layout(BootLayout::Native,&disk.image).unwrap();
+        r.punto=Some(r.id);
+        j.estado=TxnState::Probando;
+        assert!(observe_trial_with_metadata(&r,&j,new_release.as_bytes(),&k,&meta,
+            |_,_|image(new)).is_ok());
+        assert_eq!(observe_trial_with_metadata(&r,&j,new_release.as_bytes(),&k,&meta,
+            |_,_|image(old)),Err(PublishError::ActiveRoot));
+        j.estado=TxnState::Revertido;
+        j.entradas[0].progreso=Progreso::Restaurado;
+        let reverse=||TerminalPublication::prepare(&disk.image,&j,4096,4096).unwrap();
+        assert!(reverse().certify_pair_with_metadata(old_release.as_bytes(),&k,&meta,
+            |_,_|image(old)).is_ok());
+        assert!(matches!(reverse().certify_pair_with_metadata(old_release.as_bytes(),&k,&meta,
+            |_,_|image(new)),Err(PublishError::ActiveRoot)));
+    }
+
     #[test]
     fn reversal_requires_restored_bytes_and_absence_of_created_files() {
         use crate::txn::journal::{Accion, Entrada, Progreso};

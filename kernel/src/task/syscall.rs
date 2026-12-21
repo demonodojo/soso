@@ -365,7 +365,7 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
         abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
         abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
-        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM => Some(HostDevice::Firmware),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 => Some(HostDevice::Firmware),
         abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
@@ -664,6 +664,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_READLINK => sys_readlink(a1,a2,a3,a4),
         abi::SYS_LSTAT => sys_lstat(a1,a2,a3),
         abi::SYS_STAT_V12 => sys_stat_v12(a1,a2,a3),
+        abi::SYS_OTA_KERNEL_IDENTITY => sys_ota_kernel_identity(a1),
         abi::SYS_LINK => sys_link(a1,a2,a3,a4),
         abi::SYS_VERSION => sys_version(a1, a2),
         abi::SYS_UPD_WRITE => sys_upd_write(a1, a2, a3, a4),
@@ -697,6 +698,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
         abi::SYS_FSINFO => sys_fsinfo(a1),
         abi::SYS_TXN_CONFIRM => sys_txn_confirm(),
+        abi::SYS_TXN_ARM_A2 => sys_txn_arm_a2(),
         abi::SYS_PING => sys_ping(a1, a2),
         abi::SYS_TXN_LOCK => sys_txn_lock(a1, a2),
         abi::SYS_PSLIST => sys_pslist(a1, a2),
@@ -2621,6 +2623,27 @@ fn v12_native_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64)
         core::mem::size_of::<abi::Stat>()) };
     linux_copyout(out, bytes)
 }
+fn sys_ota_kernel_identity(out:u64)->Result<u64,i64> {
+    #[cfg(feature="v12-test-ota-guest-write")]
+    {
+        if !super::v12_io::installed_root() || super::v12_io::ota_quarantined() {
+            return Err(-abi::EACCES);
+        }
+        let measured=crate::ota_boot_identity::measured().ok_or(-abi::ENOTSUP)?;
+        let hash=soso_update_core::hash::decode_hex_sha256(&measured.hash).ok_or(-abi::EIO)?;
+        let identity=abi::OtaKernelIdentity{size:measured.size,sha256:hash};
+        let bytes=unsafe{core::slice::from_raw_parts(
+            (&identity as *const abi::OtaKernelIdentity).cast::<u8>(),
+            core::mem::size_of::<abi::OtaKernelIdentity>())};
+        linux_copyout(out,bytes)
+    }
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    {
+        let _=out;
+        Err(-abi::ENOTSUP)
+    }
+}
+
 fn sys_stat_v12(path_ptr:u64,path_len:u64,out:u64)->Result<u64,i64> {
     let raw=user_str(path_ptr,path_len)?;
     let raw=v12_route(&raw);
@@ -4207,7 +4230,10 @@ fn sys_version(buf: u64, len: u64) -> Result<u64, i64> {
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
     // Reject before copying a user-provided buffer or allocating memory.
-    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
+    if crate::drivers::updslot::ota_disabled()
+        && !crate::drivers::updslot::native_stage_write_allowed(which) {
+        return Err(-abi::EROFS);
+    }
     if which==abi::UPD_WHICH_POLICY {return Err(-abi::EINVAL);}
     if len == 0 {
         return Ok(0);
@@ -5707,13 +5733,44 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.
 #[cfg(feature = "drv-live-disk")]
-fn sys_txn_confirm() -> Result<u64, i64> {
-    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
-    if crate::drivers::txnaplica::confirmar() {
-        Ok(0)
-    } else {
-        Err(-abi::EIO)
+fn sys_txn_arm_a2()->Result<u64,i64> {
+    if super::current_pid()<=1 {return Err(-abi::EPERM);}
+    if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::txnlock::estado(super::current_pid())==abi::TXN_LOCK_MIA {
+            return match crate::drivers::live_disk::arm_a2() {
+                Ok(())=>Ok(0),
+                Err(e)=>{
+                    crate::println!("V12_OTA_A2_ARM_SYSCALL_REJECTED: {e}");
+                    Err(-abi::EIO)
+                }
+            };
+        }
+        return Err(-abi::EROFS);
     }
+    // Production native OTA is deliberately not enabled in this phase.
+    Err(-abi::EROFS)
+}
+#[cfg(not(feature = "drv-live-disk"))]
+fn sys_txn_arm_a2()->Result<u64,i64> {Err(-abi::ENOSYS)}
+
+#[cfg(feature = "drv-live-disk")]
+fn sys_txn_confirm() -> Result<u64, i64> {
+    // Only PID 1 may accredit a candidate, after its shell-readiness gate.
+    if super::current_pid()!=1 {return Err(-abi::EPERM);}
+    if crate::task::v12_io::root_test() {
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if crate::task::v12_io::installed_root()
+            && crate::drivers::nvme::is_ota_guest_fixture() {
+            return if crate::drivers::txnaplica::confirmar(){Ok(0)}else{Err(-abi::EIO)};
+        }
+        // Read-only V12 boots have no public confirmation writer.
+        return Ok(0);
+    }
+    if crate::drivers::updslot::ota_disabled() {return Err(-abi::EROFS);}
+    if crate::drivers::txnaplica::confirmar() {Ok(0)} else {Err(-abi::EIO)}
 }
 
 #[cfg(not(feature = "drv-live-disk"))]

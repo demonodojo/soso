@@ -184,6 +184,15 @@ fn main() {
             unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
             test_install::run(true);
         }
+        "test-install-v12-a2" => {
+            // Disposable QEMU-only shim and kernel writers. Never use on
+            // hardware; the production shim and OTA policy remain read-only.
+            unsafe {
+                std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
+                std::env::set_var("SOSO_A2_TEST_SHIM","1");
+            }
+            test_install::run(true);
+        }
         "ota-check-boot-pins" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [image, release, shim, loader, kernel] = args.as_slice() else {
@@ -923,6 +932,23 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     let kernel_elf = std::env::var_os("SOSO_KERNEL_ELF")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target/kernel/x86_64-soso/debug/kernel"));
+    // The disposable OTA writer builds must measure the exact compact ELF
+    // placed in the ESP. Strip before packaging, never after booting.
+    let kernel_elf = if feats.iter().any(|f| f == "v12-test-ota-guest-write"
+        || f == "v12-native-ota-writer-dev") {
+        assert!(std::env::var_os("SOSO_KERNEL_ELF").is_none(),
+            "A2 fixture requires the freshly built development ELF");
+        let dir = root.join("target");
+        let bytes = test_install::terminal_rehearsal_kernel_elf(&root, &dir)
+            .expect("compact A2 boot ELF");
+        let compact = dir.join("a2-boot-kernel.elf");
+        std::fs::write(&compact, &bytes).expect("write compact A2 boot ELF");
+        println!("A2 boot ELF: {} bytes, SHA-256 {}", bytes.len(),
+            soso_update_core::hex_sha256(&bytes));
+        compact
+    } else {
+        kernel_elf
+    };
     let mut builder = bootloader::DiskImageBuilder::new(kernel_elf);
 
     // Shim UEFI de diagnóstico (boot-shim/): el loader real viaja como
@@ -930,11 +956,15 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // llegó a ejecutarnos. bootx64.efi se sustituye por el shim tras generar
     // la imagen (el builder no permite pisar sus ficheros internos).
     let shim = build_boot_shim(&root);
-    if shim.is_some() {
-        if let Some(loader) = uefi_loader_bytes(&root) {
-            builder.set_file_contents("efi/boot/bootsoso.efi".into(), loader);
-            builder.set_file_contents("bootmark.txt".into(), vec![b'\n'; 4096]);
-        }
+    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(), Ok("1")) {
+        assert!(shim.is_some(), "A2 fixture requires its experimental UEFI shim");
+    }
+    if let Some(ref shim) = shim {
+        // Allocate the shim at its actual size. After building, exchange its
+        // directory allocation with the builder's real BOOTX64.EFI.
+        builder.set_file_contents("efi/boot/bootsoso.efi".into(),
+            std::fs::read(shim).expect("read boot-shim.efi"));
+        builder.set_file_contents("bootmark.txt".into(), vec![b'\n'; 4096]);
     }
     if reserve_update_slots {
         builder.set_file_contents("SOSOUPD.TXT".into(), vec![b'\n'; soso_abi::UPD_MAILBOX_SIZE]);
@@ -945,6 +975,14 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
         builder.set_file_contents(
             "SOSOKRN.MET".into(),
             vec![b'\n'; soso_update_core::KERNEL_META_SIZE],
+        );
+        builder.set_file_contents(
+            "SOSONXT.BIN".into(),
+            vec![0u8; soso_update_core::UPD_KERNEL_SLOT_SIZE],
+        );
+        builder.set_file_contents(
+            "SOSONXT.MET".into(),
+            vec![b'\n'; soso_abi::UPD_KERNEL_STAGE_META_SIZE],
         );
         println!(
             "ESP: huecos de actualización (SOSOUPD.TXT + SOSOKRN.BIN {} MiB + SOSOKRN.MET)",
@@ -991,18 +1029,22 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     let target_dir = root.join("target/boot-shim");
     let mut cmd = Command::new("cargo");
     as_user::apply_invoking_user(&mut cmd);
-    let status = cmd
-        .args([
-            "build",
-            "--manifest-path",
-            root.join("boot-shim/Cargo.toml").to_str().unwrap(),
-            "--release",
-            "--target",
-            "x86_64-unknown-uefi",
-            "--target-dir",
-            target_dir.to_str().unwrap(),
-        ])
-        .status();
+    let mut args=vec![
+        "build".to_string(),
+        "--manifest-path".to_string(),
+        root.join("boot-shim/Cargo.toml").to_str().unwrap().to_string(),
+        "--release".to_string(),
+        "--target".to_string(),
+        "x86_64-unknown-uefi".to_string(),
+        "--target-dir".to_string(),
+        target_dir.to_str().unwrap().to_string(),
+    ];
+    // This feature is never enabled in release images by default. It exists
+    // solely for disposable QEMU A2 guest fixtures.
+    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(),Ok("1")) {
+        args.extend(["--features".into(),"a2-test-writer".into()]);
+    }
+    let status=cmd.args(&args).status();
     if !matches!(&status, Ok(s) if s.success()) {
         eprintln!(
             "xtask: aviso: boot-shim no compiló (¿rustup target add x86_64-unknown-uefi?); \
@@ -1014,46 +1056,26 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     efi.exists().then_some(efi)
 }
 
-/// Extrae los bytes del bootloader UEFI embebido en el crate `bootloader`
-/// (no hay API pública directa; la carpeta TFTP lo escribe como `bootloader`).
-fn uefi_loader_bytes(root: &Path) -> Option<Vec<u8>> {
-    let dir = root.join("target/boot-shim/tftp");
-    std::fs::create_dir_all(&dir).ok()?;
-    bootloader::DiskImageBuilder::empty()
-        .create_uefi_tftp_folder(&dir)
-        .ok()?;
-    std::fs::read(dir.join("bootloader")).ok()
-}
-
-/// Sustituye in situ el contenido de efi/boot/bootx64.efi de la imagen UEFI
-/// por el shim (los clusters sobrantes quedan a cero; LoadImage usa las
-/// cabeceras PE, no el tamaño del fichero).
+/// Install the shim by exchanging the two already allocated EFI files.
+/// Never return a partially prepared image to the QEMU or release caller.
 fn install_boot_shim(uefi_img: &Path, shim: &Path) {
     let data = std::fs::read(shim).expect("leer boot-shim.efi");
-    let Some(p1) = gpt_first_partition_lba(uefi_img) else {
-        eprintln!("xtask: aviso: sin GPT en la imagen UEFI; shim no instalado");
-        return;
-    };
-    match fat32_write::overwrite_in_dir(
-        uefi_img,
-        p1,
-        &[*b"EFI        ", *b"BOOT       "],
-        b"BOOTX64 EFI",
-        &data,
-    ) {
-        Ok(orig) => {
-            let pe_ok = data.len() >= 2 && data[0] == b'M' && data[1] == b'Z';
-            if pe_ok {
-                println!(
-                    "shim UEFI OK: bootx64.efi ← boot-shim ({} B; loader real {orig} B en efi/boot/bootsoso.efi)",
-                    data.len()
-                );
-            } else {
-                eprintln!("xtask: aviso: bootx64.efi instalado pero sin cabecera PE");
-            }
-        }
-        Err(e) => eprintln!("xtask: aviso: no pude instalar el shim UEFI: {e}"),
-    }
+    let p1 = gpt_first_partition_lba(uefi_img).expect("GPT missing from UEFI image");
+    let dir = [*b"EFI        ", *b"BOOT       "];
+    let loader = fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTX64 EFI")
+        .expect("read original EFI loader");
+    assert!(data.starts_with(b"MZ") && loader.starts_with(b"MZ"),
+        "invalid PE header in UEFI images");
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTSOSOEFI")
+        .expect("read allocated shim"), data);
+    fat32_write::swap_offline_file_allocations(uefi_img, p1, &dir,
+        b"BOOTX64 EFI", b"BOOTSOSOEFI").expect("install UEFI shim");
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTX64 EFI")
+        .expect("verify installed shim"), data);
+    assert_eq!(fat32_write::read_in_dir(uefi_img, p1, &dir, b"BOOTSOSOEFI")
+        .expect("verify retained loader"), loader);
+    println!("shim UEFI OK: bootx64.efi ← boot-shim ({} B; loader real {} B en efi/boot/bootsoso.efi)",
+        data.len(), loader.len());
 }
 
 /// Primer LBA de la partición 1 leyendo la cabecera GPT de la imagen.
@@ -1129,10 +1151,15 @@ pub(crate) fn build_user() -> bool {
     // disco del proyecto tenga sitio.
     let tmp = root.join("target/tmp");
     std::fs::create_dir_all(&tmp).expect("no se pudo crear target/tmp");
+    let mut build_args=vec!["build","--release"];
+    if std::env::var_os("SOSO_V12_TEST_OTA_GUEST_WRITE").is_some() {
+        build_args.extend(["--features","soso-update/v12-test-ota-guest-write"]);
+    }
+    build_args.push("--target-dir");
     let status = cmd
         .env("TMPDIR", &tmp)
         .current_dir(root.join("user"))
-        .args(["build", "--release", "--target-dir"])
+        .args(build_args)
         .arg(root.join("target/user"))
         .status()
         .expect("no se pudo compilar user/");

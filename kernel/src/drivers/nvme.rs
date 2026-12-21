@@ -676,7 +676,7 @@ pub(super) fn ota_atomic_evidence() -> Option<soso_update_core::txn::nvme_atomic
 
 /// This is only a disposable-test selector, not trusted hardware identity.
 #[cfg(feature = "v12-test-ota-guest-write")]
-pub(super) fn is_ota_guest_fixture() -> bool {
+pub(crate) fn is_ota_guest_fixture() -> bool {
     if present_slot(1) { return false; }
     slot_ctrl(0).is_some_and(|c| c.lock().ota_guest_fixture)
 }

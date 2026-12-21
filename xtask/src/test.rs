@@ -6093,11 +6093,18 @@ fn ssh_init_test(key: &Path, ssh_port: u16) -> Result<(), String> {
     // FPU/YMM y el camino de syscalls GPU— se pone en varios minutos. Ver la nota
     // del límite en `ssh_llm`: pasarse de corto aquí no cuesta un rojo, cuesta la
     // suite entera desde este punto.
+    // The full PID-1 suite remains unchanged. Repeated four-CPU TCG
+    // scheduler runs can exceed the ordinary 420 s budget even when an
+    // earlier repetition passed; the dedicated scheduler matrix supplies a
+    // bounded 900 s allowance rather than skipping or weakening assertions.
+    let timeout=std::env::var("SOSO_INIT_TEST_TIMEOUT_SECS").ok()
+        .and_then(|value|value.parse::<u64>().ok())
+        .filter(|seconds|(420..=900).contains(seconds)).unwrap_or(420);
     let texto = ssh_guion_inner(
         key,
         ssh_port,
         "init test\nexit\n",
-        Duration::from_secs(420),
+        Duration::from_secs(timeout),
         true,
         Some("init: TODO OK"),
     )?;

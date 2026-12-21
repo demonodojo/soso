@@ -8,8 +8,9 @@ use crate::live_models;
 
 /// Hueco de `kernel-x86_64` en la ESP live (el mismo tope que SOSOKRN / OTA).
 pub const LIVE_KERNEL_SLOT: usize = soso_update_core::UPD_KERNEL_SLOT_SIZE;
-/// p1 live: kernel 64 + SOSOKRN 64 + FAT/EFI/huecos.
-pub const LIVE_ESP_BYTES: u64 = 192 * 1024 * 1024;
+/// p1 live/installed: active kernel + retained SOSOKRN + candidate SOSONXT,
+/// plus 64 MiB for FAT, EFI loaders and transaction metadata.
+pub const LIVE_ESP_BYTES: u64 = 3 * LIVE_KERNEL_SLOT as u64 + 64 * 1024 * 1024;
 
 /// Perfil live: `SOSO_DRIVERS` si está definido; si no, `live-usb` (GPU GA107 incluida).
 pub(crate) fn live_driver_profile() -> DriverProfile {
@@ -891,8 +892,14 @@ pub(crate) fn create_esp_slots(live: &Path) {
     create_esp_file(live, b"SOSOUPD ", b"TXT", 4096);
     create_esp_file(live, b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE);
     create_esp_file(live, b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE);
+    // The active kernel (SOSOKRN) and the staged A2 candidate (SOSONXT)
+    // are distinct 64 MiB contiguous files. Keep the candidate's metadata
+    // slot at the exact ABI size so a fresh install is A2-capable before its
+    // first installed boot; live boot itself remains read-only.
     create_esp_file(live, b"SOSOKRN ", b"BIN", LIVE_KERNEL_SLOT);
-    create_esp_file(live, b"SOSOKRN ", b"MET", 512);
+    create_esp_file(live, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE);
+    create_esp_file(live, b"SOSONXT ", b"BIN", LIVE_KERNEL_SLOT);
+    create_esp_file(live, b"SOSONXT ", b"MET", soso_update_core::txn::kernel_pair::IMAGE_SIZE);
 }
 
 pub(crate) fn pad_live_kernel_slot(live: &Path) {
@@ -1690,6 +1697,23 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn esp_reserves_three_kernel_slots_and_fat_headroom() {
+        assert!(LIVE_ESP_BYTES >= 3 * LIVE_KERNEL_SLOT as u64 + 64 * MIB);
+        assert_eq!(LIVE_ESP_BYTES % MIB, 0);
+    }
+
+    #[test]
+    fn live_esp_a2_candidate_slots_match_the_migration_contract() {
+        let find = |name: &str| soso_update_core::migracion::HUECOS
+            .iter().find(|slot| slot.nombre == name)
+            .unwrap_or_else(|| panic!("missing ESP migration slot {name}"));
+        assert_eq!(find("SOSONXT.BIN").tamano, LIVE_KERNEL_SLOT);
+        assert_eq!(find("SOSONXT.MET").tamano, soso_update_core::txn::kernel_pair::IMAGE_SIZE);
+        assert_eq!(find("SOSONXT.MET").tamano, soso_abi::UPD_KERNEL_STAGE_META_SIZE);
+    }
+
 
     #[test]
     fn rootfs_pequeno_recibe_cuatro_gib_de_holgura() {

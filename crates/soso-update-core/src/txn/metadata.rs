@@ -81,10 +81,409 @@ impl BackupMetadata {
     }
 }
 
+/// Separate versioned native inventory: both sides of each operation are
+/// explicit. Do not reinterpret a legacy backup-only record as this format.
+/// This record detects mismatched inventories, not adversarial tampering;
+/// the caller must independently authenticate the release and own the store.
+const NATIVE_MAGIC:&str="SOSOTXN native metadata";
+const NATIVE_FORMAT:u16=1;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeMetadata {
+    id:TxnId,
+    inventory:String,
+    before:BTreeMap<String,FileMetadata>,
+    after:BTreeMap<String,FileMetadata>,
+}
+
+fn native_path(path:&str)->bool {
+    valid_path(path) && super::journal::ruta_nativa(path)
+        && (crate::es_administrada(path) || path=="etc/soso-release")
+}
+
+fn inventory_hash(j:&super::journal::Journal)->Result<String,MetadataError> {
+    j.validate_native().map_err(|_|MetadataError::Inventory)?;
+    if j.entradas.is_empty() || j.entradas.len()>16384 {
+        return Err(MetadataError::Inventory);
+    }
+    // Bind immutable identity, action, paths, both content hashes and
+    // both kernels. Progress and sequence legitimately change on resume.
+    let mut stable=j.clone();
+    stable.seq=0;
+    stable.estado=super::TxnState::Descargando;
+    for e in &mut stable.entradas {
+        e.progreso=super::journal::Progreso::Pendiente;
+        if !native_path(&e.path) {return Err(MetadataError::Invalid);}
+    }
+    let bytes=stable.format();
+    if bytes.len()>super::history::MAX_RECORD {return Err(MetadataError::Inventory);}
+    Ok(crate::hex_sha256(&bytes))
+}
+
+impl NativeMetadata {
+    pub fn new(j:&super::journal::Journal,before:BTreeMap<String,FileMetadata>,
+        after:BTreeMap<String,FileMetadata>)->Result<Self,MetadataError> {
+        let m=Self{id:j.id,inventory:inventory_hash(j)?,before,after};
+        m.validate(j)?;
+        Ok(m)
+    }
+    pub fn id(&self)->TxnId {self.id}
+    pub fn before(&self,path:&str)->Option<&FileMetadata> {self.before.get(path)}
+    pub fn after(&self,path:&str)->Option<&FileMetadata> {self.after.get(path)}
+    pub fn validate(&self,j:&super::journal::Journal)->Result<(),MetadataError> {
+        if self.id!=j.id || self.inventory!=inventory_hash(j)? {
+            return Err(MetadataError::Inventory);
+        }
+        let mut old_count=0usize;
+        let mut new_count=0usize;
+        for e in &j.entradas {
+            let before=self.before(&e.path);
+            let after=self.after(&e.path);
+            if before.is_some()!=e.respaldo.is_some() || after.is_some()!=e.nuevo.is_some()
+                || [before,after].into_iter().flatten().any(|m|
+                    m.uid==u32::MAX || m.gid==u32::MAX || m.mode&!0o777!=0) {
+                return Err(MetadataError::Inventory);
+            }
+            old_count+=usize::from(before.is_some());
+            new_count+=usize::from(after.is_some());
+            // The release identity is never a create/delete operation.
+            if e.path=="etc/soso-release" && e.accion!=super::journal::Accion::Reemplazar {
+                return Err(MetadataError::Inventory);
+            }
+        }
+        if old_count!=self.before.len() || new_count!=self.after.len() {
+            return Err(MetadataError::Inventory);
+        }
+        Ok(())
+    }
+    pub fn format(&self,j:&super::journal::Journal)->Result<Vec<u8>,MetadataError> {
+        self.validate(j)?;
+        let mut body=format!("id={}\ninventory={}\n",self.id.to_hex(),self.inventory);
+        for (side,files) in [("old",&self.before),("new",&self.after)] {
+            for (path,m) in files {
+                body.push_str(&format!("{side} {} {} {:o} {} {}\n",m.uid,m.gid,m.mode,m.mtime,path));
+            }
+        }
+        let raw=record::frame(NATIVE_MAGIC,NATIVE_FORMAT,1,&body);
+        if raw.len()>super::history::MAX_RECORD {return Err(MetadataError::Inventory);}
+        Ok(raw)
+    }
+    pub fn parse(raw:&[u8],j:&super::journal::Journal)->Result<Self,MetadataError> {
+        if raw.len()>super::history::MAX_RECORD {return Err(MetadataError::Inventory);}
+        let f=record::parse(NATIVE_MAGIC,NATIVE_FORMAT,raw).map_err(MetadataError::Record)?;
+        if f.formato!=NATIVE_FORMAT || f.seq!=1 {return Err(MetadataError::Invalid);}
+        let mut lines=f.body.lines();
+        let id=lines.next().and_then(|l|l.strip_prefix("id="))
+            .and_then(TxnId::from_hex).ok_or(MetadataError::Invalid)?;
+        let inventory=lines.next().and_then(|l|l.strip_prefix("inventory="))
+            .ok_or(MetadataError::Invalid)?.into();
+        let mut before=BTreeMap::new();
+        let mut after=BTreeMap::new();
+        for line in lines {
+            let mut fields=line.splitn(6,' ');
+            let files=match fields.next() {
+                Some("old")=>&mut before, Some("new")=>&mut after,
+                _=>return Err(MetadataError::Invalid),
+            };
+            let uid=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+            let gid=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+            let mode=fields.next().and_then(|v|u16::from_str_radix(v,8).ok()).ok_or(MetadataError::Invalid)?;
+            let mtime=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+            let path=fields.next().ok_or(MetadataError::Invalid)?;
+            if !native_path(path)||!valid_mode(mode) {return Err(MetadataError::Invalid);}
+            if files.insert(path.into(),FileMetadata{uid,gid,mode,mtime}).is_some() {
+                return Err(MetadataError::Duplicate);
+            }
+        }
+        let m=Self{id,inventory,before,after};
+        m.validate(j)?;
+        // Reject noncanonical forms and unexpected fields, even with valid CRC.
+        if m.format(j)?.as_slice()!=raw {return Err(MetadataError::Invalid);}
+        Ok(m)
+    }
+}
+
+/// Publisher-side metadata for the target release. The envelope is
+/// independent of installation-specific backups. Both its digest and the
+/// manifest digest must come from the trusted release admission path.
+#[cfg(feature = "full")]
+pub mod release {
+    use super::*;
+    use crate::{Manifest,hash::Hash256};
+    use super::super::journal::{Accion,Journal};
+
+    const MAGIC:&str="SOSOREL native metadata";
+    const FORMAT:u16=1;
+
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    pub struct ReleaseMetadata {
+        manifest:Hash256,
+        files:BTreeMap<String,FileMetadata>,
+    }
+
+    /// Construct the initial bound decision only after validating both
+    /// trusted publisher digests and the exact durable local inventory.
+    /// The caller still has to certify backup bytes, current kernel and
+    /// storage geometry before publication. This function performs no I/O.
+    pub fn bind_armed_decision(decision:super::super::bootrec::BootRecord,j:&Journal,
+        manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        expected_manifest:Hash256,expected_release_metadata:Hash256)
+        ->Result<super::super::bootrec::BoundBootRecord,MetadataError> {
+        use super::super::{TxnState,bootrec::{Decision,BoundBootRecord}};
+        if decision.decision!=Decision::Armado || j.estado!=TxnState::Armado
+            || decision.id!=j.id || decision.version_nueva!=j.version_nueva
+            || decision.version_anterior!=j.version_anterior {
+            return Err(MetadataError::Inventory);
+        }
+        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,expected_manifest,
+            expected_release_metadata)?;
+        let metadata=NativeMetadata::parse(transaction_raw,j)?;
+        release.validate_transaction(manifest_bytes,j,&metadata)?;
+        BoundBootRecord::new(decision,expected_release_metadata,crate::sha256(transaction_raw))
+            .map_err(|_|MetadataError::Inventory)
+    }
+
+    impl ReleaseMetadata {
+        pub fn len(&self)->usize {self.files.len()}
+        /// Metadata for one publisher-managed target path.
+        pub fn metadata(&self,path:&str)->Option<&FileMetadata> {self.files.get(path)}
+
+        /// Canonical target inventory, in path order.
+        pub fn iter(&self)->impl Iterator<Item=(&str,&FileMetadata)> {
+            self.files.iter().map(|(path,metadata)|(path.as_str(),metadata))
+        }
+
+        pub fn new(manifest_bytes:&[u8],files:BTreeMap<String,FileMetadata>)
+            ->Result<Self,MetadataError> {
+            let m=Self{manifest:crate::sha256(manifest_bytes),files};
+            m.check_manifest(manifest_bytes)?;
+            Ok(m)
+        }
+
+        fn check_manifest(&self,raw:&[u8])->Result<Manifest,MetadataError> {
+            if raw.len()>super::super::history::MAX_RECORD || crate::sha256(raw)!=self.manifest {
+                return Err(MetadataError::Inventory);
+            }
+            let text=core::str::from_utf8(raw).map_err(|_|MetadataError::Invalid)?;
+            let manifest=Manifest::parse(text).map_err(|_|MetadataError::Invalid)?;
+            manifest.validate().map_err(|_|MetadataError::Invalid)?;
+            // This A2 format uses the existing managed-file policy plus
+            // the generated release identity (not shipped in rootfs.pack).
+            let mut paths=alloc::collections::BTreeSet::new();
+            for entry in &manifest.files {
+                if crate::es_administrada(&entry.path) {
+                    if !native_path(&entry.path) || !paths.insert(entry.path.as_str()) {
+                        return Err(MetadataError::Inventory);
+                    }
+                }
+            }
+            if manifest.find_file("etc/soso-release").is_some() {
+                return Err(MetadataError::Inventory);
+            }
+            paths.insert("etc/soso-release");
+            if paths.len()!=self.files.len() || paths.len()>16384 {
+                return Err(MetadataError::Inventory);
+            }
+            for path in paths {
+                let m=self.files.get(path).ok_or(MetadataError::Inventory)?;
+                if m.uid==u32::MAX || m.gid==u32::MAX || m.mode&!0o777!=0 {
+                    return Err(MetadataError::Invalid);
+                }
+                if path=="etc/soso-release" && (m.uid!=0 || m.gid!=0 || m.mode!=0o644) {
+                    return Err(MetadataError::Invalid);
+                }
+            }
+            Ok(manifest)
+        }
+
+        pub fn format(&self,manifest_bytes:&[u8])->Result<Vec<u8>,MetadataError> {
+            self.check_manifest(manifest_bytes)?;
+            let mut body=format!("manifest={}\n",crate::hex_of(self.manifest));
+            for (path,m) in &self.files {
+                body.push_str(&format!("m {} {} {:o} {} {}\n",m.uid,m.gid,m.mode,m.mtime,path));
+            }
+            let raw=record::frame(MAGIC,FORMAT,1,&body);
+            if raw.len()>super::super::history::MAX_RECORD {return Err(MetadataError::Inventory);}
+            Ok(raw)
+        }
+
+        /// Expected hashes are supplied independently; a digest calculated
+        /// from the downloaded sidecar itself does not authenticate it.
+        pub fn admit(raw:&[u8],manifest_bytes:&[u8],expected_manifest:Hash256,
+            expected_metadata:Hash256)->Result<Self,MetadataError> {
+            if raw.len()>super::super::history::MAX_RECORD
+                || manifest_bytes.len()>super::super::history::MAX_RECORD
+                || crate::sha256(raw)!=expected_metadata
+                || crate::sha256(manifest_bytes)!=expected_manifest {
+                return Err(MetadataError::Inventory);
+            }
+            let f=record::parse(MAGIC,FORMAT,raw).map_err(MetadataError::Record)?;
+            if f.formato!=FORMAT || f.seq!=1 {return Err(MetadataError::Invalid);}
+            let mut lines=f.body.lines();
+            let manifest=lines.next().and_then(|l|l.strip_prefix("manifest="))
+                .and_then(crate::hash::decode_hex_sha256).ok_or(MetadataError::Invalid)?;
+            let mut files=BTreeMap::new();
+            for line in lines {
+                let mut fields=line.splitn(6,' ');
+                if fields.next()!=Some("m") {return Err(MetadataError::Invalid);}
+                let uid=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+                let gid=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+                let mode=fields.next().and_then(|v|u16::from_str_radix(v,8).ok()).ok_or(MetadataError::Invalid)?;
+                let mtime=fields.next().and_then(|v|v.parse().ok()).ok_or(MetadataError::Invalid)?;
+                let path=fields.next().ok_or(MetadataError::Invalid)?;
+                if !native_path(path) {return Err(MetadataError::Invalid);}
+                if files.insert(path.into(),FileMetadata{uid,gid,mode,mtime}).is_some() {
+                    return Err(MetadataError::Duplicate);
+                }
+            }
+            let m=Self{manifest,files};
+            if m.format(manifest_bytes)?.as_slice()!=raw {return Err(MetadataError::Invalid);}
+            Ok(m)
+        }
+
+        /// Validate the changed entries against the target release. The
+        /// planner separately proves completeness of unchanged/removed
+        /// files against the previous installed inventory.
+        pub fn validate_transaction(&self,manifest_bytes:&[u8],j:&Journal,
+            metadata:&NativeMetadata)->Result<(),MetadataError> {
+            let manifest=self.check_manifest(manifest_bytes)?;
+            metadata.validate(j)?;
+            if j.id!=TxnId(self.manifest) || j.version_nueva!=manifest.version_raw
+                || !j.kernel_nuevo.as_ref().is_some_and(|k|
+                    k.size==manifest.kernel_size && k.hash==manifest.kernel_hash) {
+                return Err(MetadataError::Inventory);
+            }
+            for entry in &j.entradas {
+                let path=entry.path.as_str();
+                if path=="etc/soso-release" {
+                    if entry.accion!=Accion::Reemplazar
+                        || metadata.after(path)!=self.files.get(path) {
+                        return Err(MetadataError::Inventory);
+                    }
+                    continue;
+                }
+                match (entry.accion,manifest.find_file(path),entry.nuevo.as_ref()) {
+                    (Accion::Borrar,None,None)=>{},
+                    (Accion::Crear|Accion::Reemplazar,Some(file),Some(c))
+                        if c.size==file.size && c.hash==file.hash_hex
+                            && metadata.after(path)==self.files.get(path)=>{},
+                    _=>return Err(MetadataError::Inventory),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "full")]
+    #[test]
+    fn publisher_metadata_requires_trusted_digests_and_exact_target_entries() {
+        use super::release::ReleaseMetadata;
+        use super::super::{TxnState,journal::{Journal,Entrada,Accion,Contenido,Progreso}};
+        let kernel=crate::hex_sha256(b"kernel");
+        let file=crate::hex_sha256(b"new");
+        let raw_manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kernel} 6\npack {file} 3\nf {file} 0 3 bin/app\n");
+        let manifest=raw_manifest.as_bytes();
+        let m=FileMetadata{uid:0,gid:0,mode:0o755,mtime:10};
+        let identity=FileMetadata{mode:0o644,..m};
+        let files=BTreeMap::from([("bin/app".into(),m),("etc/soso-release".into(),identity)]);
+        let release=ReleaseMetadata::new(manifest,files.clone()).unwrap();
+        let raw=release.format(manifest).unwrap();
+        let admitted=ReleaseMetadata::admit(&raw,manifest,crate::sha256(manifest),crate::sha256(&raw)).unwrap();
+        assert_eq!(admitted,release);
+        assert!(ReleaseMetadata::admit(&raw,manifest,[0;32],crate::sha256(&raw)).is_err());
+        assert!(ReleaseMetadata::admit(&raw,manifest,crate::sha256(manifest),[0;32]).is_err());
+        let mut missing=files.clone();missing.remove("bin/app");
+        assert!(ReleaseMetadata::new(manifest,missing).is_err());
+        let mut extra=files;extra.insert("home/user/data".into(),m);
+        assert!(ReleaseMetadata::new(manifest,extra).is_err());
+        let mut j=Journal::nuevo(TxnId::from_manifest(manifest),"1.1.0","1.0.0");
+        j.estado=TxnState::Armado;j.seq=1;
+        j.kernel_nuevo=Some(Contenido{size:6,hash:kernel});
+        let old=Contenido{size:3,hash:crate::hex_sha256(b"old")};
+        j.kernel_anterior=Some(old.clone());
+        j.entradas.push(Entrada{path:"bin/app".into(),accion:Accion::Reemplazar,
+            progreso:Progreso::Respaldado,respaldo:Some(old),nuevo:Some(Contenido{size:3,hash:file})});
+        let before=BTreeMap::from([("bin/app".into(),identity)]);
+        let meta=NativeMetadata::new(&j,before.clone(),BTreeMap::from([("bin/app".into(),m)])).unwrap();
+        assert!(admitted.validate_transaction(manifest,&j,&meta).is_ok());
+        use super::super::bootrec::{BootRecord,Decision};
+        let mut decision=BootRecord::nuevo(Decision::Armado,j.id,"1.1.0","1.0.0",2).con_punto(j.id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let transaction=meta.format(&j).unwrap();
+        let bound=super::release::bind_armed_decision(decision.clone(),&j,manifest,&raw,
+            &transaction,crate::sha256(manifest),crate::sha256(&raw)).unwrap();
+        assert_eq!(bound.release_metadata_digest(),crate::sha256(&raw));
+        assert_eq!(bound.verify_inventory(&j,&transaction).unwrap(),meta);
+        let wrong=NativeMetadata::new(&j,before,BTreeMap::from([("bin/app".into(),identity)])).unwrap();
+        assert!(admitted.validate_transaction(manifest,&j,&wrong).is_err());
+        assert!(super::release::bind_armed_decision(decision,&j,manifest,&raw,
+            &wrong.format(&j).unwrap(),crate::sha256(manifest),crate::sha256(&raw)).is_err());
+        let mut altered=raw.clone();altered[0]^=1;
+        assert!(ReleaseMetadata::admit(&altered,manifest,crate::sha256(manifest),crate::sha256(&raw)).is_err());
+    }
+
     use crate::txn::journal::{Accion,Contenido,Progreso};
+    fn native_fixture()->(super::super::journal::Journal,BTreeMap<String,FileMetadata>,BTreeMap<String,FileMetadata>) {
+        use super::super::{journal::Journal,TxnState};
+        let id=TxnId::from_manifest(b"native metadata");
+        let mut j=Journal::nuevo(id,"1.2.0","1.1.0");
+        j.estado=TxnState::Armado;
+        j.seq=2;
+        let old=Contenido{size:1,hash:crate::hex_sha256(b"a")};
+        let new=Contenido{size:1,hash:crate::hex_sha256(b"b")};
+        j.kernel_anterior=Some(old.clone());
+        j.kernel_nuevo=Some(new.clone());
+        for (path,accion,respaldo,nuevo) in [
+            ("bin/new",Accion::Crear,None,Some(new.clone())),
+            ("bin/replace",Accion::Reemplazar,Some(old.clone()),Some(new)),
+            ("lib/remove",Accion::Borrar,Some(old),None),
+        ] {
+            j.entradas.push(Entrada{path:path.into(),accion,respaldo,nuevo,progreso:Progreso::Respaldado});
+        }
+        let m=FileMetadata{uid:7,gid:9,mode:0o755,mtime:100};
+        let n=FileMetadata{uid:0,gid:0,mode:0o644,mtime:200};
+        let before=BTreeMap::from([("bin/replace".into(),m),("lib/remove".into(),n)]);
+        let after=BTreeMap::from([("bin/new".into(),m),("bin/replace".into(),n)]);
+        (j,before,after)
+    }
+
+    #[test]
+    fn native_metadata_roundtrip_and_resume() {
+        let (mut j,before,after)=native_fixture();
+        let m=NativeMetadata::new(&j,before,after).unwrap();
+        let raw=m.format(&j).unwrap();
+        assert_eq!(NativeMetadata::parse(&raw,&j).unwrap(),m);
+        assert!(m.before("bin/new").is_none());
+        assert!(m.after("lib/remove").is_none());
+        j.estado=super::super::TxnState::Aplicando;
+        j.seq+=2;
+        j.entradas[0].progreso=Progreso::Aplicado;
+        assert_eq!(NativeMetadata::parse(&raw,&j).unwrap(),m);
+        j.entradas[0].nuevo.as_mut().unwrap().hash=crate::hex_sha256(b"c");
+        assert!(NativeMetadata::parse(&raw,&j).is_err());
+    }
+
+    #[test]
+    fn native_metadata_rejects_missing_extra_and_local_paths() {
+        let (mut j,mut before,after)=native_fixture();
+        let m=before.remove("lib/remove").unwrap();
+        assert!(NativeMetadata::new(&j,before.clone(),after.clone()).is_err());
+        before.insert("lib/remove".into(),m);
+        before.insert("etc/wifi.conf".into(),m);
+        assert!(NativeMetadata::new(&j,before.clone(),after.clone()).is_err());
+        before.remove("etc/wifi.conf");
+        let valid=NativeMetadata::new(&j,before.clone(),after.clone()).unwrap();
+        let raw=valid.format(&j).unwrap();
+        j.entradas[2].path="etc/wifi.conf".into();
+        before.remove("lib/remove");
+        before.insert("etc/wifi.conf".into(),m);
+        assert!(NativeMetadata::new(&j,before,after).is_err());
+        assert!(NativeMetadata::parse(&raw,&j).is_err());
+    }
+
     #[test]
     fn metadata_roundtrip_and_inventory() {
         let id=TxnId::from_manifest(b"release");

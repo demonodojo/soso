@@ -240,6 +240,12 @@ pub const SYS_CHOWN: u64 = 136;
 pub const SYS_CHOWN_ADMIN: u64 = 137;
 /// Native permission-aware lstat, without legacy fallback.
 pub const SYS_STAT_V12: u64 = 138;
+/// Read-only measured kernel identity; only disposable A2 guest kernels implement it.
+pub const SYS_OTA_KERNEL_IDENTITY: u64 = 139;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OtaKernelIdentity { pub size: u64, pub sha256: [u8; 32] }
+const _: [();40]=[();core::mem::size_of::<OtaKernelIdentity>()];
 pub const CAP_CONTAINER_ADMIN: u64 = 1 << 0;
 pub const CAP_GPU: u64 = 1 << 1;
 pub const CAP_AUDIO: u64 = 1 << 2;
@@ -368,6 +374,10 @@ pub const SYS_PING: u64 = 89;
 pub const SYS_TXN_LOCK: u64 = 91;
 /// Lista procesos del scheduler: `(out: *mut ProcInfo, max) → n`.
 pub const SYS_PSLIST: u64 = 92;
+/// Arm a fully staged native format-4 OTA (disposable guest feature only).
+pub const SYS_TXN_ARM_A2: u64 = 140;
+// Prevent the dispatch-shadowing regression: SYS_FLOCK is a distinct ABI call.
+const _: () = assert!(SYS_TXN_ARM_A2 != SYS_FLOCK);
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura
@@ -404,6 +414,12 @@ pub struct FsSpaceInfo {
 pub const UPD_WHICH_MAILBOX: u64 = 0;
 pub const UPD_WHICH_KERNEL: u64 = 1;
 pub const UPD_WHICH_META: u64 = 2;
+/// A2-only separate staging image; SOSOKRN.BIN remains the retained kernel backup.
+pub const UPD_WHICH_KERNEL_STAGE: u64 = 7;
+/// A2-only descriptor for the separate staged kernel image.
+pub const UPD_WHICH_KERNEL_STAGE_META: u64 = 8;
+/// Four durable 1 KiB records for A2 kernel-pair recovery.
+pub const UPD_KERNEL_STAGE_META_SIZE: usize = 16 * 1024;
 /// Registro de arranque de la transacción (`SOSOTXN.BIN`, contrato U0/U5a).
 pub const UPD_WHICH_TXN: u64 = 3;
 /// Identidad live/instalado (`SOSOMODE.TXT`, U2). El cliente la lee para saber
@@ -415,6 +431,8 @@ pub const UPD_WHICH_MODE: u64 = 4;
 /// otherwise unchanged. A1 clients must not interpret a disabled policy
 /// as an absent update journal or as permission to stage an operation.
 pub const UPD_WHICH_POLICY: u64 = 5;
+/// Read-only native 16 KiB format-4 transaction decision (never writable via upd_write).
+pub const UPD_WHICH_TXN_NATIVE: u64 = 6;
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
 pub const UPD_POLICY_LEGACY: &[u8] = b"SOSO-OTA-POLICY v1\nstate=legacy\n";
@@ -1335,6 +1353,11 @@ pub struct Stat {
     pub file_type: u8,
     pub _pad: [u8; 7],
 }
+
+/// File type values shared by native stat/getdents consumers.
+pub const FILE_TYPE_REGULAR: u8 = 1;
+pub const FILE_TYPE_DIRECTORY: u8 = 2;
+pub const FILE_TYPE_SYMLINK: u8 = 3;
 
 /// Separate extended stat ABI; the original Stat layout remains unchanged.
 #[derive(Clone, Copy, Default)]

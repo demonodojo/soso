@@ -18,18 +18,32 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/package_live.rs'
+      - 'kernel/src/drivers/updslot.rs'
+      - 'user/init/**'
+      - 'xtask/src/package_live.rs'
+      - 'kernel/src/drivers/updslot.rs'
+      - 'user/init/**'
+      - 'xtask/src/main.rs'
+      - 'user/soso-update/**'
+      - 'boot-shim/**'
+      - 'crates/soso-update-core/src/txn/**'
+      - 'kernel/src/main.rs'
+      - 'kernel/src/drivers/txnaplica.rs'
       - 'xtask/src/fat32_write.rs'
       - 'xtask/src/ota_image.rs'
       - 'xtask/src/test.rs'
       - 'kernel/src/task/credentials.rs'
       - 'kernel/src/task/mod.rs'
       - 'xtask/src/test_resize.rs'
+      - 'crates/soso-update-core/**'
+      - 'user/soso-update/**'
       - 'docs/SOSOFS-MIGRATION.md'
       - 'scripts/sosofs-hardware-validation.py'
       - 'scripts/test-sosofs-hardware-validation.py'
       - '.github/workflows/sosofs-migration.yml'
   push:
-    branches: [main, master]
+    branches: [main, master, sosofs-v12-a2-native-ota]
     paths:
       - 'crates/sosofs/**'
       - 'crates/block-dev/**'
@@ -45,9 +59,17 @@ on:
       - 'kernel/src/fs_resize.rs'
       - 'user/coreutils/src/bin/soso-install.rs'
       - 'xtask/src/test_install.rs'
+      - 'xtask/src/main.rs'
+      - 'user/soso-update/**'
+      - 'boot-shim/**'
+      - 'crates/soso-update-core/src/txn/**'
+      - 'kernel/src/main.rs'
+      - 'kernel/src/drivers/txnaplica.rs'
       - 'xtask/src/fat32_write.rs'
       - 'xtask/src/ota_image.rs'
       - 'xtask/src/test_resize.rs'
+      - 'crates/soso-update-core/**'
+      - 'user/soso-update/**'
       - 'scripts/sosofs-hardware-validation.py'
       - 'scripts/test-sosofs-hardware-validation.py'
       - '.github/workflows/sosofs-migration.yml'
@@ -61,17 +83,48 @@ jobs:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Filesystem and fault-injection tests
+      - name: Install FAT regression test tools
+        run: sudo apt-get update && sudo apt-get install -y dosfstools
+      - name: Verify terminal ELF tooling
+        run: command -v objcopy && objcopy --version | head -n 1
+      - name: Check both UEFI shim builds before QEMU acceptance
         run: |
+          rustup target add x86_64-unknown-uefi
+          (cd boot-shim && cargo check --target x86_64-unknown-uefi)
+          (cd boot-shim && cargo check --target x86_64-unknown-uefi --features a2-test-writer)
+          cargo test -p xtask package_live::tests::esp_reserves_three_kernel_slots_and_fat_headroom -- --exact
+          cargo test -p xtask package_live::tests::live_esp_a2_candidate_slots_match_the_migration_contract -- --exact
+          cargo test -p xtask fat32_write::tests::offline_efi_swap_accepts_larger_shim -- --exact
+      - name: A2 updater checks first, before QEMU acceptance
+        run: |
+          (cd user && cargo check -p soso-update --target x86_64-unknown-none)
+          (cd user && cargo check -p soso-update --target x86_64-unknown-none --features v12-test-ota-guest-write)
+          cargo test -p soso-update-core --features std native_inventory_path_tests::release_identity_is_in_native_inventory_but_not_in_release_pack -- --exact
+          cargo test -p soso-update-core --features std txn::native_plan::tests::active_updater_omitted_from_release_pack_is_preserved -- --exact
+          cargo check -p soso-update-core --features std
           cargo test -p sosofs --features std
           cargo test -p sosofs --features std --example migrate
           cargo test -p block-dev --features std
           cargo test -p mkfs-soso
+          cargo test -p soso-update-core --features std
+          cargo test -p soso-update-core --features std txn::native_trial::tests::bound_trial_receipt_is_one_shot_and_binds_both_metadata_digests -- --exact
+          cargo test -p soso-update-core --features std txn::bootrec::bound_first_publication_tests::first_bound_publication_preserves_a_closed_legacy_predecessor -- --exact
+          cargo test -p soso-update-core --features std txn::staging::tests::only_generated_transaction_pid_names_are_recoverable -- --exact
+          cargo test -p soso-update-core --features std txn::kernel_pair::tests::kernel_pair_phases_are_ordered_and_bound_to_one_transaction -- --exact
+          cargo test -p soso-update-core --features std txn::kernel_pair::tests::shim_decisions_never_boot_a_mixed_kernel_pair -- --exact
+          cargo test -p soso-update-core --features std txn::native_plan::tests::empty_active_files_omitted_from_release_pack_are_preserved_not_deleted -- --exact
+          cargo test -p soso-update-core --features std txn::native_publish::tests::first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root -- --exact
+          cargo test -p soso-update-core --features std txn::native_publish::tests::bound_ota_publishes_trial_confirmation_and_rollback_as_separate_durable_steps -- --exact
+          (cd kernel && cargo check --features v12-a1-desktop)
+          (cd kernel && cargo check --features v12-test-ota-guest-write)
+          (cd kernel && cargo check --features v12-test-ota-fail-health)
+          cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
       - name: Ensure no-std filesystem build remains available
         run: cargo check -p sosofs --no-default-features
 
   migration-qemu:
+    needs: migration-host
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -80,6 +133,7 @@ jobs:
         include:
           - {suite: test-install, shard: none}
           - {suite: test-install-v12-a1, shard: none}
+          - {suite: test-install-v12-a2, shard: none}
           - {suite: test-resize, shard: none}
           - {suite: test-v12-boot, shard: none}
           - {suite: test-v12-large, shard: none}
@@ -95,22 +149,34 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf gdisk
       - name: Free runner space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h /
-      - name: Build required A1 desktop applications
-        if: matrix.suite == 'test-install-v12-a1'
+      - name: Build tools required by A1/A2 EFI fixtures
+        if: matrix.suite == 'test-install-v12-a1' || matrix.suite == 'test-install-v12-a2'
         run: |
           sudo apt-get install -y clang zstd binutils mtools dosfstools
           command -v mcopy
           command -v fsck.fat
           command -v mkfs.vfat
+      - name: Build required A1 desktop applications
+        if: matrix.suite == 'test-install-v12-a1'
+        run: |
           cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
+      - name: Record exact A2 fixture revision
+        if: matrix.suite == 'test-install-v12-a2'
+        run: |
+          git rev-parse HEAD
+          rustc --version
+      - name: Identify disposable A2 test mode
+        if: matrix.suite == 'test-install-v12-a2'
+        run: |
+          echo "A2 QEMU only: guest-write and shim writers are test-gated; no production OTA."
       - name: Installation, resize and v12 regression
         env:
           SOSO_TEST_JOBS: "1"
@@ -128,6 +194,7 @@ jobs:
           name: sosofs-${{ matrix.suite }}-${{ matrix.shard }}-logs
           path: |
             target/test-install/*.log
+            target/test-install/**/*.log
             target/test-resize/*.log
             target/test-v12-boot-*/*.log
             target/test-v12-crash-*/*.log

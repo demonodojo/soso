@@ -1102,6 +1102,12 @@ pub fn txn_confirm() -> i64 {
     syscall4(abi::SYS_TXN_CONFIRM, 0, 0, 0, 0)
 }
 
+/// Publishes a staged native A2 Armado decision. Available only in disposable
+/// OTA guest builds; production V12 remains read-only.
+pub fn txn_arm_a2() -> i64 {
+    syscall4(abi::SYS_TXN_ARM_A2,0,0,0,0)
+}
+
 /// Exclusión de escritores de la actualización: `op` es una de las
 /// `abi::TXN_LOCK_*`. `reserva` sólo lo mira `TOMAR`, en bloques de sosofs.
 pub fn txn_lock(op: u64, reserva: u64) -> i64 {
@@ -1264,6 +1270,16 @@ pub fn readlink(path:&str,out:&mut [u8])->i64{
 }
 pub fn lstat(path:&str,out:&mut abi::Stat)->i64{
     syscall4(abi::SYS_LSTAT,path.as_ptr() as u64,path.len() as u64,out as *mut abi::Stat as u64,0)
+}
+
+/// Native SosoFS v12 lstat with ownership, mode and link count; no legacy fallback.
+pub fn stat_v12(path:&str,out:&mut abi::StatV12)->i64{
+    syscall4(abi::SYS_STAT_V12,path.as_ptr() as u64,path.len() as u64,out as *mut abi::StatV12 as u64,0)
+}
+
+/// Read the kernel image measured by the bootloader (disposable A2 guest only).
+pub fn ota_kernel_identity(out:&mut abi::OtaKernelIdentity)->i64{
+    syscall4(abi::SYS_OTA_KERNEL_IDENTITY,out as *mut abi::OtaKernelIdentity as u64,0,0,0)
 }
 
 pub fn link(old:&str,new:&str)->i64{

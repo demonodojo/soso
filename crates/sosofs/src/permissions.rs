@@ -1,6 +1,6 @@
 //! Discretionary access policy shared by offline tests and future VFS callers.
 //! A numeric UID (including zero) never grants an implicit bypass.
-use crate::layout::InodePermissions;
+pub use crate::layout::InodePermissions;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Identity<'a> {
@@ -61,6 +61,15 @@ use crate::{FsError, Sosofs};
 use crate::layout::{FT_DIR, FT_FILE, FT_SYMLINK, ROOT_INODE, NAME_MAX};
 use block_dev::BlockDevice;
 use alloc::{vec::Vec, string::String};
+
+/// One consistent regular-file image for the narrowly scoped native OTA
+/// writer. No inode number or raw filesystem handle escapes the borrow.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OtaFileImage {
+    pub data:Vec<u8>,
+    pub permissions:InodePermissions,
+    pub mtime:u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationError { Denied, InvalidPath, Filesystem(FsError) }
@@ -2282,6 +2291,105 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let scope=self.scope();
         check_quota_growth(self.fs,scope,(data.len() as u64).saturating_sub(st.size.get()))?;
         Ok(self.fs.replace_contents(ino,data,mtime)?)
+    }
+
+    /// Narrow metadata-aware OTA lookup. The parent must exist and every
+    /// component must be a literal trusted directory. The final inode must
+    /// be one unaliased regular file with representable metadata.
+    fn offline_ota_parent(&mut self,relative:&str)->Result<(u64,String)> {
+        if self.root!=ROOT_INODE || self.identity.uid!=0
+            || relative.is_empty() || relative.len()>4000
+            || relative.starts_with('/') || relative.contains('\\')
+            || relative.split('/').any(|p| p.trim()!=p
+                || p.chars().any(char::is_control) || Self::component(p).is_err())
+            || !["bin/","lib/","etc/"].iter().any(|prefix|relative.starts_with(*prefix)) {
+            return Err(AuthorizationError::Denied);
+        }
+        let (parent,name)=relative.rsplit_once('/').ok_or(AuthorizationError::Denied)?;
+        let parent=alloc::format!("/{parent}");
+        let (ino,st)=self.ota_literal_inode(&parent)?.ok_or(FsError::NotFound)?;
+        if st.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
+        self.check(ino,Access::SEARCH)?;
+        Ok((ino,String::from(name)))
+    }
+
+    fn offline_ota_snapshot(&mut self,parent:u64,name:&str,max:usize)
+        ->Result<Option<(u64,OtaFileImage)>> {
+        if max>64*1024*1024 {return Err(FsError::NoSpace.into());}
+        let ino=match self.fs.lookup(parent,name) {
+            Ok(ino)=>ino,
+            Err(FsError::NotFound)=>return Ok(None),
+            Err(e)=>return Err(e.into()),
+        };
+        let st=self.fs.stat_inode(ino)?;
+        let permissions=self.fs.inode_permissions(ino)?;
+        if st.file_type!=FT_FILE || st.nlink()!=1 || permissions.mode&!0o777!=0 {
+            return Err(AuthorizationError::Denied);
+        }
+        let size=usize::try_from(st.size.get()).map_err(|_|FsError::NoSpace)?;
+        if size>max {return Err(FsError::NoSpace.into());}
+        let mut data=Vec::new();
+        data.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
+        data.resize(size,0);
+        self.fs.read_file_range(ino,0,size,&mut data)?;
+        Ok(Some((ino,OtaFileImage{data,permissions,mtime:st.mtime.get()})))
+    }
+
+    pub fn ota_active_file_image(&mut self,relative:&str,max:usize)
+        ->Result<Option<OtaFileImage>> {
+        let (parent,name)=self.offline_ota_parent(relative)?;
+        Ok(self.offline_ota_snapshot(parent,&name,max)?.map(|(_,image)|image))
+    }
+
+    /// Compare the full image and publish bytes+owner+mode+mtime in one CoW
+    /// generation. No split chmod/chown/write sequence is exposed.
+    pub fn ota_publish_file_image(&mut self,relative:&str,
+        expected:Option<&OtaFileImage>,target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
+        self.require_writable()?;
+        let (parent,name)=self.offline_ota_parent(relative)?;
+        self.check(parent,Access::CHANGE_DIRECTORY)?;
+        if relative=="etc/soso-release" && (expected.is_none() || target.is_none()) {
+            return Err(AuthorizationError::Denied);
+        }
+        if target.is_some_and(|(data,p,_)|data.len()>64*1024*1024
+            || p.uid==u32::MAX || p.gid==u32::MAX || p.mode&!0o777!=0) {
+            return Err(AuthorizationError::Denied);
+        }
+        let max=expected.map_or(0,|i|i.data.len());
+        let current=self.offline_ota_snapshot(parent,&name,max)?;
+        if current.as_ref().map(|(_,image)|image)!=expected {
+            return Err(AuthorizationError::Denied);
+        }
+        match (current,target) {
+            (None,None)=>Ok(()),
+            (None,Some((data,perms,mtime)))=>{
+                self.fs.create_owned(parent,&name,data,mtime,perms,false)?;
+                Ok(())
+            }
+            (Some((ino,image)),Some((data,perms,mtime)))=>{
+                if image.data==data && image.permissions==perms && image.mtime==mtime {
+                    return Ok(());
+                }
+                Ok(self.fs.replace_owned_offline(ino,data,mtime,perms)?)
+            }
+            (Some(_),None)=>Ok(self.fs.unlink(parent,&name)?),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn offline_ota_file_image(&mut self,relative:&str,max:usize)
+        ->Result<Option<crate::migration::OfflineFileImage>> {
+        Ok(self.ota_active_file_image(relative,max)?.map(|i|
+            crate::migration::OfflineFileImage{data:i.data,permissions:i.permissions,mtime:i.mtime}))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn offline_ota_publish_file_image(&mut self,relative:&str,
+        expected:Option<&crate::migration::OfflineFileImage>,
+        target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
+        let expected=expected.map(|i|OtaFileImage{data:i.data.clone(),
+            permissions:i.permissions,mtime:i.mtime});
+        self.ota_publish_file_image(relative,expected.as_ref(),target)
     }
 
     /// Only alternating native journal files under a canonical operation

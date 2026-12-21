@@ -1021,17 +1021,6 @@ fn confirmar_actualizacion() -> bool {
     true
 }
 
-/// Confirma la **pareja** kernel+rootfs de la transacción (U5).
-///
-/// Va junto a la confirmación del buzón y por el mismo motivo: sin ella, el
-/// arranque siguiente encuentra el registro en `probando` —la señal de que el
-/// anterior no se acreditó— y deshace la actualización.
-fn confirmar_pareja() {
-    if sys::txn_confirm() < 0 {
-        println!("init: no pude confirmar la pareja de la actualización");
-    }
-}
-
 fn rootfs_accesible() -> bool {
     let mut st = abi::Stat::default();
     sys::stat("/etc/soso-release", &mut st) >= 0
@@ -1187,10 +1176,17 @@ fn lanzar_shell(candidate: bool) -> u8 {
 /// Candidate readiness is not release/OTA accreditation.
 fn shell_ready_action(candidate:bool)->bool {
     if candidate {
+        // Candidate boots remain read-only by default. The syscall is a
+        // no-op unless the kernel has admitted a matching A2 trial; keep this
+        // path silent because a no-op is not a confirmation.
+        let _=sys::txn_confirm();
         println!("V12_CANDIDATE_SHELL_READY");
         return true;
     }
-    confirmar_pareja();
+    // La confirmación kernel+rootfs sólo se solicita en el arranque
+    // explícito de candidato (arriba). Un arranque normal no tiene un trial
+    // A2 que acreditar; invocar aquí SYS_TXN_CONFIRM devuelve EROFS cuando el
+    // escritor OTA está deshabilitado y sólo generaba un falso error en init.
     if confirmar_actualizacion() { true } else {
         println!("init: no pude confirmar actualización en buzón");
         false
