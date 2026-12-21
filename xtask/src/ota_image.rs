@@ -154,14 +154,15 @@ pub(crate) fn update_sparse_range(
                 .ok_or("window offset overflow")?;
             let size = (end - offset).min(WINDOW) as usize;
             let mut position = offset;
-            let stop = offset + size as u64;
-            while position < stop {
-                let take = (stop - position).min(buffer.len() as u64) as usize;
-                let read = file.read_at(&mut buffer[..take], position).map_err(|e| e.to_string())?;
+            let mut filled = 0usize;
+            while filled < size {
+                let read = file.read_at(&mut buffer[filled..size], position)
+                    .map_err(|e| e.to_string())?;
                 if read == 0 {
                     return Err("short read while hashing sparse range".into());
                 }
                 position += read as u64;
+                filled += read;
             }
             // Ignore allocated all-zero windows as well as holes. The
             // fingerprint is over logical bytes, not filesystem allocation.
