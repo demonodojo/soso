@@ -1042,6 +1042,8 @@ fn deliver_death(procs: &mut Vec<Process>, pid: u64, code: u8, orphan: bool) {
 fn queue_file_death(p: &mut Process, code: u8) -> bool {
     if !syscall::has_death_files(p) { return false; }
     p.kill_pending = true;
+    // A stopped process must also be eligible for scheduler teardown.
+    p.senales.detenido = false;
     p.state = State::Finishing { code, claimed: false };
     true
 }
