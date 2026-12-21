@@ -3245,3 +3245,28 @@ restauran conjuntamente kernel y rootfs. Mantener sin cambios los ensayos de
 cortes, la conservación del kernel anterior y las guardas de bytes ajenos a
 ESP/rootfs. No habilitar OTA de producción, no desplegar en la ROG y no
 fusionar.
+
+
+### A2 — identidad del ELF de arranque tras CI #50730517052 (2026-12-21)
+
+Las matrices PR #50730517052 y push #50730513655 sobre
+`5fd2bf7ce72c9d7ffed625c7e907d0b769e4727d` superaron host e instalación
+normal, y A2 dejó atrás Filesystem(NotFound). Ambas fallaron esperando
+`V12_OTA_TERMINAL_REHEARSED: no write authorized`.
+El fixture calculaba la identidad sobre un ELF sin DWARF mientras
+DiskImageBuilder empaquetaba el ELF original. La identidad debe corresponder
+a los bytes completos del artefacto arrancado, no a equivalencia PT_LOAD.
+
+- `8df2826`: el ensayo lee directamente el ELF de la ESP de arranque
+  independiente, verifica el límite del slot y usa esos mismos bytes para
+  diario y copia retenida.
+- `fc0997b`: las builds de ensayo A2 con escritor experimental compactan
+  el ELF antes de empaquetar BIOS/UEFI, incluida la generación B, y publican
+  tamaño y hash en el log. El resto de builds conserva el camino habitual.
+  No se modifica la validación del kernel ni el límite del slot.
+
+Hipótesis de causa pendiente de confirmar mediante QEMU. Ejecutar nuevamente
+host y ambas matrices sobre el SHA final. Deben pasar el ensayo terminal,
+sus rechazos negativos, los ciclos reales A/B de confirmación y rollback,
+y las guardas de integridad. No fusionar, habilitar OTA de producción ni
+desplegar en ROG.
