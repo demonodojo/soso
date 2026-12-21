@@ -466,7 +466,8 @@ pub struct Process {
     pub espera: Vec<(u32, espera::Fuente)>,
 }
 
-pub static PROCS: Mutex<Vec<Process>> = Mutex::new(Vec::new());
+pub static PROCS: crate::arch::percpu::TrackedMutex<Vec<Process>> =
+    crate::arch::percpu::TrackedMutex::new(Vec::new(), crate::arch::percpu::LOCK_PROCS);
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 /// Allocate an incarnation without ever wrapping or reissuing zero.
