@@ -15,6 +15,181 @@ fn at(file: &mut File, offset: u64, data: &mut [u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Discover allocated extents without reading sparse holes. Linux reports a
+/// hole as logical zero bytes; the digest below hashes every logical 1 MiB
+/// window containing data, including its zero padding. This keeps the digest
+/// independent of extent fragmentation while detecting any non-zero write
+/// into a formerly sparse region.
+#[cfg(target_os = "linux")]
+fn sparse_extents(file: &File, start: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+    use std::os::fd::AsRawFd;
+    const SEEK_DATA: i32 = 3;
+    const SEEK_HOLE: i32 = 4;
+    let end = start.checked_add(len).ok_or("sparse range overflow")?;
+    if end > i64::MAX as u64 {
+        return Ok(None);
+    }
+    let fd = file.as_raw_fd();
+    let mut cursor = start;
+    let mut extents = Vec::new();
+    while cursor < end {
+        let data = unsafe { lseek(fd, cursor as i64, SEEK_DATA) };
+        if data < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(6) => break, // ENXIO: no more data in this range.
+                Some(22) | Some(38) | Some(95) => return Ok(None), // Unsupported FS.
+                _ => return Err(format!("SEEK_DATA at {cursor}: {error}")),
+            }
+        }
+        let data = data as u64;
+        if data >= end {
+            break;
+        }
+        if data < cursor {
+            return Err("SEEK_DATA moved backwards".into());
+        }
+        let hole = unsafe { lseek(fd, data as i64, SEEK_HOLE) };
+        if hole < 0 {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(22) | Some(38) | Some(95) => return Ok(None),
+                _ => return Err(format!("SEEK_HOLE at {data}: {error}")),
+            }
+        }
+        let stop = (hole as u64).min(end);
+        if stop <= data {
+            return Err("SEEK_HOLE returned an empty data extent".into());
+        }
+        extents.push((data, stop - data));
+        cursor = stop;
+    }
+    Ok(Some(extents))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sparse_extents(_file: &File, _start: u64, _len: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+}
+
+#[cfg(target_os = "linux")]
+fn copy_sparse_range(src: &File, dst: &File, start: u64, len: u64) -> Result<Option<()>, String> {
+    use std::os::unix::fs::FileExt;
+    let Some(extents) = sparse_extents(src, start, len)? else {
+        return Ok(None);
+    };
+    let mut buffer = vec![0u8; 1024 * 1024];
+    for (extent_start, extent_len) in extents {
+        let mut offset = extent_start;
+        let mut remaining = extent_len;
+        while remaining != 0 {
+            let take = remaining.min(buffer.len() as u64) as usize;
+            let read = src.read_at(&mut buffer[..take], offset).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("short read while copying sparse extent".into());
+            }
+            let mut written = 0;
+            while written < read {
+                let n = dst.write_at(&buffer[written..read], offset + written as u64)
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("short write while copying sparse extent".into());
+                }
+                written += n;
+            }
+            offset += read as u64;
+            remaining -= read as u64;
+        }
+    }
+    Ok(Some(()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_sparse_range(_src: &File, _dst: &File, _start: u64, _len: u64) -> Result<Option<()>, String> {
+    Ok(None)
+}
+
+/// Add an exact logical-byte fingerprint for a file range. Sparse holes are
+/// known zeroes and can be skipped; every 1 MiB window containing data is
+/// hashed in full, so a newly written non-zero byte in a hole changes it.
+pub(crate) fn update_sparse_range(
+    hash: &mut soso_update_core::Hasher,
+    file: &File,
+    start: u64,
+    len: u64,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let end = start.checked_add(len).filter(|end| *end <= file_len)
+        .ok_or("sparse hash range outside file")?;
+    hash.update(b"SOSO-LOGICAL-RANGE-v1");
+    hash.update(&start.to_le_bytes());
+    hash.update(&len.to_le_bytes());
+
+    #[cfg(target_os = "linux")]
+    if let Some(extents) = sparse_extents(file, start, len)? {
+        use std::os::unix::fs::FileExt;
+        const WINDOW: u64 = 1024 * 1024;
+        let mut windows = Vec::new();
+        for (extent_start, extent_len) in extents {
+            let extent_end = extent_start.checked_add(extent_len)
+                .ok_or("sparse extent overflow")?;
+            let first = (extent_start - start) / WINDOW;
+            let last = (extent_end - 1 - start) / WINDOW;
+            for index in first..=last {
+                windows.push(index);
+            }
+        }
+        windows.sort_unstable();
+        windows.dedup();
+        hash.update(b"SPARSE-WINDOWS-v1");
+        let mut buffer = vec![0u8; WINDOW as usize];
+        for index in windows {
+            let offset = start.checked_add(index.checked_mul(WINDOW).ok_or("window offset overflow")?)
+                .ok_or("window offset overflow")?;
+            let size = (end - offset).min(WINDOW) as usize;
+            hash.update(&offset.to_le_bytes());
+            hash.update(&(size as u64).to_le_bytes());
+            let mut position = offset;
+            let stop = offset + size as u64;
+            while position < stop {
+                let take = (stop - position).min(buffer.len() as u64) as usize;
+                let read = file.read_at(&mut buffer[..take], position).map_err(|e| e.to_string())?;
+                if read == 0 {
+                    return Err("short read while hashing sparse range".into());
+                }
+                hash.update(&buffer[..read]);
+                position += read as u64;
+            }
+        }
+        return Ok(());
+    }
+
+    hash.update(b"FULL-RANGE-v1");
+    let mut reader = file.try_clone().map_err(|e| e.to_string())?;
+    reader.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let mut remaining = len;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    while remaining != 0 {
+        let take = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..take]).map_err(|e| e.to_string())?;
+        hash.update(&buffer[..take]);
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_sparse_range(file: &File, start: u64, len: u64) -> Result<String, String> {
+    let mut hash = soso_update_core::Hasher::new();
+    update_sparse_range(&mut hash, file, start, len)?;
+    Ok(hash.finish_hex())
+}
+
 fn table(file: &mut File, sectors: u64, lba: u64) -> Result<(gptdisk::Header, Vec<u8>), String> {
     let mut raw = [0; 512];
     at(file, lba.checked_mul(512).ok_or("GPT offset overflow")?, &mut raw)?;
@@ -285,17 +460,8 @@ fn hash_outside_range(file:&mut File,start:u64,size:u64)->Result<soso_update_cor
     let len=file.metadata().map_err(|e|e.to_string())?.len();
     let end=start.checked_add(size).filter(|n|*n<=len).ok_or("range outside image")?;
     let mut hash=soso_update_core::Hasher::new();
-    let mut buf=vec![0;1024*1024];
-    for (first,last) in [(0,start),(end,len)] {
-        file.seek(SeekFrom::Start(first)).map_err(|e|e.to_string())?;
-        let mut left=last-first;
-        while left!=0 {
-            let n=left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
-            hash.update(&buf[..n]);
-            left-=n as u64;
-        }
-    }
+    update_sparse_range(&mut hash,file,0,start)?;
+    update_sparse_range(&mut hash,file,end,len-end)?;
     Ok(hash.finish())
 }
 
@@ -457,31 +623,28 @@ pub(crate) fn prepare_copy(source: &Path, target: &Path) -> Result<(), String> {
     let mut dst = OpenOptions::new().read(true).write(true).create_new(true)
         .open(target).map_err(|e| e.to_string())?;
     let result = (|| {
-        let mut buf = vec![0; 1024*1024];
-        let mut other = vec![0; buf.len()];
         let len = meta.len();
-        let mut off = 0u64;
-        while off < len {
-            let n = (len-off).min(buf.len() as u64) as usize;
-            src.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
-            if buf[..n].iter().any(|b| *b != 0) {
-                dst.seek(SeekFrom::Start(off)).and_then(|_| dst.write_all(&buf[..n]))
-                    .map_err(|e| e.to_string())?;
+        if copy_sparse_range(&src,&dst,0,len)?.is_none() {
+            let mut buf = vec![0; 1024*1024];
+            let mut off = 0u64;
+            while off < len {
+                let n = (len-off).min(buf.len() as u64) as usize;
+                src.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+                if buf[..n].iter().any(|b| *b != 0) {
+                    dst.seek(SeekFrom::Start(off)).and_then(|_| dst.write_all(&buf[..n]))
+                        .map_err(|e| e.to_string())?;
+                }
+                off += n as u64;
             }
-            off += n as u64;
         }
         dst.set_len(len).map_err(|e| e.to_string())?;
         let esp = prepare(&mut dst)?;
         let first = esp.first.checked_mul(512).ok_or("ESP offset overflow")?;
         let end = esp.first.checked_add(esp.sectors).and_then(|n| n.checked_mul(512)).ok_or("ESP end overflow")?;
         for (start, stop) in [(0, first), (end, len)] {
-            let mut off = start;
-            while off < stop {
-                let n = (stop-off).min(buf.len() as u64) as usize;
-                at(&mut src, off, &mut buf[..n])?;
-                at(&mut dst, off, &mut other[..n])?;
-                if buf[..n] != other[..n] { return Err("data outside ESP changed".into()); }
-                off += n as u64;
+            let size=stop-start;
+            if hash_sparse_range(&src,start,size)? != hash_sparse_range(&dst,start,size)? {
+                return Err("data outside ESP changed".into());
             }
         }
         if src.metadata().map_err(|e| e.to_string())?.len() != len { return Err("source size changed".into()); }
@@ -742,6 +905,28 @@ mod tests {
             assert!(page[n..].iter().all(|&b|b==0x42));
             assert_eq!(hash_outside_slot(&mut fresh,3*4096).unwrap(),outside);
         }
+        std::fs::remove_file(src).unwrap();
+    }
+
+    #[test]
+    fn sparse_range_digest_detects_data_and_new_nonzero_bytes_in_holes() {
+        use std::io::{Seek,SeekFrom,Write};
+        let (src,_) = temp_paths();
+        let file=OpenOptions::new().read(true).write(true).create_new(true).open(&src).unwrap();
+        let len=64*1024*1024u64;
+        file.set_len(len).unwrap();
+        let empty=hash_sparse_range(&file,0,len).unwrap();
+        let mut writer=file.try_clone().unwrap();
+        writer.seek(SeekFrom::Start(2*1024*1024)).unwrap();
+        writer.write_all(b"first allocated range").unwrap();
+        let first=hash_sparse_range(&file,0,len).unwrap();
+        assert_ne!(empty,first);
+        writer.seek(SeekFrom::Start(48*1024*1024)).unwrap();
+        writer.write_all(b"new non-zero bytes in a former hole").unwrap();
+        let second=hash_sparse_range(&file,0,len).unwrap();
+        assert_ne!(first,second);
+        drop(writer);
+        drop(file);
         std::fs::remove_file(src).unwrap();
     }
 
