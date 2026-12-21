@@ -891,7 +891,7 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                     .ok_or("diagnostic build missing SOSO_LOCK_DIAG anchor")?;
                 let path = slot.monitor.as_ref().ok_or("diagnostic build missing QEMU monitor")?;
                 let mut monitor = qemu_monitor_session(path)?;
-                let count = words * 6 + slots * 12;
+                let count = words * 10 + slots * 12 + 12;
                 let dump = dump_diag_words(&mut monitor, phys, count);
                 if diag_word_count(&dump, phys) != count {
                     return Err("diagnostic page unreadable through physical QEMU monitor".into());
@@ -7621,12 +7621,13 @@ fn lock_diag_anchor(serial: &str) -> Option<(u64, usize, usize)> {
         let phys = u64::from_str_radix(fields.next()?.strip_prefix("phys=0x")?, 16).ok()?;
         let words: usize = fields.next()?.strip_prefix("words=")?.parse().ok()?;
         let slots: usize = fields.next()?.strip_prefix("slots=")?.parse().ok()?;
-        if fields.next()? != "locks=6" || fields.next()? != "heap_words=6"
-            || fields.next()? != "fault_words=6"
+        if fields.next()? != "locks=10" || fields.next()? != "heap_words=6"
+            || fields.next()? != "fault_words=6" || fields.next()? != "io_words=6"
+            || fields.next()? != "io_devices=2"
             || fields.next().is_some() || addr == 0 || addr % 4096 != 0
             || phys == 0 || phys % 4096 != 0
             || !(2..=33).contains(&slots) || words != slots + 4
-            || (words * 6 + slots * 12) * 8 > 4096
+            || (words * 10 + slots * 12 + 12) * 8 > 4096
             || phys.checked_add(4096).is_none()
         {
             return None;
@@ -7647,18 +7648,21 @@ fn volcar_lock_diag(
         slots - 1
     );
     let _ = mon.set_read_timeout(Some(Duration::from_millis(300)));
-    for (i, label) in ["PROCS", "FS", "CONSOLE", "TALC", "HEAP_NOTES", "NET"].into_iter().enumerate() {
+    for (i, label) in ["PROCS", "FS", "CONSOLE", "TALC", "HEAP_NOTES", "NET", "BLK0", "BLK1", "VIRTIO_NIC", "DMA_FREE"].into_iter().enumerate() {
         let base = phys + (i * words * 8) as u64;
         out.push_str(&format!("lock-diag {label} physical {base:#x}:\n"));
         out.push_str(&dump_diag_words(mon, base, words));
     }
-    let base = phys + (6 * words * 8) as u64;
+    let base = phys + (10 * words * 8) as u64;
     out.push_str("heap-diag: rows by CPU (last=early): sequence, phase, size, align, ptr, completed\n");
     out.push_str("heap phases: 0=done,1=alloc-check,2=alloc-wait,3=malloc,4=alloc-note,6=free-check,7=free-note,8=free-wait,9=free,10=rejected-free\n");
     out.push_str(&dump_diag_words(mon, base, slots * 6));
     let fault_base = base + (slots * 6 * 8) as u64;
     out.push_str("fault-diag: rows by CPU (last=early): count, first RIP, first RSP, first CR2, error, ready\n");
     out.push_str(&dump_diag_words(mon, fault_base, slots * 6));
+    let io_base = fault_base + (slots * 6 * 8) as u64;
+    out.push_str("io-diag: BLK0/BLK1 rows: submitted-to-driver, op(0=idle,1=read,2=write,3=flush), sector, bytes, completed, errors\n");
+    out.push_str(&dump_diag_words(mon, io_base, 12));
     out
 }
 
@@ -8024,18 +8028,18 @@ mod tests {
         assert_eq!(diag_word_count("0000000000200000: Cannot access memory", 0x200000), 0);
         assert_eq!(diag_word_count("0000000000200000: 0x0000000000000001\n0000000000200010: 0x0000000000000003", 0x200000), 1);
         assert_eq!(
-            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 phys=0x200000 words=21 slots=17 locks=6 heap_words=6 fault_words=6\n"),
+            lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2\n"),
             Some((0x200000, 21, 17))
         );
         for malformed in [
-            "SOSO_LOCK_DIAG addr=0x1 phys=0x200000 words=21 slots=17 locks=6 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200001 words=21 slots=17 locks=6 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=20 slots=17 locks=6 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=9999 slots=9995 locks=6 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0xfffffffffffff000 words=21 slots=17 locks=6 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=5 heap_words=6 fault_words=6",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=6 heap_words=6 fault_words=5",
-            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=6 heap_words=6 fault_words=6 extra",
+            "SOSO_LOCK_DIAG addr=0x1 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200001 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=20 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=9999 slots=9995 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0xfffffffffffff000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=9 heap_words=6 fault_words=6 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=5 io_words=6 io_devices=2",
+            "SOSO_LOCK_DIAG addr=0x1000 phys=0x200000 words=21 slots=17 locks=10 heap_words=6 fault_words=6 io_words=6 io_devices=2 extra",
             "boot without diagnostic marker",
         ] {
             assert_eq!(lock_diag_anchor(malformed), None, "{malformed}");
