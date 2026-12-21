@@ -3320,3 +3320,9 @@ aparecer y pasar `terminal-reversal-pending`, `terminal-reverted`,
 de salud y restauración conjunta A. Mantener el timeout actual; no aumentar
 el límite para ocultar el coste. No fusionar, habilitar OTA de producción ni
 desplegar en ROG.
+
+
+**Pruebas adicionales y reejecución:** `7cec90d` añade una regresión para la
+copia sparse y la igualdad lógica de bytes; `8a1a9d4` añade marcadores de
+progreso a los ciclos reales A/B. Este commit cierra la tanda de desarrollo y
+activa la matriz completa en un único SHA.
