@@ -179,7 +179,52 @@ impl LockStats {
     }
 }
 
-static LOCK_STATS: [LockStats; LOCK_COUNT] = [const { LockStats::new() }; LOCK_COUNT];
+// A single page, so the monitor can inspect physical memory regardless
+// of the selected CPU's current CR3. All fields are fixed-width atomics.
+const HEAP_WORDS: usize = 6;
+#[repr(C)]
+struct HeapProgress {
+    sequence: AtomicU64,
+    phase: AtomicU64,
+    size: AtomicU64,
+    align: AtomicU64,
+    ptr: AtomicU64,
+    completed: AtomicU64,
+}
+impl HeapProgress {
+    const fn new() -> Self {
+        Self {
+            sequence: AtomicU64::new(0), phase: AtomicU64::new(0),
+            size: AtomicU64::new(0), align: AtomicU64::new(0),
+            ptr: AtomicU64::new(0), completed: AtomicU64::new(0),
+        }
+    }
+}
+#[repr(C, align(4096))]
+struct DiagnosticPage {
+    locks: [LockStats; LOCK_COUNT],
+    heap: [HeapProgress; DIAG_SLOTS],
+}
+static LOCK_STATS: DiagnosticPage = DiagnosticPage {
+    locks: [const { LockStats::new() }; LOCK_COUNT],
+    heap: [const { HeapProgress::new() }; DIAG_SLOTS],
+};
+const _: () = assert!(core::mem::size_of::<HeapProgress>() == HEAP_WORDS * 8);
+const _: () = assert!(core::mem::offset_of!(DiagnosticPage, heap) == LOCK_COUNT * LOCK_WORDS * 8);
+const _: () = assert!(core::mem::size_of::<DiagnosticPage>() == 4096);
+
+/// Only called with local interrupts disabled by the heap wrapper.
+/// No allocation, logging, or lock acquisition. Each CPU writes its row.
+pub(crate) fn heap_diag(phase: u64, size: usize, align: usize, ptr: usize) {
+    if !lock_diag_enabled() { return; }
+    let h = &LOCK_STATS.heap[diagnostic_cpu_slot()];
+    if phase == 1 || phase == 6 { h.sequence.fetch_add(1, Ordering::Relaxed); }
+    h.size.store(size as u64, Ordering::Relaxed);
+    h.align.store(align as u64, Ordering::Relaxed);
+    h.ptr.store(ptr as u64, Ordering::Relaxed);
+    if phase == 0 { h.completed.fetch_add(1, Ordering::Relaxed); }
+    h.phase.store(phase, Ordering::Release);
+}
 const LOCK_WORDS: usize = 4 + DIAG_SLOTS;
 const _: () = assert!(core::mem::size_of::<LockStats>() == LOCK_WORDS * 8);
 
@@ -204,10 +249,13 @@ pub(crate) fn diagnostic_cpu_slot() -> usize {
 /// the actual relocated guest virtual address, not the ELF link address.
 pub fn log_lock_diag_anchor() {
     if lock_diag_enabled() {
-        crate::println!(
-            "SOSO_LOCK_DIAG addr={:#x} words={} slots={} locks={}",
-            LOCK_STATS.as_ptr() as usize, LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT
-        );
+        let addr = (&raw const LOCK_STATS) as u64;
+        if let Some(phys) = crate::mm::virt_to_phys(addr) {
+            crate::println!(
+                "SOSO_LOCK_DIAG addr={addr:#x} phys={phys:#x} words={} slots={} locks={} heap_words={}",
+                LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT, HEAP_WORDS
+            );
+        }
     }
 }
 
@@ -233,7 +281,7 @@ impl<T> TrackedMutex<T> {
         if !lock_diag_enabled() {
             return TrackedGuard { inner: self.inner.lock(), stats: None };
         }
-        let stats = &LOCK_STATS[self.index];
+        let stats = &LOCK_STATS.locks[self.index];
         let slot = diagnostic_cpu_slot();
         let guard = if let Some(guard) = self.inner.try_lock() {
             guard
@@ -254,7 +302,7 @@ impl<T> TrackedMutex<T> {
         if !lock_diag_enabled() {
             return guard.map(|inner| TrackedGuard { inner, stats: None });
         }
-        let stats = &LOCK_STATS[self.index];
+        let stats = &LOCK_STATS.locks[self.index];
         match guard {
             Some(inner) => {
                 stats.acquired(diagnostic_cpu_slot());
