@@ -82,6 +82,28 @@ La matriz instrumentada y el resto de jobs aún no han terminado.
 - 15f98a1: hijo sale dejando archivo abierto; el padre comprueba datos
   inmediatamente después de wait.
 
+CI 50763161458, job 156647290787, sobre e181869: TLS-only 4 falla en
+la tercera repetición, durante reject-classic (PQ y clásico previos pasan).
+Las tres capturas de telemetría son idénticas: CPU 3 posee PROCS y FS,
+CPU 0 espera PROCS; CONSOLE libre. PROCS: 140820 adquisiciones, 46601
+contenciones; FS: 667 adquisiciones, 16 contenciones. La simbolización
+incluye RawVec::finish_grow y Talc llist::IterMut::next, además del
+scheduler. La captura confirma contención y falta de progreso, no
+demuestra aún un ciclo de locks ni corrupción del asignador. Priorizar
+auditoría de heap y telemetría de adquisición de Talc sin imprimir
+ni reservar memoria en sus caminos críticos.
+
+- 4fda15f4 y bc94b0d: reservar entrada de caché antes de cargar el
+  contenido inicial, fuera del lock CACHE; liberar reserva ante error.
+  Los opens concurrentes con carga/volcado en curso reciben EAGAIN.
+- 15a799f, c4d401d, 5c2ea46: reservar conversión exclusiva a streaming,
+  comprobar cuota/posición y conservar el búfer si falla; utilizar el
+  inodo devuelto por la publicación, sin resolver otra vez el nombre.
+  La entrada del nuevo write queda en el búfer de streaming y se publica
+  al vaciar, fsync o close.
+- b1cd37e: pruebas de terminación remota de un hijo bloqueado o activo
+  con un archivo sucio abierto, verificando los bytes tras wait.
+
 Los cambios posteriores a e181869 requieren nueva validación en CI.
 
 ## Pendiente
@@ -107,12 +129,16 @@ Los cambios posteriores a e181869 requieren nueva validación en CI.
   referencia de WriteBuf rechazada; añadir regresión de cierres concurrentes.
 - [ ] Validar cierre TCP/PTY, exec/dup2, wait y publicación con cuota, incluida
   la nueva regresión. Revisar muerte remota y cierre en timer por separado.
-- [ ] Revisar efectos de open concurrente con EAGAIN y lecturas iniciales
-  obtenidas antes de adquirir CACHE; probar reapertura tras writeback.
+- [x] Reservar la entrada antes de la lectura inicial, sin I/O bajo CACHE.
+- [ ] Validar reapertura tras writeback y comportamiento EAGAIN bajo carga;
+  revisar si es necesario esperar/reintentar fuera de locks.
 - [ ] Completar revisión de autorización de writeback del último lector
-  y de identidad de escritores mezclados; revisar conversión a streaming
-  y gestión de referencias ante fallo de admisión de FD. No cambiar cuotas
-  ni relajar la exclusión.
+  y de identidad de escritores mezclados; revisar gestión de referencias
+  ante fallo de admisión de FD. No cambiar cuotas ni relajar la exclusión.
+- [x] Hacer reversible la conversión a streaming ante error previo a commit.
+- [ ] Validar conversión (éxito, fallo, cuota, reapertura y lectores activos).
+- [ ] Analizar Talc y el orden de locks del heap a partir de las capturas.
+  Añadir diagnóstico del heap y distinguir espera de corrupción.
 - [x] Identificar etapas TLS clásica/PQ y añadir controles de 1 y 8 CPU.
 - [ ] Ejecutar matriz ampliada y confirmar resultados; si persiste el fallo,
   aislar la etapa en un guest independiente.
