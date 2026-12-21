@@ -3270,3 +3270,53 @@ host y ambas matrices sobre el SHA final. Deben pasar el ensayo terminal,
 sus rechazos negativos, los ciclos reales A/B de confirmación y rollback,
 y las guardas de integridad. No fusionar, habilitar OTA de producción ni
 desplegar en ROG.
+
+
+### A2 — optimización de la aceptación QEMU tras cancelación por límite de tiempo (2026-12-21)
+
+La ejecución #50738130707 del SHA `9ae3e7d80716c99a0b1eeb204b466107402280d7`
+no falló una aserción A2: GitHub canceló el job `test-install-v12-a2` al
+alcanzar sus 240 minutos. El artefacto `sosofs-test-install-v12-a2-none-logs`
+muestra que llegó a los fixtures terminales de confirmación, rechazó los
+casos de kernel/root/backup incorrectos y arrancó el fixture ya cerrado. No
+aparecen todavía los logs del fixture de reversión pendiente ni de los ciclos
+A/B reales; por tanto la confirmación y el rollback extremo a extremo siguen
+sin verificar.
+
+**Causa de rendimiento identificada en el arnés:** cada comprobación de
+inmutabilidad recorría secuencialmente los aproximadamente 23,3 GB de la
+imagen, aunque la mayor parte son agujeros sparse. `disk_hash`,
+`hash_outside_slot`, `hash_outside_range` y la guarda de particiones
+repetían esos recorridos en los cuatro rechazos y en los seis cortes
+persistidos de publicación terminal. `prepare_copy` también leía y
+comparaba secuencialmente las regiones grandes.
+
+**Corrección del arnés (sin reducir escenarios ni aserciones):**
+- `ota_image::sparse_extents` usa `SEEK_DATA/SEEK_HOLE` en Linux; si el
+  filesystem no lo soporta, mantiene el recorrido completo como fallback.
+- `update_sparse_range` calcula una huella lógica de ventanas de 1 MiB que
+  contienen datos, incluyendo todos los bytes y ceros de cada ventana. Los
+  agujeros omitidos son ceros por definición; una escritura no nula en un
+  agujero incorpora la ventana y cambia la huella. La huella es independiente
+  de la fragmentación de extents.
+- `prepare_copy` copia los extents de datos y verifica las regiones ajenas a
+  ESP con la misma huella lógica. No se cambia qué regiones se comparan.
+- Los ensayos conservan los cuatro fixtures de decisión, seis cortes de
+  publicación, el escenario de reversión pendiente, los rechazos negativos,
+  los dos ciclos de release A/B y las comprobaciones de bytes fuera de las
+  regiones autorizadas.
+- Se añadieron mensajes de progreso para identificar el último subescenario
+  alcanzado si el job vuelve a detenerse.
+
+Commits de desarrollo: `2b1178a` (huellas sparse y prueba de cambios en
+agujeros), `98fedac` (fallback de copia), `df877af` (inmutabilidad del
+fixture terminal), `fbdb63a` (guarda fuera de ESP/root) y `fd6b874`
+(marcadores de progreso). Todos llevan `[skip ci]`; la siguiente ejecución
+completa debe ser sobre un SHA final único.
+
+**Validación pendiente:** ejecutar CI host y matriz QEMU completa. En A2 deben
+aparecer y pasar `terminal-reversal-pending`, `terminal-reverted`,
+`kernel-pair`, el ciclo real A→B confirmado y el ciclo real A→B con fallo
+de salud y restauración conjunta A. Mantener el timeout actual; no aumentar
+el límite para ocultar el coste. No fusionar, habilitar OTA de producción ni
+desplegar en ROG.
