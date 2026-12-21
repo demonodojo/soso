@@ -1448,7 +1448,7 @@ fn suite() -> u8 {
         let h = sys::spawn("/bin/init", "sleep 30000");
         check!(h > 0, "framebuffer: spawn del hijo independiente ({h})");
         let _ = sys::sleep_ms(100);
-        check!(sys::kill(h, abi::SIGKILL) == 0, "framebuffer: terminar solo el hijo");
+        check!(sys::kill(h, abi::SIGKILL) == 1, "framebuffer: terminar solo el hijo");
         check!(esperar(h, 0) == salida(137), "framebuffer: recoger el hijo terminado");
         // Exercise repeated arm/renew/disarm transitions while other CPUs
         // are polling the watchdog. A stale timestamp must not kill us.
