@@ -6,7 +6,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use talc::{ClaimOnOom, Span, Talc};
-use crate::arch::percpu::{TrackedMutex, LOCK_TALC, LOCK_HEAP_NOTES};
+use crate::arch::percpu::{heap_diag, TrackedMutex, LOCK_TALC, LOCK_HEAP_NOTES};
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::structures::paging::mapper::{MapToError, Translate};
@@ -367,15 +367,20 @@ unsafe impl GlobalAlloc for ConCentinela {
         // anotar(), quitar() o talc con su candado tomado, el mismo núcleo
         // vuelve a esperarlo sin poder reanudar a quien lo sostiene.
         without_interrupts(|| {
+            heap_diag(1, layout.size(), layout.align(), 0);
             revisar();
             let Some(grande) = con_cola(layout) else {
+                heap_diag(0, layout.size(), layout.align(), 0);
                 return core::ptr::null_mut();
             };
+            heap_diag(2, layout.size(), layout.align(), 0);
             let p = {
                 let mut talc = TALC.lock();
+                heap_diag(3, layout.size(), layout.align(), 0);
                 unsafe { talc.malloc(grande) }
                     .map_or(core::ptr::null_mut(), |p| p.as_ptr())
             };
+            heap_diag(4, layout.size(), layout.align(), p as usize);
             if !p.is_null() {
                 unsafe {
                     core::ptr::write_unaligned(p.add(layout.size()) as *mut u64, CENTINELA_RUST);
@@ -384,14 +389,17 @@ unsafe impl GlobalAlloc for ConCentinela {
                 anotar(p as usize, layout.size(), ra);
                 registrar_alloc(p as usize, layout.size(), ra);
             }
+            heap_diag(0, layout.size(), layout.align(), p as usize);
             p
         })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         without_interrupts(|| {
+            heap_diag(6, layout.size(), layout.align(), ptr as usize);
             revisar();
             let Some(grande) = con_cola(layout) else {
+                heap_diag(0, layout.size(), layout.align(), ptr as usize);
                 return;
             };
             // El bloque que se suelta se comprueba siempre, entero: es cuando
@@ -405,12 +413,16 @@ unsafe impl GlobalAlloc for ConCentinela {
             }
             let ra = ra_de_quien_reserva();
             registrar_free(ptr as usize, layout.size(), ra);
+            heap_diag(7, layout.size(), layout.align(), ptr as usize);
             quitar(ptr as usize, layout.size());
+            heap_diag(8, layout.size(), layout.align(), ptr as usize);
             {
                 let mut talc = TALC.lock();
+                heap_diag(9, layout.size(), layout.align(), ptr as usize);
                 // GlobalAlloc::dealloc requires a non-null live allocation.
                 unsafe { talc.free(core::ptr::NonNull::new_unchecked(ptr), grande) };
             }
+            heap_diag(0, layout.size(), layout.align(), ptr as usize);
         });
     }
 }
