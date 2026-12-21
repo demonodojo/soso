@@ -1344,6 +1344,65 @@ fn suite() -> u8 {
     check!(n == 4 && &buf[..4] == b"abcd", "dup writer exact shared bytes");
     check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "dup writer cleanup");
 
+    // Exercise two simultaneous final-close candidates, a buffered writer
+    // and a reader on the same inode. The file must survive both closes and
+    // a fresh open, not merely be visible in the old in-memory buffer.
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use libsoso::thread;
+        static READY: AtomicU32 = AtomicU32::new(0);
+        static GO: AtomicU32 = AtomicU32::new(0);
+        static BAD: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn close_racer(fd: u64) -> ! {
+            READY.fetch_add(1, Ordering::Release);
+            while GO.load(Ordering::Acquire) == 0 {
+                let _ = sys::sleep_ms(1);
+            }
+            if sys::close(fd) != 0 {
+                BAD.fetch_add(1, Ordering::Relaxed);
+            }
+            sys::exit(0);
+        }
+
+        let name = "/tmp/init-cache-close-race";
+        let _ = sys::unlink(name);
+        let mut good = true;
+        for _ in 0..16 {
+            let writer = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+            check!(writer >= 0, "cache close race: writer open");
+            check!(sys::write(writer as u64, b"last-close") == 10, "cache close race: buffered write");
+            let reader = sys::open(name, abi::O_RDONLY);
+            check!(reader >= 0, "cache close race: reader open");
+            READY.store(0, Ordering::Relaxed);
+            GO.store(0, Ordering::Relaxed);
+            BAD.store(0, Ordering::Relaxed);
+            let one = thread::spawn(close_racer, writer as u64);
+            let two = thread::spawn(close_racer, reader as u64);
+            if let (Ok(one), Ok(two)) = (one, two) {
+                for _ in 0..1000 {
+                    if READY.load(Ordering::Acquire) == 2 { break; }
+                    let _ = sys::sleep_ms(1);
+                }
+                let ready = READY.load(Ordering::Acquire) == 2;
+                GO.store(1, Ordering::Release);
+                let _ = one.join();
+                let _ = two.join();
+                check!(ready && BAD.load(Ordering::Acquire) == 0, "cache close race: both closes complete");
+            } else {
+                GO.store(1, Ordering::Release);
+                check!(false, "cache close race: spawn both workers");
+            }
+            let fd = sys::open(name, abi::O_RDONLY);
+            check!(fd >= 0, "cache close race: reopen after both joins");
+            let n = sys::read(fd as u64, &mut buf);
+            good &= n == 10 && &buf[..10] == b"last-close";
+            check!(sys::close(fd as u64) == 0, "cache close race: close fresh reader");
+            check!(sys::unlink(name) == 0, "cache close race: cleanup");
+        }
+        check!(good, "cache close race: all 16 rounds persist exact bytes");
+    }
+
     // sbrk: pedir 2 páginas, escribirlas enteras y comprobar el puntero.
     let base = sys::sbrk(8192);
     check!(base > 0, "sbrk(+8192) (base {base:#x})");
