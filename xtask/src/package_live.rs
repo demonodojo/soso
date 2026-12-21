@@ -892,8 +892,14 @@ pub(crate) fn create_esp_slots(live: &Path) {
     create_esp_file(live, b"SOSOUPD ", b"TXT", 4096);
     create_esp_file(live, b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE);
     create_esp_file(live, b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE);
+    // The active kernel (SOSOKRN) and the staged A2 candidate (SOSONXT)
+    // are distinct 64 MiB contiguous files. Keep the candidate's metadata
+    // slot at the exact ABI size so a fresh install is A2-capable before its
+    // first installed boot; live boot itself remains read-only.
     create_esp_file(live, b"SOSOKRN ", b"BIN", LIVE_KERNEL_SLOT);
-    create_esp_file(live, b"SOSOKRN ", b"MET", 512);
+    create_esp_file(live, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE);
+    create_esp_file(live, b"SOSONXT ", b"BIN", LIVE_KERNEL_SLOT);
+    create_esp_file(live, b"SOSONXT ", b"MET", soso_abi::UPD_KERNEL_STAGE_META_SIZE);
 }
 
 pub(crate) fn pad_live_kernel_slot(live: &Path) {
