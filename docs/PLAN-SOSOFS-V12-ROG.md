@@ -3362,3 +3362,47 @@ completar confirmación y reversión del rootfs/kernel A/B en ciclos de release
 independientes y verificar el arranque final con B confirmado y A restaurado.
 No reducir escenarios ni timeouts. No fusionar, habilitar OTA de producción
 ni desplegar en ROG.
+
+
+### A2 — primera publicación vinculada tras historial A1 (2026-12-21)
+
+La matriz del SHA `c38f9e80f0153a189d06d95f0bdce2eed034da7c` pasó
+`migration-host`, A1 y los otros diez escenarios QEMU. A2 llegó al fixture
+de pareja de kernels y falló al preparar la primera publicación vinculada:
+`Registro(CampoInvalido("downgrade A2"))`.
+
+La causa era el selector `BoundBootRecord::pick`: interpretaba cualquier par
+de decisiones legacy consecutivas como una vuelta atrás de formato. El disco
+A1 conserva legítimamente varias ranuras de formato 1/2/3 antes de la primera
+decisión A2 de formato 4. El rechazo confundía ese historial previo con una
+reintroducción de formato legacy después de haber empezado A2.
+
+- `e7911c4`: valida el historial legacy retenido con el lector A1 existente,
+  acepta la cadena legacy anterior a la primera decisión vinculada y sigue
+  rechazando cualquier ranura legacy posterior al primer registro A2.
+  También mantiene la validación de cada transición adyacente que termina
+  en una decisión vinculada.
+- Se añadió la regresión
+  `first_bound_publication_accepts_multiple_closed_legacy_predecessors`.
+- No se cambia el formato del registro, el suelo de versiones, el número de
+  ranuras ni los criterios de aceptación; no se debilita el rechazo de
+  retrocesos posteriores a A2.
+
+A1 pasó en el SHA anterior; no se repite por el fallo A2.
+
+**SMP/TLS observado en la misma matriz:** el job `reproduce-107 (4, combined)`
+falló, mientras que las otras cinco variantes pasaron. El artefacto muestra
+un bloqueo del invitado y fallos de página concurrentes en `tcp_close`,
+`schedule_inner` y `Sosofs::read_extent_bytes`. Entre el SHA anterior que
+pasó SMP/TLS (`4309a2f`) y `c38f9e8` no cambió ningún archivo del kernel
+(sólo el marcador de espera del arnés A2 y este roadmap). La investigación
+de SMP/TLS permanece separada en el PR correspondiente; no se modifica ni
+se debilita aquí.
+
+**Siguiente paso:** lanzar la matriz completa en el nuevo SHA. A2 debe pasar
+la primera publicación vinculada y completar los dos ciclos de release:
+A→B confirmado y A→B con fallo de salud y restauración conjunta A, incluido
+el arranque posterior y la conservación del kernel anterior. Repetir el
+resultado SMP/TLS sobre ese SHA para distinguir regresión reproducible de
+fallo intermitente. No fusionar, habilitar OTA de producción ni desplegar
+en ROG.
