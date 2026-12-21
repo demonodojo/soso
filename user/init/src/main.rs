@@ -1485,19 +1485,33 @@ fn suite() -> u8 {
     // mismo). `/bin/init` pasa del umbral de carga perezosa.
     match copiar_fichero("/bin/init", "/tmp/init-copia") {
         Ok(n) if n as u64 > abi::LAZY_FILE_THRESHOLD => {
-            let h = sys::spawn("/tmp/init-copia", "leer-texto");
-            check!(h > 0, "spawn de la copia de init ({h})");
+            // Multiple live address spaces retain the same inode while the
+            // parent replaces it. Every reader must finish successfully.
+            let hijos = [
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+                sys::spawn("/tmp/init-copia", "leer-texto"),
+            ];
+            check!(hijos.iter().all(|&h| h > 0), "spawn de las copias de init ({hijos:?})");
             let _ = sys::sleep_ms(100);
             let fd = sys::open("/tmp/init-copia", abi::O_WRONLY);
             let reemplazo = fd >= 0
                 && sys::write(fd as u64, b"reemplazado") == 11
                 && sys::close(fd as u64) == 0;
             check!(reemplazo, "reemplazar el ejecutable en marcha");
-            let fin = esperar(h, 0);
-            check!(
-                fin == Some((abi::WAIT_EXIT, 0)),
-                "el proceso sobrevive a que reemplacen su ejecutable ({fin:?})"
-            );
+            let mut pendientes = hijos;
+            for _ in 0..hijos.len() {
+                let fin = sys::wait();
+                let correcto = match fin {
+                    Ok((pid, 0)) => match pendientes.iter_mut().find(|h| **h > 0 && **h as u64 == pid) {
+                        Some(h) => { *h = 0; true }
+                        None => false,
+                    },
+                    _ => false,
+                };
+                check!(correcto, "el proceso sobrevive a que reemplacen su ejecutable ({fin:?})");
+            }
+            check!(pendientes.iter().all(|&h| h == 0), "todas las copias terminaron");
             let _ = sys::unlink("/tmp/init-copia");
         }
         r => check!(false, "copiar /bin/init: {r:?}"),
