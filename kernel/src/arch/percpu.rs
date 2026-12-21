@@ -151,7 +151,8 @@ pub const LOCK_FS: usize = 1;
 pub const LOCK_CONSOLE: usize = 2;
 pub const LOCK_TALC: usize = 3;
 pub const LOCK_HEAP_NOTES: usize = 4;
-const LOCK_COUNT: usize = 5;
+pub const LOCK_NET: usize = 5;
+const LOCK_COUNT: usize = 6;
 
 #[repr(C)]
 struct LockStats {
@@ -200,18 +201,56 @@ impl HeapProgress {
         }
     }
 }
+// Preserve the first kernel page fault even if its handler faults again
+// or stalls on a lock. All fields are scalar; no allocation or logging.
+const FAULT_WORDS: usize = 6;
+#[repr(C)]
+struct FaultRecord {
+    count: AtomicU64,
+    rip: AtomicU64,
+    rsp: AtomicU64,
+    addr: AtomicU64,
+    error: AtomicU64,
+    ready: AtomicU64,
+}
+impl FaultRecord {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0), rip: AtomicU64::new(0),
+            rsp: AtomicU64::new(0), addr: AtomicU64::new(0),
+            error: AtomicU64::new(0), ready: AtomicU64::new(0),
+        }
+    }
+}
+
 #[repr(C, align(4096))]
 struct DiagnosticPage {
     locks: [LockStats; LOCK_COUNT],
     heap: [HeapProgress; DIAG_SLOTS],
+    fault: [FaultRecord; DIAG_SLOTS],
 }
 static LOCK_STATS: DiagnosticPage = DiagnosticPage {
     locks: [const { LockStats::new() }; LOCK_COUNT],
     heap: [const { HeapProgress::new() }; DIAG_SLOTS],
+    fault: [const { FaultRecord::new() }; DIAG_SLOTS],
 };
 const _: () = assert!(core::mem::size_of::<HeapProgress>() == HEAP_WORDS * 8);
 const _: () = assert!(core::mem::offset_of!(DiagnosticPage, heap) == LOCK_COUNT * LOCK_WORDS * 8);
+const _: () = assert!(core::mem::size_of::<FaultRecord>() == FAULT_WORDS * 8);
+const _: () = assert!(core::mem::offset_of!(DiagnosticPage, fault)
+    == (LOCK_COUNT * LOCK_WORDS + DIAG_SLOTS * HEAP_WORDS) * 8);
 const _: () = assert!(core::mem::size_of::<DiagnosticPage>() == 4096);
+
+pub(crate) fn record_kernel_fault(rip: u64, rsp: u64, addr: u64, error: u64) {
+    if !lock_diag_enabled() { return; }
+    let f = &LOCK_STATS.fault[diagnostic_cpu_slot()];
+    if f.count.fetch_add(1, Ordering::Relaxed) != 0 { return; }
+    f.rip.store(rip, Ordering::Relaxed);
+    f.rsp.store(rsp, Ordering::Relaxed);
+    f.addr.store(addr, Ordering::Relaxed);
+    f.error.store(error, Ordering::Relaxed);
+    f.ready.store(1, Ordering::Release);
+}
 
 /// Only called with local interrupts disabled by the heap wrapper.
 /// No allocation, logging, or lock acquisition. Each CPU writes its row.
@@ -252,8 +291,8 @@ pub fn log_lock_diag_anchor() {
         let addr = (&raw const LOCK_STATS) as u64;
         if let Some(phys) = crate::mm::virt_to_phys(addr) {
             crate::println!(
-                "SOSO_LOCK_DIAG addr={addr:#x} phys={phys:#x} words={} slots={} locks={} heap_words={}",
-                LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT, HEAP_WORDS
+                "SOSO_LOCK_DIAG addr={addr:#x} phys={phys:#x} words={} slots={} locks={} heap_words={} fault_words={}",
+                LOCK_WORDS, DIAG_SLOTS, LOCK_COUNT, HEAP_WORDS, FAULT_WORDS
             );
         }
     }
