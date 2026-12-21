@@ -1877,12 +1877,14 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 let len=file.metadata().map_err(|e|e.to_string())?.len();
                 crate::ota_image::hash_sparse_range(&file,0,len)
             };
+            println!("A2 terminal rehearsal: checking four rejected/valid read-only decision fixtures.");
             for (name,bad_kernel,bad_content,bad_backup,marker) in [
                 ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
                 ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
                 ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
                 ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
             ] {
+                println!("A2 terminal rehearsal: booting fixture {name}.");
                 let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;
                 if bad_backup {
                     let mut bad=elf.clone();
@@ -1907,6 +1909,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     return Err(format!("terminal rehearsal modified disk or allowed init: {name}"));
                 }
             }
+            println!("A2 terminal rehearsal: all four fixtures rejected/accepted without guest writes.");
             // Restore valid durable evidence after the negative cases.
             // QEMU is stopped; exercise publication on this regular
             // disposable image from the host, never on a real device.
@@ -1945,8 +1948,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 crate::fat32_write::overwrite_in_dir(&expanded,first,&[],b"SOSOTXN BIN",&raw)?;
                 Ok(())
             };
+            println!("A2 terminal publication: exercising six persisted write/flush/readback cuts.");
             for fault in [FixtureFault::Prefix(0),FixtureFault::Prefix(64),FixtureFault::Prefix(512),
                 FixtureFault::Prefix(4096),FixtureFault::FlushAck,FixtureFault::Readback] {
+                println!("A2 terminal publication: fault {fault:?}.");
                 install_record(&rec)?;
                 let selected=crate::ota_image::interrupt_terminal_fixture(&expanded,&elf,fault)?;
                 if matches!(fault,FixtureFault::Prefix(0)|FixtureFault::Prefix(64)) && selected!=rec {
@@ -1965,6 +1970,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     return Err(format!("duplicate publication after fault: {fault:?}"));
                 }
             }
+            println!("A2 terminal publication: all six confirmation cut cases passed.");
             // Reversal is already durable on root; the pending EFI
             // decision must not authorize normal boot until published.
             let reverse=write_journal(false,true,false,true)?;
@@ -2362,6 +2368,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             }
 
             if guest_write {
+                println!("A2 kernel-pair fixture: verifying generation B and retained generation A.");
                 let set_marker=|correct:bool|->Result<(),String> {
                     let file=std::fs::OpenOptions::new().read(true).write(true)
                         .open(&expanded).map_err(|e|e.to_string())?;
@@ -2428,6 +2435,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // a successful PID-1 confirmation, then a rejected health gate
             // that must restore both the retained kernel and rootfs.
             if guest_write {
+                println!("A2 end-to-end: starting independent confirmation and failed-health rollback release lifecycles.");
                 let a2_boot_source=dir.join("soso-uefi-a2-kernel-a.img");
                 crate::copy_sparse(&boot,&a2_boot_source);
                 run_native_a2_qemu_lifecycle(root,dir,&candidate,&a2_boot_source,&features,"confirm",false)?;
