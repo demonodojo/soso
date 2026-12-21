@@ -3283,27 +3283,15 @@ pub fn exit_current(code: u8) -> ! {
     schedule();
 }
 
-/// Volcado del log al disco live antes de matar un proceso de usuario (el panic
-/// ya hace flush; kill_current no lo hacía y el SOSOLOG perdía mmap-fault/PF).
-fn flush_fatlog_on_task_death() {
-    unsafe { crate::drivers::serial::SERIAL1.force_unlock() };
-    unsafe { crate::drivers::fb::force_unlock() };
-    unsafe { crate::drivers::logbuf::force_unlock() };
-    #[cfg(feature = "drv-usb")]
-    unsafe {
-        crate::drivers::usb_storage::force_unlock();
-    };
-    #[cfg(feature = "drv-live-disk")]
-    let _ = crate::drivers::fatlog::flush();
-    crate::drivers::logfs::drenar_si_seguro();
-}
+// User faults and user panics are ordinary task exits, not fatal kernel
+// panics. Never force-unlock another CPU's serial, framebuffer, log or USB
+// guard. The normal log poll/flush paths retain and persist the messages.
 
 /// Mata el proceso actual por una falta (page fault, GP...).
 pub fn kill_current(reason: &str) -> ! {
     let pid = current_pid();
     let name = with_current(|p| p.name.clone());
     crate::println!("task: [{pid}] {name} matado: {reason}");
-    flush_fatlog_on_task_death();
     exit_current(255);
 }
 
@@ -3314,7 +3302,6 @@ pub fn panic_current(rip: u64, rsp: u64) -> ! {
     let name = with_current(|p| p.name.clone());
     crate::println!("task: panic de usuario [{pid}] {name} rip={rip:#x} rsp={rsp:#x}");
     dump_user_stack_n(rsp, 48);
-    flush_fatlog_on_task_death();
     exit_current(101);
 }
 
@@ -3331,7 +3318,13 @@ pub fn panic_current(rip: u64, rsp: u64) -> ! {
 /// del montón y tumbar el kernel.
 pub fn block_current(ctx: Context, state: State) -> ! {
     x86_64::instructions::interrupts::disable();
-    with_current(|p| {
+    // No user memory is accessed after this point. Switch away from the
+    // old page tables before publishing a state another CPU may reap or run.
+    addrspace::activate_kernel();
+    let pending = with_current(|p| {
+        if p.kill_pending {
+            return Some(p.kill_code);
+        }
         p.ctx = ctx;
         p.state = state;
         // A caught signal may have arrived after syscall entry but before
@@ -3339,8 +3332,13 @@ pub fn block_current(ctx: Context, state: State) -> ! {
         if matches!(state, State::LinuxSleeping { .. }) && p.senales.entregables() != 0 {
             senal::interrumpir_bloqueo(p);
         }
+        // State and CPU ownership are published under the same PROCS guard.
+        crate::arch::percpu::set_current_pid(0);
+        None
     });
-    crate::arch::percpu::set_current_pid(0);
+    if let Some(code) = pending {
+        exit_current(code);
+    }
     schedule();
 }
 
