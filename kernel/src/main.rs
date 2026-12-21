@@ -57,6 +57,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Runtime address of a known ELF symbol, for offline PIE symbolization.
     // No fixed load address assumption: the bootloader can relocate the kernel.
     println!("SOSO_KERNEL_SYMBOL kernel_main={:#x}", kernel_main as *const () as u64);
+    arch::percpu::log_lock_diag_anchor();
 
     // Copiar RSDP y framebuffer antes de que mm::init tome boot_info.
     let rsdp = match boot_info.rsdp_addr {
