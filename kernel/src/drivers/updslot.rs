@@ -72,6 +72,21 @@ pub fn init() {
         crate::println!("V12_OTA_ESP_READ_ONLY");
         return;
     }
+    // A live USB (or a live image on virtio) is a source medium, not
+    // the installed system being updated. Never provision/rewrite its ESP
+    // during boot: on USB MSC this can block boot for minutes and mutates the
+    // installer itself. Existing entries remain discoverable read-only.
+    if !crate::drivers::live_disk::es_instalado() {
+        MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ", b"TXT", abi::UPD_MAILBOX_SIZE));
+        KERNEL.call_once(|| espfat::locate(b"SOSOKRN ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        TXN.call_once(|| espfat::locate(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE));
+        MODE.call_once(|| espfat::locate(b"SOSOMODE", b"TXT", soso_update_core::UPD_MODE_SIZE));
+        META.call_once(|| espfat::locate(b"SOSOKRN ", b"MET", abi::UPD_KERNEL_META_SIZE));
+        NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
+        NEXT_META.call_once(|| espfat::locate(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE));
+        crate::println!("V12_OTA_LIVE_ESP_READ_ONLY: no se provisiona el medio live");
+        return;
+    }
     // Los huecos imprescindibles se reponen aquí, en la máquina instalada.
     // Una actualización de kernel recortaba `SOSOKRN.BIN` al tamaño del ELF y
     // la siguiente ya no lo reconocía; reponerlo no puede depender del live.
