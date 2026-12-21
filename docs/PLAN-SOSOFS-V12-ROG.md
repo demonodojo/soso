@@ -3136,3 +3136,33 @@ El workflow se activa ahora por push de esta rama y por los cambios del PR;
 `workflow_dispatch` sigue disponible como alternativa. Corregir el primer
 fallo vigente y repetir sobre el nuevo SHA hasta que host y QEMU terminen con
 éxito. No habilitar OTA de producción, no desplegar en la ROG y no fusionar.
+
+### A2 — aceptación QEMU: correcciones tras CI #50690258764 (2026-12-21)
+
+Se inspeccionaron los logs serie y artefactos de las ejecuciones anteriores:
+
+- A1 arrancaba desde el USB live y se detenía al intentar reponer `SOSONXT.BIN`
+  en la propia ESP del instalador. `updslot::init` no distinguía el medio live
+  del disco instalado y ejecutaba una reparación FAT de 64 MiB sobre USB MSC.
+  El medio live pasa ahora a modo sólo lectura para los huecos OTA; la
+  provisión se reserva al arranque instalado en NVMe.
+- A2 rechazaba `terminal rehearsal ELF`: el kernel de desarrollo incluía
+  información DWARF y excedía el slot ESP de 64 MiB. El fixture de ensayo
+  elimina sólo secciones de depuración con `objcopy --strip-debug` y verifica
+  que entry point y todos los segmentos `PT_LOAD` permanecen idénticos antes
+  de usarlo para las pruebas de identidad/backup. No se reduce el tamaño del
+  slot ni se relajan las comprobaciones.
+- La prueba de intercambio de asignaciones FAT de shim grande permanece
+  habilitada y verifica lectura posterior de ambos ficheros y `fsck.fat -n`.
+
+**SMP/TLS:** los fallos de #50690258760 no pertenecen a la aceptación A2:
+el job scheduler-only falló en la prueba de reemplazo de ejecutable por
+faults de mmap de `/bin/init`; TLS-only expiró esperando el banner SSH tras
+fallos de acceso a memoria. Los modos combinados pasaron. Se conservarán como
+fallos independientes y se volverán a ejecutar con la siguiente matriz; no
+se ocultarán ni se relajarán.
+
+**HEAD de desarrollo:** `294da05d16d0bf29eeb442f6195bbfdf2c6bee4b`.
+**Pendiente:** ejecutar de nuevo host, shim/FAT, A1, A2, cortes de energía y
+resto de checks obligatorios en este SHA; corregir el primer fallo vigente.
+No activar OTA de producción, no desplegar en ROG y no fusionar.
