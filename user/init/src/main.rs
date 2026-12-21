@@ -1509,6 +1509,76 @@ fn suite() -> u8 {
         }
     }
 
+    // Concurrent first touches of the same file mapping. Include an
+    // aligned 2 MiB interval, a 128 KiB interval, and a partial EOF page.
+    // Validate every page, not just that neither worker crashed.
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use libsoso::thread;
+        const LEN: usize = 2*1024*1024 + 128*1024 + 17;
+        const CHUNK: usize = 64*1024;
+        static READY: AtomicU32 = AtomicU32::new(0);
+        static GO: AtomicU32 = AtomicU32::new(0);
+        static OK: AtomicU32 = AtomicU32::new(0);
+        fn marker(off: usize) -> u8 {
+            ((off/4096*37 + off%4096*3) % 251) as u8
+        }
+        extern "C" fn fault_reader(base: u64) -> ! {
+            READY.fetch_add(1, Ordering::Release);
+            while GO.load(Ordering::Acquire) == 0 { let _ = sys::sleep_ms(1); }
+            let mut good = true;
+            for off in [0, 2*1024*1024, LEN-1, LEN.next_multiple_of(4096)-1] {
+                let v = unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) };
+                good &= v == if off < LEN { marker(off) } else { 0 };
+            }
+            for off in (0..LEN).step_by(4096) {
+                let v = unsafe { core::ptr::read_volatile((base + off as u64) as *const u8) };
+                good &= v == marker(off);
+            }
+            if good { OK.fetch_add(1, Ordering::Release); }
+            sys::exit(0);
+        }
+        let name = "/tmp/init-mmap-fault-race";
+        let _ = sys::unlink(name);
+        let fd = sys::open(name, abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
+        check!(fd >= 0, "mmap race: create");
+        let mut chunk = alloc::vec![0u8; CHUNK];
+        let mut written = 0usize;
+        while written < LEN {
+            let n = (LEN-written).min(CHUNK);
+            for (i, v) in chunk[..n].iter_mut().enumerate() { *v = marker(written+i); }
+            let got = sys::write(fd as u64, &chunk[..n]);
+            check!(got == n as i64, "mmap race: write fixture at {written}");
+            written += n;
+        }
+        check!(sys::close(fd as u64) == 0, "mmap race: publish fixture");
+        let fd = sys::open(name, abi::O_RDONLY);
+        check!(fd >= 0, "mmap race: reopen");
+        let map = sys::mmap(0, LEN as u64, fd as u64, 0);
+        check!(map > 0, "mmap race: map fixture");
+        READY.store(0, Ordering::Relaxed);
+        GO.store(0, Ordering::Relaxed);
+        OK.store(0, Ordering::Relaxed);
+        let one = thread::spawn(fault_reader, map as u64);
+        let two = thread::spawn(fault_reader, map as u64);
+        if let (Ok(one), Ok(two)) = (one, two) {
+            for _ in 0..1000 {
+                if READY.load(Ordering::Acquire) == 2 { break; }
+                let _ = sys::sleep_ms(1);
+            }
+            let ready = READY.load(Ordering::Acquire) == 2;
+            GO.store(1, Ordering::Release);
+            let _ = one.join();
+            let _ = two.join();
+            check!(ready && OK.load(Ordering::Acquire) == 2, "mmap race: both workers read exact contents and zero tail");
+        } else {
+            GO.store(1, Ordering::Release);
+            check!(false, "mmap race: spawn both readers");
+        }
+        check!(sys::munmap(map as u64, LEN.next_multiple_of(4096) as u64) == 0, "mmap race: unmap");
+        check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "mmap race: cleanup");
+    }
+
     // El heap de alloc (sbrk) también funciona.
     let v: Vec<u64> = (0..10_000).collect();
     let s = String::from("heap ok: ") + itoa(v.iter().sum::<u64>());
