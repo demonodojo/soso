@@ -423,11 +423,15 @@ pub fn read_file_range(ino: u64, offset: usize, len: usize, out: &mut [u8]) -> R
         return crate::drivers::usbfs::read_range(ino, offset, len, out);
     }
     if !is_sosomfs(ino) {
+        // Serialize the orphan lookup with rename/unlink: both publish
+        // the retained contents while holding FS. Otherwise a replacement
+        // can occur between a negative lookup and the on-disk read.
+        let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
+        let mut fs = fs.lock();
         if let Some(r) = leer_huerfano(ino, offset, len, out) {
             return r;
         }
-        let fs = crate::fs::FS.get().ok_or(SosoFsError::Io)?;
-        return fs.lock().read_file_range(ino, offset, len, out);
+        return fs.read_file_range(ino, offset, len, out);
     }
     let mfs = crate::fs::MODELS.get().ok_or(SosoFsError::Io)?;
     let mut mfs = mfs.lock();
