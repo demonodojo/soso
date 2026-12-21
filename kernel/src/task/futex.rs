@@ -29,6 +29,12 @@ pub fn wait_or_resume(
     let pid = super::current_pid();
     {
         let mut procs = PROCS.lock();
+        let idx = procs.iter().position(|p| p.pid == pid).expect("futex sin proceso");
+        if procs[idx].kill_pending {
+            let code = procs[idx].kill_code;
+            drop(procs);
+            super::exit_current(code);
+        }
         // `PROCS` ya está cogido: `read_u32_user` lo pediría otra vez (por
         // `with_current`) y esta CPU se quedaría girando consigo misma con las
         // interrupciones apagadas. Se lee con el espacio que ya tenemos.
@@ -42,12 +48,14 @@ pub fn wait_or_resume(
                 Some(u32::from_le_bytes(b))
             })
             .unwrap_or(expected.wrapping_add(1));
+        // No more user memory accesses. Publish the handoff under the
+        // process-table lock for both the changed-word and waiting paths.
+        super::addrspace::activate_kernel();
         if actual != expected {
-            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                p.ctx = ctx;
-                p.ctx.rax = 0;
-                p.state = State::Runnable;
-            }
+            procs[idx].ctx = ctx;
+            procs[idx].ctx.rax = 0;
+            procs[idx].state = State::Runnable;
+            crate::arch::percpu::set_current_pid(0);
             drop(procs);
             super::schedule();
         }
@@ -59,10 +67,8 @@ pub fn wait_or_resume(
         } else {
             crate::arch::pit::uptime_ms().saturating_add(timeout_ms)
         };
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            p.ctx = ctx;
-            p.state = State::WaitingFutex { pml4, uaddr, deadline_ms };
-        }
+        procs[idx].ctx = ctx;
+        procs[idx].state = State::WaitingFutex { pml4, uaddr, deadline_ms };
         crate::arch::percpu::set_current_pid(0);
     }
     super::schedule();
