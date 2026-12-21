@@ -40,7 +40,29 @@ La corrección se debe validar, no se ha demostrado aún que explique el fallo.
 - 5bac72f: serializar renovación/desarmado de keepalive con poll_fb_watchdog.
 - 82aecb7 y 0c4f244: comprobar PID y terminación del hijo, y 64 ciclos de armado, renovación y desarmado del vigilante.
 
-Los cambios posteriores a 3aba7fb requieren nueva validación en CI.
+CI 50761329739 / 50761329768 / 50761329789 sobre 3f174655: los jobs
+fallan al compilar init por usar la función local salida fuera de su ámbito
+(E0425); corregido en 19862f9. No cuentan como resultado del vigilante ni TLS.
+
+- 543104d y siguientes hasta 630aa1f: telemetría opt-in de PROCS, FS y
+  CONSOLE_LOCK (dueño, esperas por CPU, adquisiciones, contención y try_lock
+  fallidos), registro del ancla reubicada y captura por el monitor QEMU.
+  SOSO_LOCK_DIAG=1 solo en matriz diagnóstica; se exige el ancla al arrancar.
+  Cada fila tiene cuatro contadores seguidos por MAX_CPUS+1 contadores de
+  espera; el último slot representa GS no inicializado. Un dueño 0 también
+  puede representar una transición de adquisición/liberación. Las muestras
+  son observaciones vivas, no una captura global atómica.
+- 8bf3494: EXCL no espera PROCS; si la tabla está ocupada se conserva la
+  exclusión, y solo se libera con evidencia de dueño muerto. No imprime
+  mientras tiene EXCL.
+- de41e52 y 2812917: conservar PID y cuota del propietario para cierres
+  diferidos; publicar y vaciar cola/flag bajo el mismo lock y permitir un
+  solo drenador no bloqueante. Mantener publicación síncrona antes de wait
+  y la política histórica de cuota en la salida normal.
+- 19862f9: corregir el E0425 del nuevo test framebuffer.
+- 065b143: test host para validar límites y formato del ancla diagnóstica.
+
+Los cambios posteriores a 3f174655 requieren nueva validación en CI.
 
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
@@ -48,17 +70,22 @@ Los cambios posteriores a 3aba7fb requieren nueva validación en CI.
 - [x] Revisar retención/liberación de inodos y propagar errores al conservar
   ejecutables; validar la corrección en CI y revisar la semántica tras fallos
   de publicación del backend.
-- [ ] Capturar propietarios y esperas de PROCS, FS y consola mediante
-  instrumentación diagnóstica no bloqueante, sin imprimir con locks
-  conflictivos; preservar evidencias antes de cambiar el scheduler.
+- [x] Implementar telemetría atómica de propietarios y esperas de PROCS, FS
+  y consola y captura externa mediante el monitor local de QEMU.
+- [ ] Verificar el ancla y las muestras en una compilación instrumentada;
+  comparar con una ejecución no instrumentada para medir perturbación.
 - [ ] Revisar resolución de mmap y duración de PROCS, cuotas y vida
   de AddrSpace; no liberar el lock sin asegurar invariantes.
 - [x] Revisar almacenamiento de contexto de excepciones y sustituirlo por
   una foto local a cada invocación, sin dependencia de GS.
 - [ ] Compilar y validar el cambio en QEMU, incluyendo excepciones simultáneas.
-- [ ] Revisar cierres de descriptores durante la muerte de procesos: la
-  publicación de archivos puede ocurrir bajo PROCS. No aplazarla sin
-  preservar la visibilidad de los datos al regresar wait y la política de cuotas.
+- [x] Revisar contexto y sincronización de cierres diferidos; eliminar la
+  espera de PROCS bajo EXCL y evitar drenadores concurrentes.
+- [ ] Validar cierre TCP/PTY, exec/dup2, wait y publicación con cuota; falta
+  reducir I/O síncrona bajo PROCS sin romper la visibilidad al volver wait.
+- [ ] Revisar el writeback de caché compartida y la referencia de WriteBuf
+  cuando la publicación se rechaza; no cambiar su semántica sin cubrir el
+  último lector y la exclusión de actualizaciones.
 - [x] Identificar etapas TLS clásica/PQ y añadir controles de 1 y 8 CPU.
 - [ ] Ejecutar matriz ampliada y confirmar resultados; si persiste el fallo,
   aislar la etapa en un guest independiente.
