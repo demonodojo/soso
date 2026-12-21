@@ -1872,18 +1872,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if report.unreferenced_blocks!=0 { return Err("terminal fixture leaked blocks".into()); }
                 Ok(BootRecord::nuevo(if reverse {Decision::Revertir} else {Decision::Probando},id,release,release,1).con_punto(id))
             };
-            let disk_hash=|| -> Result<Vec<String>,String> {
-                let mut f=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
-                let mut left=f.metadata().map_err(|e|e.to_string())?.len();
-                let mut buf=vec![0;1024*1024];
-                let mut hashes=Vec::new();
-                while left!=0 {
-                    let n=left.min(buf.len() as u64) as usize;
-                    f.read_exact(&mut buf[..n]).map_err(|e|e.to_string())?;
-                    hashes.push(soso_update_core::hex_sha256(&buf[..n]));
-                    left-=n as u64;
-                }
-                Ok(hashes)
+            let disk_hash=|| -> Result<String,String> {
+                let file=std::fs::File::open(&expanded).map_err(|e|e.to_string())?;
+                let len=file.metadata().map_err(|e|e.to_string())?.len();
+                crate::ota_image::hash_sparse_range(&file,0,len)
             };
             for (name,bad_kernel,bad_content,bad_backup,marker) in [
                 ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
