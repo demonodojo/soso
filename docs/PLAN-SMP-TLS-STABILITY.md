@@ -240,6 +240,35 @@ No se modifica el protocolo VirtIO de abortar DMA; falta identificar
 la petición atascada mediante el nuevo diagnóstico antes de diseñar
 un reset seguro. Estos cambios no tienen aún resultados de CI.
 
+## Lectura legacy de mmap fuera de PROCS
+La matriz 50815468549 sobre a8c5a6d terminó con 21/24 jobs correctos,
+dos fallos (combined instrumentado 4 y 8, uno de cinco intentos en cada
+caso) y combined normal 8 cancelado. El fallo combined 8 vuelve a
+aparecer durante reject-classic. No equivale a una validación completa.
+
+- ff26a85: revisión monotónica del libro mmap, snapshot y guard de
+  validación; instalación de hoja nueva sin reemplazar una presente.
+- c8a5e19: plan privado de fault legacy bajo PROCS, lectura de archivo
+  de 4 KiB, racimo de hasta 128 KiB y huge de 2 MiB sin PROCS.
+  Eliminar buffer TRANSITO global. Mantener frames candidatos con RAII,
+  liberar al fallar, revalidar identidad de AddrSpace/revisión/cuota
+  bajo PROCS antes de publicar; registrar reclaim después de instalar.
+- 729fc5f: regresión de dos hilos sobre la misma región file-backed,
+  con intervalo alineado de 2 MiB, racimo y EOF parcial; verificar
+  datos de cada página y cola a cero.
+- 1a6b3a0, 861d15a: validar región ganadora en todo el intervalo,
+  invalidar TLB local en nueva hoja huge, y reintentar un fault de
+  hardware tras cambios repetidos del libro sin instalar datos obsoletos.
+  Los prefaults sintéticos fallan si no estabilizan la revisión.
+
+Se conserva el camino protegido v12 y sus fixtures bajo PROCS; requiere
+una revisión específica de autorización, pinning y reclaim. La revisión
+global invalida conservadoramente también usos de with_mmap_mut que solo
+inspeccionan. El test no garantiza que QEMU elija siempre el camino huge:
+si no hay bloque contiguo se permite fallback. Validar las nuevas
+rutas, especialmente cambios de permisos concurrentes y cuotas.
+No se modifica todavía el protocolo de reset de VirtIO.
+
 ## Pendiente
 - [x] Ejecutar matriz existente de 2/4 CPU sin reducir repeticiones (TLS pasa).
 - [ ] Validar el arreglo del vigilante con el test de framebuffer en 1/2/4/8 CPU.
@@ -250,7 +279,7 @@ un reset seguro. Estos cambios no tienen aún resultados de CI.
   y consola y captura externa mediante el monitor local de QEMU.
 - [ ] Verificar el ancla y las muestras en una compilación instrumentada;
   comparar con una ejecución no instrumentada para medir perturbación.
-- [ ] Revisar resolución de mmap y duración de PROCS, cuotas y vida
+- [ ] Validar resolución legacy de mmap fuera de PROCS y revisar ruta v12, cuotas y vida
   de AddrSpace; no liberar el lock sin asegurar invariantes.
 - [x] Revisar almacenamiento de contexto de excepciones y sustituirlo por
   una foto local a cada invocación, sin dependencia de GS.
