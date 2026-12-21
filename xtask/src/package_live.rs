@@ -899,7 +899,7 @@ pub(crate) fn create_esp_slots(live: &Path) {
     create_esp_file(live, b"SOSOKRN ", b"BIN", LIVE_KERNEL_SLOT);
     create_esp_file(live, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE);
     create_esp_file(live, b"SOSONXT ", b"BIN", LIVE_KERNEL_SLOT);
-    create_esp_file(live, b"SOSONXT ", b"MET", soso_abi::UPD_KERNEL_STAGE_META_SIZE);
+    create_esp_file(live, b"SOSONXT ", b"MET", soso_update_core::txn::kernel_pair::IMAGE_SIZE);
 }
 
 pub(crate) fn pad_live_kernel_slot(live: &Path) {
@@ -1703,6 +1703,17 @@ mod tests {
         assert!(LIVE_ESP_BYTES >= 3 * LIVE_KERNEL_SLOT as u64 + 64 * MIB);
         assert_eq!(LIVE_ESP_BYTES % MIB, 0);
     }
+
+    #[test]
+    fn live_esp_a2_candidate_slots_match_the_migration_contract() {
+        let find = |name: &str| soso_update_core::migracion::HUECOS
+            .iter().find(|slot| slot.nombre == name)
+            .unwrap_or_else(|| panic!("missing ESP migration slot {name}"));
+        assert_eq!(find("SOSONXT.BIN").tamano, LIVE_KERNEL_SLOT);
+        assert_eq!(find("SOSONXT.MET").tamano, soso_update_core::txn::kernel_pair::IMAGE_SIZE);
+        assert_eq!(find("SOSONXT.MET").tamano, soso_abi::UPD_KERNEL_STAGE_META_SIZE);
+    }
+
 
     #[test]
     fn rootfs_pequeno_recibe_cuatro_gib_de_holgura() {
