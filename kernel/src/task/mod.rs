@@ -3196,6 +3196,19 @@ pub fn exit_group(code: u8) -> ! {
 pub fn exit_current(code: u8) -> ! {
     x86_64::instructions::interrupts::disable();
     addrspace::activate_kernel();
+    // Only the current CPU can finish a Running task. Keep its process
+    // entry and current_pid alive while publishing detached files, so
+    // neither the scheduler nor a remote death request can reap it and
+    // wait cannot observe completion before the writeback.
+    let exiting_pid = current_pid();
+    let exit_files = {
+        let mut procs = PROCS.lock();
+        let p = procs.iter_mut().find(|p| p.pid == exiting_pid).expect("exit sin proceso");
+        syscall::take_exit_files(p)
+    };
+    syscall::close_exit_files(exiting_pid, exit_files);
+    // Shared FD tables, non-Running tasks and all other descriptor kinds
+    // retain the established teardown path below.
     let space;
     {
         let mut procs = PROCS.lock();
