@@ -2336,7 +2336,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                             if tagged {"tagged-"} else {""});
                         let guest=launch_disk(&expanded,&serial,&name)?;
                         esperar_en_fichero(&serial,"V12_OTA_TERMINAL_REHEARSED: no write authorized",Duration::from_secs(240))?;
-                        esperar_en_fichero(&serial,"V12_OTA_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
+                        esperar_en_fichero(&serial,"V12_ROOT_INIT_BLOCKED",Duration::from_secs(240))?;
                         drop(guest);
                         if disk_hash()?!=before {return Err(format!("unselected guest wrote: {case}"));}
                     }
