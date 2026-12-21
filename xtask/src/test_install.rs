@@ -45,7 +45,7 @@ fn tamano_destino(live_bytes: u64, live_p2_bytes: u64) -> u64 {
 /// Build a compact but load-equivalent ELF fixture for the terminal OTA
 /// rehearsal. Debug sections are not part of any PT_LOAD segment; removing
 /// them keeps the test kernel within the fixed 64 MiB ESP slot.
-fn terminal_rehearsal_kernel_elf(root: &Path, dir: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn terminal_rehearsal_kernel_elf(root: &Path, dir: &Path) -> Result<Vec<u8>, String> {
     fn load_signature(bytes: &[u8]) -> Result<(u64, Vec<(u32,u32,u64,u64,u64,u64,u64,u64)>), String> {
         if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
             return Err("terminal rehearsal input is not ELF64 little-endian".into());
@@ -1781,8 +1781,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             // The test boot disk is independent of the installed target.
             // Compare the actual artifact packaged by this build, not a
             // digest obtained from the guest or the target ESP.
-            let elf=terminal_rehearsal_kernel_elf(root,&dir)
-                .map_err(|e|format!("invalid terminal rehearsal ELF: {e}"))?;
+            let boot_esp=crate::package_live::partition_range(&boot,1)
+                .ok_or("terminal rehearsal boot image has no ESP")?.0;
+            let name=crate::fat32_write::find_root_kernel_name(&boot,boot_esp)?;
+            let elf=crate::fat32_write::read_root_file(&boot,boot_esp,&name)?;
+            if elf.is_empty() || elf.len()>soso_update_core::UPD_KERNEL_SLOT_SIZE {
+                return Err("terminal rehearsal boot ELF is outside the retained slot limit".into());
+            }
             let kernel=Contenido{size:elf.len() as u64,hash:soso_update_core::hex_sha256(&elf)};
             let payload=b"native OTA terminal fixture\n";
             let old_payload=b"previous OTA fixture contents\n";
