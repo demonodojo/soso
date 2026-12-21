@@ -21,22 +21,17 @@ impl BlockDevice for VirtioDev0 {
     }
 
     fn read_block(&mut self, block: u64, buf: &mut Block) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK0.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .read_blocks((block * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::read_blocks_slot(0, block * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 
     fn write_block(&mut self, block: u64, buf: &Block) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK0.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .write_blocks((block * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::write_blocks_slot(0, block * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK0.get().ok_or(BlockError::Io)?;
-        blk.lock().flush().map_err(|_| BlockError::Io)
+        crate::drivers::virtio_blk::flush_slot(0).map_err(|_| BlockError::Io)
     }
 
     fn max_blocks_per_request(&self) -> usize {
@@ -44,9 +39,7 @@ impl BlockDevice for VirtioDev0 {
     }
 
     fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK0.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .read_blocks((start * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::read_blocks_slot(0, start * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 }
@@ -58,22 +51,17 @@ impl BlockDevice for VirtioDev1 {
     }
 
     fn read_block(&mut self, block: u64, buf: &mut Block) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK1.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .read_blocks((block * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::read_blocks_slot(1, block * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 
     fn write_block(&mut self, block: u64, buf: &Block) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK1.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .write_blocks((block * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::write_blocks_slot(1, block * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK1.get().ok_or(BlockError::Io)?;
-        blk.lock().flush().map_err(|_| BlockError::Io)
+        crate::drivers::virtio_blk::flush_slot(1).map_err(|_| BlockError::Io)
     }
 
     fn max_blocks_per_request(&self) -> usize {
@@ -81,9 +69,7 @@ impl BlockDevice for VirtioDev1 {
     }
 
     fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        let blk = crate::drivers::virtio_blk::BLK1.get().ok_or(BlockError::Io)?;
-        blk.lock()
-            .read_blocks((start * SECTORS_PER_BLOCK) as usize, buf)
+        crate::drivers::virtio_blk::read_blocks_slot(1, start * SECTORS_PER_BLOCK, buf)
             .map_err(|_| BlockError::Io)
     }
 }
