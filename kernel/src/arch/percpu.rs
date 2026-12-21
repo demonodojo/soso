@@ -136,3 +136,155 @@ pub fn pid_en_ejecucion(pid: u64) -> bool {
     }
     (0..MAX_CPUS).any(|c| pid_of_cpu(c) == pid)
 }
+
+
+// Diagnostic lock telemetry. Enabled only in builds with SOSO_LOCK_DIAG=1;
+// no GS dereference before per-CPU initialization, no logging or allocation
+// in the lock paths. The QEMU monitor can inspect this memory even if all
+// CPUs are spinning and the guest's serial console cannot make progress.
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const DIAG_SLOTS: usize = MAX_CPUS + 1; // final slot = GS not initialized
+pub const LOCK_PROCS: usize = 0;
+pub const LOCK_FS: usize = 1;
+pub const LOCK_CONSOLE: usize = 2;
+
+#[repr(C)]
+struct LockStats {
+    owner: AtomicU64, // 0 = free/transition, otherwise slot + 1
+    acquired: AtomicU64,
+    contended: AtomicU64,
+    try_misses: AtomicU64,
+    waiting: [AtomicU64; DIAG_SLOTS],
+}
+
+impl LockStats {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicU64::new(0),
+            acquired: AtomicU64::new(0),
+            contended: AtomicU64::new(0),
+            try_misses: AtomicU64::new(0),
+            waiting: [const { AtomicU64::new(0) }; DIAG_SLOTS],
+        }
+    }
+
+    fn acquired(&self, slot: usize) {
+        self.owner.store(slot as u64 + 1, Ordering::Release);
+        self.acquired.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static LOCK_STATS: [LockStats; 3] = [const { LockStats::new() }; 3];
+const LOCK_WORDS: usize = 4 + DIAG_SLOTS;
+const _: () = assert!(core::mem::size_of::<LockStats>() == LOCK_WORDS * 8);
+
+#[inline(always)]
+fn lock_diag_enabled() -> bool {
+    option_env!("SOSO_LOCK_DIAG") == Some("1")
+}
+
+// Read the base itself, not memory through GS: this is valid even in the
+// bootloader's initial context or before an AP has installed its PerCpu.
+fn diagnostic_cpu_slot() -> usize {
+    let gs = unsafe { Msr::new(IA32_GS_BASE).read() } as usize;
+    let base = (&raw const PERCPU) as usize;
+    let stride = core::mem::size_of::<PerCpu>();
+    match gs.checked_sub(base) {
+        Some(off) if off % stride == 0 && off / stride < MAX_CPUS => off / stride,
+        _ => MAX_CPUS,
+    }
+}
+
+/// Emit a single anchor outside any tracked critical section. Its address is
+/// the actual relocated guest virtual address, not the ELF link address.
+pub fn log_lock_diag_anchor() {
+    if lock_diag_enabled() {
+        crate::println!(
+            "SOSO_LOCK_DIAG addr={:#x} words={} slots={}",
+            LOCK_STATS.as_ptr() as usize, LOCK_WORDS, DIAG_SLOTS
+        );
+    }
+}
+
+/// Keep the ordinary spin mutex and its acquisition semantics; add only
+/// atomic telemetry when explicitly enabled. No lock-order change.
+pub struct TrackedMutex<T> {
+    inner: spin::Mutex<T>,
+    index: usize,
+}
+
+pub struct TrackedGuard<'a, T> {
+    inner: spin::MutexGuard<'a, T>,
+    stats: Option<&'static LockStats>,
+}
+
+impl<T> TrackedMutex<T> {
+    pub const fn new(value: T, index: usize) -> Self {
+        Self { inner: spin::Mutex::new(value), index }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> TrackedGuard<'_, T> {
+        if !lock_diag_enabled() {
+            return TrackedGuard { inner: self.inner.lock(), stats: None };
+        }
+        let stats = &LOCK_STATS[self.index];
+        let slot = diagnostic_cpu_slot();
+        let guard = if let Some(guard) = self.inner.try_lock() {
+            guard
+        } else {
+            stats.contended.fetch_add(1, Ordering::Relaxed);
+            stats.waiting[slot].fetch_add(1, Ordering::Relaxed);
+            let guard = self.inner.lock();
+            stats.waiting[slot].fetch_sub(1, Ordering::Relaxed);
+            guard
+        };
+        stats.acquired(slot);
+        TrackedGuard { inner: guard, stats: Some(stats) }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<TrackedGuard<'_, T>> {
+        let guard = self.inner.try_lock();
+        if !lock_diag_enabled() {
+            return guard.map(|inner| TrackedGuard { inner, stats: None });
+        }
+        let stats = &LOCK_STATS[self.index];
+        match guard {
+            Some(inner) => {
+                stats.acquired(diagnostic_cpu_slot());
+                Some(TrackedGuard { inner, stats: Some(stats) })
+            }
+            None => {
+                stats.try_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.inner.is_locked()
+    }
+}
+
+impl<T> Deref for TrackedGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.inner }
+}
+
+impl<T> DerefMut for TrackedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.inner }
+}
+
+impl<T> Drop for TrackedGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(stats) = self.stats {
+            // Clear before releasing the inner guard, never afterwards:
+            // a new owner must not have its record erased by the old one.
+            stats.owner.store(0, Ordering::Release);
+        }
+    }
+}
