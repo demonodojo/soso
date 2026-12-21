@@ -1818,12 +1818,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                         }
                     }
                     for suffix in ["respaldo","respaldo/var","respaldo/var/lib"] {
-                        view.create(&format!("{base}/{suffix}"),&[],0,0o700,true)
-                            .map_err(|e|format!("{e:?}"))?;
+                        let path=format!("{base}/{suffix}");
+                        view.create(&path,&[],0,0o700,true)
+                            .map_err(|e|format!("create terminal fixture directory {path}: {e:?}"))?;
                     }
-                    view.create(active,payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
-                    view.create(&format!("{base}/respaldo/{}",active.trim_start_matches('/')),
-                        old_payload,0,0o600,false).map_err(|e|format!("{e:?}"))?;
+                    view.create(active,payload,0,0o600,false)
+                        .map_err(|e|format!("create terminal fixture file {active}: {e:?}"))?;
+                    let backup_path=format!("{base}/respaldo/{}",active.trim_start_matches('/'));
+                    view.create(&backup_path,old_payload,0,0o600,false)
+                        .map_err(|e|format!("create terminal fixture backup {backup_path}: {e:?}"))?;
                 }
                 let mut j=Journal::nuevo(id,release,release);
                 j.seq=5;
@@ -1831,7 +1834,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 if !create {
                     let contents=if reverse && !bad_content {old_payload.as_slice()} else {payload.as_slice()};
                     view.replace_or_create_regular(active,contents,0,0o600)
-                        .map_err(|e|format!("{e:?}"))?;
+                        .map_err(|e|format!("replace terminal fixture file {active}: {e:?}"))?;
                 }
                 let mut k=kernel.clone();
                 if bad_kernel { k.hash="0".repeat(64); }
