@@ -22,6 +22,12 @@ on:
       - 'xtask/src/test.rs'
       - '.github/workflows/smp-tls-regression.yml'
   workflow_dispatch:
+    inputs:
+      lock_diag:
+        description: 'Enable atomic lock/heap telemetry (1) or normal build (0)'
+        type: choice
+        options: ['0', '1']
+        default: '0'
 
 jobs:
   diagnostic-host:
@@ -54,8 +60,9 @@ jobs:
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
-      # Includes the physical Talc/heap telemetry page; guest boot verifies readability.
-      SOSO_LOCK_DIAG: "1"
+      # PR acceptance uses the normal build. Manual runs can reproduce the
+      # instrumented matrix; all other test parameters remain identical.
+      SOSO_LOCK_DIAG: ${{ github.event_name == 'workflow_dispatch' && inputs.lock_diag || '0' }}
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
     steps:
@@ -75,9 +82,22 @@ jobs:
             # Never attribute a previous guest's diagnostics to this run.
             rm -f target/test-sys-serial.log target/test-sys-serial.cpu.log target/test-sys-serial.cpu-serial.log \
               target/test-sys-serial.qemu-reset.log target/test-sys-serial.qemu-stderr.log
-            echo "SMP ${SOSO_QEMU_SMP}, repetition $n"
+            echo "SMP ${SOSO_QEMU_SMP}, repetition $n, SOSO_LOCK_DIAG=${SOSO_LOCK_DIAG}"
             rc=0
             cargo xtask test -- --guest sys --only "$SOSO_DIAG_ONLY" 2>&1 | tee "target/smp-107/run-$n.log" || rc=$?
+            # Verify that a successful normal-build repetition really booted
+            # without the telemetry anchor, rather than a stale instrumented ELF.
+            if [ "$rc" -eq 0 ] && [ "$SOSO_LOCK_DIAG" = "0" ]; then
+              if [ ! -s target/test-sys-serial.log ]; then
+                echo "Missing guest serial log for normal-build verification"
+                rc=1
+              elif grep -q 'SOSO_LOCK_DIAG addr=' target/test-sys-serial.log; then
+                echo "Unexpected instrumented guest in normal-build matrix"
+                rc=1
+              else
+                echo "Normal guest: no lock/heap telemetry anchor"
+              fi
+            fi
             cp -f target/test-sys-serial.log "target/smp-107/serial-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu.log "target/smp-107/cpu-$n.log" 2>/dev/null || true
             cp -f target/test-sys-serial.cpu-serial.log "target/smp-107/cpu-serial-$n.log" 2>/dev/null || true
@@ -119,7 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smp-107-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
+          name: smp-107-diag-${{ env.SOSO_LOCK_DIAG }}-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
           path: |
             target/smp-107/
             target/panico-*.log
