@@ -54,6 +54,7 @@ jobs:
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
+      # Includes the physical Talc/heap telemetry page; guest boot verifies readability.
       SOSO_LOCK_DIAG: "1"
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
