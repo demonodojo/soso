@@ -362,12 +362,12 @@ impl AddrSpace {
         Some((mmap::find_region(&book.regions, addr)?.clone(), book.revision))
     }
 
-    pub(super) fn with_mmap_revision<R>(&self, revision: u64, f: impl FnOnce() -> R) -> Option<R> {
+    pub(super) fn with_mmap_revision<R>(&self, revision: u64, f: impl FnOnce(&MmapBook) -> R) -> Option<R> {
         let book = self.inner.mmap.lock();
         if book.revision != revision { return None; }
         // Keep the region book stable during the PTE installation.
         // The callback must not reenter the mmap book or perform I/O.
-        Some(f())
+        Some(f(&book))
     }
 
     pub fn find_mmap_region(&self, addr: u64) -> Option<MmapRegion> {
@@ -639,7 +639,7 @@ impl AddrSpace {
         unsafe {
             mapper
                 .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut *fa)
-                .ok()?;
+                .ok()?.flush();
         }
         self.paginas_suma(512, false);
         Some(())
