@@ -11,7 +11,8 @@ pub const PAGE_SIZE: usize = 4096;
 /// Dirección física (igual que virtio-drivers::PhysAddr).
 pub type PhysAddr = usize;
 
-static DMA_FREE: Mutex<Vec<(PhysAddr, usize)>> = Mutex::new(Vec::new());
+static DMA_FREE: crate::arch::percpu::TrackedMutex<Vec<(PhysAddr, usize)>> =
+    crate::arch::percpu::TrackedMutex::new(Vec::new(), crate::arch::percpu::LOCK_DMA_FREE);
 /// Páginas liberadas por `lx_dma_free_coherent`: no se reutilizan (cuarentena).
 static DMA_QUARANTINE: Mutex<Vec<(PhysAddr, usize)>> = Mutex::new(Vec::new());
 
