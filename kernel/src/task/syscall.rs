@@ -2409,9 +2409,8 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             let st=with_vfs(||crate::vfs::stat_inode(ino))?;
             if st.nlink()>1 || st._pad[..4]!=[0;4] {
                 if st.size.get()>1024*1024 {return Err(-abi::EINVAL)}
-                let data=with_vfs(||crate::vfs::read_file(ino))?;
-                let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(data.len())} else {0};
-                super::fcache::abrir(ino,dir,&name,||data)?;
+                super::fcache::abrir(ino,dir,&name,||with_vfs(||crate::vfs::read_file(ino)))?;
+                let pos=if flags & abi::O_APPEND!=0 {super::fcache::largo(ino).unwrap_or(0)} else {0};
                 if flags & abi::O_TRUNC!=0 {super::fcache::truncar(ino,0).ok_or(-abi::EIO)?;}
                 let fd=Fd::WriteBuf{inode:ino,dir,name,pos:alloc::sync::Arc::new(spin::Mutex::new(if flags & abi::O_TRUNC!=0{0}else{pos})),protegida:soso_update_core::es_administrada(&path)};
                 return super::with_current(|p|alloc_fd(p,fd));
@@ -2452,7 +2451,6 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             let ino = lookup.unwrap();
             let st = with_vfs(|| crate::vfs::stat_inode(ino))?;
             if st.file_type == sosofs::layout::FT_FILE && st.size.get() <= CARGA_MAX {
-                data = with_vfs(|| crate::vfs::read_file(ino))?;
                 cargado = true;
             }
         }
@@ -2479,7 +2477,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
             // streaming solo.
             {
                 let ino = lookup.unwrap();
-                super::fcache::abrir(ino, dir, &name, || data)?;
+                super::fcache::abrir(ino, dir, &name, || with_vfs(|| crate::vfs::read_file(ino)))?;
                 Fd::WriteBuf { inode: ino, dir, name, pos: alloc::sync::Arc::new(spin::Mutex::new(pos)), protegida }
             }
         } else if (!exists || flags & abi::O_TRUNC != 0)
@@ -2504,7 +2502,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                     with_vfs(|| crate::vfs::create_file(dir, &name, &[], mtime))?
                 }
             };
-            super::fcache::abrir(ino, dir, &name, Vec::new)?;
+            super::fcache::abrir(ino, dir, &name, || Ok(Vec::new()))?;
             if exists {
                 // Si otro descriptor ya lo tenía en la caché, `abrir` conserva su
                 // contenido: `O_TRUNC` lo vacía igualmente.
@@ -2573,10 +2571,9 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
                     pos: 0,
                 }
             } else {
-                let data = with_vfs(|| crate::vfs::read_file(ino))?;
                 {
                     let (pdir, pname) = resolve_parent(&path).unwrap_or((0, String::new()));
-                    super::fcache::abrir(ino, pdir, &pname, || data)?;
+                    super::fcache::abrir(ino, pdir, &pname, || with_vfs(|| crate::vfs::read_file(ino)))?;
                     Fd::File { inode: ino, pos: 0 }
                 }
             }
