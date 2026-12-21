@@ -12,6 +12,7 @@ on:
       - 'kernel/src/arch/percpu.rs'
       - 'kernel/src/task/addrspace.rs'
       - 'kernel/src/task/mmap.rs'
+      - 'kernel/src/task/futex.rs'
       - 'kernel/src/mm/**'
       - 'kernel/src/net/**'
       - 'kernel/src/arch/interrupts.rs'
@@ -24,10 +25,10 @@ on:
   workflow_dispatch:
     inputs:
       lock_diag:
-        description: 'Enable atomic lock/heap telemetry (1) or normal build (0)'
+        description: 'Normal (0), instrumented (1), or both builds'
         type: choice
-        options: ['0', '1']
-        default: '0'
+        options: ['0', '1', 'both']
+        default: 'both'
 
 jobs:
   diagnostic-host:
@@ -45,6 +46,7 @@ jobs:
       matrix:
         cpus: [1, 2, 4, 8]
         suite: [combined, tls-only, scheduler-only]
+        diag: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.lock_diag == '0' && '["0"]' || github.event_name == 'workflow_dispatch' && inputs.lock_diag == '1' && '["1"]' || '["0","1"]') }}
         include:
           - suite: combined
             only: 'init,tls: servicio,tcp-lock,probe: hilos'
@@ -60,9 +62,8 @@ jobs:
       SOSO_QEMU_ACCEL: tcg
       SOSO_TEST_JOBS: "1"
       SOSO_TEST_STRICT_SMP: "1"
-      # PR acceptance uses the normal build. Manual runs can reproduce the
-      # instrumented matrix; all other test parameters remain identical.
-      SOSO_LOCK_DIAG: ${{ github.event_name == 'workflow_dispatch' && inputs.lock_diag || '0' }}
+      # Compare normal and instrumented guests at the same SHA.
+      SOSO_LOCK_DIAG: ${{ matrix.diag }}
       SOSO_DIAG_ONLY: ${{ matrix.only }}
       SOSO_DIAG_REPEATS: ${{ matrix.repeats }}
     steps:
@@ -139,7 +140,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smp-107-diag-${{ env.SOSO_LOCK_DIAG }}-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
+          name: smp-107-diag-${{ matrix.diag }}-${{ matrix.cpus }}-cpus-${{ matrix.suite }}
           path: |
             target/smp-107/
             target/panico-*.log
