@@ -887,9 +887,16 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
             esperar_red_guest(&slot.serial)?;
             if std::env::var("SOSO_LOCK_DIAG").as_deref() == Ok("1") {
                 let serial = fs::read(&slot.serial).map_err(|e| e.to_string())?;
-                if lock_diag_anchor(&String::from_utf8_lossy(&serial)).is_none() {
-                    return Err("diagnostic build missing SOSO_LOCK_DIAG anchor".into());
+                let (phys, words, slots) = lock_diag_anchor(&String::from_utf8_lossy(&serial))
+                    .ok_or("diagnostic build missing SOSO_LOCK_DIAG anchor")?;
+                let path = slot.monitor.as_ref().ok_or("diagnostic build missing QEMU monitor")?;
+                let mut monitor = qemu_monitor_session(path)?;
+                let count = words * 5 + slots * 6;
+                let dump = dump_diag_words(&mut monitor, phys, count);
+                if diag_word_count(&dump, phys) != count {
+                    return Err("diagnostic page unreadable through physical QEMU monitor".into());
                 }
+                println!("      [{sid}] lock/heap diagnostic page readable ({count} words)");
             }
             Ok(())
         })
@@ -7646,9 +7653,28 @@ fn volcar_lock_diag(
     }
     let base = phys + (5 * words * 8) as u64;
     out.push_str("heap-diag: rows by CPU (last=early): sequence, phase, size, align, ptr, completed\n");
-    out.push_str("heap phases: 0=done,1=alloc-check,2=alloc-wait,3=malloc,4=alloc-note,6=free-check,7=free-note,8=free-wait,9=free\n");
+    out.push_str("heap phases: 0=done,1=alloc-check,2=alloc-wait,3=malloc,4=alloc-note,6=free-check,7=free-note,8=free-wait,9=free,10=rejected-free\n");
     out.push_str(&dump_diag_words(mon, base, slots * 6));
     out
+}
+
+// Count only consecutive addressed words, ignoring HMP echo/banner.
+// A missing page or partial response must not be mistaken for success.
+fn diag_word_count(dump: &str, base: u64) -> usize {
+    let mut count = 0usize;
+    for line in dump.lines() {
+        let Some((addr, values)) = line.trim().split_once(':') else { continue; };
+        let Ok(addr) = u64::from_str_radix(addr.trim_start_matches("0x"), 16) else { continue; };
+        if base.checked_add((count * 8) as u64) != Some(addr) { continue; }
+        for word in values.split_whitespace() {
+            if word.strip_prefix("0x").is_some_and(|v| v.len() == 16 && u64::from_str_radix(v, 16).is_ok()) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    count
 }
 
 fn dump_diag_words(
@@ -7989,7 +8015,10 @@ mod tests {
 
     #[test]
     fn lock_diag_anchor_validates_relocated_layout() {
-        use super::lock_diag_anchor;
+        use super::{diag_word_count, lock_diag_anchor};
+        assert_eq!(diag_word_count("echo xp\n0000000000200000: 0x0000000000000001 0x0000000000000002\n0000000000200010: 0x0000000000000003\n(qemu)", 0x200000), 3);
+        assert_eq!(diag_word_count("0000000000200000: Cannot access memory", 0x200000), 0);
+        assert_eq!(diag_word_count("0000000000200000: 0x0000000000000001\n0000000000200010: 0x0000000000000003", 0x200000), 1);
         assert_eq!(
             lock_diag_anchor("boot\nSOSO_LOCK_DIAG addr=0x10000008000 phys=0x200000 words=21 slots=17 locks=5 heap_words=6\n"),
             Some((0x200000, 21, 17))
