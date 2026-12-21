@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpus: [2, 4]
+        cpus: [1, 2, 4, 8]
         suite: [combined, tls-only, scheduler-only]
         include:
           - suite: combined
