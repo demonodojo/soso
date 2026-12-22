@@ -330,8 +330,8 @@ Open: exact slot geometry and commit protocol, device flush guarantees,
 fallback/retirement protocol, bounded scalable metadata structure,
 transactional coupling with the filesystem roots, and deferred frees.
 The bounded image codec is now implemented experimentally (below).
-Next implement a host-only fake-device transaction model. No real device
-integration until recovery and data ordering are proven.
+A host-only metadata transaction model is now implemented below. No real
+device integration until recovery and data ordering are proven.
 
 ### Prototype C: bounded metadata image codec (2026-12-22)
 
@@ -358,6 +358,59 @@ a commit marker. Next: host fake-device two-slot publication and recovery,
 with retained-root/pending-free design and failure injection. P0 audit
 and all acceptance checkboxes remain open.
 
+### Prototype D: two-slot metadata transaction model (2026-12-22)
+
+`crates/soso-storage-pool/src/commit.rs` adds a host-model SlotIo contract
+with two independent payload regions and independent 32-byte commit markers.
+This is not a physical BlockDevice adapter. Each marker binds its slot,
+generation, image length and image-body CRC32C, with its own CRC32C.
+The marker checksum is not computed over the already checksummed full image
+(which would have a constant CRC residue).
+
+- Initialize explicitly only with two blank markers and no allocated data.
+  Recovery never formats automatically. Validate both slots, choose the
+  newest valid generation, reject equal or nonadjacent generations and
+  incompatible ownership. A blank/torn marker is unpublished; a valid
+  marker with bad payload or a read error fails closed.
+- Prepare checks expected generation, geometry, bounded serialization and
+  compatibility with the current active mappings. Only an identical extent
+  owned by the same volume may overlap a retained physical extent; no
+  partial remap or same-transaction transfer is allowed. Check generation
+  overflow before touching slots.
+- Durably clear the inactive marker before staging. The Prepared token
+  exclusively borrows SlotIo, so it cannot publish twice; dropping the
+  token leaves the current generation intact. Publish writes payload,
+  flushes, writes marker and flushes before acknowledging.
+- Deferred reuse model: release in generation N+1, then retire N before
+  a later generation can repurpose its blocks. A candidate may represent
+  future reuse on paper, but no real data write is permitted by this
+  prototype. Free counters in an allocator snapshot do not account for
+  blocks retained by another recoverable generation. A future I/O adapter
+  must expose allocatable vs quarantined space, account for guarantees
+  during retirement, drain readers/DMA and initialize/persist new data
+  before publishing. Retained mappings do not provide data snapshot
+  isolation for in-place filesystem writes.
+- On I/O failure, caller must discard the session and reopen/reconcile;
+  poisoning is a contract, not yet enforced by a device wrapper. The
+  model assumes successful flush makes all preceding writes durable and
+  independent slot regions are not overwritten together. Hardware faults,
+  reordered/dropped writes violating flush, and actual data ordering remain
+  outside the validation completed here.
+
+Six new tests authored: 12 crash outcomes across six publication steps
+(torn write prefixes or failed flush with/without persistence), reject
+premature cross-volume reuse, release/retire/reuse, fallback after reuse,
+generation overflow/nonadjacent images, and stale/conflicting/corrupt/read
+error rejection. Total authored tests: 19; no Rust compiler or Cargo found
+in the current environment. No claim of passing tests or durable device
+behavior. No checklist gate is closed.
+
+Next: enforce retirement/quarantine in an I/O-capable session, add
+data-block initialization and flush ordering on a fault-injected fake
+block device (including actual data integrity checks), and finish P0 audit.
+Run the focused Rust checks before relying on this code. Keep the two-slot
+format experimental until the recovery and scalability gates are reviewed.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -378,6 +431,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-21 | P0.1 / P1 prototype | Partial, untested | Baseline f99cec0; allocator eebbe20b04d71b157fff4e5a649e6f2328790910, crate manifest 7844059b793b0ee9b40d510aca2250bb16363937; workspace/lock registration. Four tests authored, none executed. Continue remaining audit and run host tests. |
 | 2026-12-22 | P1.2 / P1.4 prototype | Partial, untested | d2048dd716999792da88e9422c13e6883fe218ae quotas/guarantees; ebb3101982ce0f3d58567d8d93b68abb996f0985 snapshot/restore; 5 additional tests authored. Next: bounded codec, recovery model, remaining P0 audit and Rust verification. |
 | 2026-12-22 | P1.2 / P1.3 image prototype | Partial, untested | 91adccd86ba45168bcf6958efd759677918e8a3a codec; e809a0d02d44e3b64a397bcee883ecba5d4e7f68 module registration. Four additional tests; next two-slot recovery model and deferred frees. |
+| 2026-12-22 | P1.3 / P1.5 transaction prototype | Partial, untested | 9b4a1b5 shared CRC; 57bff13 two-slot model; 6d709e4 retirement/overflow tests; ee269f0 module registration. Six new tests authored. Next: fake data-device I/O ordering and quarantine accounting, focused Rust checks and remaining P0 audit. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
