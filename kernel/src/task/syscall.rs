@@ -425,6 +425,14 @@ fn audit_denial(pid: u64, namespace: u64, uid: u32, linux: bool, nr: u64, error:
     };
     audit.next = sequence;
 }
+/// Capability elevation (`SYS_CAP_REQUEST` and its spawn-time decision) is
+/// audited for grants as well as denials: `errno == 0` marks a grant. The
+/// record has no field for the mask, so it also goes to the kernel log.
+pub(super) fn audit_capability(pid: u64, namespace: u64, uid: u32, mask: u64, error: i64) {
+    crate::klogln!("capa: pid {} máscara {:#x} → {}", pid, mask,
+        if error == 0 { "concedida" } else { "denegada" });
+    audit_denial(pid, namespace, uid, false, abi::SYS_CAP_REQUEST, error);
+}
 fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
     if !super::with_current(|p| p.credentials.allows(p.contenedor, super::Capability::SecurityAdmin)) {
         return Err(-abi::EPERM);
@@ -693,6 +701,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SECURITY_AUDIT_READ => sys_security_audit_read(a1, a2),
         abi::SYS_CAP_DROP => super::drop_current_capabilities(a1),
         abi::SYS_CAP_REVOKE_CHILD => super::revoke_child_capabilities(a1, a2),
+        abi::SYS_CAP_REQUEST => super::request_spawn_capabilities(a1),
         abi::SYS_RESTRICT_SYSCALLS => super::restrict_current_syscalls(a1),
         abi::SYS_NETINFO => sys_netinfo(a1),
         abi::SYS_NETCFG => sys_netcfg(a1, a2, a3),
@@ -2699,15 +2708,26 @@ fn sys_ota_kernel_identity(out:u64)->Result<u64,i64> {
     #[cfg(feature="v12-test-ota-guest-write")]
     {
         if !super::v12_io::installed_root() || super::v12_io::ota_quarantined() {
+            match super::v12_io::ota_quarantine_site() {
+                Some(site) => crate::klogln!("V12_OTA_IDENTITY_REFUSED installed={} quarantined_at={}:{}",
+                    super::v12_io::installed_root(), site.file(), site.line()),
+                None => crate::klogln!("V12_OTA_IDENTITY_REFUSED installed={} quarantined={}",
+                    super::v12_io::installed_root(), super::v12_io::ota_quarantined()),
+            }
             return Err(-abi::EACCES);
         }
-        let measured=crate::ota_boot_identity::measured().ok_or(-abi::ENOTSUP)?;
+        let Some(measured)=crate::ota_boot_identity::measured() else {
+            crate::klogln!("V12_OTA_IDENTITY_UNMEASURED reason={}",
+                crate::ota_boot_identity::skipped_reason());
+            return Err(-abi::ENOTSUP);
+        };
         let hash=soso_update_core::hash::decode_hex_sha256(&measured.hash).ok_or(-abi::EIO)?;
         let identity=abi::OtaKernelIdentity{size:measured.size,sha256:hash};
         let bytes=unsafe{core::slice::from_raw_parts(
             (&identity as *const abi::OtaKernelIdentity).cast::<u8>(),
             core::mem::size_of::<abi::OtaKernelIdentity>())};
-        linux_copyout(out,bytes)
+        // The contract (soso-update) is the copied length, like a read.
+        linux_copyout(out,bytes).map(|_|bytes.len() as u64)
     }
     #[cfg(not(feature="v12-test-ota-guest-write"))]
     {

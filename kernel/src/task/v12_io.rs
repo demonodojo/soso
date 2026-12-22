@@ -111,10 +111,21 @@ pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
 static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 
+static OTA_QUARANTINE_SITE: spin::Once<&'static core::panic::Location<'static>>=spin::Once::new();
+
 /// Recovery rejection is sticky for this boot. Diagnostic reads remain
 /// possible, but no ordinary root mutation may run after failed admission.
+/// The first caller is kept (no logging here: some callers run very early
+/// or under locks) so a refusal can later say which check fenced the root.
+#[track_caller]
 pub(crate) fn quarantine_ota_root() {
+    let site=core::panic::Location::caller();
+    OTA_QUARANTINE_SITE.call_once(||site);
     OTA_QUARANTINED.store(true,core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn ota_quarantine_site() -> Option<&'static core::panic::Location<'static>> {
+    OTA_QUARANTINE_SITE.get().copied()
 }
 pub(crate) fn ota_quarantined() -> bool {
     OTA_QUARANTINED.load(core::sync::atomic::Ordering::Acquire)

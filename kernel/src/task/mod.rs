@@ -343,6 +343,7 @@ impl core::ops::DerefMut for TablaFds {
 }
 
 pub mod credentials;
+pub(crate) mod elevacion;
 pub(crate) mod v12_io;
 pub use credentials::{Capability, Credentials};
 
@@ -1468,6 +1469,23 @@ pub(super) fn drop_current_capabilities(mask: u64) -> Result<u64, i64> {
         }
     }
     Ok(0)
+}
+
+/// `SYS_CAP_REQUEST`: register a one-shot capability request for the
+/// caller's next spawn. The grant itself is decided at spawn time against the
+/// exact ELF snapshot (see `elevacion`).
+pub(super) fn request_spawn_capabilities(mask: u64) -> Result<u64, i64> {
+    let pid = current_pid();
+    let contenedor = {
+        let procs = PROCS.lock();
+        procs.iter().find(|p| p.pid == pid).map(|p| p.contenedor).ok_or(-soso_abi::ESRCH)?
+    };
+    let r = elevacion::pedir(pid, contenedor, mask);
+    if let Err(e) = r {
+        let uid = with_current(|p| p.credentials.uid());
+        syscall::audit_capability(pid, contenedor, uid, mask, e);
+    }
+    r
 }
 
 /// Apply an additive restriction to all threads of the current address
@@ -2877,7 +2895,29 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
-    let child_credentials=if candidate_wm {
+    // «sudo de capacidades»: consume the caller's one-shot request (only a
+    // user spawn has one) and decide it against the exact ELF snapshot. Any
+    // failure fails this spawn; it never silently runs without the grant.
+    let pedidas = if parent != 0 && parent == current_pid() { elevacion::consumir(parent) } else { 0 };
+    let elevada = if pedidas != 0 {
+        let decision = if candidate_wm || contenedor != 0 || contenedor_padre != 0 {
+            Err(-abi::EPERM)
+        } else if let Some(data) = v12_data.as_ref() {
+            elevacion::decidir(data, pedidas)
+        } else {
+            // Only the v12 loader keeps the verified snapshot to hash.
+            Err(-abi::EACCES)
+        };
+        syscall::audit_capability(parent, contenedor, credentials_padre.uid(), pedidas,
+            decision.err().unwrap_or(0));
+        let nombre = decision?;
+        crate::klogln!("capa: {} ({}) recibe {:#x}", path, nombre, pedidas);
+        Some(Credentials::boot().delegate(0, credentials_padre.child(), 0, pedidas)
+            .ok_or(-abi::EPERM)?)
+    } else { None };
+    let child_credentials=if let Some(grant) = elevada {
+        grant
+    } else if candidate_wm {
         if contenedor != 0 { return Err(-abi::EPERM); }
         Credentials::boot().delegate(0,credentials_padre.child(),0,abi::CAP_DISPLAY_INPUT)
             .ok_or(-abi::EPERM)?

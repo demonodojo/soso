@@ -917,6 +917,14 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     }
     cmd.env("SOSO_VERSION", version::read_version(&root));
     cmd.env("SOSO_BUILD", version::git_build(&root));
+    // «sudo de capacidades» (docs/PLAN-CAPACIDADES-SSH.md): la política va
+    // compilada en el kernel con el digest del binario que viaja en la imagen.
+    // Sin binario no hay entrada y la elevación falla cerrada. El kernel se
+    // recompila solo si el digest cambia (cargo sigue `option_env!`).
+    match std::fs::read(root.join("rootfs/bin/soso-update")) {
+        Ok(bytes) => { cmd.env("SOSO_CAPA_SOSO_UPDATE_SHA256", soso_update_core::hex_sha256(&bytes)); }
+        Err(_) => { cmd.env_remove("SOSO_CAPA_SOSO_UPDATE_SHA256"); }
+    }
     // `SOSO_FB_ROT=0|90|180|270|auto`: rotación de la consola framebuffer.
     if let Ok(rot) = std::env::var("SOSO_FB_ROT") {
         cmd.env("SOSO_FB_ROT", rot);
@@ -1193,6 +1201,7 @@ pub(crate) fn build_user() -> bool {
         "redmon",
         "halt",
         "reboot",
+        "capa",
         "soso-llm",
         "soso-gfx-demo",
         "soso-install",

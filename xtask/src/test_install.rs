@@ -3089,7 +3089,22 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
 
     // The release files were placed offline by build_a2_local_release.
-    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/soso-update comprobar --local /tmp/a2-release",
+    // «sudo de capacidades» (docs/PLAN-CAPACIDADES-SSH.md): the SSH session
+    // itself has no capabilities; only `capa` with a binary in the kernel's
+    // compiled policy is elevated, never SecurityAdmin, never another binary.
+    for (command,expect) in [
+        ("/bin/soso-update comprobar --local /tmp/a2-release","OTA deshabilitada"),
+        ("/bin/capa SystemUpdate -- /bin/ls /","permiso denegado"),
+        ("/bin/capa SecurityAdmin -- /bin/soso-update estado","el kernel rechazó la petición"),
+    ] {
+        let (code,out)=ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(120))?;
+        let out=String::from_utf8_lossy(&out);
+        if code==0 || !out.contains(expect) {
+            return Err(format!("A2 capability fence: `{command}` gave {code}: {out}"));
+        }
+    }
+    println!("A2 QEMU {label}: SSH session unprivileged; capa refuses unlisted binaries and SecurityAdmin.");
+    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/capa SystemUpdate -- /bin/soso-update comprobar --local /tmp/a2-release",
         b"",Duration::from_secs(900))?;
     let preflight=String::from_utf8_lossy(&out);
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
@@ -3098,14 +3113,14 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     println!("A2 QEMU {label}: real soso-update preflight accepted release {} before any rootfs/ESP mutation",
         release.version_new);
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
         b"",Duration::from_secs(1200))?;
     let cut_out=String::from_utf8_lossy(&cut_out);
     if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_BEFORE_RENAME") {
         return Err(format!("A2 pre-rename crash cut was not reached ({cut_code}): {cut_out}"));
     }
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
         b"",Duration::from_secs(1200))?;
     let cut_out=String::from_utf8_lossy(&cut_out);
     if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
@@ -3114,7 +3129,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     // The final ordinary apply must first remove both kinds of unarmed orphan,
     // then publish a fresh complete transaction and arm it.
     let (code,out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let apply=String::from_utf8_lossy(&out);
     if code!=0 || !apply.contains("operación A2 durable y armada")
@@ -3123,7 +3138,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
     let (reapply_code,reapply_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let reapply_out=String::from_utf8_lossy(&reapply_out);
     if reapply_code==0 || !reapply_out.contains("no puedo bloquear la operación A2") {

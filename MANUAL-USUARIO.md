@@ -1036,6 +1036,24 @@ En el **USB live** puedes usar `notifybug` igual (lee `/var/log` y, si aplica,
 también vuelca a `SOSOLOG.TXT`); para sacar el pendrive sin red sigue valiendo
 `cargo xtask sosolog` en el PC anfitrión.
 
+### capa — lanzar un programa con capacidades extra
+
+```sh
+capa SystemUpdate -- /bin/soso-update aplicar --local /tmp/release
+```
+
+Las sesiones (también las SSH) no tienen capacidades del sistema. `capa`
+pide al kernel las capacidades indicadas (separadas por comas) para **un**
+programa. El kernel sólo las concede si ese binario exacto, comprobado por
+su SHA-256, figura en la política que lleva compilada. Hoy la única entrada
+es `soso-update` → `SystemUpdate`.
+
+Si no está permitido, el programa no llega a ejecutarse y verás
+`capa: permiso denegado`. `SecurityAdmin` no se concede nunca. Los procesos
+que lance ese programa no heredan las capacidades. Cada concesión y cada
+denegación queda en el registro de auditoría y en el log del kernel. `capa`
+devuelve el código de salida del programa.
+
 ### halt — apagar el sistema
 
 ```sh

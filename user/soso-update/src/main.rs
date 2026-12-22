@@ -65,6 +65,15 @@ fn main(args: &[String]) -> u8 {
     // Unknown older kernels keep the legacy path; a known disabled
     // policy or a malformed response never enables an update.
     match ota_policy() {
+        // Disposable A2 guest only: the kernel reports "disabled" for every
+        // native v12 root, which also fenced the native A2 branches of
+        // comprobar/aplicar. Let exactly those two through on a native
+        // layout. Detecting the layout reads SOSOTXN.BIN, so this needs
+        // SystemUpdate, granted per run by `capa SystemUpdate -- soso-update`
+        // (docs/PLAN-CAPACIDADES-SSH.md). The kernel still gates every A2
+        // write; A2 confirmation belongs to PID 1, so no saldar_acreditacion.
+        #[cfg(feature="v12-test-ota-guest-write")]
+        OtaPolicy::Disabled if matches!(cmd,"comprobar"|"aplicar") && native_layout_present() => {}
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
@@ -954,7 +963,7 @@ fn native_target_inventory(
 
 fn native_file_bytes(path:&str,expected:&soso_update_core::txn::native_plan::FileImage)
     ->Result<Vec<u8>,String> {
-    if !soso_update_core::es_administrada(path) || path.starts_with('/') {
+    if !soso_update_core::es_inventario_nativo(path) || path.starts_with('/') {
         return Err(format!("ruta fuera del inventario nativo: {path}"));
     }
     let full=format!("/{path}");
