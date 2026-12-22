@@ -316,6 +316,32 @@ a las features de invitado desechable; los kernels normales conservan el bloqueo
 de OTA. Se añadió al host CI una compilación del kernel con
 `v12-test-ota-guest-write`. Estas correcciones aún requieren ejecución CI.
 
+### A2 — primer ciclo real: bloqueo de diseño (2026-12-22, PR #251)
+
+`test-install-v12-a2` nunca había ejecutado el ciclo real A→B: los ensayos
+pasaban y el propio arnés fallaba antes. PR #251 corrige cinco fallos del
+arnés: el kernel B se empaquetaba como A (se copiaba A sobre la salida de
+cargo), el directorio `a2-e2e-<ciclo>` de un intento anterior daba EEXIST,
+la lectura de `v12-linux-models` pedía 128 MiB (tope 64 MiB), faltaba
+`/var/lib` en el disco del ciclo, y la subida por SSH del kernel y del pack
+no cabe en los plazos bajo TCG (ahora la release se escribe offline en
+`/tmp/a2-release`).
+
+Con eso el ciclo llega al preflight y se para en un problema de diseño, no
+de arnés: sobre una raíz v12 las sesiones SSH son uid 0 **sin capacidades**
+(`Credentials::ordinary(0,0)` en `task/mod.rs`). El `soso-update` de la
+prueba, lanzado por SSH, recibe EPERM al leer `SOSOTXN.BIN`
+(`txn_native_read=-1`, comprobado en el invitado), así que no detecta la
+disposición nativa y responde «OTA deshabilitada». Esa vía nunca pudo pasar.
+
+**Pendiente (decisión de diseño):** cómo obtiene el updater A2 la capacidad
+`SystemUpdate`: por digest del binario `/bin/soso-update`, como ya se hace
+con `soso-wm` en el escritorio v12; sólo en la build de prueba; o
+lanzándolo desde init en lugar de SSH. Hasta decidirlo, A2 no está aceptada.
+Además, el ensayo de la pareja de kernels falló una vez en local con
+`native backup content mismatch or unreadable` y pasó al repetir: pendiente
+de diagnosticar.
+
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
