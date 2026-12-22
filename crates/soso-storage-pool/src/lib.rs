@@ -8,6 +8,7 @@
 
 extern crate alloc;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 pub type VolumeId = u64;
 
@@ -29,6 +30,7 @@ pub enum Error {
     QuotaExceeded,
     ReservedSpace,
     InvalidPolicy,
+    InvalidSnapshot,
     NotMapped,
 }
 
@@ -46,6 +48,22 @@ pub struct Usage {
     pub policy: Policy,
 }
 
+/// Portable in-memory metadata image, not an on-disk encoding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeSnapshot {
+    pub id: VolumeId,
+    pub capacity: u64,
+    pub policy: Policy,
+    pub extents: Vec<Extent>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub start: u64,
+    pub blocks: u64,
+    pub volumes: Vec<VolumeSnapshot>,
+}
+
 struct Volume {
     capacity: u64,
     policy: Policy,
@@ -59,6 +77,7 @@ struct Volume {
 pub struct Allocator {
     free: BTreeMap<u64, u64>,
     volumes: BTreeMap<VolumeId, Volume>,
+    start: u64,
     total: u64,
     free_blocks: u64,
 }
@@ -73,6 +92,7 @@ impl Allocator {
         Ok(Self {
             free,
             volumes: BTreeMap::new(),
+            start,
             total: blocks,
             free_blocks: blocks,
         })
@@ -92,6 +112,54 @@ impl Allocator {
             used: 0,
             extents: BTreeMap::new(),
         });
+        Ok(())
+    }
+
+    /// Export only authoritative mappings and policies. Derived free space
+    /// and counters must be rebuilt, not trusted as independent metadata.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            start: self.start,
+            blocks: self.total,
+            volumes: self.volumes.iter().map(|(&id, v)| VolumeSnapshot {
+                id,
+                capacity: v.capacity,
+                policy: v.policy,
+                extents: v.extents.values().copied().collect(),
+            }).collect(),
+        }
+    }
+
+    /// Reconstruct and validate an image against independently established
+    /// physical geometry. No partially restored allocator escapes on error.
+    /// The caller must bound and authenticate/checksum any serialized input
+    /// before decoding it into a Snapshot.
+    pub fn restore(start: u64, blocks: u64, image: &Snapshot) -> Result<Self, Error> {
+        if image.start != start || image.blocks != blocks {
+            return Err(Error::InvalidSnapshot);
+        }
+        let mut a = Self::new(start, blocks)?;
+        for v in &image.volumes {
+            a.create_volume(v.id, v.capacity).map_err(|_| Error::InvalidSnapshot)?;
+            for &e in &v.extents {
+                a.restore_extent(v.id, e).map_err(|_| Error::InvalidSnapshot)?;
+            }
+        }
+        // Apply all guarantees only after reconstructing the actual usage.
+        for v in &image.volumes {
+            a.set_policy(v.id, v.policy).map_err(|_| Error::InvalidSnapshot)?;
+        }
+        Ok(a)
+    }
+
+    fn restore_extent(&mut self, id: VolumeId, e: Extent) -> Result<(), Error> {
+        self.validate_logical_range(id, e.logical, e.blocks)?;
+        let stop = e.physical.checked_add(e.blocks).ok_or(Error::InvalidRange)?;
+        let (&run, &len) = self.free.range(..=e.physical).next_back().ok_or(Error::Overlap)?;
+        if stop > run + len {
+            return Err(Error::Overlap);
+        }
+        self.claim_run(id, run, len, e);
         Ok(())
     }
 
@@ -150,21 +218,8 @@ impl Allocator {
         if !alignment.is_power_of_two() {
             return Err(Error::InvalidAlignment);
         }
-        let end = logical.checked_add(blocks).ok_or(Error::InvalidRange)?;
+        self.validate_logical_range(id, logical, blocks)?;
         let volume = self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
-        if blocks == 0 || end > volume.capacity {
-            return Err(Error::InvalidRange);
-        }
-        if let Some((_, prev)) = volume.extents.range(..=logical).next_back() {
-            if prev.logical + prev.blocks > logical {
-                return Err(Error::Overlap);
-            }
-        }
-        if let Some((&next, _)) = volume.extents.range(logical..).next() {
-            if next < end {
-                return Err(Error::Overlap);
-            }
-        }
         if blocks > volume.policy.limit - volume.used {
             return Err(Error::QuotaExceeded);
         }
@@ -180,7 +235,33 @@ impl Allocator {
             let stop = aligned.checked_add(blocks)?;
             (stop <= start + len).then_some((start, len, aligned))
         }).ok_or(Error::NoSpace)?;
+        let extent = Extent { logical, physical, blocks };
+        self.claim_run(id, run, len, extent);
+        Ok(extent)
+    }
 
+    fn validate_logical_range(&self, id: VolumeId, logical: u64, blocks: u64) -> Result<(), Error> {
+        let end = logical.checked_add(blocks).ok_or(Error::InvalidRange)?;
+        let volume = self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
+        if blocks == 0 || end > volume.capacity {
+            return Err(Error::InvalidRange);
+        }
+        if let Some((_, prev)) = volume.extents.range(..=logical).next_back() {
+            if prev.logical + prev.blocks > logical {
+                return Err(Error::Overlap);
+            }
+        }
+        if let Some((&next, _)) = volume.extents.range(logical..).next() {
+            if next < end {
+                return Err(Error::Overlap);
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only after logical and physical bounds and ownership checks.
+    fn claim_run(&mut self, id: VolumeId, run: u64, len: u64, extent: Extent) {
+        let Extent { logical, physical, blocks } = extent;
         let stop = physical + blocks;
         self.free.remove(&run);
         if run < physical {
@@ -189,13 +270,11 @@ impl Allocator {
         if stop < run + len {
             self.free.insert(stop, run + len - stop);
         }
-        let extent = Extent { logical, physical, blocks };
         // The volume was checked above and cannot disappear under &mut self.
         let volume = self.volumes.get_mut(&id).expect("validated volume");
         volume.extents.insert(logical, extent);
         volume.used += blocks;
         self.free_blocks -= blocks;
-        Ok(extent)
     }
 
     /// Translate a single logical block; holes are represented by None.
@@ -356,6 +435,62 @@ mod tests {
             a.allocate(1, lba, 1, 1).unwrap();
         }
         assert_eq!(a.free_blocks(), 0);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_fragmented_mapping_and_policy() {
+        let mut a = Allocator::new(8, 100).unwrap();
+        a.create_volume(1, 200).unwrap();
+        a.create_volume(2, 200).unwrap();
+        a.set_policy(1, Policy { limit: 90, guarantee: 40 }).unwrap();
+        a.allocate(1, 40, 10, 16).unwrap();
+        a.allocate(2, 0, 30, 1).unwrap();
+        a.allocate(1, 0, 8, 1).unwrap();
+        let image = a.snapshot();
+        let mut b = Allocator::restore(8, 100, &image).unwrap();
+        assert_eq!(b.snapshot(), image);
+        assert_eq!(b.free_blocks(), a.free_blocks());
+        assert_eq!(b.reserved_free_blocks(), a.reserved_free_blocks());
+        for id in 1..=2 {
+            for lba in 0..200 {
+                assert_eq!(a.translate(id, lba), b.translate(id, lba));
+            }
+        }
+        assert_eq!(a.release(1, 40), b.release(1, 40));
+        assert_eq!(a.allocate(2, 50, 20, 1), b.allocate(2, 50, 20, 1));
+    }
+
+    #[test]
+    fn restore_rejects_malformed_ownership_and_geometry() {
+        let mut a = Allocator::new(8, 100).unwrap();
+        a.create_volume(1, 100).unwrap();
+        a.create_volume(2, 100).unwrap();
+        a.allocate(1, 0, 10, 1).unwrap();
+        a.allocate(2, 0, 10, 1).unwrap();
+        let image = a.snapshot();
+        assert!(matches!(Allocator::restore(9, 100, &image), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[1].extents[0].physical = 17;
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[0].extents[0].physical = 7;
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[0].extents[0].logical = u64::MAX;
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        let duplicate = bad.volumes[0].extents[0];
+        bad.volumes[0].extents.push(duplicate);
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[1].id = 1;
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[0].policy = Policy { limit: 100, guarantee: 100 };
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+        let mut bad = image.clone();
+        bad.volumes[0].policy.limit = 9;
+        assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
     }
 
     #[test]
