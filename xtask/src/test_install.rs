@@ -2424,10 +2424,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 soso_update_core::txn::bootrec::Decision::Revertir)?;
             println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
             // Restore the ordinary A build for subsequent install checks.
+            // Rebuild A through cargo instead of writing A's bytes over its
+            // output: cargo's fingerprint would still say B is fresh, and the
+            // next generation-B build would package A without relinking.
+            let _=crate::build_image_with_extra_features(
+                &crate::drivers::profile_from_env_or_args(),false,&features);
             let _=std::fs::remove_file(&boot);
             crate::copy_sparse(&boot_a,&boot);
-            std::fs::write(root.join("target/kernel/x86_64-soso/debug/kernel"),&kernel_a)
-                .map_err(|e|e.to_string())?;
             let _=std::fs::remove_file(&boot_a);
             println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
             }
@@ -2768,11 +2771,10 @@ fn a2_verify_disk_guard(image:&Path,expected:&A2DiskGuard)->Result<(),String> {
     Ok(())
 }
 
+/// Guest path of the local A2 release, placed offline in the v12 root.
+const A2_RELEASE_DIR: &str = "/tmp/a2-release";
+
 struct A2LocalRelease {
-    manifest: Vec<u8>,
-    release_metadata: Vec<u8>,
-    pack: Vec<u8>,
-    kernel: Vec<u8>,
     marker: Vec<u8>,
     release_old: Vec<u8>,
     release_old_metadata: soso_update_core::txn::metadata::FileMetadata,
@@ -2834,7 +2836,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
         return Err("A2 test marker already exists in the release or active root".into());
     }
     let model_path="bin/v12-linux-models";
-    let model=view.ota_active_file_image(model_path,128*1024*1024)
+    // 64 MiB is the backend's per-image cap; asking for more is NoSpace
+    // whatever the file's real size.
+    let model=view.ota_active_file_image(model_path,64*1024*1024)
         .map_err(|e|format!("read installed Linux fixture: {e:?}"))?
         .ok_or("installed Linux fixture is missing from A2 root")?;
     if let Some(entry)=files.iter().find(|entry|entry.path==model_path) {
@@ -2919,9 +2923,41 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     drop(view);
     let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
+    // The candidate root need not contain /var/lib, and SosoFS creates one
+    // directory at a time: create missing ancestors before the marker.
+    for path in ["/var","/var/lib"] {
+        match view.path_metadata(path,false) {
+            Ok((_,st,_)) if st.file_type==sosofs::layout::FT_DIR=>{},
+            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                view.create(path,&[],0,0o755,true)
+                    .map_err(|e|format!("create A2 fixture directory {path}: {e:?}"))?,
+            _=>return Err(format!("unexpected A2 fixture directory {path}")),
+        }
+    }
     view.replace_or_create_regular(&format!("/{}",guest_fixture::ROOT_MARKER),
         fixture.as_bytes(),0,0o600)
         .map_err(|e|format!("write A2 guest fixture marker: {e:?}"))?;
+    // Place the local release in the guest root offline. Uploading ~11 MB of
+    // kernel plus the rootfs pack over SSH does not fit the timeouts under
+    // TCG; the guest reads the same /tmp/a2-release on its own v12 root.
+    for path in ["/tmp",A2_RELEASE_DIR] {
+        match view.path_metadata(path,false) {
+            Ok((_,st,_)) if st.file_type==sosofs::layout::FT_DIR=>{},
+            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                view.create(path,&[],0,0o755,true)
+                    .map_err(|e|format!("create A2 release directory {path}: {e:?}"))?,
+            _=>return Err(format!("unexpected A2 release directory {path}")),
+        }
+    }
+    for (name,data) in [
+        ("manifest.txt",manifest.as_bytes()),
+        ("metadata.release.rec",sidecar.as_slice()),
+        ("kernel-x86_64",kernel_new),
+        ("rootfs.pack",pack.as_slice()),
+    ] {
+        view.replace_or_create_regular(&format!("{A2_RELEASE_DIR}/{name}"),data,0,0o644)
+            .map_err(|e|format!("place A2 release {name}: {e:?}"))?;
+    }
     drop(view);
     let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e|format!("verify A2 release fixture root: {e:?}"))?;
@@ -2930,7 +2966,6 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     std::fs::OpenOptions::new().read(true).write(true).open(image)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
-        manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel_new.to_vec(),
         marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
         version_old,version_new,id,
     })
@@ -3017,6 +3052,11 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
     println!("A2 QEMU {label}: preparing independent disk and kernel generations A/B.");
     let work=dir.join(format!("a2-e2e-{label}"));
+    // Disposable per-lifecycle directory: a previous failed run leaves its
+    // disk here, and prepare_copy refuses to overwrite (create_new).
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e|format!("clear {}: {e}",work.display()))?;
+    }
     std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
     let image=work.join("nvme-v12-ota-native-layout.img");
     crate::ota_image::prepare_copy(candidate,&image)?;
@@ -3048,18 +3088,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     esperar_en_fichero(&serial,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
 
-    let (code,out)=ssh_exec(&key,SSH_PORT,"mkdir -p /tmp/a2-release",b"",Duration::from_secs(60))?;
-    if code!=0 {return Err(format!("create local A2 release directory: {code} {:?}",String::from_utf8_lossy(&out)));}
-    for (name,data,timeout) in [
-        ("manifest.txt",release.manifest.as_slice(),120),
-        ("metadata.release.rec",release.release_metadata.as_slice(),120),
-        ("kernel-x86_64",release.kernel.as_slice(),600),
-        ("rootfs.pack",release.pack.as_slice(),1200),
-    ] {
-        let command=format!("cat > /tmp/a2-release/{name}");
-        let (code,out)=ssh_exec(&key,SSH_PORT,&command,data,Duration::from_secs(timeout))?;
-        if code!=0 {return Err(format!("upload A2 {name}: {code} {:?}",String::from_utf8_lossy(&out)));}
-    }
+    // The release files were placed offline by build_a2_local_release.
     let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/soso-update comprobar --local /tmp/a2-release",
         b"",Duration::from_secs(900))?;
     let preflight=String::from_utf8_lossy(&out);
