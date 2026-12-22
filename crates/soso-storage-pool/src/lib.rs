@@ -7,6 +7,8 @@
 #![no_std]
 
 extern crate alloc;
+
+pub mod image;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
