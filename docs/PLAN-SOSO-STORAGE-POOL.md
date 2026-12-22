@@ -255,7 +255,7 @@ first-fit aligned allocation, whole-extent release/coalescing, translation,
 logical bounds and accounting. The physical data range is supplied by the
 caller; the crate does not expose a block device or write data. Mutation
 requires exclusive access. Logical capacities may exceed physical space;
-there is no reservation policy yet, so it must not be used for root or OTA.
+the prototype remains volatile and must not be used for root or OTA.
 This is a reversible experiment, not a chosen on-disk format.
 
 Tests authored: inter-volume reuse, alignment and coalescing, invalid
@@ -266,8 +266,72 @@ and accounting checks. Run `cargo test --locked -p soso-storage-pool`,
 available in the authoring environment; these commands have not been run.
 No P0/P1 acceptance checkbox is marked complete.
 
-Next: finish P0.1 and P0.2; run the prototype tests; then specify durable
-metadata and reservations before any real I/O or persistence integration.
+The original tests remain unexecuted. See the follow-up prototype below.
+
+### Prototype B: capacity guarantees and recoverable metadata model (2026-12-22)
+
+- Per-volume physical hard limit and minimum guarantee, independent of
+  logical address capacity. Default limit is logical capacity; default
+  guarantee is zero. For each volume, outstanding guarantee is
+  max(guarantee - used, 0). Global shared free equals physical free minus
+  the sum of outstanding guarantees. An allocation can consume shared
+  free and its own outstanding guarantee, never another volume's.
+- Reject policy changes that violate capacity, current usage, or admission
+  accounting. Reject requests beyond quota, physical space, or protected
+  reservations with distinct errors. A release reinstates an unmet
+  guarantee automatically. The policy guarantees block counts, not
+  contiguous/aligned runs; large model reads may require multiple extents.
+  Metadata/recovery regions must be excluded from this data allocator.
+- Snapshot exports geometry, volume IDs, logical capacity, policy and
+  extent mappings. Restore requires trusted geometry independent of the
+  image, rebuilds free runs and accounting from ownership, and checks
+  duplicate volumes, logical/physical overlap, invalid ranges, quotas and
+  impossible guarantees. It applies policies after restoring usage.
+  This is an in-memory representation, not a byte codec or durable commit.
+- Added 3 policy tests and 2 snapshot tests (9 tests total), including
+  model/log pressure against a root guarantee, atomic policy rejection,
+  fragmentation, exact mapping roundtrip and malformed metadata rejection.
+  Rust toolchain remains unavailable in this environment; none executed.
+
+### Proposed bounded persistent metadata experiment (P0.4, not frozen)
+
+Start with a fixed, bounded pair of independent metadata slots outside the
+data allocator; each slot contains a versioned header, generation,
+trusted-geometry binding, payload length and checksum covering the header
+and payload. Encode authoritative mappings and volume policy in canonical
+little-endian form. Check lengths, counts, arithmetic and maximum memory
+before allocating; reject unknown mandatory features and duplicate or
+overlapping records. Use a fixed test geometry first, not a production
+format or an unbounded full-map rewrite strategy.
+
+Proposed durable publication:
+1. Mount selects a fully validated committed slot; a checksum is for
+   accidental corruption, not authenticity. A same-generation conflicting
+   image or ambiguous I/O failure must not silently select arbitrary data.
+2. Stage a new metadata image without changing the active slot. Before a
+   mapping becomes visible, initialize all newly exposed blocks, persist
+   data, then flush; holes read zero. A failed operation must not return
+   acknowledged success. No in-place update of live metadata.
+3. Persist payload in the inactive slot and flush; publish its commit
+   header with generation and checksum, then flush. Do not reuse a slot's
+   prior header as a commit marker. Generation overflow is an error.
+4. Retain ownership of blocks needed by every eligible recovery image.
+   A release is not physically reusable while an old committed mapping
+   can be selected on mount or any reader/I/O can still access it. Model
+   pending-free quarantine separately from the free map; validate the
+   transition that retires a recovery root before releasing its blocks.
+   Never fall back to a generation whose data was reclaimed.
+5. On uncertain commit outcome, stop mutation and remount/reconcile.
+   Test each flush and write boundary with torn, dropped and reordered
+   writes and verify both mapping and payload integrity, not just CRC.
+   Do not rely on an atomic 4 KiB physical write.
+
+Open: exact slot geometry and commit protocol, device flush guarantees,
+fallback/retirement protocol, bounded scalable metadata structure,
+transactional coupling with the filesystem roots, and deferred frees.
+Implement the bounded byte codec and malformed-image tests first, then
+a host-only fake-device transaction model. No real device integration
+until recovery and data ordering are proven.
 
 ## Working rules and progress ledger
 
@@ -287,8 +351,9 @@ and ledger updated together; unresolved decisions remain marked open.
 | --- | --- | --- | --- |
 | 2026-12-21 | Planning | Draft | README and SosoMFS public module exports reviewed; roadmap created. | 
 | 2026-12-21 | P0.1 / P1 prototype | Partial, untested | Baseline f99cec0; allocator eebbe20b04d71b157fff4e5a649e6f2328790910, crate manifest 7844059b793b0ee9b40d510aca2250bb16363937; workspace/lock registration. Four tests authored, none executed. Continue remaining audit and run host tests. |
+| 2026-12-22 | P1.2 / P1.4 prototype | Partial, untested | d2048dd716999792da88e9422c13e6883fe218ae quotas/guarantees; ebb3101982ce0f3d58567d8d93b68abb996f0985 snapshot/restore; 5 additional tests authored. Next: bounded codec, recovery model, remaining P0 audit and Rust verification. |
 
-Open decisions: physical pool format; mapping granularity; exact reserve and
+Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
 SosoMFS alignment constraints; log facade compatibility; boot discovery;
 migration strategy; later native extent integration and multi-device support.
