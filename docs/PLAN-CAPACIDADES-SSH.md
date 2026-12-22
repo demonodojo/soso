@@ -106,8 +106,12 @@ lo contrario.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle
-  `SystemUpdate`, que además permitiría escribir la ESP y armar. Para
-  producción hay que decidirlo expresamente.
+  `SystemUpdate`, que además permitiría escribir la ESP y armar.
+  **Decidido (2026-12-22):** en producción se mantiene igual, init sólo puede
+  pedir la confirmación. Aún no está implementado fuera de la build de prueba:
+  al activar la OTA nativa habrá que abrir la excepción
+  (`pid1_trial_confirmation`) y sustituir la exigencia del disco fixture de
+  QEMU por comprobaciones válidas en un disco real, no sólo quitarla.
 
 ## Preguntas abiertas
 

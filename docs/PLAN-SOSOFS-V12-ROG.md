@@ -390,6 +390,10 @@ vencimiento el controlador queda bloqueado hasta reiniciar, porque un DMA
 tardío podría pisar el búfer compartido. «Ilegible» y «no coincide» son ya
 mensajes distintos.
 
+**Permiso de init en producción (decidido, 2026-12-22):** PID 1 sólo podrá
+pedir `SYS_TXN_CONFIRM`; no recibe `SystemUpdate`. Se implementa al activar la
+OTA nativa, después de A2.6 (ver `PLAN-CAPACIDADES-SSH.md`).
+
 **Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
 nativa de producción sigue deshabilitada.
 

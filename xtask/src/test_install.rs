@@ -327,7 +327,8 @@ fn fase_transicion(
     let esp = gpt_part_lba(&antigua, 1).ok_or("sin partición 1 en la copia")?;
 
     // Los nombres 8.3 tal como están en la raíz de la ESP.
-    let huecos: [&[u8; 11]; 3] = [b"SOSOTXN BIN", b"SOSOKRN MET", b"SOSOMODETXT"];
+    let huecos: [&[u8; 11]; 5] = [b"SOSOTXN BIN", b"SOSOKRN MET", b"SOSOMODETXT",
+        b"SOSONXT BIN", b"SOSONXT MET"];
     for n in huecos {
         crate::fat32_write::delete_root_file(&antigua, esp, n)
             .map_err(|e| format!("no pude fabricar la ESP antigua ({}): {e}", ascii11(n)))?;
@@ -382,7 +383,7 @@ fn fase_transicion(
     // Y lo que importa: los huecos están otra vez, con el tamaño exacto que el
     // kernel exige. Uno «casi bien» no le sirve, así que el tamaño es la
     // comprobación, no la mera presencia.
-    for h in soso_update_core::migracion::HUECOS {
+    for h in soso_update_core::migracion::HUECOS.iter().filter(|h| !h.solo_v12) {
         let n11 = nombre_8_3(h.nombre);
         match hueco_de(&antigua, esp, &n11) {
             Some(size) if size as usize == h.tamano => {}
@@ -404,6 +405,12 @@ fn fase_transicion(
     }
     if hueco_de(&antigua, esp, b"SOSOLOG TXT").is_some() {
         return Err("la instalación al día sigue con SOSOLOG.TXT en la ESP".into());
+    }
+    // Ni el shim ni el primer arranque reservan los huecos de A2 sin raíz v12.
+    for h in soso_update_core::migracion::HUECOS.iter().filter(|h| h.solo_v12) {
+        if hueco_de(&antigua, esp, &nombre_8_3(h.nombre)).is_some() {
+            return Err(format!("{} se creó en una instalación sin v12", h.nombre));
+        }
     }
 
     Ok(texto

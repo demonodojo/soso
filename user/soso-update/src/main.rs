@@ -2200,6 +2200,8 @@ fn inventario() -> migracion::Inventario {
             "SOSOKRN.BIN" => soso_abi::UPD_WHICH_KERNEL,
             "SOSOKRN.MET" => soso_abi::UPD_WHICH_META,
             "SOSOUPD.TXT" => UPD_WHICH_MAILBOX,
+            "SOSONXT.BIN" => UPD_WHICH_KERNEL_STAGE,
+            "SOSONXT.MET" => UPD_WHICH_KERNEL_STAGE_META,
             _ => soso_abi::UPD_WHICH_MODE,
         };
         let mut buf = [0u8; 512];

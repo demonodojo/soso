@@ -964,11 +964,19 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             .expect("compact A2 boot ELF");
         let compact = dir.join("a2-boot-kernel.elf");
         std::fs::write(&compact, &bytes).expect("write compact A2 boot ELF");
+        std::fs::write(dir.join("boot-kernel.elf"), &bytes).expect("write boot ELF");
         println!("A2 boot ELF: {} bytes, SHA-256 {}", bytes.len(),
             soso_update_core::hex_sha256(&bytes));
         compact
     } else {
-        kernel_elf
+        // Lo que se arranca va sin símbolos, igual que la release: con ellos
+        // pasa de 64 MiB y no cabe en SOSOKRN.BIN, así que el shim no puede
+        // guardar la copia para volver atrás. El ELF con símbolos sigue en
+        // `target/kernel` para gdb.
+        let compact = root.join("target/boot-kernel.elf");
+        std::fs::copy(&kernel_elf, &compact).expect("copy boot ELF");
+        release::strip_kernel(&compact);
+        compact
     };
     let mut builder = bootloader::DiskImageBuilder::new(kernel_elf);
 

@@ -698,7 +698,8 @@ pub(crate) fn write_esp_manifest(
     models: &Path,
     uefi: &Path,
 ) {
-    let kernel = root.join("target/kernel/x86_64-soso/debug/kernel");
+    // El que va en la ESP, ya sin símbolos; no el de `target/kernel`.
+    let kernel = root.join("target/boot-kernel.elf");
     let mut cuerpo = String::new();
     cuerpo.push_str("# soso: artefactos flasheados (generado por package-usb-live)
 ");
@@ -911,7 +912,14 @@ pub(crate) fn pad_live_kernel_slot(live: &Path) {
         return;
     };
     match crate::fat32_write::grow_root_file(live, p1, &name, LIVE_KERNEL_SLOT as u32) {
-        Ok(sz) if sz as usize >= LIVE_KERNEL_SLOT => {
+        Ok(sz) if sz as usize > LIVE_KERNEL_SLOT => {
+            eprintln!(
+                "package-usb-live: kernel-x86_64 ocupa {sz} B y el hueco de copia \
+                 SOSOKRN.BIN tiene {LIVE_KERNEL_SLOT}: esa imagen no podría volver atrás"
+            );
+            exit(1);
+        }
+        Ok(sz) if sz as usize == LIVE_KERNEL_SLOT => {
             println!(
                 "package-usb-live: kernel-x86_64 hueco {} MiB",
                 LIVE_KERNEL_SLOT / (1024 * 1024)

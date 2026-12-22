@@ -18,6 +18,9 @@ pub const BOOTREC_MAGIC: &str = "SOSOTXN arranque";
 /// registros de formato 1 **siguen leyéndose**; simplemente no traen punto, y
 /// quien los lea tiene que saberlo en vez de suponer que hay vuelta atrás.
 pub const BOOTREC_FORMATO: u16 = 3;
+/// Primer formato que sabe de puntos retenidos. El 3 sólo se escribe cuando hay
+/// suelo de versión: un 2 no es un registro atrasado.
+pub const BOOTREC_FORMATO_CON_PUNTOS: u16 = 2;
 /// Tamaño del fichero completo en la ESP.
 pub const BOOTREC_SIZE: usize = SLOT_SIZE * SLOTS;
 pub const NATIVE_SLOT_SIZE: usize = 4096;
@@ -486,7 +489,7 @@ impl BootRecord {
     /// ¿Este registro sabe de puntos retenidos? Un formato 1 **no**, y hay que
     /// tratarlo como «no consta», no como «no hay».
     pub fn conoce_puntos(&self) -> bool {
-        self.formato >= 2
+        self.formato >= BOOTREC_FORMATO_CON_PUNTOS
     }
 }
 

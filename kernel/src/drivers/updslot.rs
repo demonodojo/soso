@@ -109,16 +109,10 @@ pub fn init() {
     } else {
         crate::println!("updslot: SOSOKRN.BIN no se pudo reponer; sin actualización de kernel");
     }
-    if let Some(slot) = hueco(b"SOSONXT ", b"BIN", ksize, "SOSONXT.BIN") {
-        NEXT_KERNEL.call_once(|| Some(slot));
-    } else {
-        crate::println!("updslot: SOSONXT.BIN no se pudo reponer; A2 desactivada");
-    }
-    if let Some(slot) = hueco(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE, "SOSONXT.MET") {
-        NEXT_META.call_once(|| Some(slot));
-    } else {
-        crate::println!("updslot: SOSONXT.MET no se pudo reponer; A2 desactivada");
-    }
+    // Los de A2 no se crean aquí: sin raíz v12 no se usan, y reservar 64 MiB
+    // puede dejar una ESP antigua sin sitio para el kernel siguiente.
+    NEXT_KERNEL.call_once(|| espfat::locate(b"SOSONXT ", b"BIN", ksize));
+    NEXT_META.call_once(|| espfat::locate(b"SOSONXT ", b"MET", abi::UPD_KERNEL_STAGE_META_SIZE));
     // Huecos de la transacción (U5a) y de la identidad (U2). Que falten no es
     // fatal: sólo desactiva esa vía, como el resto.
     if let Some(slot) = hueco(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE, "SOSOTXN.BIN") {

@@ -413,8 +413,14 @@ fn aplicar_kernel(size: u64, hash_hex: &str, version: &str) -> Result<(), String
         .map_err(|_| "hash del kernel en el hueco no coincide".to_string())?;
     let nuevo = staged[..size as usize].to_vec();
 
-    let viejo = leer_fichero_completo(KERNEL, UPD_KERNEL_SLOT_SIZE)
+    // Un byte de más para distinguir «cabe justo» de «no cabe»: una copia
+    // recortada pasa su propio hash y al restaurarla la máquina no arranca. Se
+    // comprueba antes de tocar el hueco.
+    let viejo = leer_fichero_completo(KERNEL, UPD_KERNEL_SLOT_SIZE + 1)
         .ok_or_else(|| "no pude leer kernel-x86_64".to_string())?;
+    if viejo.len() > UPD_KERNEL_SLOT_SIZE {
+        return Err("el kernel actual no cabe en SOSOKRN.BIN; sin copia no se actualiza".into());
+    }
     let (backup_size, backup_hash) = soso_update_core::backup_digest(&viejo);
 
     let mut meta = KernelMeta::staged(version, size, hash_hex);
