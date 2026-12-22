@@ -343,6 +343,40 @@ Además, el ensayo de la pareja de kernels falló una vez en local con
 de diagnosticar.
 
 
+### A2 — ciclos reales `confirm` y `rollback` en QEMU (2026-12-22)
+
+La capacidad se resolvió con `capa` (`PLAN-CAPACIDADES-SSH.md`).
+`cargo xtask test-install-v12-a2` termina bien en local con KVM: 0.4.2→0.4.3
+confirmada y conservada tras reiniciar, y prueba fallida que restaura kernel
+y rootfs anteriores. **Pendiente:** la misma suite en CI (TCG).
+
+Fallos corregidos, todos en rutas que nunca se habían ejecutado:
+
+- la escritura de `SOSONXT.*` se autorizaba en `updslot` y la rechazaba
+  `esp_write_sectors`; ahora va por `write_native_stage`, sólo en la build
+  de prueba;
+- armar y confirmar publicaban la decisión en la ESP con la ventana de
+  escritura del rootfs abierta, y el escritor lo rechaza;
+- un `SOSOTXN.BIN` nunca escrito impedía el primer armado; ahora equivale a
+  Idle, y uno corrupto se sigue rechazando;
+- el armado leía `etc/soso-release` con el lector del historial;
+- `SOSONXT.MET` no quedaba alineado a 4 KiB tras la conversión offline;
+- la confirmación (PID 1) chocaba con una comprobación de PID 0, con el
+  filtro de capacidades y con el cierre de escrituras del NVMe;
+- al confirmar, la copia intacta del diario se comparaba con la equivocada:
+  ninguna confirmación podía completarse.
+
+`cargo xtask test-install-v12-a2-ciclo [confirm|rollback]` repite sólo los
+ciclos sobre el disco de la última suite completa. Sirve para iterar, no para
+acreditar.
+
+**Sigue abierto:** la conversión de una ESP real (ROG) debe alinear también
+`SOSONXT.MET`; el fallo intermitente `native backup content mismatch or
+unreadable` no se ha vuelto a ver, pero no está diagnosticado; A2.6 (NVMe
+desechable y placa) no ha empezado. La OTA nativa de producción sigue
+deshabilitada.
+
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz

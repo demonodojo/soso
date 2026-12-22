@@ -714,6 +714,22 @@ fn native_decisions(image:&[u8])->Result<Vec<NativeDecision>,BootRecError> {
     Ok(records)
 }
 
+/// The closed decision preceding a first A2 publication. A freshly installed
+/// disk has never published one: only an entirely blank file (every slot
+/// `Vacia`, never a corrupt one) stands for "idle on `installed`", sequence 0,
+/// with the floor at that version. The caller must still certify that the
+/// active root really is `installed`.
+pub fn closed_predecessor(image:&[u8],installed:&str,id:TxnId)->Result<BootRecord,BootRecError> {
+    match BootRecord::pick_layout(BootLayout::Native,image) {
+        Err(BootRecError::Registro(RecordError::Vacia))=>{
+            let mut idle=BootRecord::nuevo(Decision::Idle,id,installed,installed,0);
+            idle.elevar_suelo(installed)?;
+            Ok(idle)
+        }
+        other=>other,
+    }
+}
+
 /// Checked A2 single-slot image. The writer must hold exclusivity, write
 /// only the 4 KiB slot, durably flush, and verify the complete image by readback.
 pub struct BoundBootPublication {
@@ -746,9 +762,9 @@ impl BoundBootPublication {
         if before.len()!=NATIVE_BOOTREC_SIZE || bytes.len()!=NATIVE_SLOT_SIZE {
             return Err(RecordError::CampoInvalido("tamaño inicial A2").into());
         }
-        let current=BootRecord::pick_layout(BootLayout::Native,before)?;
         let next=BoundBootRecord::parse(bytes)?;
         let r=next.decision();
+        let current=closed_predecessor(before,&r.version_anterior,r.id)?;
         if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
             || current.seq.checked_add(1)!=Some(r.seq)
             || r.decision!=Decision::Armado || r.version_anterior!=current.version_efectiva()
@@ -974,6 +990,35 @@ mod bound_first_publication_tests {
             .copy_from_slice(publication.slot());
         publication.verify(&after).unwrap();
         assert_eq!(BoundBootRecord::pick(&after).unwrap(),next);
+    }
+
+    #[test]
+    fn first_bound_publication_accepts_a_never_written_file_but_not_a_corrupt_one() {
+        let id=TxnId::from_manifest(b"first bound A2 on a fresh install");
+        let bound=|seq| {
+            let mut d=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",seq).con_punto(id);
+            d.elevar_suelo("1.0.0").unwrap();
+            BoundBootRecord::new(d,[7;32],[8;32]).unwrap()
+        };
+        let next=bound(1);
+        let slot=next.format().unwrap();
+        let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+        let blank=vec![0;NATIVE_BOOTREC_SIZE];
+        let publication=BoundBootPublication::prepare_first(&blank,offset,&slot).unwrap();
+        let mut after=blank.clone();
+        after[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(publication.slot());
+        publication.verify(&after).unwrap();
+        assert_eq!(BoundBootRecord::pick(&after).unwrap(),next);
+
+        // The first sequence is 1: a gap would claim a missing predecessor.
+        let gap=bound(2);
+        assert!(BoundBootPublication::prepare_first(&blank,
+            gap.decision().ranura()*NATIVE_SLOT_SIZE,&gap.format().unwrap()).is_err());
+        // A damaged slot is a lost decision, not a file never written.
+        let mut corrupt=blank;
+        corrupt[..16].copy_from_slice(b"not a record....");
+        assert!(BoundBootPublication::prepare_first(&corrupt,offset,&slot).is_err());
+        assert!(closed_predecessor(&corrupt,"1.0.0",id).is_err());
     }
 
     #[test]

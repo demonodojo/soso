@@ -392,6 +392,14 @@ fn prepare(file: &mut File) -> Result<Part, String> {
     }
     vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", before.len(), &expanded,
         esp.first, esp.sectors, 8).map_err(|e| format!("aligned replacement: {e:?}"))?;
+    // The kernel also advances the A2 kernel-pair record in whole 4 KiB pages
+    // and refuses an unaligned one. ESPs older than A2 do not carry it.
+    if vol.existe(b"SOSONXT ", b"MET") {
+        let size = soso_update_core::txn::kernel_pair::IMAGE_SIZE;
+        let pair = read_slot(&mut vol, esp, b"SOSONXT ", b"MET", size)?;
+        vol.replace_aligned_offline(b"SOSONXT ", b"MET", size, &pair,
+            esp.first, esp.sectors, 8).map_err(|e| format!("aligned kernel pair: {e:?}"))?;
+    }
     drop(vol);
     file.sync_all().map_err(|e| e.to_string())?;
     let mut vol = Volumen::abrir(Esp { file, part: esp }).map_err(|e| format!("{e:?}"))?;

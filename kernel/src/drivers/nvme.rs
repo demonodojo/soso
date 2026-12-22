@@ -681,6 +681,10 @@ pub(crate) fn is_ota_guest_fixture() -> bool {
     slot_ctrl(0).is_some_and(|c| c.lock().ota_guest_fixture)
 }
 
+/// Without the guest-write feature no device is ever the disposable fixture.
+#[cfg(all(feature = "v12-native-ota-writer-dev", not(feature = "v12-test-ota-guest-write")))]
+pub(crate) fn is_ota_guest_fixture() -> bool { false }
+
 /// The same controller mutex serializes lease acquisition and every
 /// ordinary write. No mutex is held across certificate reads. The lease
 /// fences the entire namespace, not just the decision allocation.

@@ -99,15 +99,15 @@ lo contrario.
   `capa` sigue rechazada, y que `capa` deniega un binario fuera de la
   política y `SecurityAdmin`. Faltan pruebas propias de contenedor, de no
   herencia y de lectura de la auditoría.
-- **K4 en curso:** A2 pasa sus `comprobar`/`aplicar` por `capa`, y el
-  preflight nativo acepta la release por primera vez. Con eso aparecieron
-  dos fallos latentes de rutas que nunca se habían ejecutado, ya
-  arreglados: `SYS_OTA_KERNEL_IDENTITY` devolvía 0 y no el tamaño copiado,
-  y el respaldo nativo rechazaba `etc/soso-release` porque usaba
-  `es_administrada` en vez de `es_inventario_nativo`. **A2 aún no pasa:**
-  la preparación se para en «no pude escribir SOSONXT.BIN en el offset 0»,
-  al preparar el kernel nuevo en la ESP (sin diagnosticar todavía).
-  Cada intento local con KVM tarda unos 30 min.
+- **K4 hecha:** A2 pasa sus `comprobar`/`aplicar` por `capa` y
+  `test-install-v12-a2` termina en local con KVM, incluidos los ciclos
+  reales `confirm` y `rollback`. Los fallos que estaban ocultos tras el
+  bloqueo de permisos se detallan en `PLAN-SOSOFS-V12-ROG.md`.
+- **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
+  acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
+  únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle
+  `SystemUpdate`, que además permitiría escribir la ESP y armar. Para
+  producción hay que decidirlo expresamente.
 
 ## Preguntas abiertas
 

@@ -193,6 +193,19 @@ fn main() {
             }
             test_install::run(true);
         }
+        "test-install-v12-a2-ciclo" => {
+            // Only the real A->B lifecycle, on the candidate disk left by a
+            // previous full run. For iterating; the full suite is the gate.
+            unsafe {
+                std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
+                std::env::set_var("SOSO_A2_TEST_SHIM","1");
+            }
+            let only = std::env::args().nth(2);
+            if let Err(e) = test_install::run_a2_lifecycles_only(only.as_deref()) {
+                eprintln!("test-install-v12-a2-ciclo: {e}");
+                exit(1);
+            }
+        }
         "ota-check-boot-pins" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [image, release, shim, loader, kernel] = args.as_slice() else {

@@ -3214,8 +3214,10 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
         drop(guest);
+        // PID 1 confirms the EFI decision; the shim marks the kernel pair
+        // Confirmed at the next boot, before chainloading B again.
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
-            kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
+            kernel_pair::Phase::Booted,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         let serial_confirmed_boot=work.join("boot-a2-generation-b-confirmed-shell.log");
         let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_confirmed_boot,
@@ -3229,6 +3231,63 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         a2_verify_disk_guard(&image,&disk_guard)?;
         println!("A2 QEMU {label}: rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
     }
+    Ok(())
+}
+
+/// Iterate on the A2 lifecycle without repeating installation, migration and
+/// rehearsals: rebuild userland and kernel, then run on fresh copies of the
+/// candidate disk of the last full `test-install-v12-a2`. Not an acceptance.
+pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
+    if !matches!(only,None|Some("confirm"|"rollback")) {
+        return Err("usage: test-install-v12-a2-ciclo [confirm|rollback]".into());
+    }
+    let root=crate::project_root();
+    let dir=root.join("target/test-install");
+    let candidate=dir.join("nvme-v12-candidate.img");
+    if !candidate.is_file() {
+        return Err("no candidate disk: run test-install-v12-a2 first".into());
+    }
+    crate::build_user();
+    // The rebuilt userland must be the one installed: the kernel pins the
+    // updater by digest and the release must match the active root.
+    let base=dir.join("nvme-v12-a2-ciclo-base.img");
+    let _=std::fs::remove_file(&base);
+    crate::copy_sparse(&candidate,&base);
+    {
+        let mut editor=sosofs::migration::OfflineV12::open(
+            A2Root::open(&base,true)?,sosofs::migration::OFFLINE_LIMIT)
+            .map_err(|e|format!("open A2 cycle root: {e:?}"))?;
+        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+        for entry in std::fs::read_dir(root.join("rootfs/bin")).map_err(|e|e.to_string())? {
+            let entry=entry.map_err(|e|e.to_string())?;
+            if !entry.file_type().map_err(|e|e.to_string())?.is_file() {continue;}
+            let name=entry.file_name().into_string().map_err(|_|"non UTF-8 name in rootfs/bin")?;
+            let fresh=std::fs::read(entry.path()).map_err(|e|e.to_string())?;
+            let path=format!("bin/{name}");
+            let mode=match view.ota_active_file_image(&path,64*1024*1024)
+                .map_err(|e|format!("read installed {path}: {e:?}"))? {
+                Some(old) if old.data==fresh=>continue,
+                Some(old)=>old.permissions.mode,
+                None=>0o755,
+            };
+            view.replace_or_create_regular(&format!("/{path}"),&fresh,0,mode)
+                .map_err(|e|format!("refresh {path}: {e:?}"))?;
+            println!("A2 cycle: refreshed {path}");
+        }
+    }
+    let features=["v12-installed-root","v12-test-ota-guest-write"];
+    let boot=crate::build_image_with_extra_features(
+        &crate::drivers::profile_from_env_or_args(),false,&features);
+    let boot_a=dir.join("soso-uefi-a2-kernel-a.img");
+    let _=std::fs::remove_file(&boot_a);
+    crate::copy_sparse(&boot,&boot_a);
+    for (label,fail_health) in [("confirm",false),("rollback",true)] {
+        if only.is_none_or(|o|o==label) {
+            run_native_a2_qemu_lifecycle(&root,&dir,&base,&boot_a,&features,label,fail_health)?;
+        }
+    }
+    let _=std::fs::remove_file(&base);
+    println!("A2 lifecycles OK (iteration mode; the full suite remains the gate)");
     Ok(())
 }
 

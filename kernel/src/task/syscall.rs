@@ -452,6 +452,15 @@ fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// On a v12 root PID 1 holds no capabilities, yet only PID 1 may accredit the
+/// trial it just booted. Admit that single argument-less call instead of
+/// granting init SystemUpdate, which would also let it write the ESP and arm.
+/// The handler still requires the disposable fixture and an admitted trial.
+fn pid1_trial_confirmation(contenedor: u64, nr: u64) -> bool {
+    cfg!(feature = "v12-test-ota-guest-write")
+        && contenedor == 0 && nr == abi::SYS_TXN_CONFIRM && super::current_pid() == 1
+}
+
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
     super::pty::drenar_cierres();
     drenar_fds_aplazados();
@@ -492,7 +501,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
         // A fixed, public policy string is not a firmware read capability.
         // Confined namespaces retain the ordinary syscall restrictions.
-        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY))
+        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY)
+        && !pid1_trial_confirmation(contenedor, f.nr))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
         || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
         audit_denial(super::current_pid(), contenedor, credentials.uid(), false, f.nr, -abi::EPERM);

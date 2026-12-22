@@ -571,6 +571,14 @@ impl BlockDevice for InstalledV12RootDev {
             return super::nvme::ota_root_write(absolute/8,data)
                 .ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
+        // Arming and PID-1 confirmation also hold the namespace lease, where
+        // the ordinary writer is fenced: use the window, or fail if closed.
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if absolute%8==0 {
+            if let Some(result)=super::nvme::ota_root_write(absolute/8,data) {
+                return result.map_err(|_|BlockError::Io);
+            }
+        }
         nvme_write_sectors(0,absolute,data).map_err(|_| BlockError::Io)
     }
 
@@ -584,6 +592,10 @@ impl BlockDevice for InstalledV12RootDev {
                 return Err(BlockError::Io);
             }
             return super::nvme::ota_root_flush().ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
+        }
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if let Some(result)=super::nvme::ota_root_flush() {
+            return result.map_err(|_|BlockError::Io);
         }
         crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
     }
@@ -870,6 +882,37 @@ impl NativeOtaDecision {
     }
 }
 
+/// The only ESP write besides the decision file on a native layout: one of
+/// the two A2 staging files, for the lock-owning updater in the disposable
+/// guest. `esp_write_sectors` stays closed for everything else. The FAT
+/// allocation is re-certified when a file is started (offset 0) and must be
+/// the extent found at boot; the byte range never leaves that extent.
+#[cfg(feature = "v12-test-ota-guest-write")]
+pub(crate) fn write_native_stage(which:u64,slot:&espfat_core::Slot,offset:u64,data:&[u8])
+    ->Result<(),BlockError> {
+    let name:&[u8;3]=match which {
+        soso_abi::UPD_WHICH_KERNEL_STAGE=>b"BIN",
+        soso_abi::UPD_WHICH_KERNEL_STAGE_META=>b"MET",
+        _=>return Err(BlockError::Io),
+    };
+    if !super::updslot::native_stage_write_allowed(which) || data.len()%SECTOR!=0
+        || offset%SECTOR as u64!=0 {return Err(BlockError::Io);}
+    if offset.checked_add(data.len() as u64).is_none_or(|end|end>slot.size as u64) {
+        return Err(BlockError::OutOfRange);
+    }
+    let part=current_part(GPT_ESP).ok_or(BlockError::Io)?;
+    if part.backend!=LiveBackend::Nvme(0) {return Err(BlockError::Io);}
+    if offset==0 {
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(part)).map_err(|_|BlockError::Io)?;
+        let certified=volume.certificar_exclusivo(b"SOSONXT ",name,slot.size as usize,part.sectors)
+            .map_err(|_|BlockError::Io)?;
+        if certified!=*slot {return Err(BlockError::Io);}
+    }
+    let relative=slot.data_lba.checked_add(offset/SECTOR as u64).ok_or(BlockError::OutOfRange)?;
+    let absolute=part.checked_lba(relative,data.len())?;
+    nvme_write_sectors(0,absolute,data).map_err(|_|BlockError::Io)
+}
+
 /// A one-shot, early-boot-only lease. PID 0 alone is insufficient:
 /// diagnostic shell/kernel code may also run under PID 0 after recovery.
 /// The state never returns to unopened during this boot.
@@ -935,12 +978,12 @@ fn native_confirmation_open()->bool {
     NATIVE_CONFIRMATION_PHASE.load(Ordering::Acquire)==1
 }
 #[cfg(feature = "v12-native-ota-writer-dev")]
-fn native_io_pid_allowed()->bool {
+pub(crate) fn native_io_pid_allowed()->bool {
     let pid=crate::task::current_pid();
     pid==0 || (pid==1 && native_confirmation_open()) || native_arm_open(pid)
 }
 #[cfg(not(feature = "v12-native-ota-writer-dev"))]
-fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
+pub(crate) fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
 
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -1412,12 +1455,21 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
         lease.poison();
         return Err("A2 EFI evidence changed during arm");
     }
+    // The EFI writer refuses to run while the root window is open. Close it,
+    // but keep the root borrowed so that a concurrent writer waits for the
+    // lease to end instead of hitting the fence and failing the filesystem.
+    let quiet=crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?;
+    drop(root_window);
     let mut writer=NativeDecisionWriter{
         capability:fresh,lease:&lease,certified_failure_unit:4096,
         allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,fixture:true,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
-    session.publish(&plan,&mut writer).map_err(|e| {
+    let published=session.publish(&plan,&mut writer);
+    drop(writer);
+    drop(lease);
+    drop(quiet);
+    published.map_err(|e| {
         crate::println!("V12_OTA_A2_ARM_PUBLISH_FAILED: {e:?}");
         "A2 arm publication failed"
     })?;
@@ -1426,7 +1478,6 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
         crate::task::v12_io::quarantine_ota_root();
         return Err("A2 decision published but transaction lock could not be armed");
     }
-    drop(root_window);
     crate::println!("V12_OTA_A2_ARMED seq={}",plan.prospective_record().decision().seq);
     Ok(())
 }
@@ -1438,6 +1489,8 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
 pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
     use soso_update_core::RecordError;
+    // An ordinary boot has nothing to accredit, and that is not a rejection.
+    if !crate::task::v12_io::a2_trial_admitted() {return Ok(false);}
     if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture()
         || crate::drivers::txnlock::estado(crate::task::current_pid())!=soso_abi::TXN_LOCK_ARMADA {
         return Err("A2 confirmation is PID-1 guest-only and requires the armed transaction lock");
@@ -1494,16 +1547,24 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
         lease.poison();
         return Err("A2 EFI evidence changed during confirmation");
     }
+    // The EFI writer refuses to run while the root window is open. Close it,
+    // but keep the root borrowed so that a concurrent writer waits for the
+    // lease to end instead of hitting the fence and failing the filesystem.
+    let quiet=crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?;
+    drop(root_window);
     let mut writer=NativeDecisionWriter{
         capability:fresh,lease:&lease,certified_failure_unit:4096,
         allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
-    session.publish(&plan,&mut writer).map_err(|e| {
+    let published=session.publish(&plan,&mut writer);
+    drop(writer);
+    drop(lease);
+    drop(quiet);
+    published.map_err(|e| {
         crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
         "A2 confirmation publication failed"
     })?;
-    drop(root_window);
     crate::drivers::txnlock::liberar_del_kernel();
     crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
     Ok(true)
