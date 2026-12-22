@@ -2,7 +2,8 @@
 //!
 //! This is NOT a persistent pool or a BlockDevice. Callers must not use it to
 //! expose data or reclaim live filesystem blocks. Durable publication, I/O
-//! lifetimes, zeroing and reservation policy are separate subsequent layers.
+//! lifetimes and zeroing are separate subsequent layers. Reservations protect
+//! block counts, not physical contiguity.
 #![no_std]
 
 extern crate alloc;
@@ -25,11 +26,29 @@ pub enum Error {
     UnknownVolume,
     Overlap,
     NoSpace,
+    QuotaExceeded,
+    ReservedSpace,
+    InvalidPolicy,
     NotMapped,
+}
+
+/// Physical accounting policy in blocks, independent of logical capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Policy {
+    pub limit: u64,
+    pub guarantee: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Usage {
+    pub capacity: u64,
+    pub used: u64,
+    pub policy: Policy,
 }
 
 struct Volume {
     capacity: u64,
+    policy: Policy,
     used: u64,
     extents: BTreeMap<u64, Extent>,
 }
@@ -69,6 +88,7 @@ impl Allocator {
         }
         self.volumes.insert(id, Volume {
             capacity,
+            policy: Policy { limit: capacity, guarantee: 0 },
             used: 0,
             extents: BTreeMap::new(),
         });
@@ -85,6 +105,37 @@ impl Allocator {
 
     pub fn used_blocks(&self, id: VolumeId) -> Result<u64, Error> {
         Ok(self.volumes.get(&id).ok_or(Error::UnknownVolume)?.used)
+    }
+
+    pub fn usage(&self, id: VolumeId) -> Result<Usage, Error> {
+        let v = self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
+        Ok(Usage { capacity: v.capacity, used: v.used, policy: v.policy })
+    }
+
+    /// The sum of unmet guarantees. Admission maintains this <= free_blocks.
+    pub fn reserved_free_blocks(&self) -> u64 {
+        self.volumes.values().map(|v| v.policy.guarantee.saturating_sub(v.used)).sum()
+    }
+
+    pub fn shared_free_blocks(&self) -> u64 {
+        self.free_blocks - self.reserved_free_blocks()
+    }
+
+    /// Change a policy atomically. A quota cannot be below current usage,
+    /// and a guarantee cannot exceed the quota or available pool headroom.
+    pub fn set_policy(&mut self, id: VolumeId, policy: Policy) -> Result<(), Error> {
+        let v = self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
+        if policy.limit > v.capacity || policy.limit < v.used || policy.guarantee > policy.limit {
+            return Err(Error::InvalidPolicy);
+        }
+        let old = v.policy.guarantee.saturating_sub(v.used);
+        let new = policy.guarantee.saturating_sub(v.used);
+        let available = self.shared_free_blocks() + old;
+        if new > available {
+            return Err(Error::ReservedSpace);
+        }
+        self.volumes.get_mut(&id).expect("validated volume").policy = policy;
+        Ok(())
     }
 
     /// First-fit allocation, with a physical power-of-two block alignment.
@@ -113,6 +164,16 @@ impl Allocator {
             if next < end {
                 return Err(Error::Overlap);
             }
+        }
+        if blocks > volume.policy.limit - volume.used {
+            return Err(Error::QuotaExceeded);
+        }
+        if blocks > self.free_blocks {
+            return Err(Error::NoSpace);
+        }
+        let own_reserve = volume.policy.guarantee.saturating_sub(volume.used);
+        if blocks > self.shared_free_blocks() + own_reserve {
+            return Err(Error::ReservedSpace);
         }
         let (run, len, physical) = self.free.iter().find_map(|(&start, &len)| {
             let aligned = start.checked_add(alignment - 1)? & !(alignment - 1);
@@ -231,6 +292,70 @@ mod tests {
         assert_eq!(a.translate(1, 64), Err(Error::InvalidRange));
         assert_eq!(a.used_blocks(1), Ok(8));
         assert_eq!(a.free_blocks(), 56);
+    }
+
+    #[test]
+    fn reservations_protect_root_under_model_and_log_pressure() {
+        let mut a = Allocator::new(0, 100).unwrap();
+        for id in 1..=3 {
+            a.create_volume(id, 200).unwrap();
+        }
+        a.set_policy(1, Policy { limit: 100, guarantee: 40 }).unwrap();
+        a.set_policy(3, Policy { limit: 20, guarantee: 0 }).unwrap();
+        assert_eq!(a.reserved_free_blocks(), 40);
+        assert_eq!(a.shared_free_blocks(), 60);
+        a.allocate(2, 0, 50, 1).unwrap();
+        assert_eq!(a.allocate(3, 0, 11, 1), Err(Error::ReservedSpace));
+        a.allocate(3, 0, 10, 1).unwrap();
+        assert_eq!(a.shared_free_blocks(), 0);
+        a.allocate(1, 0, 40, 1).unwrap();
+        assert_eq!(a.free_blocks(), 0);
+        assert_eq!(a.reserved_free_blocks(), 0);
+        a.release(1, 0).unwrap();
+        assert_eq!(a.reserved_free_blocks(), 40);
+        assert_eq!(a.allocate(2, 50, 1, 1), Err(Error::ReservedSpace));
+        a.release(3, 0).unwrap();
+        a.allocate(2, 50, 10, 1).unwrap();
+        assert_eq!(a.shared_free_blocks(), 0);
+    }
+
+    #[test]
+    fn policy_updates_are_atomic_and_quotas_are_enforced() {
+        let mut a = Allocator::new(0, 100).unwrap();
+        a.create_volume(1, 200).unwrap();
+        a.create_volume(2, 200).unwrap();
+        a.set_policy(1, Policy { limit: 80, guarantee: 70 }).unwrap();
+        let before = a.usage(2).unwrap();
+        assert_eq!(a.set_policy(2, Policy { limit: 100, guarantee: 31 }), Err(Error::ReservedSpace));
+        assert_eq!(a.usage(2), Ok(before));
+        a.set_policy(2, Policy { limit: 20, guarantee: 10 }).unwrap();
+        a.allocate(2, 0, 20, 1).unwrap();
+        assert_eq!(a.allocate(2, 20, 1, 1), Err(Error::QuotaExceeded));
+        let before = a.usage(2).unwrap();
+        assert_eq!(a.set_policy(2, Policy { limit: 19, guarantee: 10 }), Err(Error::InvalidPolicy));
+        assert_eq!(a.usage(2), Ok(before));
+        a.set_policy(1, Policy { limit: 80, guarantee: 50 }).unwrap();
+        assert_eq!(a.shared_free_blocks(), 30);
+        assert_eq!(a.set_policy(1, Policy { limit: 201, guarantee: 0 }), Err(Error::InvalidPolicy));
+    }
+
+    #[test]
+    fn guarantee_does_not_promise_contiguous_space() {
+        let mut a = Allocator::new(0, 12).unwrap();
+        a.create_volume(1, 12).unwrap();
+        a.create_volume(2, 12).unwrap();
+        for lba in 0..12 {
+            a.allocate(2, lba, 1, 1).unwrap();
+        }
+        for lba in (0..12).step_by(2) {
+            a.release(2, lba).unwrap();
+        }
+        a.set_policy(1, Policy { limit: 12, guarantee: 6 }).unwrap();
+        assert_eq!(a.allocate(1, 0, 2, 1), Err(Error::NoSpace));
+        for lba in 0..6 {
+            a.allocate(1, lba, 1, 1).unwrap();
+        }
+        assert_eq!(a.free_blocks(), 0);
     }
 
     #[test]
