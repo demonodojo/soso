@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod commit;
 pub mod image;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
