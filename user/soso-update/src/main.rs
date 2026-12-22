@@ -65,13 +65,6 @@ fn main(args: &[String]) -> u8 {
     // Unknown older kernels keep the legacy path; a known disabled
     // policy or a malformed response never enables an update.
     match ota_policy() {
-        // Disposable A2 guest only: the kernel reports "disabled" for every
-        // native v12 root, which also fenced the native A2 branches of
-        // comprobar/aplicar. Let exactly those two through on a native
-        // layout; the kernel still gates every A2 write independently, and
-        // A2 confirmation belongs to PID 1, so no saldar_acreditacion here.
-        #[cfg(feature="v12-test-ota-guest-write")]
-        OtaPolicy::Disabled if matches!(cmd,"comprobar"|"aplicar") && native_layout_present() => {}
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
