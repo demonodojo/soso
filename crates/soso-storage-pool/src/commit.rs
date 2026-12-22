@@ -8,7 +8,7 @@ use crate::{Allocator, Extent, VolumeId, image::{self, ImageError}};
 
 pub const MARKER_BYTES: usize = 32;
 const MAGIC: &[u8; 8] = b"SOSPCK01";
-type Marker = [u8; MARKER_BYTES];
+pub type Marker = [u8; MARKER_BYTES];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitError {
@@ -322,7 +322,7 @@ mod tests {
                     3 => assert_eq!(mounted.allocator.snapshot(), new),
                     _ => panic!("unexpected generation"),
                 }
-                if cut < 6 || !persist { assert_eq!(mounted.generation, 2); }
+                assert_eq!(mounted.generation, if cut == 6 && persist { 3 } else { 2 });
             }
         }
     }
@@ -350,6 +350,40 @@ mod tests {
         assert_eq!(recover(&mut io, 8, 100).unwrap().generation, 3);
         prepare(&mut io, 8, 100, 3, &a).unwrap().publish().unwrap();
         assert_eq!(recover(&mut io, 8, 100).unwrap().allocator.snapshot(), a.snapshot());
+    }
+
+    #[test]
+    fn retired_slot_is_never_recovered_after_reuse_publication() {
+        let (mut io, mut a) = initial();
+        a.release(1, 0).unwrap();
+        prepare(&mut io, 8, 100, 2, &a).unwrap().publish().unwrap();
+        a.allocate(2, 0, 20, 1).unwrap();
+        prepare(&mut io, 8, 100, 3, &a).unwrap().publish().unwrap();
+        // Corrupt the newest marker; the only recoverable older image is
+        // generation 3, which no longer references the reassigned blocks.
+        io.durable[1].marker[0] ^= 1;
+        io.crash();
+        let recovered = recover(&mut io, 8, 100).unwrap();
+        assert_eq!(recovered.generation, 3);
+        assert_eq!(recovered.allocator.translate(1, 0), Ok(None));
+        assert_eq!(recovered.allocator.translate(2, 0), Ok(None));
+    }
+
+    #[test]
+    fn generation_overflow_and_nonadjacent_images_are_rejected() {
+        let (mut io, a) = initial();
+        let payload = image::encode(&a, 4).unwrap();
+        io.working[0].marker = make_marker(0, 4, &payload);
+        io.working[0].payload = payload;
+        assert!(matches!(recover(&mut io, 8, 100), Err(CommitError::Conflict)));
+        let payload = image::encode(&a, u64::MAX).unwrap();
+        io.working[0].marker = make_marker(0, u64::MAX, &payload);
+        io.working[0].payload = payload;
+        io.working[1].marker = [0; MARKER_BYTES];
+        assert!(matches!(
+            prepare(&mut io, 8, 100, u64::MAX, &a),
+            Err(CommitError::GenerationOverflow)
+        ));
     }
 
     #[test]
