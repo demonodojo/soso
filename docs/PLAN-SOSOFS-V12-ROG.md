@@ -348,7 +348,8 @@ de diagnosticar.
 La capacidad se resolvió con `capa` (`PLAN-CAPACIDADES-SSH.md`).
 `cargo xtask test-install-v12-a2` termina bien en local con KVM: 0.4.2→0.4.3
 confirmada y conservada tras reiniciar, y prueba fallida que restaura kernel
-y rootfs anteriores. **Pendiente:** la misma suite en CI (TCG).
+y rootfs anteriores. La misma suite pasó en CI (TCG)
+sobre `f49b1fe13` (run 51069358160).
 
 Fallos corregidos, todos en rutas que nunca se habían ejecutado:
 
@@ -370,11 +371,27 @@ Fallos corregidos, todos en rutas que nunca se habían ejecutado:
 ciclos sobre el disco de la última suite completa. Sirve para iterar, no para
 acreditar.
 
-**Sigue abierto:** la conversión de una ESP real (ROG) debe alinear también
-`SOSONXT.MET`; el fallo intermitente `native backup content mismatch or
-unreadable` no se ha vuelto a ver, pero no está diagnosticado; A2.6 (NVMe
-desechable y placa) no ha empezado. La OTA nativa de producción sigue
-deshabilitada.
+**Alineación de `SOSONXT.MET`.** `ota-prepare-image` lo alinea a 4 KiB, lo
+crea si la ESP es anterior a A2 y lo comprueba al releer; también lo exige
+`ota-check-boot-pins`. Test propio:
+`ota_image::tests::kernel_pair_is_aligned_from_every_offset_and_created_when_missing`.
+Hueco conocido: si a una ESP **ya nativa** le falta el fichero, lo crea el
+shim (`provision.rs`) con el driver FAT del firmware, que no garantiza la
+alineación; el kernel lo rechazaría sin escribir nada.
+
+**Fallo intermitente `native backup content mismatch or unreadable`.** El
+driver NVMe esperaba cada orden con un contador de vueltas, no con un reloj:
+con KVM vencía entre 0,7 y 1 s, sin dejar nada en el log. Congelando las
+lecturas del NVMe 2 s por QMP sale ese mismo mensaje sobre un disco sano. Es
+la causa más probable del fallo original (el respaldo del disco era correcto),
+pero aquel log no permite demostrarlo. Ahora el plazo es de 30 s por TSC, se
+registran las órdenes lentas y las vencidas, se comprueba el CID, y tras un
+vencimiento el controlador queda bloqueado hasta reiniciar, porque un DMA
+tardío podría pisar el búfer compartido. «Ilegible» y «no coincide» son ya
+mensajes distintos.
+
+**Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
+nativa de producción sigue deshabilitada.
 
 
 ## SosoFS v12 A1: estabilización (2026-12-19)

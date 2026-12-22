@@ -1882,7 +1882,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
                 ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
                 ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
-                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
+                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch"),
             ] {
                 println!("A2 terminal rehearsal: booting fixture {name}.");
                 let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;

@@ -862,7 +862,11 @@ impl NativeOtaDecision {
         boot_guard::verify_retained_kernel(expected, |lba, buf| {
             let at = backup.data_lba.checked_add(lba).ok_or(())?;
             self.part.read_sectors(at, buf).map_err(|_| ())
-        }).map_err(|_| "native backup content mismatch or unreadable")
+        }).map_err(|e| match e {
+            boot_guard::BackupError::Read => "native backup unreadable",
+            boot_guard::BackupError::Mismatch => "native backup content mismatch",
+            _ => "native backup reference invalid",
+        })
     }
 
     /// Necessary but not sufficient for publication. In particular 4Kn

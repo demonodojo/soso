@@ -240,8 +240,8 @@ pub(crate) fn certified_esp_guid(image: &Path) -> Result<String, String> {
 struct Esp<'a> { file: &'a mut File, part: Part }
 impl Esp<'_> {
     fn offset(&self, lba: u64, len: usize) -> Result<u64, FatError> {
-        if len != 512 { return Err(FatError::Io); }
-        gptdisk::checked_partition_lba(self.part.first, self.part.sectors, lba, 1)
+        if len == 0 || len % 512 != 0 { return Err(FatError::Io); }
+        gptdisk::checked_partition_lba(self.part.first, self.part.sectors, lba, (len / 512) as u64)
             .and_then(|n| n.checked_mul(512)).ok_or(FatError::Io)
     }
 }
@@ -319,7 +319,6 @@ fn verify_retained_kernel(vol: &mut Volumen<Esp<'_>>, part: Part,
     let slot = vol.certificar_exclusivo(b"SOSOKRN ", b"BIN",
         soso_update_core::UPD_KERNEL_SLOT_SIZE, part.sectors)
         .map_err(|e| format!("kernel backup certificate: {e:?}"))?;
-    // The host Esp adapter accepts one 512-byte sector per operation.
     soso_update_core::boot_guard::verify_retained_kernel(expected, |lba, buf| {
         for (i, sector) in buf.chunks_exact_mut(512).enumerate() {
             let at = slot.data_lba.checked_add(lba).and_then(|n| n.checked_add(i as u64)).ok_or(())?;
@@ -358,6 +357,30 @@ fn read_slot(vol: &mut Volumen<Esp<'_>>, part: Part, name: &[u8;8], ext: &[u8;3]
     Ok(bytes)
 }
 
+/// The kernel advances the A2 kernel-pair record in whole 4 KiB pages and
+/// refuses an unaligned one. ESPs older than A2 lack the file: reserve it here
+/// too, because the shim provisions it through the firmware FAT driver, which
+/// cannot choose an aligned cluster. Returns the preserved contents.
+fn align_kernel_pair(vol: &mut Volumen<Esp<'_>>, esp: Part) -> Result<Vec<u8>, String> {
+    let size = soso_update_core::txn::kernel_pair::IMAGE_SIZE;
+    if !vol.existe(b"SOSONXT ", b"MET") {
+        vol.asegurar_contiguo(b"SOSONXT ", b"MET", size as u32)
+            .map_err(|e| format!("reserve kernel pair: {e:?}"))?;
+    }
+    let pair = read_slot(vol, esp, b"SOSONXT ", b"MET", size)?;
+    vol.replace_aligned_offline(b"SOSONXT ", b"MET", size, &pair,
+        esp.first, esp.sectors, 8).map_err(|e| format!("aligned kernel pair: {e:?}"))?;
+    Ok(pair)
+}
+
+fn check_kernel_pair_alignment(vol: &mut Volumen<Esp<'_>>, esp: Part) -> Result<(), String> {
+    let slot = vol.certificar_exclusivo(b"SOSONXT ", b"MET",
+        soso_update_core::txn::kernel_pair::IMAGE_SIZE, esp.sectors)
+        .map_err(|e| format!("kernel pair certificate: {e:?}"))?;
+    let start = esp.first.checked_add(slot.data_lba).ok_or("kernel pair offset overflow")?;
+    if start % 8 != 0 { return Err("kernel pair not 4 KiB aligned".into()); }
+    Ok(())
+}
 
 fn prepare(file: &mut File) -> Result<Part, String> {
     use soso_update_core::{BootMode, Identidad};
@@ -392,20 +415,17 @@ fn prepare(file: &mut File) -> Result<Part, String> {
     }
     vol.replace_aligned_offline(b"SOSOTXN ", b"BIN", before.len(), &expanded,
         esp.first, esp.sectors, 8).map_err(|e| format!("aligned replacement: {e:?}"))?;
-    // The kernel also advances the A2 kernel-pair record in whole 4 KiB pages
-    // and refuses an unaligned one. ESPs older than A2 do not carry it.
-    if vol.existe(b"SOSONXT ", b"MET") {
-        let size = soso_update_core::txn::kernel_pair::IMAGE_SIZE;
-        let pair = read_slot(&mut vol, esp, b"SOSONXT ", b"MET", size)?;
-        vol.replace_aligned_offline(b"SOSONXT ", b"MET", size, &pair,
-            esp.first, esp.sectors, 8).map_err(|e| format!("aligned kernel pair: {e:?}"))?;
-    }
+    let pair = align_kernel_pair(&mut vol, esp)?;
     drop(vol);
     file.sync_all().map_err(|e| e.to_string())?;
     let mut vol = Volumen::abrir(Esp { file, part: esp }).map_err(|e| format!("{e:?}"))?;
     let after = read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Native.size())?;
     if after != expanded || BootRecord::pick(&before) != BootRecord::pick_layout(BootLayout::Native, &after) {
         return Err("expanded decision verification failed".into());
+    }
+    check_kernel_pair_alignment(&mut vol, esp)?;
+    if read_slot(&mut vol, esp, b"SOSONXT ", b"MET", pair.len())? != pair {
+        return Err("aligned kernel pair verification failed".into());
     }
     drop(vol);
     if geometry(file)? != (esp, root) { return Err("GPT changed".into()); }
@@ -824,6 +844,7 @@ pub(crate) fn check_boot_pins(image: &Path, release: &str, pins: [&str;3]) -> Re
     if !BootLayout::Native.independent_slots(start, 4096) {
         return Err("expanded decision not 4 KiB aligned".into());
     }
+    check_kernel_pair_alignment(&mut vol, esp)?;
     let raw = read_slot(&mut vol, esp, b"SOSOTXN ", b"BIN", BootLayout::Native.size())?;
     let mailbox = read_slot(&mut vol, esp, b"SOSOUPD ", b"TXT", soso_update_core::UPD_MAILBOX_SIZE)?;
     let meta = read_slot(&mut vol, esp, b"SOSOKRN ", b"MET", soso_update_core::UPD_KERNEL_META_SIZE)?;
@@ -1008,6 +1029,77 @@ mod tests {
         std::fs::write(&src, b"boot binary changed").unwrap();
         assert_ne!(hash_regular(&src).unwrap(), soso_update_core::sha256(b"boot binary"));
         std::fs::remove_file(src).unwrap();
+    }
+
+    /// FAT32 with one-sector clusters inside a partition whose first LBA is
+    /// itself unaligned, so only absolute arithmetic can pass.
+    fn fat_image(path: &Path) -> Part {
+        let part = Part { first: 5, sectors: 80_000, guid: gptdisk::Guid([0; 16]) };
+        let fat = path.with_extension("fat");
+        File::create(&fat).unwrap().set_len(part.sectors * 512).unwrap();
+        let out = std::process::Command::new("mkfs.fat").args(["-F", "32", "-s", "1"]).arg(&fat)
+            .output().expect("mkfs.fat (dosfstools) is required");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut img = File::create(path).unwrap();
+        img.seek(SeekFrom::Start(part.first * 512)).unwrap();
+        std::io::copy(&mut File::open(&fat).unwrap(), &mut img).unwrap();
+        std::fs::remove_file(&fat).unwrap();
+        part
+    }
+
+    fn fsck(path: &Path, part: Part) {
+        let fat = path.with_extension("fat");
+        let mut img = File::open(path).unwrap();
+        img.seek(SeekFrom::Start(part.first * 512)).unwrap();
+        std::io::copy(&mut img.take(part.sectors * 512), &mut File::create(&fat).unwrap()).unwrap();
+        crate::fat32_write::refresh_offline_fsinfo(&fat).unwrap();
+        let out = std::process::Command::new("fsck.fat").arg("-n").arg(&fat).output().unwrap();
+        std::fs::remove_file(&fat).unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn kernel_pair_is_aligned_from_every_offset_and_created_when_missing() {
+        const SIZE: usize = soso_update_core::txn::kernel_pair::IMAGE_SIZE;
+        let (path, _) = temp_paths();
+        let mut unaligned = 0;
+        // None: ESP older than A2. Some(n): n sectors allocated before it.
+        for padding in std::iter::once(None).chain((1..=8).map(Some)) {
+            let esp = fat_image(&path);
+            let mut file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).unwrap();
+            let want: Vec<u8> = if let Some(n) = padding {
+                vol.asegurar_contiguo(b"PADDING ", b"BIN", n * 512).unwrap();
+                let slot = vol.asegurar_contiguo(b"SOSONXT ", b"MET", SIZE as u32).unwrap();
+                let data: Vec<u8> = (0..SIZE).map(|i| (i / 512 + i) as u8).collect();
+                for (i, sector) in data.chunks(512).enumerate() {
+                    vol.dispositivo().escribir(slot.data_lba + i as u64, sector).unwrap();
+                }
+                if check_kernel_pair_alignment(&mut vol, esp).is_err() { unaligned += 1; }
+                data
+            } else {
+                assert!(check_kernel_pair_alignment(&mut vol, esp).is_err());
+                vec![0; SIZE]
+            };
+            let neighbor = vol.asegurar_contiguo(b"NEIGHBOR", b"BIN", 1024).unwrap();
+            vol.dispositivo().escribir(neighbor.data_lba, &[0xa5; 512]).unwrap();
+
+            assert_eq!(align_kernel_pair(&mut vol, esp).unwrap(), want);
+            check_kernel_pair_alignment(&mut vol, esp).unwrap();
+            drop(vol);
+
+            // Reopen: the result must be on disk, not in the volume state.
+            let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).unwrap();
+            check_kernel_pair_alignment(&mut vol, esp).unwrap();
+            assert_eq!(read_slot(&mut vol, esp, b"SOSONXT ", b"MET", SIZE).unwrap(), want);
+            assert_eq!(vol.localizar(b"NEIGHBOR", b"BIN", 1024).unwrap(), neighbor);
+            assert_eq!(read_slot(&mut vol, esp, b"NEIGHBOR", b"BIN", 1024).unwrap()[..512], [0xa5; 512]);
+            drop(vol);
+            drop(file);
+            fsck(&path, esp); // no leaked or cross-linked chains
+        }
+        assert_eq!(unaligned, 7, "the fixture must really start unaligned");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
