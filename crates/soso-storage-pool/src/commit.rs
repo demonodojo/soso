@@ -1,0 +1,371 @@
+//! Experimental two-slot metadata protocol; no physical block I/O.
+//! SlotIo requires exclusive ownership and durable flush semantics. A failed
+//! write/flush poisons the session: discard it and reopen after recovery.
+//! The caller must not perform data writes using this metadata-only model.
+
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+use crate::{Allocator, Extent, VolumeId, image::{self, ImageError}};
+
+pub const MARKER_BYTES: usize = 32;
+const MAGIC: &[u8; 8] = b"SOSPCK01";
+type Marker = [u8; MARKER_BYTES];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitError {
+    Io,
+    NoCommittedImage,
+    Corrupt,
+    Conflict,
+    StaleGeneration,
+    GenerationOverflow,
+    RetainedExtent,
+    Geometry,
+    NotBlank,
+    Image(ImageError),
+}
+
+impl From<ImageError> for CommitError {
+    fn from(e: ImageError) -> Self { Self::Image(e) }
+}
+
+/// Exactly two independent bounded payload regions and independent markers.
+/// Reads must return exact lengths or an error. A successful flush persists
+/// all preceding writes; writes and unsuccessful flushes may tear.
+/// This is a host model contract, not a production device implementation.
+pub trait SlotIo {
+    fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError>;
+    fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError>;
+    fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError>;
+    fn write_payload(&mut self, slot: usize, bytes: &[u8]) -> Result<(), CommitError>;
+    fn flush(&mut self) -> Result<(), CommitError>;
+}
+
+fn make_marker(slot: usize, generation: u64, payload: &[u8]) -> Marker {
+    let mut m = [0; MARKER_BYTES];
+    m[..8].copy_from_slice(MAGIC);
+    m[8..16].copy_from_slice(&generation.to_le_bytes());
+    m[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    // Bind the checksum of the image body, not the CRC residue of the
+    // complete encoded image (body followed by its CRC).
+    m[20..24].copy_from_slice(&payload[payload.len() - 4..]);
+    m[24..28].copy_from_slice(&(slot as u32).to_le_bytes());
+    let crc = image::crc32c(&m[..28]);
+    m[28..].copy_from_slice(&crc.to_le_bytes());
+    m
+}
+
+fn read_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b.try_into().expect("fixed field"))
+}
+
+fn read_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b.try_into().expect("fixed field"))
+}
+
+pub struct Recovered {
+    pub generation: u64,
+    pub slot: usize,
+    pub allocator: Allocator,
+}
+
+fn read_slot<S: SlotIo>(
+    io: &mut S, slot: usize, start: u64, blocks: u64,
+) -> Result<Option<Recovered>, CommitError> {
+    let m = io.read_marker(slot)?;
+    // A blank or torn marker cannot publish a generation. A valid marker
+    // with an invalid payload is different: fail closed rather than
+    // silently masking a committed metadata corruption.
+    if m == [0; MARKER_BYTES] || image::crc32c(&m[..28]) != read_u32(&m[28..]) {
+        return Ok(None);
+    }
+    if &m[..8] != MAGIC || read_u32(&m[24..28]) != slot as u32 {
+        return Err(CommitError::Corrupt);
+    }
+    let generation = read_u64(&m[8..16]);
+    let len = read_u32(&m[16..20]) as usize;
+    if generation == 0 || !(52..=image::MAX_IMAGE_BYTES).contains(&len) {
+        return Err(CommitError::Corrupt);
+    }
+    let mut payload = vec![0; len];
+    io.read_payload(slot, &mut payload)?;
+    if payload[len - 4..] != m[20..24] {
+        return Err(CommitError::Corrupt);
+    }
+    let (actual, allocator) = image::decode(&payload, start, blocks)?;
+    if actual != generation {
+        return Err(CommitError::Corrupt);
+    }
+    Ok(Some(Recovered { generation, slot, allocator }))
+}
+
+/// Both recoverable generations may reference the same extent only if
+/// ownership and the entire logical-to-physical mapping are unchanged.
+/// This conservative prototype rejects partial remaps of a retained run.
+fn validate_transition(old: &Allocator, new: &Allocator) -> Result<(), CommitError> {
+    if old.start != new.start || old.total != new.total {
+        return Err(CommitError::Geometry);
+    }
+    let mut ranges: BTreeMap<u64, (VolumeId, Extent)> = BTreeMap::new();
+    for (&id, v) in &old.volumes {
+        for &e in v.extents.values() {
+            ranges.insert(e.physical, (id, e));
+        }
+    }
+    for (&id, v) in &new.volumes {
+        for &e in v.extents.values() {
+            if let Some((_, &(owner, previous))) = ranges.range(..=e.physical).next_back() {
+                if previous.physical + previous.blocks > e.physical {
+                    if owner == id && previous == e {
+                        continue;
+                    }
+                    return Err(CommitError::RetainedExtent);
+                }
+            }
+            if let Some((&next, _)) = ranges.range(e.physical..).next() {
+                if next < e.physical + e.blocks {
+                    return Err(CommitError::RetainedExtent);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recover the latest committed metadata. When two slots are valid, they
+/// must be adjacent generations and have compatible ownership. Read errors
+/// are never interpreted as an absent slot.
+pub fn recover<S: SlotIo>(
+    io: &mut S, start: u64, blocks: u64,
+) -> Result<Recovered, CommitError> {
+    let a = read_slot(io, 0, start, blocks)?;
+    let b = read_slot(io, 1, start, blocks)?;
+    match (a, b) {
+        (None, None) => Err(CommitError::NoCommittedImage),
+        (Some(a), None) | (None, Some(a)) => Ok(a),
+        (Some(a), Some(b)) => {
+            if a.generation == b.generation {
+                return Err(CommitError::Conflict);
+            }
+            let (old, new) = if a.generation < b.generation { (a, b) } else { (b, a) };
+            if old.generation.checked_add(1) != Some(new.generation) {
+                return Err(CommitError::Conflict);
+            }
+            validate_transition(&old.allocator, &new.allocator)?;
+            Ok(new)
+        }
+    }
+}
+
+/// A prepared metadata transaction owns exclusive access to the slot I/O.
+/// The inactive marker has been durably cleared. The active generation
+/// remains untouched. Dropping this token does not publish the candidate.
+/// This token is NOT authorization for actual data I/O.
+pub struct Prepared<'a, S: SlotIo> {
+    io: &'a mut S,
+    slot: usize,
+    generation: u64,
+    payload: Vec<u8>,
+}
+
+impl<S: SlotIo> Prepared<'_, S> {
+    pub fn publish(self) -> Result<u64, CommitError> {
+        self.io.write_payload(self.slot, &self.payload)?;
+        self.io.flush()?;
+        let marker = make_marker(self.slot, self.generation, &self.payload);
+        self.io.write_marker(self.slot, &marker)?;
+        self.io.flush()?;
+        Ok(self.generation)
+    }
+}
+
+/// Initialize only a blank pair of markers with an empty data allocator.
+/// Explicit formatting is required; recovery never formats automatically.
+pub fn initialize<S: SlotIo>(io: &mut S, a: &Allocator) -> Result<u64, CommitError> {
+    if a.free_blocks() != a.total_blocks() {
+        return Err(CommitError::RetainedExtent);
+    }
+    if io.read_marker(0)? != [0; MARKER_BYTES] || io.read_marker(1)? != [0; MARKER_BYTES] {
+        return Err(CommitError::NotBlank);
+    }
+    let payload = image::encode(a, 1)?;
+    Prepared { io, slot: 0, generation: 1, payload }.publish()
+}
+
+/// Stage only metadata, based on the exact expected active generation.
+/// Reject a candidate that repurposes any extent in that generation.
+/// The older slot is retired before further staging; data referenced
+/// only by that older slot may be considered for future allocation after
+/// durable retirement, but reader/DMA lifetimes are not modeled here.
+pub fn prepare<'a, S: SlotIo>(
+    io: &'a mut S, start: u64, blocks: u64, expected: u64, candidate: &Allocator,
+) -> Result<Prepared<'a, S>, CommitError> {
+    let active = recover(io, start, blocks)?;
+    if active.generation != expected {
+        return Err(CommitError::StaleGeneration);
+    }
+    validate_transition(&active.allocator, candidate)?;
+    let generation = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+    let payload = image::encode(candidate, generation)?;
+    let slot = 1 - active.slot;
+    io.write_marker(slot, &[0; MARKER_BYTES])?;
+    io.flush()?;
+    Ok(Prepared { io, slot, generation, payload })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Slot {
+        marker: Marker,
+        payload: Vec<u8>,
+    }
+
+    /// Simulates volatile writes, durable writes, torn write prefixes and
+    /// either outcome of a failed flush. A crash drops the volatile state.
+    #[derive(Clone, Default)]
+    struct MemSlots {
+        working: [Slot; 2],
+        durable: [Slot; 2],
+        step: usize,
+        cut: Option<usize>,
+        persist_on_error: bool,
+        read_error: bool,
+    }
+
+    impl MemSlots {
+        fn cuts_here(&mut self) -> bool {
+            self.step += 1;
+            self.cut == Some(self.step)
+        }
+        fn crash(&mut self) {
+            self.working = self.durable.clone();
+            self.cut = None;
+            self.step = 0;
+            self.read_error = false;
+        }
+    }
+
+    impl SlotIo for MemSlots {
+        fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError> {
+            if self.read_error { return Err(CommitError::Io); }
+            Ok(self.working[slot].marker)
+        }
+        fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError> {
+            if self.cuts_here() {
+                if self.persist_on_error {
+                    self.durable[slot].marker[..16].copy_from_slice(&marker[..16]);
+                }
+                return Err(CommitError::Io);
+            }
+            self.working[slot].marker = *marker;
+            Ok(())
+        }
+        fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError> {
+            let src = self.working[slot].payload.get(..bytes.len()).ok_or(CommitError::Io)?;
+            bytes.copy_from_slice(src);
+            Ok(())
+        }
+        fn write_payload(&mut self, slot: usize, bytes: &[u8]) -> Result<(), CommitError> {
+            if self.cuts_here() {
+                if self.persist_on_error {
+                    let n = bytes.len() / 2;
+                    self.durable[slot].payload.resize(bytes.len(), 0);
+                    self.durable[slot].payload[..n].copy_from_slice(&bytes[..n]);
+                }
+                return Err(CommitError::Io);
+            }
+            self.working[slot].payload = bytes.to_vec();
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), CommitError> {
+            if self.cuts_here() {
+                if self.persist_on_error { self.durable = self.working.clone(); }
+                return Err(CommitError::Io);
+            }
+            self.durable = self.working.clone();
+            Ok(())
+        }
+    }
+
+    fn initial() -> (MemSlots, Allocator) {
+        let mut io = MemSlots::default();
+        let mut a = Allocator::new(8, 100).unwrap();
+        a.create_volume(1, 200).unwrap();
+        a.create_volume(2, 200).unwrap();
+        initialize(&mut io, &a).unwrap();
+        a.allocate(1, 0, 20, 1).unwrap();
+        prepare(&mut io, 8, 100, 1, &a).unwrap().publish().unwrap();
+        (io, a)
+    }
+
+    #[test]
+    fn every_metadata_publication_boundary_recovers_old_or_new() {
+        let (io, mut candidate) = initial();
+        let old = candidate.snapshot();
+        candidate.allocate(2, 40, 30, 1).unwrap();
+        let new = candidate.snapshot();
+        for cut in 1..=6 {
+            for persist in [false, true] {
+                let mut disk = io.clone();
+                disk.step = 0;
+                disk.cut = Some(cut);
+                disk.persist_on_error = persist;
+                let result = prepare(&mut disk, 8, 100, 2, &candidate)
+                    .and_then(|txn| txn.publish());
+                assert_eq!(result, Err(CommitError::Io));
+                disk.crash();
+                let mounted = recover(&mut disk, 8, 100).unwrap();
+                match mounted.generation {
+                    2 => assert_eq!(mounted.allocator.snapshot(), old),
+                    3 => assert_eq!(mounted.allocator.snapshot(), new),
+                    _ => panic!("unexpected generation"),
+                }
+                if cut < 6 || !persist { assert_eq!(mounted.generation, 2); }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_extent_cannot_be_reassigned_in_same_generation() {
+        let (mut io, mut a) = initial();
+        let original = a.release(1, 0).unwrap();
+        assert_eq!(a.allocate(2, 0, 20, 1).unwrap().physical, original.physical);
+        assert!(matches!(prepare(&mut io, 8, 100, 2, &a), Err(CommitError::RetainedExtent)));
+        assert_eq!(recover(&mut io, 8, 100).unwrap().generation, 2);
+    }
+
+    #[test]
+    fn release_then_retire_allows_later_reuse() {
+        let (mut io, mut a) = initial();
+        let old = a.release(1, 0).unwrap();
+        prepare(&mut io, 8, 100, 2, &a).unwrap().publish().unwrap();
+        assert_ne!(io.durable[1].marker, [0; MARKER_BYTES]);
+        assert_eq!(a.allocate(2, 0, 20, 1).unwrap().physical, old.physical);
+        let pending = prepare(&mut io, 8, 100, 3, &a).unwrap();
+        drop(pending);
+        assert_eq!(io.durable[1].marker, [0; MARKER_BYTES]);
+        io.crash();
+        assert_eq!(recover(&mut io, 8, 100).unwrap().generation, 3);
+        prepare(&mut io, 8, 100, 3, &a).unwrap().publish().unwrap();
+        assert_eq!(recover(&mut io, 8, 100).unwrap().allocator.snapshot(), a.snapshot());
+    }
+
+    #[test]
+    fn reject_stale_conflicting_corrupt_and_unreadable_state() {
+        let (mut io, a) = initial();
+        assert!(matches!(prepare(&mut io, 8, 100, 1, &a), Err(CommitError::StaleGeneration)));
+        assert_eq!(initialize(&mut io, &Allocator::new(8, 100).unwrap()), Err(CommitError::NotBlank));
+        io.read_error = true;
+        assert!(matches!(recover(&mut io, 8, 100), Err(CommitError::Io)));
+        io.read_error = false;
+        let mut conflict = io.clone();
+        let payload = image::encode(&a, 2).unwrap();
+        conflict.working[0].marker = make_marker(0, 2, &payload);
+        conflict.working[0].payload = payload;
+        assert!(matches!(recover(&mut conflict, 8, 100), Err(CommitError::Conflict)));
+        io.working[1].payload[20] ^= 1;
+        assert!(recover(&mut io, 8, 100).is_err());
+    }
+}
