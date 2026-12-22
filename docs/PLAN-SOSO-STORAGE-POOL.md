@@ -329,9 +329,34 @@ Proposed durable publication:
 Open: exact slot geometry and commit protocol, device flush guarantees,
 fallback/retirement protocol, bounded scalable metadata structure,
 transactional coupling with the filesystem roots, and deferred frees.
-Implement the bounded byte codec and malformed-image tests first, then
-a host-only fake-device transaction model. No real device integration
-until recovery and data ordering are proven.
+The bounded image codec is now implemented experimentally (below).
+Next implement a host-only fake-device transaction model. No real device
+integration until recovery and data ordering are proven.
+
+### Prototype C: bounded metadata image codec (2026-12-22)
+
+`crates/soso-storage-pool/src/image.rs` implements a little-endian image
+with magic SOSPIMG1, version 1, required-feature bits (currently zero),
+nonzero generation, trusted data geometry, volume count and total byte
+length. Volume records carry ID, capacity, quota, guarantee and extent
+count; each extent carries logical start, physical start and block count.
+CRC32C covers the complete image except its four-byte checksum footer.
+
+Limits: 1 MiB image, 1024 volumes and 32768 extents; encoder rejects
+oversize maps and decoder validates byte and record counts before
+allocation. Canonical increasing IDs and logical extent order are
+required. Decoder checks checksum, version, unknown feature bits, geometry,
+length, range and ownership via the allocator restore path; no trailing
+bytes are permitted. These limits are prototype limits, not promised
+production capacity. Allocation failure/OOM handling, scalable metadata,
+dual-slot durability and quarantine of retired extents remain open.
+
+Four codec tests authored: CRC32C reference vector, canonical roundtrip,
+truncation/corruption/geometry/size rejection and valid-CRC malformed
+records. Total crate tests authored: 13; none executed. The image is NOT
+a commit marker. Next: host fake-device two-slot publication and recovery,
+with retained-root/pending-free design and failure injection. P0 audit
+and all acceptance checkboxes remain open.
 
 ## Working rules and progress ledger
 
@@ -352,6 +377,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-21 | Planning | Draft | README and SosoMFS public module exports reviewed; roadmap created. | 
 | 2026-12-21 | P0.1 / P1 prototype | Partial, untested | Baseline f99cec0; allocator eebbe20b04d71b157fff4e5a649e6f2328790910, crate manifest 7844059b793b0ee9b40d510aca2250bb16363937; workspace/lock registration. Four tests authored, none executed. Continue remaining audit and run host tests. |
 | 2026-12-22 | P1.2 / P1.4 prototype | Partial, untested | d2048dd716999792da88e9422c13e6883fe218ae quotas/guarantees; ebb3101982ce0f3d58567d8d93b68abb996f0985 snapshot/restore; 5 additional tests authored. Next: bounded codec, recovery model, remaining P0 audit and Rust verification. |
+| 2026-12-22 | P1.2 / P1.3 image prototype | Partial, untested | 91adccd86ba45168bcf6958efd759677918e8a3a codec; e809a0d02d44e3b64a397bcee883ecba5d4e7f68 module registration. Four additional tests; next two-slot recovery model and deferred frees. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
