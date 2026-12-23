@@ -2902,6 +2902,10 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     if previous.is_empty() {
         view.replace_or_create_regular(&format!("/{A2_BIG_PATH}"),&a2_big_file(false),7,0o755)
             .map_err(|e|format!("install previous A2 big file: {e:?}"))?;
+        // Creation drops the execute bits and applies the umask: set the mode
+        // the rollback must bring back, distinct from the one it publishes.
+        view.chmod(&format!("/{A2_BIG_PATH}"),0o755)
+            .map_err(|e|format!("set previous A2 big file mode: {e:?}"))?;
     }
     let big_new=previous.len()%2==0;
     let big=a2_big_file(big_new);
