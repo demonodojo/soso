@@ -111,10 +111,21 @@ pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
 static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 
+static OTA_QUARANTINE_SITE: spin::Once<&'static core::panic::Location<'static>>=spin::Once::new();
+
 /// Recovery rejection is sticky for this boot. Diagnostic reads remain
 /// possible, but no ordinary root mutation may run after failed admission.
+/// The first caller is kept (no logging here: some callers run very early
+/// or under locks) so a refusal can later say which check fenced the root.
+#[track_caller]
 pub(crate) fn quarantine_ota_root() {
+    let site=core::panic::Location::caller();
+    OTA_QUARANTINE_SITE.call_once(||site);
     OTA_QUARANTINED.store(true,core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn ota_quarantine_site() -> Option<&'static core::panic::Location<'static>> {
+    OTA_QUARANTINE_SITE.get().copied()
 }
 pub(crate) fn ota_quarantined() -> bool {
     OTA_QUARANTINED.load(core::sync::atomic::Ordering::Acquire)
@@ -364,11 +375,23 @@ pub(crate) fn boot_history(
     history::inspect(&mut reader, record, guid)
 }
 
+/// Hold the root filesystem still while an EFI decision is published: any
+/// other writer waits here instead of reaching the fenced namespace.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) struct QuietRoot { _volume: spin::MutexGuard<'static, Volume> }
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn quiesce_root() -> Option<QuietRoot> {
+    VOLUME.get().map(|volume| QuietRoot { _volume: volume.lock() })
+}
+
 /// Explicit, root-owned disposable test marker bound to the exact ESP
 /// and transaction. This is not an authorization format for production.
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::TxnId) -> bool {
-    if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed() {
+    // PID 0 at boot, or the owner of the open arm/confirmation window: the
+    // confirmation of a trial runs as PID 1.
+    if !installed_root() || ota_quarantined() || failed()
+        || !crate::drivers::live_disk::native_io_pid_allowed() {
         return false;
     }
     let Some(volume)=VOLUME.get() else {return false;};
@@ -605,7 +628,8 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
     history::inspect_recovery_with_metadata(&mut reader,plan.prospective_record().decision(),
         guid,core::slice::from_ref(&transaction_meta))
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
-    let active_release=reader.read("etc/soso-release",4096)
+    // The history reader only sees /var/lib/soso-update.
+    let active_release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::ActiveRoot)?
         .ok_or(soso_update_core::txn::native_publish::PublishError::ActiveRoot)?;
     let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
@@ -874,6 +898,10 @@ struct A2TrialPermit {
 #[cfg(feature="v12-test-ota-guest-write")]
 static A2_TRIAL_PERMIT:spin::Mutex<Option<A2TrialPermit>>=spin::Mutex::new(None);
 
+/// Whether this boot was admitted as an A2 trial that is still unconfirmed.
+#[cfg(feature="v12-test-ota-guest-write")]
+pub(crate) fn a2_trial_admitted()->bool {A2_TRIAL_PERMIT.lock().is_some()}
+
 #[cfg(feature="v12-test-ota-guest-write")]
 pub(crate) fn a2_trial_permit_active(record:&soso_update_core::txn::bootrec::BoundBootRecord)->bool {
     let Some(permit)=*A2_TRIAL_PERMIT.lock() else {return false;};
@@ -972,6 +1000,11 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     Ok(Some(true))
 }
 
+/// Names the refused health check; every one of them fails closed alike.
+#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg_attr(feature="v12-test-ota-fail-health",allow(dead_code))]
+fn a2_health_reject(line:u32) {crate::println!("V12_OTA_A2_HEALTH_REJECTED line={line}");}
+
 /// PID 1 health gate for A2. The caller reaches this only after init's
 /// shell-readiness policy succeeds. First certify the complete running pair,
 /// then durably advance the journal; EFI confirmation is a separate step.
@@ -991,9 +1024,9 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
         || !ota_guest_fixture_matches(guid,&record.decision().id)
         || record.decision().decision!=Decision::Probando {
-        return Err(());
+        return Err(a2_health_reject(line!()));
     }
-    let measured=crate::ota_boot_identity::measured().ok_or(())?;
+    let measured=crate::ota_boot_identity::measured().ok_or_else(||a2_health_reject(line!()))?;
     struct Reader<'a,'id,D:BlockDevice>(sosofs::permissions::AuthorizedV12<'a,'id,D>);
     impl<D:BlockDevice> history::Reader for Reader<'_,'_,D> {
         fn directories(&mut self)->Result<alloc::vec::Vec<alloc::string::String>,history::HistoryError> {
@@ -1003,66 +1036,66 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
             self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
     }
-    let mut fs=VOLUME.get().ok_or(())?.lock();
+    let mut fs=VOLUME.get().ok_or_else(||a2_health_reject(line!()))?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
-    let dirs=reader.directories().map_err(|_|())?;
-    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(());}
+    let dirs=reader.directories().map_err(|_|a2_health_reject(line!()))?;
+    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(a2_health_reject(line!()));}
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
-        .map_err(|_|())?;
+        .map_err(|_|a2_health_reject(line!()))?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
-        .map_err(|_|())?;
+        .map_err(|_|a2_health_reject(line!()))?;
     let copies=[a.as_deref(),b.as_deref()];
-    let mut journal=Journal::pick_native(copies).map_err(|_|())?;
-    if journal.estado!=TxnState::Probando || journal.id!=record.decision().id {return Err(());}
+    let mut journal=Journal::pick_native(copies).map_err(|_|a2_health_reject(line!()))?;
+    if journal.estado!=TxnState::Probando || journal.id!=record.decision().id {return Err(a2_health_reject(line!()));}
     let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
-        .map_err(|_|())?.ok_or(())?;
+        .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
     let release=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_RELEASE_METADATA_NAME),history::MAX_RECORD)
-        .map_err(|_|())?.ok_or(())?;
+        .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
     let transaction=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),history::MAX_RECORD)
-        .map_err(|_|())?.ok_or(())?;
+        .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
     if soso_update_core::sha256(&manifest)!=journal.id.0
         || soso_update_core::sha256(&release)!=record.release_metadata_digest() {
-        return Err(());
+        return Err(a2_health_reject(line!()));
     }
-    let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction).map_err(|_|())?;
-    let binding=BoundBinding::new(record,&journal,guid,&transaction).map_err(|_|())?;
+    let metadata:NativeMetadata=record.verify_inventory(&journal,&transaction).map_err(|_|a2_health_reject(line!()))?;
+    let binding=BoundBinding::new(record,&journal,guid,&transaction).map_err(|_|a2_health_reject(line!()))?;
     let permit=*A2_TRIAL_PERMIT.lock();
     if !permit.is_some_and(|p|p.id==binding.id() && p.boot_seq==binding.boot_seq()
         && p.receipt_digest==binding.digest()) {
-        return Err(());
+        return Err(a2_health_reject(line!()));
     }
     let receipt=reader.read(&binding.path(),native_trial::MAX_RECEIPT)
-        .map_err(|_|())?.ok_or(())?;
+        .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
     if receipt.as_slice()!=binding.receipt() || soso_update_core::sha256(&receipt)!=binding.digest() {
-        return Err(());
+        return Err(a2_health_reject(line!()));
     }
     history::inspect_recovery_with_metadata(&mut reader,record.decision(),guid,
-        core::slice::from_ref(&metadata)).map_err(|_|())?;
+        core::slice::from_ref(&metadata)).map_err(|_|a2_health_reject(line!()))?;
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
-        .map_err(|_|())?.ok_or(())?;
+        .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
     let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
         reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
             native_apply::FileImage{data:i.data,metadata:FileMetadata{
                 uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
     };
     observe_bound_trial(record,&journal,&manifest,&release,&transaction,&active_release,
-        &measured,&mut read).map_err(|_|())?;
-    journal.avanzar(TxnEvent::PruebaSuperada).map_err(|_|())?;
-    let bytes=journal.prepare_native_advance(copies).map_err(|_|())?;
+        &measured,&mut read).map_err(|_|a2_health_reject(line!()))?;
+    journal.avanzar(TxnEvent::PruebaSuperada).map_err(|_|a2_health_reject(line!()))?;
+    let bytes=journal.prepare_native_advance(copies).map_err(|_|a2_health_reject(line!()))?;
     let index=(journal.seq%2) as usize;
     let path=alloc::format!("{base}/diario.{index}");
-    reader.0.ota_save_journal_copy(&path,&bytes,0).map_err(|_|())?;
-    let after_a=reader.0.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
-    let after_b=reader.0.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
+    reader.0.ota_save_journal_copy(&path,&bytes,0).map_err(|_|a2_health_reject(line!()))?;
+    let after_a=reader.0.ota_history_read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|a2_health_reject(line!()))?;
+    let after_b=reader.0.ota_history_read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|a2_health_reject(line!()))?;
     let after=[after_a,after_b];
     if after[index].as_deref()!=Some(bytes.as_slice())
-        || after[1-index]!=if index==0 {a} else {b}
-        || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|())?!=journal {
+        || after[1-index]!=if index==0 {b} else {a}
+        || Journal::pick_native([after[0].as_deref(),after[1].as_deref()]).map_err(|_|a2_health_reject(line!()))?!=journal {
         quarantine_ota_root();
-        return Err(());
+        return Err(a2_health_reject(line!()));
     }
-    if !clear_a2_trial_permit(record) {quarantine_ota_root();return Err(());}
+    if !clear_a2_trial_permit(record) {quarantine_ota_root();return Err(a2_health_reject(line!()));}
     Ok(())
 }
 

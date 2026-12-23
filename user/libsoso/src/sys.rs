@@ -387,6 +387,12 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
+/// «sudo de capacidades»: pide `mask` (`abi::CAP_*`) para el **siguiente**
+/// spawn de este proceso. El kernel decide en ese spawn contra su política.
+pub fn cap_request(mask: u64) -> i64 {
+    syscall1(abi::SYS_CAP_REQUEST, mask)
+}
+
 pub fn wait() -> Result<(u64, u8), i64> {
     let v = syscall1(abi::SYS_WAIT, 0);
     if v < 0 { Err(v) } else { Ok(abi::wait_decode(v)) }

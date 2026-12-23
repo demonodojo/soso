@@ -76,7 +76,7 @@ pub fn provisionar(esp: Guid) -> Result<String, String> {
     let mut detalle = String::new();
     if native {
         for h in soso_update_core::migracion::HUECOS.iter()
-            .filter(|h|matches!(h.nombre,"SOSONXT.BIN"|"SOSONXT.MET")) {
+            .filter(|h|h.solo_v12) {
             let nombre=CString16::try_from(h.nombre).map_err(|_|"nombre inválido".to_string())?;
             match asegurar_hueco(&mut raiz,&nombre,h.tamano) {
                 Ok(Accion::YaEstaba)=>detalle.push_str(&format!("{} ya estaba\n",h.nombre)),
@@ -86,7 +86,10 @@ pub fn provisionar(esp: Guid) -> Result<String, String> {
         }
         return Ok(detalle);
     }
-    for h in HUECOS {
+    // Los de A2 sólo sirven con raíz v12. Aquí serían 64 MiB que en una ESP
+    // antigua pueden no caber, y fallar dejaría la transición sin shim nuevo ni
+    // entrada de rescate.
+    for h in HUECOS.iter().filter(|h| !h.solo_v12) {
         let nombre = CString16::try_from(h.nombre).map_err(|_| "nombre inválido".to_string())?;
         match asegurar_hueco(&mut raiz, &nombre, h.tamano) {
             Ok(Accion::YaEstaba) => detalle.push_str(&format!("{} ya estaba\n", h.nombre)),
@@ -273,18 +276,6 @@ fn truncar(f: &mut RegularFile, size: u64) -> Result<(), String> {
     if info.file_size() == size {
         return Ok(());
     }
-    let mut buf = vec![0u8; 512];
-    let nuevo = FileInfo::new(
-        &mut buf,
-        size,
-        info.physical_size(),
-        *info.create_time(),
-        *info.last_access_time(),
-        *info.modification_time(),
-        info.attribute(),
-        info.file_name(),
-    )
-    .map_err(|_| "new_info".to_string())?;
-    f.set_info(nuevo)
+    crate::actualiza::cambiar_tamano(f, &info, size)
         .map_err(|e| format!("set_info: {:?}", e.status()))
 }

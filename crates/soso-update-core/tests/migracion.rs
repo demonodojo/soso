@@ -73,6 +73,13 @@ fn lo_que_falta_pero_no_bloquea_se_dice_sin_impedir_la_actualizacion() {
 }
 
 #[test]
+fn un_registro_de_formato_2_sabe_de_puntos_y_no_es_una_falta() {
+    let mut inv = al_dia();
+    inv.formato_registro = Some(2);
+    assert!(diagnosticar(&inv).is_empty());
+}
+
+#[test]
 fn a_un_live_no_se_le_exige_lo_que_no_le_toca() {
     // Un USB de arranque no necesita entrada UEFI de rescate —él es el
     // rescate— y su SOSOLOG.TXT no sobra: es lo que se lee cuando la máquina
@@ -95,6 +102,20 @@ fn el_modo_opcional_no_bloquea() {
     let i = HUECOS.iter().position(|h| h.nombre == "SOSOMODE.TXT").unwrap();
     inv.huecos[i] = EstadoHueco::Ausente;
     assert!(admite_recuperable(&diagnosticar(&inv)));
+}
+
+#[test]
+fn los_huecos_de_a2_no_se_exigen_a_una_instalacion_antigua() {
+    let mut inv = al_dia();
+    let a2: Vec<_> = HUECOS.iter().enumerate().filter(|(_, h)| h.solo_v12).collect();
+    assert_eq!(
+        a2.iter().map(|(_, h)| h.nombre).collect::<Vec<_>>(),
+        ["SOSONXT.BIN", "SOSONXT.MET"]
+    );
+    for (i, _) in a2 {
+        inv.huecos[i] = EstadoHueco::Ausente;
+    }
+    assert!(diagnosticar(&inv).is_empty());
 }
 
 #[test]

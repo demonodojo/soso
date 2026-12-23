@@ -606,6 +606,11 @@ halt
     if !salida.contains(&format!("rootfs: {TEST_VER}")) {
         return Err(format!("no volvió a B: {salida:?}"));
     }
+    // C no traía kernel nuevo, así que la copia del hueco es de la A: ponerla
+    // bajo el rootfs de B mezclaría versiones.
+    if std::fs::read_to_string(&s4).unwrap_or_default().contains("kernel restaurado") {
+        return Err("de C a B restauró un kernel que C no había cambiado".into());
+    }
     // El contenido, no sólo el número: B y C cambian el mismo fichero.
     if !salida.contains(MARCA_NUEVA.trim()) || salida.contains(MARCA_C.trim()) {
         return Err(format!("el fichero no volvió al contenido de B: {salida:?}"));
@@ -1130,7 +1135,20 @@ halt
         )?;
     }
 
-    // 2) Se aplica sola al arrancar; después se pide la vuelta atrás.
+    // 2) Se aplica sola al arrancar y se acredita.
+    let s2a = dir.join("vuelta-2a.log");
+    let _ = std::fs::remove_file(&s2a);
+    {
+        let qemu = lanzar_live(code, vars, live, &s2a)?;
+        let _guard = Matar(qemu.child);
+        esperar_en_fichero(&s2a, "txn: pareja confirmada", Duration::from_secs(300))?;
+        ssh_guion_hasta(key, SSH_PORT, "soso-update estado\nhalt\n",
+            Duration::from_secs(120), "buzón: Ok")?;
+    }
+
+    // La vuelta atrás se pide **un arranque después** de confirmar: el shim ya
+    // ha cerrado la operación, y ahí perdía de quién era la copia del kernel y
+    // la restauraba recortada.
     let s2 = dir.join("vuelta-2.log");
     let _ = std::fs::remove_file(&s2);
     {
@@ -1154,7 +1172,7 @@ halt
         // Si no, init y el cliente componen cada uno su registro desde la misma
         // lectura, escriben en la misma ranura y uno de los dos se pierde: la
         // vuelta atrás que acabamos de prometer, con suerte.
-        let serie = std::fs::read_to_string(&s2).unwrap_or_default();
+        let serie = std::fs::read_to_string(&s2a).unwrap_or_default();
         if !serie.contains("txn: pareja confirmada") {
             return Err("la pareja no se acreditó antes de pedir la vuelta atrás".into());
         }
@@ -1173,6 +1191,9 @@ halt
         let serie = std::fs::read_to_string(&s3).unwrap_or_default();
         if !serie.contains("txn: restaurada la versión") {
             return Err("el arranque no restauró el punto".into());
+        }
+        if !serie.contains("actualiza: kernel restaurado desde copia") {
+            return Err("volvió el rootfs pero no el kernel".into());
         }
         let salida = ssh_guion_hasta(
             key,

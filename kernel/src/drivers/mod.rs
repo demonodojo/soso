@@ -39,6 +39,8 @@ pub mod logfs;
 pub mod otalog;
 #[cfg(feature = "drv-live-disk")]
 pub mod txnaplica;
+#[cfg(feature = "drv-live-disk")]
+mod txnclasica;
 pub mod txnlock;
 #[cfg(feature = "drv-usb")]
 pub mod usb_storage;

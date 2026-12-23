@@ -327,7 +327,8 @@ fn fase_transicion(
     let esp = gpt_part_lba(&antigua, 1).ok_or("sin partición 1 en la copia")?;
 
     // Los nombres 8.3 tal como están en la raíz de la ESP.
-    let huecos: [&[u8; 11]; 3] = [b"SOSOTXN BIN", b"SOSOKRN MET", b"SOSOMODETXT"];
+    let huecos: [&[u8; 11]; 5] = [b"SOSOTXN BIN", b"SOSOKRN MET", b"SOSOMODETXT",
+        b"SOSONXT BIN", b"SOSONXT MET"];
     for n in huecos {
         crate::fat32_write::delete_root_file(&antigua, esp, n)
             .map_err(|e| format!("no pude fabricar la ESP antigua ({}): {e}", ascii11(n)))?;
@@ -382,7 +383,7 @@ fn fase_transicion(
     // Y lo que importa: los huecos están otra vez, con el tamaño exacto que el
     // kernel exige. Uno «casi bien» no le sirve, así que el tamaño es la
     // comprobación, no la mera presencia.
-    for h in soso_update_core::migracion::HUECOS {
+    for h in soso_update_core::migracion::HUECOS.iter().filter(|h| !h.solo_v12) {
         let n11 = nombre_8_3(h.nombre);
         match hueco_de(&antigua, esp, &n11) {
             Some(size) if size as usize == h.tamano => {}
@@ -404,6 +405,12 @@ fn fase_transicion(
     }
     if hueco_de(&antigua, esp, b"SOSOLOG TXT").is_some() {
         return Err("la instalación al día sigue con SOSOLOG.TXT en la ESP".into());
+    }
+    // Ni el shim ni el primer arranque reservan los huecos de A2 sin raíz v12.
+    for h in soso_update_core::migracion::HUECOS.iter().filter(|h| h.solo_v12) {
+        if hueco_de(&antigua, esp, &nombre_8_3(h.nombre)).is_some() {
+            return Err(format!("{} se creó en una instalación sin v12", h.nombre));
+        }
     }
 
     Ok(texto
@@ -1882,7 +1889,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 ("valid",false,false,false,"V12_OTA_TERMINAL_REHEARSED: no write authorized"),
                 ("wrong-kernel",true,false,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveKernel"),
                 ("wrong-root",false,true,false,"V12_OTA_TERMINAL_PLAN_REJECTED: ActiveRoot"),
-                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch or unreadable"),
+                ("wrong-backup",false,false,true,"V12_OTA_TERMINAL_REHEARSAL_REJECTED: native backup content mismatch"),
             ] {
                 println!("A2 terminal rehearsal: booting fixture {name}.");
                 let rec=write_journal(bad_kernel,bad_content,name=="valid",false)?;
@@ -2424,10 +2431,13 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 soso_update_core::txn::bootrec::Decision::Revertir)?;
             println!("A2 QEMU: generation A restored from the retained backup; rootfs remained quarantined.");
             // Restore the ordinary A build for subsequent install checks.
+            // Rebuild A through cargo instead of writing A's bytes over its
+            // output: cargo's fingerprint would still say B is fresh, and the
+            // next generation-B build would package A without relinking.
+            let _=crate::build_image_with_extra_features(
+                &crate::drivers::profile_from_env_or_args(),false,&features);
             let _=std::fs::remove_file(&boot);
             crate::copy_sparse(&boot_a,&boot);
-            std::fs::write(root.join("target/kernel/x86_64-soso/debug/kernel"),&kernel_a)
-                .map_err(|e|e.to_string())?;
             let _=std::fs::remove_file(&boot_a);
             println!("A2 QEMU kernel-pair install, failed trial and retained-kernel rollback OK");
             }
@@ -2768,11 +2778,10 @@ fn a2_verify_disk_guard(image:&Path,expected:&A2DiskGuard)->Result<(),String> {
     Ok(())
 }
 
+/// Guest path of the local A2 release, placed offline in the v12 root.
+const A2_RELEASE_DIR: &str = "/tmp/a2-release";
+
 struct A2LocalRelease {
-    manifest: Vec<u8>,
-    release_metadata: Vec<u8>,
-    pack: Vec<u8>,
-    kernel: Vec<u8>,
     marker: Vec<u8>,
     release_old: Vec<u8>,
     release_old_metadata: soso_update_core::txn::metadata::FileMetadata,
@@ -2834,7 +2843,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
         return Err("A2 test marker already exists in the release or active root".into());
     }
     let model_path="bin/v12-linux-models";
-    let model=view.ota_active_file_image(model_path,128*1024*1024)
+    // 64 MiB is the backend's per-image cap; asking for more is NoSpace
+    // whatever the file's real size.
+    let model=view.ota_active_file_image(model_path,64*1024*1024)
         .map_err(|e|format!("read installed Linux fixture: {e:?}"))?
         .ok_or("installed Linux fixture is missing from A2 root")?;
     if let Some(entry)=files.iter().find(|entry|entry.path==model_path) {
@@ -2919,9 +2930,41 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     drop(view);
     let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
+    // The candidate root need not contain /var/lib, and SosoFS creates one
+    // directory at a time: create missing ancestors before the marker.
+    for path in ["/var","/var/lib"] {
+        match view.path_metadata(path,false) {
+            Ok((_,st,_)) if st.file_type==sosofs::layout::FT_DIR=>{},
+            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                view.create(path,&[],0,0o755,true)
+                    .map_err(|e|format!("create A2 fixture directory {path}: {e:?}"))?,
+            _=>return Err(format!("unexpected A2 fixture directory {path}")),
+        }
+    }
     view.replace_or_create_regular(&format!("/{}",guest_fixture::ROOT_MARKER),
         fixture.as_bytes(),0,0o600)
         .map_err(|e|format!("write A2 guest fixture marker: {e:?}"))?;
+    // Place the local release in the guest root offline. Uploading ~11 MB of
+    // kernel plus the rootfs pack over SSH does not fit the timeouts under
+    // TCG; the guest reads the same /tmp/a2-release on its own v12 root.
+    for path in ["/tmp",A2_RELEASE_DIR] {
+        match view.path_metadata(path,false) {
+            Ok((_,st,_)) if st.file_type==sosofs::layout::FT_DIR=>{},
+            Err(sosofs::permissions::AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>
+                view.create(path,&[],0,0o755,true)
+                    .map_err(|e|format!("create A2 release directory {path}: {e:?}"))?,
+            _=>return Err(format!("unexpected A2 release directory {path}")),
+        }
+    }
+    for (name,data) in [
+        ("manifest.txt",manifest.as_bytes()),
+        ("metadata.release.rec",sidecar.as_slice()),
+        ("kernel-x86_64",kernel_new),
+        ("rootfs.pack",pack.as_slice()),
+    ] {
+        view.replace_or_create_regular(&format!("{A2_RELEASE_DIR}/{name}"),data,0,0o644)
+            .map_err(|e|format!("place A2 release {name}: {e:?}"))?;
+    }
     drop(view);
     let report=editor.verify_integrity(sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e|format!("verify A2 release fixture root: {e:?}"))?;
@@ -2930,7 +2973,6 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     std::fs::OpenOptions::new().read(true).write(true).open(image)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
-        manifest:manifest.into_bytes(),release_metadata:sidecar,pack,kernel:kernel_new.to_vec(),
         marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
         version_old,version_new,id,
     })
@@ -3017,6 +3059,11 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},kernel_pair,TxnState};
     println!("A2 QEMU {label}: preparing independent disk and kernel generations A/B.");
     let work=dir.join(format!("a2-e2e-{label}"));
+    // Disposable per-lifecycle directory: a previous failed run leaves its
+    // disk here, and prepare_copy refuses to overwrite (create_new).
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e|format!("clear {}: {e}",work.display()))?;
+    }
     std::fs::create_dir_all(&work).map_err(|e|e.to_string())?;
     let image=work.join("nvme-v12-ota-native-layout.img");
     crate::ota_image::prepare_copy(candidate,&image)?;
@@ -3048,19 +3095,23 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     esperar_en_fichero(&serial,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
 
-    let (code,out)=ssh_exec(&key,SSH_PORT,"mkdir -p /tmp/a2-release",b"",Duration::from_secs(60))?;
-    if code!=0 {return Err(format!("create local A2 release directory: {code} {:?}",String::from_utf8_lossy(&out)));}
-    for (name,data,timeout) in [
-        ("manifest.txt",release.manifest.as_slice(),120),
-        ("metadata.release.rec",release.release_metadata.as_slice(),120),
-        ("kernel-x86_64",release.kernel.as_slice(),600),
-        ("rootfs.pack",release.pack.as_slice(),1200),
+    // The release files were placed offline by build_a2_local_release.
+    // «sudo de capacidades» (docs/PLAN-CAPACIDADES-SSH.md): the SSH session
+    // itself has no capabilities; only `capa` with a binary in the kernel's
+    // compiled policy is elevated, never SecurityAdmin, never another binary.
+    for (command,expect) in [
+        ("/bin/soso-update comprobar --local /tmp/a2-release","OTA deshabilitada"),
+        ("/bin/capa SystemUpdate -- /bin/ls /","permiso denegado"),
+        ("/bin/capa SecurityAdmin -- /bin/soso-update estado","el kernel rechazó la petición"),
     ] {
-        let command=format!("cat > /tmp/a2-release/{name}");
-        let (code,out)=ssh_exec(&key,SSH_PORT,&command,data,Duration::from_secs(timeout))?;
-        if code!=0 {return Err(format!("upload A2 {name}: {code} {:?}",String::from_utf8_lossy(&out)));}
+        let (code,out)=ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(120))?;
+        let out=String::from_utf8_lossy(&out);
+        if code==0 || !out.contains(expect) {
+            return Err(format!("A2 capability fence: `{command}` gave {code}: {out}"));
+        }
     }
-    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/soso-update comprobar --local /tmp/a2-release",
+    println!("A2 QEMU {label}: SSH session unprivileged; capa refuses unlisted binaries and SecurityAdmin.");
+    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/capa SystemUpdate -- /bin/soso-update comprobar --local /tmp/a2-release",
         b"",Duration::from_secs(900))?;
     let preflight=String::from_utf8_lossy(&out);
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
@@ -3069,14 +3120,14 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     println!("A2 QEMU {label}: real soso-update preflight accepted release {} before any rootfs/ESP mutation",
         release.version_new);
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-before-rename",
         b"",Duration::from_secs(1200))?;
     let cut_out=String::from_utf8_lossy(&cut_out);
     if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_BEFORE_RENAME") {
         return Err(format!("A2 pre-rename crash cut was not reached ({cut_code}): {cut_out}"));
     }
     let (cut_code,cut_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release --test-cut-after-rename",
         b"",Duration::from_secs(1200))?;
     let cut_out=String::from_utf8_lossy(&cut_out);
     if cut_code==0 || !cut_out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
@@ -3085,7 +3136,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     // The final ordinary apply must first remove both kinds of unarmed orphan,
     // then publish a fresh complete transaction and arm it.
     let (code,out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let apply=String::from_utf8_lossy(&out);
     if code!=0 || !apply.contains("operación A2 durable y armada")
@@ -3094,7 +3145,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
     let (reapply_code,reapply_out)=ssh_exec(&key,SSH_PORT,
-        "/bin/soso-update aplicar --forzar --local /tmp/a2-release",
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local /tmp/a2-release",
         b"",Duration::from_secs(1200))?;
     let reapply_out=String::from_utf8_lossy(&reapply_out);
     if reapply_code==0 || !reapply_out.contains("no puedo bloquear la operación A2") {
@@ -3170,8 +3221,10 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     } else {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_PAIR_CONFIRMED",Duration::from_secs(120))?;
         drop(guest);
+        // PID 1 confirms the EFI decision; the shim marks the kernel pair
+        // Confirmed at the next boot, before chainloading B again.
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_b,&kernel_a,&kernel_b,&kernel_a,
-            kernel_pair::Phase::Confirmed,Decision::Confirmado)?;
+            kernel_pair::Phase::Booted,Decision::Confirmado)?;
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         let serial_confirmed_boot=work.join("boot-a2-generation-b-confirmed-shell.log");
         let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_confirmed_boot,
@@ -3185,6 +3238,63 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         a2_verify_disk_guard(&image,&disk_guard)?;
         println!("A2 QEMU {label}: rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
     }
+    Ok(())
+}
+
+/// Iterate on the A2 lifecycle without repeating installation, migration and
+/// rehearsals: rebuild userland and kernel, then run on fresh copies of the
+/// candidate disk of the last full `test-install-v12-a2`. Not an acceptance.
+pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
+    if !matches!(only,None|Some("confirm"|"rollback")) {
+        return Err("usage: test-install-v12-a2-ciclo [confirm|rollback]".into());
+    }
+    let root=crate::project_root();
+    let dir=root.join("target/test-install");
+    let candidate=dir.join("nvme-v12-candidate.img");
+    if !candidate.is_file() {
+        return Err("no candidate disk: run test-install-v12-a2 first".into());
+    }
+    crate::build_user();
+    // The rebuilt userland must be the one installed: the kernel pins the
+    // updater by digest and the release must match the active root.
+    let base=dir.join("nvme-v12-a2-ciclo-base.img");
+    let _=std::fs::remove_file(&base);
+    crate::copy_sparse(&candidate,&base);
+    {
+        let mut editor=sosofs::migration::OfflineV12::open(
+            A2Root::open(&base,true)?,sosofs::migration::OFFLINE_LIMIT)
+            .map_err(|e|format!("open A2 cycle root: {e:?}"))?;
+        let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+        for entry in std::fs::read_dir(root.join("rootfs/bin")).map_err(|e|e.to_string())? {
+            let entry=entry.map_err(|e|e.to_string())?;
+            if !entry.file_type().map_err(|e|e.to_string())?.is_file() {continue;}
+            let name=entry.file_name().into_string().map_err(|_|"non UTF-8 name in rootfs/bin")?;
+            let fresh=std::fs::read(entry.path()).map_err(|e|e.to_string())?;
+            let path=format!("bin/{name}");
+            let mode=match view.ota_active_file_image(&path,64*1024*1024)
+                .map_err(|e|format!("read installed {path}: {e:?}"))? {
+                Some(old) if old.data==fresh=>continue,
+                Some(old)=>old.permissions.mode,
+                None=>0o755,
+            };
+            view.replace_or_create_regular(&format!("/{path}"),&fresh,0,mode)
+                .map_err(|e|format!("refresh {path}: {e:?}"))?;
+            println!("A2 cycle: refreshed {path}");
+        }
+    }
+    let features=["v12-installed-root","v12-test-ota-guest-write"];
+    let boot=crate::build_image_with_extra_features(
+        &crate::drivers::profile_from_env_or_args(),false,&features);
+    let boot_a=dir.join("soso-uefi-a2-kernel-a.img");
+    let _=std::fs::remove_file(&boot_a);
+    crate::copy_sparse(&boot,&boot_a);
+    for (label,fail_health) in [("confirm",false),("rollback",true)] {
+        if only.is_none_or(|o|o==label) {
+            run_native_a2_qemu_lifecycle(&root,&dir,&base,&boot_a,&features,label,fail_health)?;
+        }
+    }
+    let _=std::fs::remove_file(&base);
+    println!("A2 lifecycles OK (iteration mode; the full suite remains the gate)");
     Ok(())
 }
 

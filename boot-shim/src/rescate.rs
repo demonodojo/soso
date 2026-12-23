@@ -113,7 +113,7 @@ fn pedir_rescate() -> Result<String, String> {
     // La pareja vuelve entera o no vuelve: el rootfs lo restaura el kernel
     // leyendo el punto, y el kernel se restaura desde el hueco de la ESP por
     // el buzón de siempre, en este mismo arranque.
-    let kernel = if crate::actualiza::hay_copia_de_kernel() {
+    let kernel = if crate::actualiza::hay_copia_de_kernel(&rec.version_nueva) {
         match crate::actualiza::pedir_revertir_kernel() {
             Ok(()) => "kernel incluido",
             Err(e) => {
@@ -123,7 +123,7 @@ fn pedir_rescate() -> Result<String, String> {
             }
         }
     } else {
-        "sólo rootfs: no consta copia del kernel"
+        "sólo rootfs: esa actualización no cambió el kernel o no consta su copia"
     };
 
     Ok(format!(

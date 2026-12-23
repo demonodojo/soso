@@ -313,8 +313,106 @@ aplicador de core: referenciaba módulos `super::` inexistentes y no definía
 `recuperar` ni `confirmar`. Se sustituyó por adaptadores finos al coordinador
 de `live_disk`: recuperación temprana A2 y confirmación PID 1, ambas limitadas
 a las features de invitado desechable; los kernels normales conservan el bloqueo
-de OTA. Se añadió al host CI una compilación del kernel con
+de OTA.
+
+> **Corrección (2026-12-22).** Esa sustitución, junto con `0f26264a7`, dejó
+> también sin recuperador a las raíces **v11**, que son las instaladas: el shim
+> cambiaba el kernel y nadie aplicaba el rootfs. Salió publicado en la 0.5.0 y
+> dejó la ROG con kernel 0.5.0 y sistema 0.4.2. El camino clásico vuelve en
+> `kernel/src/drivers/txnclasica.rs`; el bloqueo de OTA sólo afecta a v12.
+
+Se añadió al host CI una compilación del kernel con
 `v12-test-ota-guest-write`. Estas correcciones aún requieren ejecución CI.
+
+### A2 — primer ciclo real: bloqueo de diseño (2026-12-22, PR #251)
+
+`test-install-v12-a2` nunca había ejecutado el ciclo real A→B: los ensayos
+pasaban y el propio arnés fallaba antes. PR #251 corrige cinco fallos del
+arnés: el kernel B se empaquetaba como A (se copiaba A sobre la salida de
+cargo), el directorio `a2-e2e-<ciclo>` de un intento anterior daba EEXIST,
+la lectura de `v12-linux-models` pedía 128 MiB (tope 64 MiB), faltaba
+`/var/lib` en el disco del ciclo, y la subida por SSH del kernel y del pack
+no cabe en los plazos bajo TCG (ahora la release se escribe offline en
+`/tmp/a2-release`).
+
+Con eso el ciclo llega al preflight y se para en un problema de diseño, no
+de arnés: sobre una raíz v12 las sesiones SSH son uid 0 **sin capacidades**
+(`Credentials::ordinary(0,0)` en `task/mod.rs`). El `soso-update` de la
+prueba, lanzado por SSH, recibe EPERM al leer `SOSOTXN.BIN`
+(`txn_native_read=-1`, comprobado en el invitado), así que no detecta la
+disposición nativa y responde «OTA deshabilitada». Esa vía nunca pudo pasar.
+
+**Pendiente (decisión de diseño):** cómo obtiene el updater A2 la capacidad
+`SystemUpdate`: por digest del binario `/bin/soso-update`, como ya se hace
+con `soso-wm` en el escritorio v12; sólo en la build de prueba; o
+lanzándolo desde init en lugar de SSH. Hasta decidirlo, A2 no está aceptada.
+Además, el ensayo de la pareja de kernels falló una vez en local con
+`native backup content mismatch or unreadable` y pasó al repetir: pendiente
+de diagnosticar.
+
+
+### A2 — ciclos reales `confirm` y `rollback` en QEMU (2026-12-22)
+
+La capacidad se resolvió con `capa` (`PLAN-CAPACIDADES-SSH.md`).
+`cargo xtask test-install-v12-a2` termina bien en local con KVM: 0.4.2→0.4.3
+confirmada y conservada tras reiniciar, y prueba fallida que restaura kernel
+y rootfs anteriores. La misma suite pasó en CI (TCG)
+sobre `f49b1fe13` (run 51069358160).
+
+Fallos corregidos, todos en rutas que nunca se habían ejecutado:
+
+- la escritura de `SOSONXT.*` se autorizaba en `updslot` y la rechazaba
+  `esp_write_sectors`; ahora va por `write_native_stage`, sólo en la build
+  de prueba;
+- armar y confirmar publicaban la decisión en la ESP con la ventana de
+  escritura del rootfs abierta, y el escritor lo rechaza;
+- un `SOSOTXN.BIN` nunca escrito impedía el primer armado; ahora equivale a
+  Idle, y uno corrupto se sigue rechazando;
+- el armado leía `etc/soso-release` con el lector del historial;
+- `SOSONXT.MET` no quedaba alineado a 4 KiB tras la conversión offline;
+- la confirmación (PID 1) chocaba con una comprobación de PID 0, con el
+  filtro de capacidades y con el cierre de escrituras del NVMe;
+- al confirmar, la copia intacta del diario se comparaba con la equivocada:
+  ninguna confirmación podía completarse.
+
+`cargo xtask test-install-v12-a2-ciclo [confirm|rollback]` repite sólo los
+ciclos sobre el disco de la última suite completa. Sirve para iterar, no para
+acreditar.
+
+**Alineación de `SOSONXT.MET`.** `ota-prepare-image` lo alinea a 4 KiB, lo
+crea si la ESP es anterior a A2 y lo comprueba al releer; también lo exige
+`ota-check-boot-pins`. Test propio:
+`ota_image::tests::kernel_pair_is_aligned_from_every_offset_and_created_when_missing`.
+Hueco conocido: si a una ESP **ya nativa** le falta el fichero, lo crea el
+shim (`provision.rs`) con el driver FAT del firmware, que no garantiza la
+alineación; el kernel lo rechazaría sin escribir nada.
+
+**Fallo intermitente `native backup content mismatch or unreadable`.** El
+driver NVMe esperaba cada orden con un contador de vueltas, no con un reloj:
+con KVM vencía entre 0,7 y 1 s, sin dejar nada en el log. Congelando las
+lecturas del NVMe 2 s por QMP sale ese mismo mensaje sobre un disco sano. Es
+la causa más probable del fallo original (el respaldo del disco era correcto),
+pero aquel log no permite demostrarlo. Ahora el plazo es de 30 s por TSC, se
+registran las órdenes lentas y las vencidas, se comprueba el CID, y tras un
+vencimiento el controlador queda bloqueado hasta reiniciar, porque un DMA
+tardío podría pisar el búfer compartido. «Ilegible» y «no coincide» son ya
+mensajes distintos.
+
+**Permiso de init en producción (decidido, 2026-12-22):** PID 1 sólo podrá
+pedir `SYS_TXN_CONFIRM`; no recibe `SystemUpdate`. Se implementa al activar la
+OTA nativa, después de A2.6 (ver `PLAN-CAPACIDADES-SSH.md`).
+
+**Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
+nativa de producción sigue deshabilitada.
+
+**Límite que bloquea la ROG (visto el 2026-12-23).** `ota_active_file_image` y
+`ota_publish_file_image` tratan cada fichero como una imagen en memoria de
+64 MiB como mucho, y las releases reales llevan ficheros mayores: la 0.5.0
+publica `bin/rustc` (232 591 680 B). A2 no puede actualizar una máquina con esa
+release. CI no lo ve porque su checkout no trae `rustc` en `rootfs/bin`; en un
+árbol de trabajo que sí lo tiene, `test-install-v12-a2` falla con
+`read active metadata bin/rustc: Filesystem(NoSpace)`. Hace falta leer, verificar,
+respaldar y publicar por tramos antes de A2.6.
 
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
@@ -3192,6 +3290,11 @@ ordinarios de PID 1. Sólo el camino de lanzamiento explícito de candidato
 puede acreditar un trial A2; en un arranque normal, con el escritor OTA
 deshabilitado, la llamada devolvía `EROFS` y producía el mensaje falso
 «no pude confirmar la pareja». La confirmación del buzón legado permanece.
+
+> **Corrección (2026-12-22).** La llamada no era espuria en v11: sin ella la
+> pareja se queda «probando» y el arranque siguiente deshace la actualización.
+> `init` vuelve a pedirla **antes** de tocar el buzón, y calla sólo ante el
+> `EROFS` de una raíz v12.
 
 El filtro del workflow ahora incluye `xtask/src/package_live.rs`,
 `kernel/src/drivers/updslot.rs` y `user/init/**`, para que cambios en estos

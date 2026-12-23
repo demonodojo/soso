@@ -71,6 +71,11 @@ struct NvmeCtrl {
     #[cfg(feature = "v12-test-ota-guest-write")]
     ota_root_pages: Option<(u64,u64)>,
     next_cid: AtomicU16,
+    /// Una orden venció sin respuesta, o llegó una respuesta ajena. La orden
+    /// puede completarse aún y escribir por DMA en el rebote compartido, así
+    /// que ya no se puede creer ninguna lectura posterior: todo falla hasta
+    /// reiniciar.
+    averiado: bool,
     /// Bytes por comando. Sale de MDTS del Identify Controller, acotado a
     /// `REBOTE_PAGINAS`. Antes era **4 KiB fijo** «para simplicidad»: leer
     /// 128 MiB costaba 32 768 comandos, y cada uno reservaba, mapeaba sin
@@ -270,6 +275,7 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         #[cfg(feature = "v12-test-ota-guest-write")]
         ota_root_pages: None,
         next_cid: AtomicU16::new(1),
+        averiado: false,
         max_req_bytes: 4096,
         rebote_phys: 0,
         rebote_virt: core::ptr::null_mut(),
@@ -415,7 +421,18 @@ fn wait_csts(bar: u64, want_rdy: bool) -> bool {
     false
 }
 
+/// Plazo de una orden, el mismo que usa Linux por defecto. Va por reloj: antes
+/// eran 50 M de vueltas, que con KVM vencían en menos de 1 s, y un parón del
+/// disco del host bastaba para rechazar un respaldo sano.
+const PLAZO_ORDEN_MS: u64 = 30_000;
+/// A partir de aquí una orden que sí responde deja constancia en el log.
+const ORDEN_LENTA_MS: u64 = 1_000;
+
 fn submit_sync(ctrl: &mut NvmeCtrl, admin: bool, sqe: &mut [u8; SQE_SIZE]) -> Result<u16, &'static str> {
+    if ctrl.averiado {
+        return Err("nvme averiado");
+    }
+    let opc = sqe[0];
     let q = if admin { &mut ctrl.admin } else { &mut ctrl.io };
     let cid = ctrl.next_cid.fetch_add(1, Ordering::Relaxed);
     sqe[2] = (cid & 0xff) as u8;
@@ -432,8 +449,8 @@ fn submit_sync(ctrl: &mut NvmeCtrl, admin: bool, sqe: &mut [u8; SQE_SIZE]) -> Re
     doorbell_sq(ctrl, qid, tail);
 
     // Esperar CQE (VA uncached; TCG puede ser lento).
-    let deadline = 50_000_000u32;
-    for _ in 0..deadline {
+    let inicio = crate::arch::tsc::now_ns();
+    loop {
         let q = if admin { &ctrl.admin } else { &ctrl.io };
         let cq_ptr = q.cq_virt;
         let entry = unsafe { cq_ptr.add(q.cq_head as usize * CQE_SIZE) };
@@ -455,16 +472,31 @@ fn submit_sync(ctrl: &mut NvmeCtrl, admin: bool, sqe: &mut [u8; SQE_SIZE]) -> Re
             let head = q.cq_head;
             let qid = q.qid;
             doorbell_cq(ctrl, qid, head);
+            // Sólo hay una orden en vuelo: otro CID es una respuesta que no
+            // corresponde a los datos del rebote.
+            if dw3 as u16 != cid {
+                ctrl.averiado = true;
+                klogln!("nvme: respuesta ajena cid={:#x}, esperaba {cid:#x}; controlador bloqueado", dw3 as u16);
+                return Err("nvme cid inesperado");
+            }
+            let ms = crate::arch::tsc::now_ns().saturating_sub(inicio) / 1_000_000;
+            if ms >= ORDEN_LENTA_MS {
+                klogln!("nvme: orden {opc:#x} lenta: {ms} ms (cola {qid})");
+            }
             if sc != 0 {
                 klogln!("nvme: cmd status SC={sc:#x} raw={dw3:#x}");
                 return Err("nvme status != 0");
             }
             return Ok(cid);
         }
+        if crate::arch::tsc::now_ns().saturating_sub(inicio) >= PLAZO_ORDEN_MS * 1_000_000 {
+            ctrl.averiado = true;
+            klogln!("nvme: timeout de {PLAZO_ORDEN_MS} ms en la orden {opc:#x} (cola {qid}); controlador bloqueado");
+            return Err("nvme timeout");
+        }
         core::hint::spin_loop();
         let _ = IRQ_FIRED.swap(false, Ordering::AcqRel);
     }
-    Err("nvme timeout")
 }
 
 fn admin_create_cq(ctrl: &mut NvmeCtrl) -> Result<(), &'static str> {
@@ -680,6 +712,10 @@ pub(crate) fn is_ota_guest_fixture() -> bool {
     if present_slot(1) { return false; }
     slot_ctrl(0).is_some_and(|c| c.lock().ota_guest_fixture)
 }
+
+/// Without the guest-write feature no device is ever the disposable fixture.
+#[cfg(all(feature = "v12-native-ota-writer-dev", not(feature = "v12-test-ota-guest-write")))]
+pub(crate) fn is_ota_guest_fixture() -> bool { false }
 
 /// The same controller mutex serializes lease acquisition and every
 /// ordinary write. No mutex is held across certificate reads. The lease

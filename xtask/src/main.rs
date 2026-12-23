@@ -193,6 +193,19 @@ fn main() {
             }
             test_install::run(true);
         }
+        "test-install-v12-a2-ciclo" => {
+            // Only the real A->B lifecycle, on the candidate disk left by a
+            // previous full run. For iterating; the full suite is the gate.
+            unsafe {
+                std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
+                std::env::set_var("SOSO_A2_TEST_SHIM","1");
+            }
+            let only = std::env::args().nth(2);
+            if let Err(e) = test_install::run_a2_lifecycles_only(only.as_deref()) {
+                eprintln!("test-install-v12-a2-ciclo: {e}");
+                exit(1);
+            }
+        }
         "ota-check-boot-pins" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [image, release, shim, loader, kernel] = args.as_slice() else {
@@ -917,6 +930,14 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     }
     cmd.env("SOSO_VERSION", version::read_version(&root));
     cmd.env("SOSO_BUILD", version::git_build(&root));
+    // «sudo de capacidades» (docs/PLAN-CAPACIDADES-SSH.md): la política va
+    // compilada en el kernel con el digest del binario que viaja en la imagen.
+    // Sin binario no hay entrada y la elevación falla cerrada. El kernel se
+    // recompila solo si el digest cambia (cargo sigue `option_env!`).
+    match std::fs::read(root.join("rootfs/bin/soso-update")) {
+        Ok(bytes) => { cmd.env("SOSO_CAPA_SOSO_UPDATE_SHA256", soso_update_core::hex_sha256(&bytes)); }
+        Err(_) => { cmd.env_remove("SOSO_CAPA_SOSO_UPDATE_SHA256"); }
+    }
     // `SOSO_FB_ROT=0|90|180|270|auto`: rotación de la consola framebuffer.
     if let Ok(rot) = std::env::var("SOSO_FB_ROT") {
         cmd.env("SOSO_FB_ROT", rot);
@@ -943,11 +964,19 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
             .expect("compact A2 boot ELF");
         let compact = dir.join("a2-boot-kernel.elf");
         std::fs::write(&compact, &bytes).expect("write compact A2 boot ELF");
+        std::fs::write(dir.join("boot-kernel.elf"), &bytes).expect("write boot ELF");
         println!("A2 boot ELF: {} bytes, SHA-256 {}", bytes.len(),
             soso_update_core::hex_sha256(&bytes));
         compact
     } else {
-        kernel_elf
+        // Lo que se arranca va sin símbolos, igual que la release: con ellos
+        // pasa de 64 MiB y no cabe en SOSOKRN.BIN, así que el shim no puede
+        // guardar la copia para volver atrás. El ELF con símbolos sigue en
+        // `target/kernel` para gdb.
+        let compact = root.join("target/boot-kernel.elf");
+        std::fs::copy(&kernel_elf, &compact).expect("copy boot ELF");
+        release::strip_kernel(&compact);
+        compact
     };
     let mut builder = bootloader::DiskImageBuilder::new(kernel_elf);
 
@@ -1193,6 +1222,7 @@ pub(crate) fn build_user() -> bool {
         "redmon",
         "halt",
         "reboot",
+        "capa",
         "soso-llm",
         "soso-gfx-demo",
         "soso-install",

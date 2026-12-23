@@ -24,6 +24,7 @@ use soso_update_core::txn::{TxnState,TxnEvent};
 use soso_update_core::txn::TxnId;
 use soso_update_core::compat::{CompatError, Equipo};
 use soso_update_core::hash::{hex_sha256, Hasher};
+use soso_update_core::kernel_apply::VueltaKernel;
 use soso_update_core::kernel_meta::KernelMeta;
 use soso_update_core::manifest::{self, FileEntry, Manifest};
 use soso_update_core::migracion;
@@ -65,6 +66,15 @@ fn main(args: &[String]) -> u8 {
     // Unknown older kernels keep the legacy path; a known disabled
     // policy or a malformed response never enables an update.
     match ota_policy() {
+        // Disposable A2 guest only: the kernel reports "disabled" for every
+        // native v12 root, which also fenced the native A2 branches of
+        // comprobar/aplicar. Let exactly those two through on a native
+        // layout. Detecting the layout reads SOSOTXN.BIN, so this needs
+        // SystemUpdate, granted per run by `capa SystemUpdate -- soso-update`
+        // (docs/PLAN-CAPACIDADES-SSH.md). The kernel still gates every A2
+        // write; A2 confirmation belongs to PID 1, so no saldar_acreditacion.
+        #[cfg(feature="v12-test-ota-guest-write")]
+        OtaPolicy::Disabled if matches!(cmd,"comprobar"|"aplicar") && native_layout_present() => {}
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
@@ -954,7 +964,7 @@ fn native_target_inventory(
 
 fn native_file_bytes(path:&str,expected:&soso_update_core::txn::native_plan::FileImage)
     ->Result<Vec<u8>,String> {
-    if !soso_update_core::es_administrada(path) || path.starts_with('/') {
+    if !soso_update_core::es_inventario_nativo(path) || path.starts_with('/') {
         return Err(format!("ruta fuera del inventario nativo: {path}"));
     }
     let full=format!("/{path}");
@@ -2191,6 +2201,8 @@ fn inventario() -> migracion::Inventario {
             "SOSOKRN.BIN" => soso_abi::UPD_WHICH_KERNEL,
             "SOSOKRN.MET" => soso_abi::UPD_WHICH_META,
             "SOSOUPD.TXT" => UPD_WHICH_MAILBOX,
+            "SOSONXT.BIN" => UPD_WHICH_KERNEL_STAGE,
+            "SOSONXT.MET" => UPD_WHICH_KERNEL_STAGE_META,
             _ => soso_abi::UPD_WHICH_MODE,
         };
         let mut buf = [0u8; 512];
@@ -3113,6 +3125,14 @@ fn cmd_revertir(args: &[String]) -> u8 {
         println!("  no registro la petición: arrancaría a medias");
         return 1;
     }
+    let kernel = match plan_kernel_vuelta(&punto) {
+        Ok(k) => k,
+        Err(e) => {
+            println!("soso-update: {e}");
+            println!("  no registro la petición: kernel y sistema quedarían de versiones distintas");
+            return 1;
+        }
+    };
     println!("  copia verificada");
 
     if !si {
@@ -3139,16 +3159,79 @@ fn cmd_revertir(args: &[String]) -> u8 {
     if let Some(floor) = anterior.as_ref().and_then(|r| r.version_minima.as_deref()) {
         if rec.elevar_suelo(floor).is_err() { return 1; }
     }
+    // La identidad de la copia va antes que nada: es lo que usa el shim, también
+    // los antiguos, para restaurar los bytes exactos.
+    if let VueltaKernel::Restaurar(meta) = &kernel {
+        if sys::upd_write(UPD_WHICH_META, 0, &meta.format()) < 0 {
+            println!("soso-update: no pude identificar la copia del kernel; no registro la petición");
+            return 1;
+        }
+    }
     if let Err(e) = publicar_bootrec(&rec) {
         println!("soso-update: {e}");
         return 1;
     }
-    // El kernel sigue teniendo su propia recuperación por el buzón.
-    let _ = sys::upd_write(UPD_WHICH_MAILBOX, 0, &Mailbox::format_revertir());
+    let buzon = match &kernel {
+        VueltaKernel::SinCambios => None,
+        VueltaKernel::Cancelar => Some(Mailbox::format_idle()),
+        VueltaKernel::Restaurar(_) => Some(Mailbox::format_revertir()),
+    };
+    if buzon.is_some_and(|b| sys::upd_write(UPD_WHICH_MAILBOX, 0, &b) < 0) {
+        println!("soso-update: el sistema volverá, pero no pude pedir el kernel; repite la orden antes de reiniciar");
+        return 1;
+    }
+    if kernel == VueltaKernel::Cancelar {
+        let _ = sys::upd_write(UPD_WHICH_META, 0, &KernelMeta::idle().format());
+    }
 
     libsoso::logln!("actualiza: vuelta atrás a {} registrada", punto.version);
     println!("soso-update: registrado — reinicia y volverás a {}", punto.version);
     0
+}
+
+/// Qué hacer con el kernel para volver a `punto`, comprobando su copia.
+fn plan_kernel_vuelta(punto: &Punto) -> Result<VueltaKernel, &'static str> {
+    use soso_update_core::kernel_apply::{plan_vuelta, SinCopiaKernel};
+    let copias: Vec<Vec<u8>> = (0..2)
+        .filter_map(|n| read_file_bytes(&format!("{}/diario.{n}", dir_punto(punto.id)), 256 * 1024))
+        .collect();
+    let refs: Vec<&[u8]> = copias.iter().map(|c| c.as_slice()).collect();
+    let diario = Journal::pick(&refs).ok();
+    let hash = |c: &Option<Contenido>| c.as_ref().map(|c| c.hash.clone());
+    let nuevo = diario.as_ref().and_then(|j| hash(&j.kernel_nuevo));
+    let anterior = diario.as_ref().and_then(|j| hash(&j.kernel_anterior))
+        .or_else(|| (punto.kernel.hash.len() == 64).then(|| punto.kernel.hash.clone()));
+    let mut raw = alloc::vec![0u8; soso_update_core::UPD_KERNEL_META_SIZE];
+    let n = sys::upd_read(UPD_WHICH_META, 0, &mut raw);
+    let meta = (n > 0)
+        .then(|| core::str::from_utf8(&raw[..n as usize]).ok())
+        .flatten()
+        .and_then(|t| KernelMeta::parse(t).ok())
+        .unwrap_or_default();
+    plan_vuelta(
+        nuevo.as_deref(),
+        anterior.as_deref(),
+        &meta,
+        soso_update_core::UPD_KERNEL_SLOT_SIZE as u64,
+        leer_copia_kernel,
+    )
+    .map_err(|e| match e {
+        SinCopiaKernel::Ilegible => "no hay copia legible del kernel anterior en la partición de arranque",
+        SinCopiaKernel::OtroKernel => "la copia del kernel no es la de esa versión",
+    })
+}
+
+/// Los primeros `n` bytes de la copia del kernel anterior.
+fn leer_copia_kernel(n: u64) -> Option<Vec<u8>> {
+    let total = usize::try_from(n).ok()?;
+    let mut out = alloc::vec![0u8; total.div_ceil(SECTOR) * SECTOR];
+    for (i, trozo) in out.chunks_mut(CHUNK).enumerate() {
+        if sys::upd_read(UPD_WHICH_KERNEL, (i * CHUNK) as u64, trozo) != trozo.len() as i64 {
+            return None;
+        }
+    }
+    out.truncate(total);
+    Some(out)
 }
 
 /// Por qué no se encontró ningún punto. Sin esto, «no hay vuelta atrás» no

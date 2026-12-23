@@ -164,7 +164,8 @@ impl BoundPublication {
             .map_err(|_|PublishError::Journal)?;
         let current_bound=BoundBootRecord::pick(before).ok();
         let current=if let Some(bound)=&current_bound {bound.decision().clone()}
-            else {BootRecord::pick_layout(BootLayout::Native,before).map_err(|_|PublishError::Decision)?};
+            else {super::bootrec::closed_predecessor(before,&journal.version_anterior,journal.id)
+                .map_err(|_|PublishError::Decision)?};
         if !matches!(current.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)
             || current.seq==u64::MAX || current.version_efectiva()!=journal.version_anterior.as_str()
             || journal.version_anterior.is_empty() || !current.permite_version(&journal.version_nueva) {
@@ -721,6 +722,19 @@ mod tests {
         assert_eq!(armed.decision().version_anterior,"1.0.0");
         assert_eq!(BootRecord::pick_layout(BootLayout::Native,&disk.image),Err(
             super::super::bootrec::BootRecError::Registro(crate::RecordError::FormatoDesconocido(4))));
+
+        // A freshly installed disk has never published a decision.
+        let blank=alloc::vec![0;BootLayout::Native.size()];
+        let arm=||BoundPublication::prepare_arm(&blank,[None,Some(raw.as_slice())],
+            &f.manifest,&f.release_raw,crate::sha256(&f.release_raw),&transaction,4096,4096).unwrap();
+        let plan=arm().certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+        let mut disk=Disk{image:blank.clone(),writes:0,fail:0,fenced:false};
+        BoundSession::default().publish(&plan,&mut disk).unwrap();
+        let armed=BoundBootRecord::pick(&disk.image).unwrap();
+        assert_eq!((armed.decision().decision,armed.decision().seq),(Decision::Armado,1));
+        assert_eq!(armed.decision().version_minima.as_deref(),Some("1.0.0"));
+        // The blank file proves nothing about the root: it must still match.
+        assert!(arm().certify_pair(&f.new_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).is_err());
     }
 
     #[test]

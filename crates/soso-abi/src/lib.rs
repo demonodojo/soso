@@ -266,6 +266,54 @@ pub const CAP_FS_MOUNT: u64 = 1 << 16;
 pub const CAP_SECURITY_ADMIN: u64 = 1 << 17;
 pub const CAP_ALL: u64 = (1 << 18) - 1;
 
+/// Nombres de capacidad tal como los escribe `capa` (los del enum del kernel),
+/// sin distinguir mayúsculas. Fuente única para userspace y tests.
+pub const CAP_NOMBRES: [(&str, u64); 18] = [
+    ("ContainerAdmin", CAP_CONTAINER_ADMIN), ("Gpu", CAP_GPU), ("Audio", CAP_AUDIO),
+    ("DisplayInput", CAP_DISPLAY_INPUT), ("Wifi", CAP_WIFI), ("DiskRead", CAP_DISK_READ),
+    ("DiskWrite", CAP_DISK_WRITE), ("SystemUpdate", CAP_SYSTEM_UPDATE),
+    ("Shutdown", CAP_SHUTDOWN), ("ModelStore", CAP_MODEL_STORE), ("NetAdmin", CAP_NET_ADMIN),
+    ("LogRead", CAP_LOG_READ), ("LogWrite", CAP_LOG_WRITE), ("Telemetry", CAP_TELEMETRY),
+    ("UserAdmin", CAP_USER_ADMIN), ("ProcessAdmin", CAP_PROCESS_ADMIN),
+    ("FsMount", CAP_FS_MOUNT), ("SecurityAdmin", CAP_SECURITY_ADMIN),
+];
+
+/// Traduce una lista separada por comas (`SystemUpdate,DiskRead`) a máscara.
+/// `None` si algún nombre no existe o la lista está vacía.
+pub fn cap_mascara(lista: &str) -> Option<u64> {
+    let mut mascara = 0;
+    for nombre in lista.split(',') {
+        let nombre = nombre.trim();
+        let bit = CAP_NOMBRES.iter().find(|(n, _)| n.eq_ignore_ascii_case(nombre))?.1;
+        mascara |= bit;
+    }
+    (mascara != 0).then_some(mascara)
+}
+
+#[cfg(test)]
+mod cap_nombres_tests {
+    use super::*;
+
+    #[test]
+    fn cubre_todas_las_capacidades_una_vez() {
+        let mut todas = 0;
+        for (_, bit) in CAP_NOMBRES {
+            assert_eq!(todas & bit, 0);
+            todas |= bit;
+        }
+        assert_eq!(todas, CAP_ALL);
+    }
+
+    #[test]
+    fn traduce_listas() {
+        assert_eq!(cap_mascara("SystemUpdate"), Some(CAP_SYSTEM_UPDATE));
+        assert_eq!(cap_mascara("systemupdate, diskread"), Some(CAP_SYSTEM_UPDATE | CAP_DISK_READ));
+        assert_eq!(cap_mascara("Nope"), None);
+        assert_eq!(cap_mascara(""), None);
+        assert_eq!(cap_mascara("SystemUpdate,"), None);
+    }
+}
+
 /// Entrada/salida de [`SYS_UDP_RECV_FROM`].
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -378,6 +426,13 @@ pub const SYS_PSLIST: u64 = 92;
 pub const SYS_TXN_ARM_A2: u64 = 140;
 // Prevent the dispatch-shadowing regression: SYS_FLOCK is a distinct ABI call.
 const _: () = assert!(SYS_TXN_ARM_A2 != SYS_FLOCK);
+/// «sudo de capacidades»: `(mask) → 0`. Pide estas capacidades (`CAP_*`)
+/// para el **siguiente** spawn del proceso llamante. El kernel sólo las
+/// concede si el ELF exacto que se lanza figura en su política compilada; si
+/// no, ese spawn falla con `EACCES`. La concesión no es heredable y nunca
+/// incluye `CAP_SECURITY_ADMIN` (`EINVAL`). En un contenedor, `EPERM`. Una
+/// petición nueva sustituye a la pendiente. Ver docs/PLAN-CAPACIDADES-SSH.md.
+pub const SYS_CAP_REQUEST: u64 = 141;
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura

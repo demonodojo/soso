@@ -1,4 +1,7 @@
-//! Thin kernel entry points for the A2 OTA coordinator.
+//! Kernel entry points for update recovery and accreditation.
+//!
+//! Classic (v11) roots go to `txnclasica`, which applies, confirms and rolls
+//! back the staged rootfs. Everything below serves v12 roots only.
 //!
 //! The transaction algorithms and journal validation live in
 //! `soso-update-core`; the live-disk coordinator owns the certified ESP
@@ -13,10 +16,10 @@ use soso_update_core::txn::journal::Journal;
 use soso_update_core::txn::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
 use soso_update_core::RecordError;
 use crate::drivers::espfat;
-const DIR_BASE: &str = "/var/lib/soso-update";
+pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 
 /// Recover or admit the early A2 boot transition before userspace starts.
-/// Production kernels keep OTA disabled and therefore perform no write here.
+/// On a v12 root, production kernels keep OTA disabled and perform no write.
 pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -34,7 +37,7 @@ pub fn recuperar() -> bool {
         crate::println!("V12_OTA_BOOT_REJECTED: native root not admitted");
         return false;
     }
-    true
+    super::txnclasica::recuperar()
 }
 
 /// Read-only admission is mandatory even without a writer feature.
@@ -241,7 +244,7 @@ fn recuperar_v12_readonly() -> bool {
     true
 }
 
-fn leer_bootrec() -> EstadoEsp {
+pub(super) fn leer_bootrec() -> EstadoEsp {
     let Some(slot) = espfat::locate(b"SOSOTXN ", b"BIN", BOOTREC_SIZE) else {
         // A mounted installed candidate must have the complete pre-created
         // record. Missing, fragmented, wrong-sized and unreadable FAT
@@ -274,16 +277,20 @@ fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout
     }
 }
 
-fn copias(dir: &str) -> (String, String) {
+pub(super) fn copias(dir: &str) -> (String, String) {
     (
         format!("{DIR_BASE}/{dir}/diario.0"),
         format!("{DIR_BASE}/{dir}/diario.1"),
     )
 }
 
-/// PID 1 may confirm a disposable A2 trial only after the kernel health
-/// checks have completed. All other builds reject this entry point.
+/// PID 1 accredits the pair it just booted. A classic root closes its own
+/// transaction; on v12 only a disposable A2 trial may be confirmed, after the
+/// kernel health checks have completed. All other v12 builds reject it.
 pub fn confirmar() -> bool {
+    if !crate::task::v12_io::root_test() {
+        return super::txnclasica::confirmar();
+    }
     #[cfg(feature = "v12-test-ota-guest-write")]
     {
         match crate::drivers::live_disk::confirm_a2_trial_after_health() {

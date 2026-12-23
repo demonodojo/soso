@@ -22,6 +22,10 @@ pub struct Hueco {
     pub tamano: usize,
     /// Sin él no hay actualización recuperable.
     pub imprescindible: bool,
+    /// Sólo lo usa la OTA A2, que exige raíz v12. En una instalación anterior no
+    /// se crea ni se echa en falta: son 64 MiB que en una ESP antigua pueden no
+    /// caber, o dejarla sin sitio para el kernel siguiente.
+    pub solo_v12: bool,
     pub para: &'static str,
 }
 
@@ -30,42 +34,49 @@ pub const HUECOS: &[Hueco] = &[
         nombre: "SOSOTXN.BIN",
         tamano: crate::UPD_BOOTREC_SIZE,
         imprescindible: true,
+        solo_v12: false,
         para: "la decisión durable de la pareja kernel+rootfs",
     },
     Hueco {
         nombre: "SOSOKRN.BIN",
         tamano: crate::UPD_KERNEL_SLOT_SIZE,
         imprescindible: true,
+        solo_v12: false,
         para: "el kernel nuevo y, después, la copia del anterior",
     },
     Hueco {
         nombre: "SOSOKRN.MET",
         tamano: crate::kernel_meta::KERNEL_META_SIZE,
         imprescindible: true,
+        solo_v12: false,
         para: "en qué fase se quedó una actualización de kernel cortada",
     },
     Hueco {
         nombre: "SOSONXT.BIN",
         tamano: crate::UPD_KERNEL_SLOT_SIZE,
-        imprescindible: true,
+        imprescindible: false,
+        solo_v12: true,
         para: "la imagen nueva A2, separada del kernel anterior retenido",
     },
     Hueco {
         nombre: "SOSONXT.MET",
         tamano: crate::txn::kernel_pair::IMAGE_SIZE,
-        imprescindible: true,
+        imprescindible: false,
+        solo_v12: true,
         para: "cuatro registros durables de identidad y fase del par de kernels A2",
     },
     Hueco {
         nombre: "SOSOUPD.TXT",
         tamano: 4096,
         imprescindible: true,
+        solo_v12: false,
         para: "el buzón entre el cliente, el shim y init",
     },
     Hueco {
         nombre: "SOSOMODE.TXT",
         tamano: crate::UPD_MODE_SIZE,
         imprescindible: false,
+        solo_v12: false,
         para: "la identidad live/instalado que el kernel lee al arrancar",
     },
 ];
@@ -170,7 +181,7 @@ pub fn diagnosticar(inv: &Inventario) -> Vec<Falta> {
         }
     }
     if let Some(f) = inv.formato_registro {
-        if f < crate::txn::bootrec::BOOTREC_FORMATO {
+        if f < crate::txn::bootrec::BOOTREC_FORMATO_CON_PUNTOS {
             faltas.push(Falta::RegistroSinPuntos { formato: f });
         }
     }
