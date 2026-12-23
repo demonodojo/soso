@@ -95,7 +95,7 @@ impl Record {
     }
     pub fn format_empty()->Vec<u8> {vec![b'\n';IMAGE_SIZE]}
     fn parse_slot(raw:&[u8])->Result<Self,Error> {
-        let framed=record::parse(MAGIC,FORMAT,raw).map_err(|e|if matches!(e,RecordError::Vacia) {Error::Empty}else{Error::Corrupt})?;
+        let framed=record::parse(MAGIC,FORMAT,record::committed(raw)).map_err(|e|if matches!(e,RecordError::Vacia) {Error::Empty}else{Error::Corrupt})?;
         if framed.formato!=FORMAT {return Err(Error::Corrupt);}
         let id=TxnId::from_hex(framed.requerido("id").map_err(|_|Error::Corrupt)?).ok_or(Error::Identity)?;
         let value=Self{
@@ -246,6 +246,24 @@ mod tests {
         torn[p.offset]=b'X';
         assert_eq!(pick(&torn).unwrap(),first);
         assert_eq!(pick(&p.image).unwrap(),backup);
+    }
+    #[test]
+    fn ordered_pair_publication_survives_a_cut_at_any_sector() {
+        let mut image=Record::format_empty();
+        let mut before=None;
+        let mut next=fixture();
+        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted,
+            Phase::Reverting,Phase::Restored] {
+            let p=if before.is_none() {Publication::prepare_first(&image,next.clone())}
+                else {Publication::prepare(&image,next.clone())}.unwrap();
+            crate::record::cut_test::every_cut(&image,p.offset(),p.slot(),|torn,done| {
+                let got=pick(torn).ok();
+                assert!(got==before && !done || got.as_ref()==Some(&next));
+            });
+            image=p.image.clone();
+            before=Some(next.clone());
+            next=next.advance(phase).unwrap();
+        }
     }
     #[test]
     fn kernel_pair_phases_are_ordered_and_bound_to_one_transaction() {

@@ -317,7 +317,9 @@ impl BootRecord {
         if fichero.len() != layout.size() {
             return Err(RecordError::CampoInvalido("tamaño").into());
         }
-        let slots: Vec<&[u8]> = fichero.chunks_exact(layout.slot_size()).collect();
+        let slots: Vec<&[u8]> = fichero.chunks_exact(layout.slot_size())
+            .map(|raw| if layout == BootLayout::Native { record::committed(raw) } else { raw })
+            .collect();
         // Inspect CRC-valid future records too: never silently fall back to
         // an older format after a newer writer has published a decision.
         let (_, f) = record::pick(BOOTREC_MAGIC, u16::MAX, &slots)?;
@@ -592,7 +594,7 @@ impl BoundBootRecord {
         // bound A2 publication; those are not a downgrade.
         let mut legacy_image=alloc::vec![0u8;NATIVE_BOOTREC_SIZE];
         for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
-            if let Ok(f)=record::parse(BOOTREC_MAGIC,u16::MAX,raw) {
+            if let Ok(f)=record::parse(BOOTREC_MAGIC,u16::MAX,record::committed(raw)) {
                 if f.formato<=BOOTREC_FORMATO {
                     let start=index*NATIVE_SLOT_SIZE;
                     legacy_image[start..start+NATIVE_SLOT_SIZE].copy_from_slice(raw);
@@ -695,7 +697,7 @@ fn native_decisions(image:&[u8])->Result<Vec<NativeDecision>,BootRecError> {
     }
     let mut records:Vec<NativeDecision>=Vec::new();
     for (index,raw) in image.chunks_exact(NATIVE_SLOT_SIZE).enumerate() {
-        let f=match record::parse(BOOTREC_MAGIC,u16::MAX,raw) {
+        let f=match record::parse(BOOTREC_MAGIC,u16::MAX,record::committed(raw)) {
             Ok(f)=>f,
             Err(RecordError::Vacia)=>continue,
             Err(_)=>continue,

@@ -701,16 +701,17 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
 
 /// Advertised properties only; not a certificate of real hardware behavior.
 #[cfg(feature = "v12-native-ota-writer-dev")]
-pub(super) fn ota_atomic_evidence() -> Option<soso_update_core::txn::nvme_atomic::AtomicEvidence> {
-    let c = slot_ctrl(0)?.lock();
+pub(super) fn ota_atomic_evidence(slot: usize) -> Option<soso_update_core::txn::nvme_atomic::AtomicEvidence> {
+    let c = slot_ctrl(slot)?.lock();
     c.ota_atomic
 }
 
 /// This is only a disposable-test selector, not trusted hardware identity.
+/// It judges the disk holding the selected root: other NVMe disks may be
+/// present, and nothing in the OTA path ever addresses them.
 #[cfg(feature = "v12-test-ota-guest-write")]
 pub(crate) fn is_ota_guest_fixture() -> bool {
-    if present_slot(1) { return false; }
-    slot_ctrl(0).is_some_and(|c| c.lock().ota_guest_fixture)
+    super::live_disk::nvme_root_slot().and_then(slot_ctrl).is_some_and(|c| c.lock().ota_guest_fixture)
 }
 
 /// Without the guest-write feature no device is ever the disposable fixture.
@@ -721,20 +722,20 @@ pub(crate) fn is_ota_guest_fixture() -> bool { false }
 /// ordinary write. No mutex is held across certificate reads. The lease
 /// fences the entire namespace, not just the decision allocation.
 #[cfg(feature = "v12-native-ota-writer-dev")]
-pub(super) struct OtaNamespaceLease { _private: () }
+pub(super) struct OtaNamespaceLease { slot: usize }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
-pub(super) fn acquire_ota_namespace() -> Result<OtaNamespaceLease, &'static str> {
-    let mut ctrl = slot_ctrl(0).ok_or("nvme no init")?.lock();
+pub(super) fn acquire_ota_namespace(slot: usize) -> Result<OtaNamespaceLease, &'static str> {
+    let mut ctrl = slot_ctrl(slot).ok_or("nvme no init")?.lock();
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
     ctrl.ota_exclusive = true;
-    Ok(OtaNamespaceLease { _private: () })
+    Ok(OtaNamespaceLease { slot })
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 impl Drop for OtaNamespaceLease {
     fn drop(&mut self) {
-        if let Some(ctrl) = slot_ctrl(0) {
+        if let Some(ctrl) = slot_ctrl(self.slot) {
             let mut c=ctrl.lock();
             #[cfg(feature = "v12-test-ota-guest-write")]
             { c.ota_root_pages=None; }
@@ -746,11 +747,11 @@ impl Drop for OtaNamespaceLease {
 #[cfg(feature = "v12-native-ota-writer-dev")]
 impl OtaNamespaceLease {
     pub(super) fn poison(&self) {
-        if let Some(ctrl) = slot_ctrl(0) { ctrl.lock().ota_uncertain = true; }
+        if let Some(ctrl) = slot_ctrl(self.slot) { ctrl.lock().ota_uncertain = true; }
     }
 
     pub(super) fn flush(&self) -> Result<(), &'static str> {
-        let mut ctrl = slot_ctrl(0).ok_or("nvme no init")?.lock();
+        let mut ctrl = slot_ctrl(self.slot).ok_or("nvme no init")?.lock();
         if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
         #[cfg(feature = "v12-test-ota-guest-write")]
         if ctrl.ota_root_pages.is_some() {return Err("EFI flush during root window");}
@@ -775,7 +776,7 @@ pub(super) struct OtaRootWindow<'a> { lease: &'a OtaNamespaceLease }
 impl OtaNamespaceLease {
     pub(super) fn root_window(&self,first:u64,end:u64)->Result<OtaRootWindow<'_>, &'static str> {
         if !is_ota_guest_fixture() {return Err("not an OTA guest fixture");}
-        let mut c=slot_ctrl(0).ok_or("nvme no init")?.lock();
+        let mut c=slot_ctrl(self.slot).ok_or("nvme no init")?.lock();
         let size=1u64.checked_shl(c.lba_shift as u32).ok_or("invalid LBA")?;
         if !c.ota_exclusive || c.ota_uncertain || c.ota_root_pages.is_some()
             || !matches!(size,512|4096) || first>=end
@@ -789,15 +790,15 @@ impl OtaNamespaceLease {
 #[cfg(feature = "v12-test-ota-guest-write")]
 impl Drop for OtaRootWindow<'_> {
     fn drop(&mut self) {
-        if let Some(c)=slot_ctrl(0) {c.lock().ota_root_pages=None;}
+        if let Some(c)=slot_ctrl(self.lease.slot) {c.lock().ota_root_pages=None;}
     }
 }
 
 /// None means no namespace lease is active, so the pinned root may use
 /// its normal path. An active lease never falls back to ordinary writes.
 #[cfg(feature = "v12-test-ota-guest-write")]
-pub(super) fn ota_root_write(block:u64,buf:&[u8;4096])->Option<Result<(), &'static str>> {
-    let mut c=slot_ctrl(0)?.lock();
+pub(super) fn ota_root_write(slot:usize,block:u64,buf:&[u8;4096])->Option<Result<(), &'static str>> {
+    let mut c=slot_ctrl(slot)?.lock();
     if !c.ota_exclusive {return None;}
     if c.ota_uncertain || !c.ota_root_pages.is_some_and(|(first,end)|first<=block && block<end) {
         return Some(Err("OTA root write outside window"));
@@ -805,8 +806,8 @@ pub(super) fn ota_root_write(block:u64,buf:&[u8;4096])->Option<Result<(), &'stat
     Some(write_ota_page_locked(&mut c,block,buf))
 }
 #[cfg(feature = "v12-test-ota-guest-write")]
-pub(super) fn ota_root_flush()->Option<Result<(), &'static str>> {
-    let mut c=slot_ctrl(0)?.lock();
+pub(super) fn ota_root_flush(slot:usize)->Option<Result<(), &'static str>> {
+    let mut c=slot_ctrl(slot)?.lock();
     if !c.ota_exclusive {return None;}
     if c.ota_uncertain || c.ota_root_pages.is_none() {
         return Some(Err("OTA root flush outside window"));
@@ -819,35 +820,50 @@ pub(super) fn ota_root_flush()->Option<Result<(), &'static str>> {
     Some(result)
 }
 
-/// One aligned 4 KiB command with FUA, no RMW and no request splitting.
-/// This is a transport primitive, not a power-loss atomicity certificate.
+/// Publish one 4 KiB record slot so that a power cut leaves the previous state
+/// or the complete record. With 512-byte logical blocks the commit point is a
+/// single block (`record::write_slot_ordered`), so no advertised 4 KiB
+/// atomicity is needed. With 4096-byte blocks the slot already is one block.
 #[cfg(feature = "v12-native-ota-writer-dev")]
-pub(super) fn write_ota_page_fua(_lease: &OtaNamespaceLease, block: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
-    let ctrl_m = slot_ctrl(0).ok_or("nvme no init")?;
+pub(super) fn write_ota_record_fua(lease: &OtaNamespaceLease, block: u64, buf: &[u8; 4096]) -> Result<(), &'static str> {
+    let ctrl_m = slot_ctrl(lease.slot).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
     if !ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease invalid"); }
     #[cfg(feature = "v12-test-ota-guest-write")]
     if ctrl.ota_root_pages.is_some() {return Err("EFI write during root window");}
-    write_ota_page_locked(&mut ctrl,block,buf)
+    if ctrl.lba_shift != 9 { return write_ota_page_locked(&mut ctrl, block, buf); }
+    soso_update_core::record::write_slot_ordered(buf, |offset, bytes|
+        write_ota_range_locked(&mut ctrl, block, offset, bytes))
 }
 
 #[cfg(feature = "v12-native-ota-writer-dev")]
 fn write_ota_page_locked(ctrl:&mut NvmeCtrl,block:u64,buf:&[u8;4096])->Result<(), &'static str> {
+    write_ota_range_locked(ctrl,block,0,buf)
+}
+
+/// One FUA command inside a single 4 KiB page: no RMW and no request splitting.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn write_ota_range_locked(ctrl:&mut NvmeCtrl,block:u64,offset:usize,buf:&[u8])->Result<(), &'static str> {
     let lba_size = 1usize.checked_shl(ctrl.lba_shift as u32).ok_or("invalid LBA")?;
     if !matches!(lba_size, 512 | 4096) || ctrl.max_req_bytes < 4096
         || ctrl.rebote_virt.is_null() || ctrl.nsid != 1 {
         return Err("unsupported OTA NVMe transport");
     }
-    let count = (4096/lba_size) as u64;
-    let lba = block.checked_mul(count).ok_or("OTA LBA overflow")?;
+    if buf.is_empty() || offset % lba_size != 0 || buf.len() % lba_size != 0
+        || offset.checked_add(buf.len()).is_none_or(|end| end > 4096) {
+        return Err("OTA range is not a whole number of blocks in one page");
+    }
+    let count = (buf.len()/lba_size) as u64;
+    let lba = block.checked_mul((4096/lba_size) as u64)
+        .and_then(|n| n.checked_add((offset/lba_size) as u64)).ok_or("OTA LBA overflow")?;
     if lba.checked_add(count).is_none_or(|end| end > ctrl.n_lba) {
         return Err("OTA page outside namespace");
     }
-    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), ctrl.rebote_virt, 4096); }
+    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), ctrl.rebote_virt, buf.len()); }
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = OPC_IO_WRITE;
     sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
-    let (prp1, prp2) = prp_para(ctrl, 4096);
+    let (prp1, prp2) = prp_para(ctrl, buf.len());
     sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
     sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
     sqe[40..48].copy_from_slice(&lba.to_le_bytes());
