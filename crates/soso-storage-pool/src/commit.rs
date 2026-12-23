@@ -349,6 +349,15 @@ impl<D: DataIo> DataSession<D> {
         Ok(())
     }
 
+    /// Borrow a single volume as a synchronous experimental BlockDevice.
+    /// No other volume can be accessed through this borrowed view.
+    pub fn volume(&mut self, id: VolumeId) -> Result<VolumeDevice<'_, D>, CommitError> {
+        self.check()?;
+        let capacity = self.active.allocator.usage(id)
+            .map_err(CommitError::Allocation)?.capacity;
+        Ok(VolumeDevice { session: self, id, capacity })
+    }
+
     /// Atomically replace one logical block by copy-on-write. Never write
     /// into a physical block reachable by the active generation. A mapped
     /// overwrite requires one shared spare block, even at the volume quota.
@@ -444,6 +453,73 @@ impl<D: DataIo> DataSession<D> {
         self.quarantined = quarantined;
         self.poisoned = false;
         Ok(next)
+    }
+}
+
+/// A deliberately unbatched, exclusive host-only volume view. Each write
+/// is its own durable pool transaction. No filesystem-level atomicity or
+/// shared mount handles are provided. The existing BlockError cannot
+/// express quota/ENOSPC separately, so only range failures map distinctly.
+pub struct VolumeDevice<'a, D: DataIo> {
+    session: &'a mut DataSession<D>,
+    id: VolumeId,
+    capacity: u64,
+}
+
+fn block_error(e: CommitError) -> block_dev::BlockError {
+    match e {
+        CommitError::Allocation(crate::Error::InvalidRange) => block_dev::BlockError::OutOfRange,
+        _ => block_dev::BlockError::Io,
+    }
+}
+
+impl<D: DataIo> block_dev::BlockDevice for VolumeDevice<'_, D> {
+    fn block_count(&self) -> u64 { self.capacity }
+
+    fn read_block(&mut self, logical: u64, buf: &mut block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        if logical >= self.capacity {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        self.session.read(self.id, logical, buf).map_err(block_error)
+    }
+
+    fn write_block(&mut self, logical: u64, buf: &block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        if logical >= self.capacity {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        self.session.write(self.id, logical, buf).map(|_| ()).map_err(block_error)
+    }
+
+    fn flush(&mut self) -> Result<(), block_dev::BlockError> {
+        // Every successful write already completed the full durable commit.
+        self.session.check().map_err(block_error)
+    }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8])
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        let size = block_dev::BLOCK_SIZE;
+        if buf.len() % size != 0
+            || start.checked_add((buf.len() / size) as u64).is_none_or(|end| end > self.capacity)
+        {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        self.session.check().map_err(block_error)?;
+        for (i, chunk) in buf.chunks_exact_mut(size).enumerate() {
+            let block: &mut block_dev::Block = chunk.try_into()
+                .map_err(|_| block_dev::BlockError::OutOfRange)?;
+            if let Err(e) = self.read_block(start + i as u64, block) {
+                buf.fill(0);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -626,6 +702,41 @@ mod tests {
         assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
         s.read(3, 0, &mut buf).unwrap();
         assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn virtual_block_devices_are_isolated_and_bound_checked() {
+        use block_dev::{BlockDevice, BlockError};
+        let mut s = data_initial();
+        let data = [0x68; DATA_BLOCK_BYTES];
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        {
+            let mut root = s.volume(1).unwrap();
+            assert_eq!(root.block_count(), 200);
+            root.write_block(0, &data).unwrap();
+            root.flush().unwrap();
+            root.read_block(0, &mut buf).unwrap();
+            assert_eq!(buf, data);
+            assert_eq!(root.write_block(200, &data), Err(BlockError::OutOfRange));
+            assert_eq!(root.read_block(200, &mut buf), Err(BlockError::OutOfRange));
+            assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+            let mut range = [0xff; DATA_BLOCK_BYTES * 2];
+            assert_eq!(root.read_blocks(u64::MAX, &mut range), Err(BlockError::OutOfRange));
+            assert_eq!(range, [0; DATA_BLOCK_BYTES * 2]);
+            root.read_blocks(0, &mut range).unwrap();
+            assert_eq!(&range[..DATA_BLOCK_BYTES], &data);
+            assert_eq!(&range[DATA_BLOCK_BYTES..], &[0x73; DATA_BLOCK_BYTES]);
+        }
+        {
+            let mut models = s.volume(2).unwrap();
+            models.read_block(0, &mut buf).unwrap();
+            assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+            models.write_block(0, &[0x34; DATA_BLOCK_BYTES]).unwrap();
+        }
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, data);
+        s.read(2, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x34; DATA_BLOCK_BYTES]);
     }
 
     #[test]
