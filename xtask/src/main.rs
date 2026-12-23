@@ -73,6 +73,7 @@ fn main() {
             args.push("--agente-forja".into());
             test_llm_api::run(&args);
         }
+        "test-storage-pool-nvme" => test::run_storage_pool_nvme(),
         "test" => {
             test::run();
             if matches!(
