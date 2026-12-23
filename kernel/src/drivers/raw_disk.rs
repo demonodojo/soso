@@ -229,9 +229,10 @@ pub fn read(id: u32, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
         return Err(-soso_abi::EINVAL);
     }
     let id = RawId::from_u32(id).ok_or(-soso_abi::EINVAL)?;
-    // Raw reads would bypass v12 DAC, including private file contents.
+    // Raw reads would bypass v12 DAC, including private file contents. The
+    // root may be on either NVMe, and the other disk is not ours to touch.
     // Offline rescue is a separate boot, with no mounted v12 root.
-    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Virtio0) {
+    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Nvme1 | RawId::Virtio0) {
         return Err(-soso_abi::EACCES);
     }
     for (i, part) in buf.chunks_mut(MAX_XFER).enumerate() {
@@ -251,7 +252,7 @@ pub fn write(id: u32, lba: u64, buf: &[u8]) -> Result<(), i64> {
     // A standalone experimental primary v12 image is not a GPT live disk.
     // Block raw writes to the selected root NVMe even from a privileged
     // kernel caller during the read-only physical bootstrap test.
-    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Virtio0) {
+    if crate::task::v12_io::root_test() && matches!(id, RawId::Nvme0 | RawId::Nvme1 | RawId::Virtio0) {
         return Err(-soso_abi::EROFS);
     }
     if !writable(id) || probe_content(id) & DISK_FLAG_READONLY != 0 {

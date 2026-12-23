@@ -1276,11 +1276,15 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
             features.push("v12-test-desktop-apps");
         }
     }
-    if a1 { features.push("v12-a1-desktop"); }
+    // A1 boots exactly the kernel that ships: the live profile, no extras.
+    if a1 {
+        crate::desktop_digests(root)?;
+        features.clear();
+    }
     if guest_write { features.push("v12-test-ota-guest-write"); }
     else if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
-    let boot=crate::build_image_with_extra_features(&crate::drivers::profile_from_env_or_args(),
-        false,&features);
+    let profile=if a1 {crate::drivers::preset_live_usb()} else {crate::drivers::profile_from_env_or_args()};
+    let boot=crate::build_image_with_extra_features(&profile,false,&features);
     let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {
     let tagged=guest_write && name.starts_with("OVMF_VARS-v12-ota-guest-tagged-");
     if tagged && disk!=dir.join("nvme-v12-ota-native-layout.img").as_path() {

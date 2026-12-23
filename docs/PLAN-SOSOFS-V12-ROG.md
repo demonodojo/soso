@@ -437,6 +437,22 @@ ESP. El ciclo A2 de QEMU sustituye un fichero de 68 MiB, así que CI
 también lo ejercita aunque no tenga `rustc`.
 
 
+## Camino a la ROG sin USB (2026-12-23)
+
+- [x] **R1. Un solo kernel para v11 y v12.** `live-usb` incluye
+  `v12-installed-root` y `v12-a1-desktop`; el superbloque decide la ruta y no hay
+  escritor OTA ni privilegios de prueba. `test-install-v12-a1` arranca ese mismo
+  kernel, sin features añadidas, y `test-update` cubre las raíces v11. Las dos
+  suites pasan en QEMU. Con raíz v12 el acceso raw queda cerrado en ambos NVMe:
+  antes sólo lo estaba el primero, y en la ROG la raíz está en el segundo.
+- [ ] **R2. Conversión v11→v12 al arrancar, pedida por `soso-update`.** Sin USB,
+  con copia para volver a v11 y recuperable tras un corte en cualquier punto.
+- [ ] **R3. OTA A2 en el kernel normal**, fuera de la feature de pruebas.
+- [ ] **R4. Uso habitual en v12:** GPU para `ask` y el compositor, importación y
+  borrado de modelos, audio y apagado, con capacidades concedidas por servicio.
+  Sin esto `ask` iría por CPU en la ROG.
+- [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
+
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
 El alcance A1 está congelado en el PR #246. El objetivo es usar la raíz

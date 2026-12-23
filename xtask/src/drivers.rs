@@ -97,6 +97,11 @@ pub fn preset_live_usb() -> DriverProfile {
             "drv-live-disk".into(),
             "drv-gpu-nvidia".into(),
             "drv-hda".into(),
+            // One kernel for both installed formats. The superblock found on
+            // disk selects the path; a v11 root never enters the v12 one.
+            // No OTA writer and no test privileges.
+            "v12-installed-root".into(),
+            "v12-a1-desktop".into(),
         ],
         lxdde_ports: vec!["nouveau".into(), "iwlwifi".into()],
         lxdde_mode: Some("nouveau,iwlwifi".into()),
@@ -106,15 +111,9 @@ pub fn preset_live_usb() -> DriverProfile {
     }
 }
 
-/// ROG A1 frontier candidate: same hardware support as the live image,
-/// plus the ordinary installed-root reader/writer. No OTA transport or
-/// test-only privileges. Keep default presets unchanged.
-pub fn preset_live_usb_a1() -> DriverProfile {
-    let mut profile=preset_live_usb();
-    profile.kernel_features.push("v12-installed-root".into());
-    profile.kernel_features.push("v12-a1-desktop".into());
-    profile
-}
+/// Former A1 candidate name, now the same kernel as `live-usb`. Kept so that
+/// a release built under it still goes to its own directory, unpublished.
+pub fn preset_live_usb_a1() -> DriverProfile { preset_live_usb() }
 
 /// Steam Deck OLED: sin NVIDIA ni Intel WiFi, con ath11k.
 ///
@@ -543,15 +542,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 mod a1_profile_tests {
     use super::*;
     #[test]
-    fn frontier_profile_only_adds_installed_root_and_desktop_to_existing_hardware_profile() {
-        let legacy=preset_live_usb();
+    fn live_profile_boots_installed_v12_without_ota_writer_or_test_features() {
+        let live=preset_live_usb();
+        let v12:Vec<_>=live.kernel_features.iter().filter(|f|f.starts_with("v12-")).map(String::as_str).collect();
+        assert_eq!(v12,vec!["v12-installed-root","v12-a1-desktop"]);
         let a1=profile_from_arg("live-usb-a1");
-        let extra:Vec<_>=a1.kernel_features.iter().filter(|f|!legacy.kernel_features.contains(f)).map(String::as_str).collect();
-        assert_eq!(extra,vec!["v12-installed-root","v12-a1-desktop"]);
-        assert_eq!(a1.lxdde_ports,legacy.lxdde_ports);
-        assert_eq!(a1.lxdde_mode,legacy.lxdde_mode);
-        assert_eq!(a1.firmware_exclude,legacy.firmware_exclude);
-        assert!(!legacy.kernel_features.iter().any(|f|f.starts_with("v12-")));
+        assert_eq!(a1.kernel_features,live.kernel_features);
+        assert_eq!(a1.lxdde_ports,live.lxdde_ports);
+        assert_eq!(a1.lxdde_mode,live.lxdde_mode);
+        assert_eq!(a1.firmware_exclude,live.firmware_exclude);
         assert!(!preset_all().kernel_features.iter().any(|f|f.starts_with("v12-")));
     }
 }

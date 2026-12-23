@@ -918,9 +918,17 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     }
     // Explicit desktop profiles pin the host-built executable and its DSOs.
     // The guest must load exactly these bytes from its v12 root.
-    if feats.iter().any(|f| f == "v12-a1-desktop" || f == "v12-test-desktop" || f == "v12-test-desktop-apps") {
-        let (main, libs) = desktop_digests(&root)
-            .expect("desktop probe requires trusted host-built WM and native DSO closure");
+    let probe = feats.iter().any(|f| f == "v12-test-desktop" || f == "v12-test-desktop-apps");
+    let digests = if probe || feats.iter().any(|f| f == "v12-a1-desktop") {
+        match desktop_digests(&root) {
+            Ok(d) => Some(d),
+            Err(e) if probe => panic!("desktop probe requires trusted host-built WM and native DSO closure: {e}"),
+            // The normal kernel still builds without the Sal desktop; it then
+            // refuses to start one on a v12 root. `release` does not allow it.
+            Err(e) => { eprintln!("aviso: kernel sin escritorio para raíces v12 ({e})"); None }
+        }
+    } else { None };
+    if let Some((main, libs)) = digests {
         let manifest = libs.iter().map(|(name,digest)| format!("{name}={digest}"))
             .collect::<Vec<_>>().join("\n");
         cmd.env("SOSO_V12_WM_SHA256", main);

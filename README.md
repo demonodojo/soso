@@ -26,11 +26,11 @@ Operational docs (Spanish): [`docs/GUIA-OPERATIVA.md`](docs/GUIA-OPERATIVA.md),
 
 The current priority is stabilizing the existing v12 root implementation in
 [PR #246](https://github.com/demonodojo/soso/pull/246), not adding features.
-The opt-in `live-usb-a1` profile is intended for a future ROG migration:
-writable root, normal boot, shell/SSH, basic desktop (CPU composition), usual
-applications and existing read-only models. OTA is disabled in this profile;
-advanced OTA, GPU optimization and container integration are deferred.
-The default remains v11. No physical migration is certified.
+The normal `live-usb` kernel boots both formats: the superblock on disk
+decides, and v11 roots keep their usual path. On a v12 root it offers a
+writable root, shell/SSH, basic desktop (CPU composition), usual applications
+and read-only models. OTA, GPU access and container integration are still
+disabled there. New installations remain v11. No physical migration is certified.
 
 Developers can run `cargo xtask sal-build` followed by
 `cargo xtask test-install-v12-a1` on disposable QEMU images. Full CI and

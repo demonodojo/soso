@@ -17,7 +17,9 @@ que siguen son históricos.
 PR [#246](https://github.com/demonodojo/soso/pull/246): implementación
 candidata acumulada, alcance congelado y estabilización pendiente.
 No se acredita todavía el arranque instalado ni la migración física.
-Perfil opt-in `live-usb-a1`, OTA deshabilitada, v11 por defecto.
+Desde el 2026-12-23 el kernel normal (`live-usb`) arranca raíces v11 y v12
+instaladas según el superbloque; en v12, OTA y GPU deshabilitadas. Se sigue
+instalando v11.
 Prioridad: CI completo, regresiones, copia/restauración verificadas
 y hardware desechable. A2 (OTA) y B (contenedores avanzados) se aplazan.
 [Plan y criterios](PLAN-SOSOFS-V12-ROG.md).

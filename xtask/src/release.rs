@@ -32,9 +32,9 @@ enum Bump {
 pub fn run(args: &[String]) {
     let (publish, bump) = parse_args(args);
     let (profile, perfil_nombre) = live_profile();
-    let a1=profile.kernel_features.iter().any(|f|f=="v12-installed-root");
-    // A1 is a frontier candidate until its acceptance is complete.
-    // Do not publish it as the normal/latest OTA release or bump VERSION.
+    // The normal profile already reads both root formats. The old candidate
+    // name stays a local-only package, never the latest OTA release.
+    let a1=perfil_nombre.trim().eq_ignore_ascii_case("live-usb-a1");
     if a1 && (publish || bump.is_some()) {
         eprintln!("release: live-usb-a1 aún es candidata; sólo empaquetado local, sin --publish ni --bump");
         exit(2);
@@ -57,6 +57,13 @@ pub fn run(args: &[String]) {
     }
 
     crate::build_user();
+    // Without the WM digest the kernel would refuse the desktop on a v12 root.
+    if profile.kernel_features.iter().any(|f| f == "v12-a1-desktop") {
+        if let Err(e) = crate::desktop_digests(&root) {
+            eprintln!("release: ABORTADO — sin escritorio verificable para la raíz v12: {e}");
+            exit(1);
+        }
+    }
     let _ = crate::build_image_with_profile(&profile, true);
     crate::mkfs_rootfs_with_profile(true, &profile, crate::RootfsImgMode::PackOnly);
 

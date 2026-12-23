@@ -27,7 +27,8 @@ v12-test-overlay = ["v12-test-namespace"]
 # Explicit candidate root path for distribution bring-up (V3). Off by default;
 # only standalone v12 root, no legacy mount, no installed GPT/live activation.
 v12-root = ["drv-virtio-blk", "drv-nvme"]
-# Opt-in installed GPT candidate, NVMe slot 0 only. Not a release default.
+# Installed v12 GPT root, on either NVMe. Part of the live-usb profile: the
+# on-disk format decides at boot, and v11 roots keep the legacy path.
 v12-installed-root = ["v12-root", "drv-live-disk"]
 # A1 installed-root interactive desktop, pinned WM, no OTA or test privileges.
 v12-a1-desktop = ["v12-installed-root"]
