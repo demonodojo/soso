@@ -466,6 +466,51 @@ physical-device slot layout and test adapter with real block geometry,
 then design existing-block writes and safe discard before integrating
 legacy filesystems. Finish the P0 storage/boot audit.
 
+### Prototype F: block-addressed image adapter (2026-12-23)
+
+Branch synchronized with main at 65282d672663163f04e95bd56d28ffbff24aa84d
+(main 963a629404f577e9efbccd8955a7fcac809caee8). Existing pool commits
+were preserved by PR #253. The common block-dev trait is unchanged.
+
+`crates/soso-storage-pool/src/device.rs` adds an experimental adapter
+over block_dev::BlockDevice with checked geometry and independent slots:
+each contains a dedicated 4 KiB marker block and up to 256 payload
+blocks (1 MiB); two slots occupy 514 blocks. The data region follows.
+The bounded region may start at a nonzero LBA and must fit the supplied
+device with at least one data block. Metadata and data I/O cannot access
+the surrounding region. Data mappings use absolute device LBAs.
+Multi-block metadata payloads are read/written in order, and the final
+partial block is zero-padded. The adapter invalidates underlying cache
+entries on access and delegates durable flush to the device.
+
+Explicit initialization checks that allocator geometry matches the data
+region and uses the existing blank-marker/empty-allocation rule. Opening
+a session supplies the same independently validated geometry. A blank
+marker pair does NOT establish that an actual disk is safe to format.
+No discovery, production mkfs, partition changes, kernel mounts or real
+hardware I/O are added. The prototype is for disposable images only.
+A real device must guarantee exclusive ownership, disjoint slots and
+durable flush, and the current cache invalidation/flush behavior still
+requires audit on actual NVMe/virtio implementations.
+
+Four new tests written: checked geometry and boundary rejection; full
+1 MiB payload spanning blocks without touching the other slot and partial
+block padding; image remount, release/quarantine/reuse and guard blocks;
+and block-addressed volatile/durable image with 18 fault outcomes across
+nine write/flush boundaries, checking payload contents, holes, poisoning
+and guard blocks. This is separate from the earlier abstract SlotIo
+simulator. Total authored tests: 26. None executed; rustc and cargo are
+not available on PATH in the current environment. No claim of passing
+compilation or crash validation. Workspace lock entry updated to include
+the local block-dev dependency.
+
+Next: compile/test and fix findings; add multi-block payload interruption
+tests and review marker corruption/fallback assumptions, then implement
+existing-block writes and safe range discard semantics before a virtual
+BlockDevice view. Complete P0 audit of real device, boot, VFS and OTA
+call sites before integrating SosoFS or SosoMFS. No acceptance gate
+is closed.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -488,6 +533,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-22 | P1.2 / P1.3 image prototype | Partial, untested | 91adccd86ba45168bcf6958efd759677918e8a3a codec; e809a0d02d44e3b64a397bcee883ecba5d4e7f68 module registration. Four additional tests; next two-slot recovery model and deferred frees. |
 | 2026-12-22 | P1.3 / P1.5 transaction prototype | Partial, untested | 9b4a1b5 shared CRC; 57bff13 two-slot model; 6d709e4 retirement/overflow tests; ee269f0 module registration. Six new tests authored. Next: fake data-device I/O ordering and quarantine accounting, focused Rust checks and remaining P0 audit. |
 | 2026-12-23 | P1.3 / P1.4 / P1.5 data prototype | Partial, untested | 34318ba3521f283d7847c2791d37ac3b9b4652a1 exclusive data session and quarantine; b08ee0fe856e63bcd6d9694a89461dd0b181cdf6 fake-device tests. Three tests authored (18 data/metadata cut outcomes). Next: focused Rust checks, physical slot adapter, fallback review and remaining P0 audit. |
+| 2026-12-23 | P1.3 / P1.5 block adapter | Partial, untested | 249cca1 dependency; 740dedc lock; c41a96e adapter; 308fd7e module registration; 5376c69 fault tests. Four tests authored (18 additional fault outcomes). Next: focused Rust checks, multi-block crash tests, existing-block writes and safe discard design. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
