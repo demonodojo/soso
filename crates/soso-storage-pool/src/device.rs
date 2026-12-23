@@ -480,6 +480,38 @@ mod tests {
     }
 
     #[test]
+    fn native_and_legacy_adapters_share_the_same_disk_format() {
+        let pages = METADATA_BLOCKS + 8;
+        let g = Geometry::new(0, pages, pages).unwrap();
+        for bytes in [512, 4096] {
+            let mut disk = MemBlockDevice::new(pages);
+            let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+            a.create_volume(1, 16).unwrap();
+            let mut dev = Adapter::new(Borrowed(&mut disk), g).unwrap();
+            dev.initialize_empty(&a).unwrap();
+            let mut s = dev.open_session().unwrap();
+            s.write(1, 0, &[0x41; BLOCK_SIZE]).unwrap();
+            drop(s);
+
+            let mut image = NativeImage::new(bytes, pages * (BLOCK_SIZE / bytes) as u64);
+            image.working.copy_from_slice(disk.data());
+            image.durable.clone_from(&image.working);
+            let mut s = SectorAdapter::new(&mut image, g).unwrap().open_session().unwrap();
+            let mut buf = [0; BLOCK_SIZE];
+            s.read(1, 0, &mut buf).unwrap();
+            assert_eq!(buf, [0x41; BLOCK_SIZE]);
+            s.write(1, 0, &[0x42; BLOCK_SIZE]).unwrap();
+            drop(s);
+
+            disk.data_mut().copy_from_slice(&image.durable);
+            let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+            assert_eq!(s.generation(), Ok(3));
+            s.read(1, 0, &mut buf).unwrap();
+            assert_eq!(buf, [0x42; BLOCK_SIZE]);
+        }
+    }
+
+    #[test]
     fn sector_cuts_recover_complete_generation_with_safe_deferred_reuse() {
         use block_dev::BlockDevice;
         for bytes in [512, 4096] {
@@ -557,6 +589,15 @@ mod tests {
                         drop(s);
                         assert!(failed.durable[..BLOCK_SIZE].iter().all(|&b| b == 0x81));
                         assert!(failed.durable[end..].iter().all(|&b| b == 0x82));
+                        // If retirement never reached media, the older
+                        // marker and its data must both remain intact.
+                        if (cut == 1 && !persist) || (cut == 2 && !eager && !persist) {
+                            let marker = g.marker_lba(0).unwrap() as usize * BLOCK_SIZE;
+                            assert_eq!(&failed.durable[marker..marker + MARKER_BYTES],
+                                &image.durable[marker..marker + MARKER_BYTES]);
+                            let first = g.data_start() as usize * BLOCK_SIZE;
+                            assert!(failed.durable[first..first + BLOCK_SIZE].iter().all(|&b| b == 0x73));
+                        }
                     }
                 }
             }
