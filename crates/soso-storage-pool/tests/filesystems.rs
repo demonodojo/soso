@@ -340,6 +340,90 @@ fn streaming_model_builder_exceeds_ram_batch_limit_and_remounts() {
 }
 
 #[test]
+fn streaming_import_source_exceeds_ram_batch_and_aborts_short_input() {
+    use sosomfs::{Catalog, ImportError, Superblock, VolumeDesc};
+    use soso_storage_pool::commit::MAX_BATCH_BLOCKS;
+    let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 400);
+    let g = Geometry::new(0, disk.block_count(), disk.block_count()).unwrap();
+    let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+    a.create_volume(ROOT, ROOT_BLOCKS).unwrap();
+    a.create_volume(MODELS, MODEL_BLOCKS).unwrap();
+    a.set_policy(ROOT, Policy { limit: 64, guarantee: 48 }).unwrap();
+    let mut adapter = Adapter::new(Borrowed(&mut disk), g).unwrap();
+    adapter.initialize_empty(&a).unwrap();
+    let mut s = adapter.open_session().unwrap();
+    let sb = Superblock {
+        generation: 1, block_size: BLOCK_SIZE as u32, total_blocks: MODEL_BLOCKS,
+        catalog_bucket_count: 1, catalog_bucket_root: 2, data_start: 66,
+        volume_count: 1, catalog_blocks: 1,
+        volumes: [VolumeDesc { volume_id: 0, device_slot: 0,
+            start_lba: 0, block_count: MODEL_BLOCKS }; 16],
+    };
+    let catalog = Catalog { models: Vec::new() };
+    {
+        let mut dev = s.streaming_volume(MODELS).unwrap();
+        sosomfs::fs::write_image(&mut dev, &catalog, &sb).unwrap();
+    }
+    let generation = s.generation().unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let (manifest, index, _) = model_files("large", 0x37);
+    let len = (MAX_BATCH_BLOCKS + 32) * BLOCK_SIZE + 17;
+    {
+        let mut dev = s.streaming_volume(MODELS).unwrap();
+        let mut import = ImportSession::begin(sb, catalog.clone(), "large").unwrap();
+        import.put_file(&mut dev, "manifest.som", &manifest).unwrap();
+        import.put_file(&mut dev, "index.som", &index).unwrap();
+        let mut calls = 0;
+        assert_eq!(import.put_file_stream(&mut dev, "shards/data.bin", len, |out| {
+            calls += 1;
+            if calls == 2 { return Err(ImportError::Io); }
+            out.fill(0x99);
+            Ok(())
+        }), Err(ImportError::Io));
+        assert!(matches!(import.commit(&mut dev), Err(ImportError::Io)));
+        dev.abort().unwrap();
+    }
+    assert_eq!(s.generation(), Ok(generation));
+    assert_eq!(s.snapshot().unwrap(), snapshot);
+    {
+        let fs = Sosomfs::mount_checked_single(SingleDev::new(s.volume(MODELS).unwrap()), 8).unwrap();
+        assert!(fs.catalog_ref().find_model("large").is_none());
+    }
+    {
+        let mut dev = s.streaming_volume(MODELS).unwrap();
+        let mut import = ImportSession::begin(sb, catalog, "large").unwrap();
+        import.put_file(&mut dev, "manifest.som", &manifest).unwrap();
+        import.put_file(&mut dev, "index.som", &index).unwrap();
+        // Generate the source incrementally, no full payload allocation.
+        let mut offset = 0usize;
+        import.put_file_stream(&mut dev, "shards/data.bin", len, |out| {
+            assert!(out.len() <= BLOCK_SIZE);
+            for b in out { *b = (offset % 251) as u8; offset += 1; }
+            Ok(())
+        }).unwrap();
+        assert_eq!(offset, len);
+        import.commit(&mut dev).unwrap();
+    }
+    assert_eq!(s.generation(), Ok(generation + 1));
+    assert_eq!(s.space().unwrap().reserved_free, 48);
+    assert!(s.snapshot().unwrap().volumes[1].extents.len() < 16);
+    drop(s);
+    let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+    let mut fs = Sosomfs::mount_checked_single(SingleDev::new(s.volume(MODELS).unwrap()), 8).unwrap();
+    let shard = fs.shard_for_path("/models/large/shards/data.bin").unwrap();
+    assert_eq!(shard.byte_len, len.div_ceil(BLOCK_SIZE) as u64 * BLOCK_SIZE as u64);
+    let mut buf = [0; BLOCK_SIZE];
+    for start in [0, BLOCK_SIZE - 7, len - 17] {
+        let size = (shard.byte_len as usize - start).min(buf.len());
+        fs.read_range_checked(&shard, start, &mut buf[..size]).unwrap();
+        for (i, &b) in buf[..size].iter().enumerate() {
+            let at = start + i;
+            assert_eq!(b, if at < len { (at % 251) as u8 } else { 0 });
+        }
+    }
+}
+
+#[test]
 fn pressure_from_disposable_volume_cannot_consume_root_guarantee() {
     // The pressure producer is deliberately NOT a mounted filesystem:
     // discard is still unsafe without an upper-layer lifetime contract.
