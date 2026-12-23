@@ -1710,6 +1710,9 @@ name = "soso-storage-pool"
 version = "0.1.0"
 dependencies = [
  "block-dev",
+ "sosofs",
+ "sosomfs",
+ "sosomodel",
 ]
 
 [[package]]
