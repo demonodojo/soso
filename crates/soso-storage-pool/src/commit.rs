@@ -376,6 +376,24 @@ impl<D: DataIo> DataSession<D> {
         })
     }
 
+    /// Exclusive streaming device for one transaction at a time. Full blocks
+    /// go directly to unreferenced physical storage; only extent metadata
+    /// is retained in RAM. Flush publishes the candidate; abort never does.
+    pub fn streaming_volume(&mut self, id: VolumeId)
+        -> Result<StreamingVolume<'_, D>, CommitError>
+    {
+        self.check()?;
+        let capacity = self.active.allocator.usage(id)
+            .map_err(CommitError::Allocation)?.capacity;
+        let old = &self.active.allocator;
+        let candidate = Allocator::restore(old.start, old.total, &old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        Ok(StreamingVolume {
+            session: self, id, capacity, candidate: Some(candidate),
+            started: false, failed: false,
+        })
+    }
+
     /// Publish one bounded set of distinct logical writes. Allocate holes
     /// first, then select ALL replacement destinations from the remaining
     /// free map before releasing any active mapping. This preserves the
@@ -653,6 +671,231 @@ impl<D: DataIo> block_dev::BlockDevice for BufferedVolume<'_, D> {
     {
         buf.fill(0);
         self.healthy()?;
+        let size = block_dev::BLOCK_SIZE;
+        if buf.len() % size != 0
+            || start.checked_add((buf.len() / size) as u64).is_none_or(|end| end > self.capacity)
+        {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        for (i, chunk) in buf.chunks_exact_mut(size).enumerate() {
+            let block: &mut block_dev::Block = chunk.try_into()
+                .map_err(|_| block_dev::BlockError::OutOfRange)?;
+            if let Err(e) = self.read_block(start + i as u64, block) {
+                buf.fill(0);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Experimental streaming transaction. No data payload is retained in RAM.
+/// The active map is immutable until flush. Only newly staged extents can
+/// be merged, and only if logical and physical ranges are both contiguous.
+/// The image codec still bounds the number of extents (not disk capacity).
+pub struct StreamingVolume<'a, D: DataIo> {
+    session: &'a mut DataSession<D>,
+    id: VolumeId,
+    capacity: u64,
+    candidate: Option<Allocator>,
+    started: bool,
+    failed: bool,
+}
+
+impl<D: DataIo> StreamingVolume<'_, D> {
+    fn healthy(&self) -> Result<(), CommitError> {
+        self.session.check()?;
+        if self.failed { return Err(CommitError::Poisoned); }
+        Ok(())
+    }
+
+    fn ensure_candidate(&mut self) -> Result<(), CommitError> {
+        if self.candidate.is_none() {
+            let old = &self.session.active.allocator;
+            self.candidate = Some(Allocator::restore(old.start, old.total, &old.snapshot())
+                .map_err(CommitError::Allocation)?);
+        }
+        Ok(())
+    }
+
+    /// Find a destination that is free in BOTH maps. The candidate can
+    /// contain released active blocks, which must never be overwritten.
+    fn stage_mapping(&mut self, logical: u64) -> Result<u64, CommitError> {
+        self.ensure_candidate()?;
+        let old = &self.session.active.allocator;
+        let candidate = self.candidate.as_mut().expect("candidate");
+        let before = old.translate(self.id, logical).map_err(CommitError::Allocation)?;
+        let current = candidate.translate(self.id, logical).map_err(CommitError::Allocation)?;
+        if let Some(p) = current {
+            if Some(p) != before { return Ok(p); } // already staged
+        }
+        let retired = retired_blocks(old, candidate);
+        let safe_free = candidate.free_blocks().checked_sub(retired)
+            .ok_or(CommitError::Corrupt)?;
+        let reserved = candidate.reserved_free_blocks();
+        let shared = safe_free.saturating_sub(reserved);
+        let usage = candidate.usage(self.id).map_err(CommitError::Allocation)?;
+        if safe_free == 0 { return Err(CommitError::Allocation(crate::Error::NoSpace)); }
+        if before.is_some() {
+            if shared == 0 { return Err(CommitError::Allocation(crate::Error::NoSpace)); }
+        } else {
+            if usage.used >= usage.policy.limit {
+                return Err(CommitError::Allocation(crate::Error::QuotaExceeded));
+            }
+            let own = usage.policy.guarantee.saturating_sub(usage.used);
+            if shared == 0 && own == 0 {
+                return Err(CommitError::Allocation(crate::Error::ReservedSpace));
+            }
+            // Prior CoW staging must not leave less free space than the
+            // outstanding guarantees. In particular do not spend another
+            // volume's reserve even when this volume has an unmet guarantee.
+            if safe_free < reserved {
+                return Err(CommitError::Allocation(crate::Error::ReservedSpace));
+            }
+        }
+        let physical = candidate.free.iter().find_map(|(&start, &len)| {
+            let end = start + len;
+            if let Some((&p, &n)) = old.free.range(..=start).next_back() {
+                if p + n > start { return Some(start); }
+            }
+            old.free.range(start..end).next().map(|(&p, _)| p)
+        }).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
+
+        if before.is_some() {
+            candidate.release_range(self.id, logical, 1).map_err(CommitError::Allocation)?;
+        }
+        candidate.restore_extent(self.id, Extent { logical, physical, blocks: 1 })
+            .map_err(CommitError::Allocation)?;
+
+        // Sequential streaming does not create one extent per block.
+        // Never merge across an active mapping boundary.
+        let v = candidate.volumes.get_mut(&self.id).expect("volume");
+        if let Some((_, &prev)) = v.extents.range(..logical).next_back() {
+            if prev.logical + prev.blocks == logical
+                && prev.physical + prev.blocks == physical
+                && !unchanged(old, self.id, prev)
+            {
+                v.extents.remove(&logical);
+                v.extents.get_mut(&prev.logical).expect("previous extent").blocks += 1;
+            }
+        }
+        let count: usize = candidate.volumes.values().map(|v| v.extents.len()).sum();
+        if count > image::MAX_EXTENTS {
+            return Err(CommitError::Image(ImageError::TooLarge));
+        }
+        Ok(physical)
+    }
+
+    fn start_io(&mut self) -> Result<(), CommitError> {
+        if !self.started {
+            self.session.active.generation.checked_add(1)
+                .ok_or(CommitError::GenerationOverflow)?;
+            let slot = 1 - self.session.active.slot;
+            self.session.poisoned = true;
+            self.session.io.write_marker(slot, &[0; MARKER_BYTES])?;
+            self.session.io.flush()?;
+            self.session.quarantined = 0;
+            self.session.poisoned = false;
+            self.started = true;
+        }
+        Ok(())
+    }
+
+    fn stage_write(&mut self, logical: u64, data: &DataBlock) -> Result<(), CommitError> {
+        self.healthy()?;
+        let physical = self.stage_mapping(logical)?;
+        self.start_io()?;
+        self.session.poisoned = true;
+        self.session.io.write_data(physical, data)?;
+        self.session.poisoned = false;
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<(), CommitError> {
+        self.healthy()?;
+        if !self.started { return Ok(()); }
+        let candidate = self.candidate.take().expect("staged candidate");
+        validate_transition(&self.session.active.allocator, &candidate)?;
+        let next = self.session.active.generation.checked_add(1)
+            .ok_or(CommitError::GenerationOverflow)?;
+        let payload = image::encode(&candidate, next)?;
+        let quarantined = retired_blocks(&self.session.active.allocator, &candidate);
+        let slot = 1 - self.session.active.slot;
+        self.session.poisoned = true;
+        self.session.io.flush()?;
+        Prepared { io: &mut self.session.io, slot, generation: next, payload }.publish()?;
+        self.session.active = Recovered { generation: next, slot, allocator: candidate };
+        self.session.quarantined = quarantined;
+        self.session.poisoned = false;
+        self.started = false;
+        Ok(())
+    }
+
+    /// Drain successfully staged writes without exposing them. If a
+    /// device error made their outcome uncertain, recovery is required.
+    /// No implicit flush or commit takes place in Drop.
+    pub fn abort(mut self) -> Result<(), CommitError> {
+        self.session.check()?;
+        if self.started {
+            self.session.poisoned = true;
+            self.session.io.flush()?;
+            self.session.poisoned = false;
+            self.started = false;
+        }
+        Ok(())
+    }
+}
+
+impl<D: DataIo> Drop for StreamingVolume<'_, D> {
+    fn drop(&mut self) {
+        // Unflushed I/O may still be pending. Require a recovered device
+        // before reusing those blocks unless explicit abort drained it.
+        if self.started { self.session.poisoned = true; }
+    }
+}
+
+impl<D: DataIo> block_dev::BlockDevice for StreamingVolume<'_, D> {
+    fn block_count(&self) -> u64 { self.capacity }
+
+    fn read_block(&mut self, logical: u64, buf: &mut block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        self.healthy().map_err(block_error)?;
+        let map = self.candidate.as_ref().unwrap_or(&self.session.active.allocator);
+        let physical = map.translate(self.id, logical)
+            .map_err(|e| block_error(CommitError::Allocation(e)))?;
+        if let Some(p) = physical {
+            if let Err(e) = self.session.io.read_data(p, buf) {
+                buf.fill(0);
+                self.session.poisoned = true;
+                return Err(block_error(e));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, logical: u64, buf: &block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        match self.stage_write(logical, buf) {
+            Ok(()) => Ok(()),
+            Err(e) => { self.failed = true; Err(block_error(e)) }
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), block_dev::BlockError> {
+        match self.publish() {
+            Ok(()) => Ok(()),
+            Err(e) => { self.failed = true; Err(block_error(e)) }
+        }
+    }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8])
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        self.healthy().map_err(block_error)?;
         let size = block_dev::BLOCK_SIZE;
         if buf.len() % size != 0
             || start.checked_add((buf.len() / size) as u64).is_none_or(|end| end > self.capacity)
