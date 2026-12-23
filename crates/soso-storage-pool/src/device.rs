@@ -174,6 +174,149 @@ impl<D: BlockDevice> DataIo for Adapter<D> {
     }
 }
 
+/// Native-sector transport contract for the experimental pool. Geometry
+/// must remain fixed during exclusive ownership. A successful flush makes
+/// all preceding writes durable. An atomic sector write may survive a
+/// failed operation as either its complete old or complete new contents,
+/// never a mixture; failures must not damage other aligned 4 KiB pages.
+/// Implementors must establish this from transport/device evidence, not
+/// infer it merely from the reported logical sector size.
+pub trait SectorDevice {
+    fn sector_bytes(&self) -> usize;
+    fn sector_count(&self) -> u64;
+    fn atomic_sector_writes(&self) -> bool;
+    fn read_sector(&mut self, sector: u64, out: &mut [u8]) -> Result<(), block_dev::BlockError>;
+    fn write_sector(&mut self, sector: u64, data: &[u8]) -> Result<(), block_dev::BlockError>;
+    fn flush(&mut self) -> Result<(), block_dev::BlockError>;
+}
+
+/// Translate a whole number of native sectors into the existing 4 KiB
+/// BlockDevice interface. No read-modify-write, and no partial final page.
+struct SectorBlocks<S> {
+    dev: S,
+    bytes: usize,
+    per_block: u64,
+    blocks: u64,
+}
+
+impl<S: SectorDevice> SectorBlocks<S> {
+    fn new(dev: S) -> Result<Self, CommitError> {
+        let bytes = dev.sector_bytes();
+        if !matches!(bytes, 512 | 4096) || !dev.atomic_sector_writes() {
+            return Err(CommitError::Geometry);
+        }
+        let per_block = (BLOCK_SIZE / bytes) as u64;
+        let blocks = dev.sector_count() / per_block;
+        Ok(Self { dev, bytes, per_block, blocks })
+    }
+
+    fn first_sector(&self, block: u64) -> Result<u64, block_dev::BlockError> {
+        if block >= self.blocks {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        block.checked_mul(self.per_block).ok_or(block_dev::BlockError::OutOfRange)
+    }
+}
+
+impl<S: SectorDevice> BlockDevice for SectorBlocks<S> {
+    fn block_count(&self) -> u64 { self.blocks }
+
+    fn read_block(&mut self, block: u64, buf: &mut Block) -> Result<(), block_dev::BlockError> {
+        buf.fill(0);
+        let first = self.first_sector(block)?;
+        for (i, chunk) in buf.chunks_exact_mut(self.bytes).enumerate() {
+            if let Err(e) = self.dev.read_sector(first + i as u64, chunk) {
+                buf.fill(0);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, block: u64, buf: &Block) -> Result<(), block_dev::BlockError> {
+        let first = self.first_sector(block)?;
+        for (i, chunk) in buf.chunks_exact(self.bytes).enumerate() {
+            self.dev.write_sector(first + i as u64, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), block_dev::BlockError> { self.dev.flush() }
+}
+
+/// Sector-aware variant of Adapter. The on-disk geometry and the 32-byte
+/// marker are unchanged. Only the first native sector of each dedicated
+/// marker page is read or written. Payload and data still use 4 KiB pages.
+/// Both retirement and publication use exactly one native sector followed
+/// by the existing protocol's flush. The remaining bytes of that marker
+/// page are reserved and ignored. No kernel/NVMe binding is supplied here.
+pub struct SectorAdapter<S: SectorDevice> {
+    inner: Adapter<SectorBlocks<S>>,
+}
+
+impl<S: SectorDevice> SectorAdapter<S> {
+    pub fn new(dev: S, geometry: Geometry) -> Result<Self, CommitError> {
+        Ok(Self { inner: Adapter::new(SectorBlocks::new(dev)?, geometry)? })
+    }
+
+    /// The region must start on a 4 KiB boundary in the original device.
+    /// Input coordinates here are 4 KiB pages, not native sectors.
+    pub fn initialize_empty(&mut self, allocator: &Allocator) -> Result<u64, CommitError> {
+        let g = self.inner.geometry;
+        if allocator.start != g.data_start() || allocator.total != g.data_blocks() {
+            return Err(CommitError::Geometry);
+        }
+        commit::initialize(self, allocator)
+    }
+
+    pub fn open_session(self) -> Result<DataSession<Self>, CommitError> {
+        let g = self.inner.geometry;
+        DataSession::open(self, g.data_start(), g.data_blocks())
+    }
+}
+
+impl<S: SectorDevice> SlotIo for SectorAdapter<S> {
+    fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError> {
+        let page = self.inner.geometry.marker_lba(slot)?;
+        let dev = &mut self.inner.dev;
+        let sector = dev.first_sector(page).map_err(|_| CommitError::Geometry)?;
+        let mut buf = [0; BLOCK_SIZE];
+        dev.dev.read_sector(sector, &mut buf[..dev.bytes]).map_err(|_| CommitError::Io)?;
+        let mut marker = [0; MARKER_BYTES];
+        marker.copy_from_slice(&buf[..MARKER_BYTES]);
+        Ok(marker)
+    }
+
+    fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError> {
+        let page = self.inner.geometry.marker_lba(slot)?;
+        let dev = &mut self.inner.dev;
+        let sector = dev.first_sector(page).map_err(|_| CommitError::Geometry)?;
+        let mut buf = [0; BLOCK_SIZE];
+        buf[..MARKER_BYTES].copy_from_slice(marker);
+        dev.dev.write_sector(sector, &buf[..dev.bytes]).map_err(|_| CommitError::Io)
+    }
+
+    fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError> {
+        self.inner.read_payload(slot, bytes)
+    }
+
+    fn write_payload(&mut self, slot: usize, bytes: &[u8]) -> Result<(), CommitError> {
+        self.inner.write_payload(slot, bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), CommitError> { self.inner.flush() }
+}
+
+impl<S: SectorDevice> DataIo for SectorAdapter<S> {
+    fn read_data(&mut self, physical: u64, block: &mut DataBlock) -> Result<(), CommitError> {
+        self.inner.read_data(physical, block)
+    }
+
+    fn write_data(&mut self, physical: u64, block: &DataBlock) -> Result<(), CommitError> {
+        self.inner.write_data(physical, block)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
