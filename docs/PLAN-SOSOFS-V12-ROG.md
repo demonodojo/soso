@@ -208,7 +208,7 @@ habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
 5. El release pack no representa ficheros vacíos; el plan nativo conserva los ficheros
    activos de tamaño cero que no aparecen en el pack, evitando convertirlos en bajas.
    Se añade una regresión unitaria para esta regla.
-6. (Implementado el 2026-12-23, ver «Actualizaciones sucesivas»; ensayo QEMU pendiente.)
+6. (Implementado el 2026-12-23, ver «Actualizaciones sucesivas».)
    La rotación multi-release sigue expresamente bloqueada. El alcance actual valida
    A→B, confirmación y rollback B→A. Actualizar de nuevo tras una operación terminal
    requiere diseñar y probar la política de retención/rotación; no borrar el punto
@@ -405,7 +405,7 @@ OTA nativa, después de A2.6 (ver `PLAN-CAPACIDADES-SSH.md`).
 **Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
 nativa de producción sigue deshabilitada.
 
-**Actualizaciones sucesivas (implementado el 2026-12-23; ensayo QEMU pendiente).**
+**Actualizaciones sucesivas (implementado y ensayado en QEMU el 2026-12-23).**
 El kernel A2 exigía exactamente una operación en el historial, así que una máquina
 v12 sólo podía actualizarse una vez. Ahora se certifica únicamente la operación que
 nombra la decisión EFI, que es la única autoridad; las demás pueden convivir con
@@ -414,7 +414,11 @@ kernel de otra operación (una sucesora que no llegó a armarse) y conserva el k
 instalado, que el kernel contrasta con el diario. Con una decisión pendiente la
 pareja debe coincidir. El cliente retira las operaciones cerradas y sustituidas, o
 no armadas, al preparar la siguiente, y nunca la que nombra la decisión vigente.
-El ensayo es `a2_second_update` (B→C con corte antes de armar, y recogida de B).
+El ensayo es `a2_second_update` (B→C con corte antes de armar, y recogida de B);
+pasa con sectores de 512 B y soso en el segundo NVMe. Su primera ejecución destapó
+que el armado de C se certificaba como si su kernel ya estuviera instalado
+(`ActiveKernel`), porque heredaba el sentido de la decisión anterior confirmada;
+corregido en `b6552deff`. No se ha ensayado aún en placa.
 
 **Ficheros grandes (resuelto el 2026-12-23).** A2 trataba cada fichero como una
 imagen en memoria de 64 MiB como mucho, y las releases reales llevan
