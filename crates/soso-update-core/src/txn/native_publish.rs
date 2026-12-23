@@ -93,7 +93,7 @@ impl TerminalPublication {
         read: impl FnMut(&str, u64) -> Result<Option<super::journal::Contenido>, ()>)
         -> Result<CertifiedPublication, PublishError>
     {
-        verify_pair(&self.next,&self.journal,release,active_kernel,read)?;
+        verify_pair(&self.next,&self.journal,release,active_kernel,is_forward(&self.next),read)?;
         Ok(CertifiedPublication(self))
     }
 
@@ -291,8 +291,11 @@ impl BoundPublication {
     pub fn certify_pair(self,active_release:&[u8],active_kernel:&super::journal::Contenido,
         read:impl FnMut(&str,u64)->Result<Option<super::native_apply::FileImage>,()>)
         ->Result<BoundCertifiedPublication,PublishError> {
-        verify_pair_with_metadata(&self.verify_record,&self.journal,active_release,
-            active_kernel,&self.metadata,read)?;
+        // Arming certifies the untouched root of the closed predecessor: it is
+        // the state *before* this journal, even if that one was Confirmado.
+        let forward=self.next.decision().decision!=Decision::Armado && is_forward(&self.verify_record);
+        verify_pair_in_direction(&self.verify_record,&self.journal,active_release,
+            active_kernel,&self.metadata,forward,read)?;
         Ok(BoundCertifiedPublication(self))
     }
 
@@ -331,7 +334,7 @@ pub fn observe_trial(record:&BootRecord,journal:&Journal,release:&[u8],
         || !record.permite_version(&record.version_anterior) {
         return Err(PublishError::Decision);
     }
-    verify_pair(record,journal,release,active_kernel,read)
+    verify_pair(record,journal,release,active_kernel,is_forward(record),read)
 }
 
 pub fn observe_trial_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
@@ -354,13 +357,24 @@ fn checked_metadata_read(metadata:&super::metadata::NativeMetadata,forward:bool,
     }
 }
 
+/// Whether a decision about this same journal expects its new generation.
+fn is_forward(record:&BootRecord)->bool {
+    matches!(record.decision,Decision::Confirmado|Decision::Probando)
+}
+
 fn verify_pair_with_metadata(record:&BootRecord,journal:&Journal,release:&[u8],
     active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,
+    read:impl FnMut(&str,u64)->Result<Option<super::native_apply::FileImage>,()>)
+    ->Result<(),PublishError> {
+    verify_pair_in_direction(record,journal,release,active_kernel,metadata,is_forward(record),read)
+}
+
+fn verify_pair_in_direction(record:&BootRecord,journal:&Journal,release:&[u8],
+    active_kernel:&super::journal::Contenido,metadata:&super::metadata::NativeMetadata,forward:bool,
     mut read:impl FnMut(&str,u64)->Result<Option<super::native_apply::FileImage>,()>)
     ->Result<(),PublishError> {
     metadata.validate(journal).map_err(|_|PublishError::Journal)?;
-    let forward=matches!(record.decision,Decision::Confirmado|Decision::Probando);
-    verify_pair(record,journal,release,active_kernel,|path,max|
+    verify_pair(record,journal,release,active_kernel,forward,|path,max|
         checked_metadata_read(metadata,forward,path,max,&mut read))?;
     verify_release_kernel_identity(release,active_kernel,forward)
 }
@@ -384,7 +398,7 @@ fn verify_release_kernel_identity(release:&[u8],active_kernel:&super::journal::C
 }
 
 fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
-    active_kernel:&super::journal::Contenido,
+    active_kernel:&super::journal::Contenido,forward:bool,
     mut read:impl FnMut(&str,u64)->Result<Option<super::journal::Contenido>,()>)
     ->Result<(),PublishError>
 {
@@ -395,7 +409,6 @@ fn verify_pair(record:&BootRecord,journal:&Journal,release:&[u8],
         if effective.decision==Decision::Probando {effective.decision=Decision::Confirmado;}
         crate::boot_guard::native_root_release(Some(&effective), release)
             .map_err(|_| PublishError::ActiveRoot)?;
-        let forward = matches!(record.decision,Decision::Confirmado|Decision::Probando);
         let expected = if forward { &journal.kernel_nuevo } else { &journal.kernel_anterior };
         if expected.as_ref() != Some(active_kernel) || active_kernel.size == 0
             || crate::hash::decode_hex_sha256(&active_kernel.hash).is_none() {
@@ -730,6 +743,30 @@ mod tests {
         assert_eq!(armed.decision().version_minima.as_deref(),Some("1.0.0"));
         // The blank file proves nothing about the root: it must still match.
         assert!(arm().certify_pair(&f.new_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).is_err());
+
+        // A second update: the predecessor is a closed A2 operation that left
+        // this root running, by confirming it or by rolling back to it.
+        for (pending,decision,new,old) in [(Decision::Probando,Decision::Confirmado,"1.0.0","0.9.0"),
+            (Decision::Revertir,Decision::Revertido,"1.0.5","1.0.0")] {
+            let mut image=alloc::vec![0;BootLayout::Native.size()];
+            for (decision,seq) in [(pending,8),(decision,9)] {
+                let mut record=BootRecord::nuevo(decision,old_id,new,old,seq).con_punto(old_id);
+                record.elevar_suelo("0.9.0").unwrap();
+                let record=BoundBootRecord::new(record,[3;32],[4;32]).unwrap();
+                let at=record.decision().ranura()*NATIVE_SLOT_SIZE;
+                image[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+            }
+            let arm=||BoundPublication::prepare_arm(&image,[None,Some(raw.as_slice())],
+                &f.manifest,&f.release_raw,crate::sha256(&f.release_raw),&transaction,4096,4096).unwrap();
+            assert!(arm().certify_pair(&f.old_release,&f.new_kernel,|p,m|a2_read(&f,false,p,m)).is_err());
+            assert!(arm().certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,true,p,m)).is_err());
+            let plan=arm().certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+            let mut disk=Disk{image:image.clone(),writes:0,fail:0,fenced:false};
+            BoundSession::default().publish(&plan,&mut disk).unwrap();
+            let armed=BoundBootRecord::pick(&disk.image).unwrap();
+            assert_eq!((armed.decision().decision,armed.decision().seq,armed.decision().id),
+                (Decision::Armado,10,journal.id));
+        }
     }
 
     #[test]
