@@ -103,6 +103,10 @@ lo contrario.
   `test-install-v12-a2` termina en local con KVM, incluidos los ciclos
   reales `confirm` y `rollback`. Los fallos que estaban ocultos tras el
   bloqueo de permisos se detallan en `PLAN-SOSOFS-V12-ROG.md`.
+- **GPU (2026-12-23):** entradas para `soso-llm` y `soso-comp`. Pedir lo que el
+  hijo hereda de todos modos (raíz v11) no es una elevación y no se consulta la
+  política. La petición se gasta en el spawn siguiente aunque falle; antes, si el
+  binario no existía, se la quedaba la orden posterior.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle

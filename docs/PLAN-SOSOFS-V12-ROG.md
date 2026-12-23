@@ -494,6 +494,13 @@ también lo ejercita aunque no tenga `rustc`.
 - [ ] **R4. Uso habitual en v12:** GPU para `ask` y el compositor, importación y
   borrado de modelos, audio y apagado, con capacidades concedidas por servicio.
   Sin esto `ask` iría por CPU en la ROG.
+  - [x] **GPU** (código y QEMU). La política compilada en el kernel admite el
+    `soso-llm` exacto (`Gpu`, `Telemetry`) y el `soso-comp` exacto (`Gpu`,
+    `DisplayInput`); sosh y el escritorio los piden para ese único lanzamiento y
+    el escritorio de v12 arranca ya con compositor. Ni init, ni sosh, ni las
+    sesiones SSH ni `soso-wm` ven la GPU. QEMU no tiene una NVIDIA: se prueba con
+    el dispositivo software, que pasa por las mismas llamadas. Falta la placa.
+  - [ ] Modelos, audio y apagado.
 - [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
   La raíz desalineada de la ROG (sector 393250) ya no bloquea: ver R2b.
 

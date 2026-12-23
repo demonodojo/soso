@@ -948,9 +948,12 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // compilada en el kernel con el digest del binario que viaja en la imagen.
     // Sin binario no hay entrada y la elevación falla cerrada. El kernel se
     // recompila solo si el digest cambia (cargo sigue `option_env!`).
-    match std::fs::read(root.join("rootfs/bin/soso-update")) {
-        Ok(bytes) => { cmd.env("SOSO_CAPA_SOSO_UPDATE_SHA256", soso_update_core::hex_sha256(&bytes)); }
-        Err(_) => { cmd.env_remove("SOSO_CAPA_SOSO_UPDATE_SHA256"); }
+    for (bin, var) in [("soso-update", "SOSO_CAPA_SOSO_UPDATE_SHA256"),
+        ("soso-llm", "SOSO_CAPA_SOSO_LLM_SHA256"), ("soso-comp", "SOSO_CAPA_SOSO_COMP_SHA256")] {
+        match std::fs::read(root.join("rootfs/bin").join(bin)) {
+            Ok(bytes) => { cmd.env(var, soso_update_core::hex_sha256(&bytes)); }
+            Err(_) => { cmd.env_remove(var); }
+        }
     }
     // `SOSO_FB_ROT=0|90|180|270|auto`: rotación de la consola framebuffer.
     if let Ok(rot) = std::env::var("SOSO_FB_ROT") {

@@ -67,6 +67,13 @@ pub fn run(args: &[String]) {
             eprintln!("release: ABORTADO — sin escritorio verificable para la raíz v12: {e}");
             exit(1);
         }
+        // Without theirs, `ask` and the desktop would silently lose the GPU.
+        for bin in ["soso-llm", "soso-comp"] {
+            if !root.join("rootfs/bin").join(bin).is_file() {
+                eprintln!("release: ABORTADO — falta rootfs/bin/{bin}: el kernel no podría darle la GPU en v12");
+                exit(1);
+            }
+        }
     }
     let _ = crate::build_image_with_profile(&profile, true);
     crate::mkfs_rootfs_with_profile(true, &profile, crate::RootfsImgMode::PackOnly);

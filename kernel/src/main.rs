@@ -338,8 +338,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 }
                 #[cfg(all(feature="v12-a1-desktop", not(feature="v12-test-desktop")))]
                 if task::v12_io::root_candidate() {
-                    // CPU composition first: do not delegate GPU authority.
-                    match task::spawn("/bin/soso-wm", "--sin-comp", 0) {
+                    // The desktop itself never gets the GPU: only the exact
+                    // compositor it asks for does (task/elevacion.rs).
+                    match task::spawn("/bin/soso-wm", "", 0) {
                         Ok(pid) => println!("V12_A1_DESKTOP_STARTED {pid}"),
                         Err(e) => println!("V12_A1_DESKTOP_REJECTED {e}"),
                     }

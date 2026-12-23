@@ -3226,6 +3226,8 @@ fn wm_comp_informe(st: &mut Estado, res: Int, ultimo: Int, intentos: Int, ms: In
             print("no mandó la escena entera en 2 s")
         elsif ultimo == -4
             print("mandó otro mensaje en vez de la escena")
+        elsif ultimo == -100
+            print("no se pudo lanzar")
         else
             print("shm_map de la escena falló")
         print("; compongo en CPU\n")
@@ -3256,6 +3258,8 @@ fn wm_comp_attach_escena(st: &mut Estado, fd: Int, buf: Int) -> Int ! io, alloc
         ptr
 
 fn wm_comp_lanzar(st: &mut Estado) -> Int ! io, alloc
+    # El escritorio no puede usar la GPU en SosoFS v12: la pide para el compositor.
+    _cr = cap_request(cap_gpu() + cap_display_input())
     if st.escena_cpu != 0
         spawn_io_argv(d"/bin/soso-comp", d"--escena-cpu", d"", d"", d"", d"", 2, fd_tty_heredado(), fd_tty_heredado(), fd_tty_heredado(), fd_kernel_log())
     else
@@ -3281,11 +3285,15 @@ fn wm_comp_ensure(st: &mut Estado, sw: Int, sh: Int, stride: Int, sin_comp: Int)
                 _i1 = wm_comp_informe(st, -1, ptr, 1, uptime_ms() - t0)
                 -1
             else
-                _sp = wm_comp_lanzar(st)
+                sp = wm_comp_lanzar(st)
                 res = -1
                 ultimo = ptr
                 intentos = 1
                 done = 0
+                # No arrancó: esperarlo sólo retrasaría el escritorio.
+                if sp < 0
+                    ultimo = -100
+                    done = 1
                 while done == 0
                     if uptime_ms() - t0 > 5000
                         done = 1

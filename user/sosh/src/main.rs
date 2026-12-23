@@ -2012,7 +2012,7 @@ fn spawn_askd() -> Result<u64, i64> {
     // vez que se arranque el servidor (uno ya en marcha conserva el suyo).
     let env = entorno_para(&[]);
     let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
-    let rc = sys::spawn_io_ex(
+    let lanzar = || sys::spawn_io_ex(
         ASKD,
         &[ASKD, "askd"],
         &env,
@@ -2020,6 +2020,15 @@ fn spawn_askd() -> Result<u64, i64> {
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
     );
+    // En SosoFS v12 la sesión no puede usar la GPU: se pide para el servidor, y
+    // el kernel la concede sólo si es el de esta versión de soso. Un kernel que
+    // no conoce la petición la ignora.
+    let _ = sys::cap_request(abi::CAP_GPU | abi::CAP_TELEMETRY);
+    let mut rc = lanzar();
+    if rc == -(abi::EACCES as i64) {
+        println!("ask: {ASKD} no es el de esta versión de soso: sin permiso para la GPU, responderá más despacio");
+        rc = lanzar();
+    }
     if rc < 0 {
         return Err(rc);
     }

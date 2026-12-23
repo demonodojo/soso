@@ -49,6 +49,15 @@ fn sig_probe() -> Int
 fn sys_spawn_io() -> Int
     22
 
+fn sys_cap_request() -> Int
+    141
+
+fn cap_gpu() -> Int
+    2
+
+fn cap_display_input() -> Int
+    8
+
 fn sys_fb_info() -> Int
     62
 
@@ -293,6 +302,11 @@ fn input_event_y(evt_ptr: Int, evt_len: Int, i: Int) -> Int ! alloc
 fn input_event_button(evt_ptr: Int, evt_len: Int, i: Int) -> Int ! alloc
     b = bytes_view_mem(evt_ptr, evt_len)
     bytes_get_u32(b, i * 24 + input_off_button())
+
+# Capacidades para el siguiente proceso que se lance. En SosoFS v12 el kernel las
+# concede sólo a los binarios exactos de su política; si no, falla el lanzamiento.
+fn cap_request(mascara: Int) -> Int ! io
+    syscall(sys_cap_request(), mascara, 0, 0, 0, 0, 0)
 
 # Fuga intencional: buffer opaco de syscall (vida = proceso / prueba).
 fn fb_info_nuevo() -> Int ! alloc

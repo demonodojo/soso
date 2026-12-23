@@ -81,6 +81,12 @@ impl Credentials {
         Some(Self { effective: requested, inheritable: 0, scope: Scope::Global, ..recipient })
     }
 
+    /// Whether a child already receives all of `mask` by plain inheritance, so
+    /// that asking for it is not an elevation.
+    pub(super) const fn child_covers(self, mask: u64) -> bool {
+        matches!(self.scope, Scope::Global) && self.child().effective & mask == mask
+    }
+
     /// A resource grant cannot authorize a global operation. The eventual
     /// syscall must obtain the resource identity from the kernel object,
     /// never directly from untrusted arguments.
@@ -239,6 +245,12 @@ const _: () = {
     assert!(!display.allows(0, Capability::ProcessAdmin));
     assert!(!display.allows(1, Capability::DisplayInput));
     assert!(!display.child().allows(0, Capability::DisplayInput));
+    // Asking for what is inherited anyway is no elevation; a grant is never
+    // inherited, so its holder still has to go through the policy.
+    assert!(boot.child_covers(soso_abi::CAP_GPU | soso_abi::CAP_TELEMETRY));
+    assert!(!ordinary.child_covers(soso_abi::CAP_GPU));
+    assert!(!display.child_covers(soso_abi::CAP_DISPLAY_INPUT));
+    assert!(!boot.revoke(soso_abi::CAP_GPU).child_covers(soso_abi::CAP_GPU | soso_abi::CAP_TELEMETRY));
     assert!(!display.confined().allows(0, Capability::DisplayInput));
     let resource = ResourceId { kind: 1, slot: 7, generation: 1 };
     let other = ResourceId { slot: 8, ..resource };

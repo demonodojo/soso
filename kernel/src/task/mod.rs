@@ -884,14 +884,16 @@ fn v12_desktop_resources_released(procs: &[Process]) -> bool {
         && crate::drivers::fb::framebuffer_owner() == 0
         && !crate::drivers::fb::graphics_mode()
 }
+/// The compositor the desktop launched: with it, the frames are its own.
+static V12_COMP_PID: AtomicU64 = AtomicU64::new(0);
 static V12_WM_PRESENTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 // Called only after a successful framebuffer presentation syscall.
 pub(super) fn note_v12_desktop_present() {
     if (cfg!(feature="v12-test-desktop") || cfg!(feature="v12-a1-desktop")) && current_pid() != 0
-        && current_pid() == V12_WM_PID.load(Ordering::Acquire)
-        && crate::drivers::fb::framebuffer_owner() == current_pid() {
+        && [V12_WM_PID.load(Ordering::Acquire), V12_COMP_PID.load(Ordering::Acquire)].contains(&current_pid())
+        && crate::drivers::fb::framebuffer_owner() == V12_WM_PID.load(Ordering::Acquire) {
         if !V12_WM_PRESENTED.swap(true,Ordering::AcqRel) && cfg!(feature="v12-a1-desktop") {
             crate::println!("V12_A1_DESKTOP_FRAME_PRESENTED");
         }
@@ -2289,6 +2291,9 @@ pub fn spawn_console_io_cwd(
     redes: &[String],
 ) -> Result<u64, i64> {
     use soso_abi as abi;
+    // «sudo de capacidades»: a request is spent by this spawn whether or not
+    // it succeeds. Only a user spawn has one.
+    let pedidas = if parent != 0 && parent == current_pid() { elevacion::consumir(parent) } else { 0 };
     let total_argv: usize = argv.iter().map(|s| s.len()).sum();
     // Mismo tope que `read_spawn_args` y `argv::MAX_BLOB` (la línea de enlace de
     // un proc macro pasa de 3000 bytes).
@@ -2377,7 +2382,7 @@ pub fn spawn_console_io_cwd(
         && ((cfg!(feature="v12-test-desktop") && argv.len() == 2
             && argv[1] == if cfg!(feature="v12-test-desktop-apps") { "--prueba-v12" } else { "--fotograma" })
             || (cfg!(feature="v12-a1-desktop") && !cfg!(feature="v12-test-desktop")
-                && argv.len() == 2 && argv[1] == "--sin-comp"));
+                && argv.len() == 1));
     let kernel_v12_entry = root_bootstrap || candidate_ssh || candidate_wm;
     let v12_caller_allowed = if parent == 0 { kernel_v12_entry }
         else { parent == current_pid() };
@@ -2895,11 +2900,11 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
-    // «sudo de capacidades»: consume the caller's one-shot request (only a
-    // user spawn has one) and decide it against the exact ELF snapshot. Any
-    // failure fails this spawn; it never silently runs without the grant.
-    let pedidas = if parent != 0 && parent == current_pid() { elevacion::consumir(parent) } else { 0 };
-    let elevada = if pedidas != 0 {
+    // Decide the caller's one-shot request against the exact ELF snapshot. Any
+    // failure fails this spawn; it never silently runs without the grant. On
+    // a v11 root the child inherits everything already: nothing to decide.
+    let heredadas = contenedor == 0 && contenedor_padre == 0 && credentials_padre.child_covers(pedidas);
+    let elevada = if pedidas != 0 && !heredadas {
         let decision = if candidate_wm || contenedor != 0 || contenedor_padre != 0 {
             Err(-abi::EPERM)
         } else if let Some(data) = v12_data.as_ref() {
@@ -2954,6 +2959,10 @@ pub fn spawn_console_io_cwd(
         V12_WM_PID.store(pid,Ordering::Release);
         #[cfg(feature="v12-test-desktop-apps")]
         V12_WM_AS.store(space.id(), Ordering::Release);
+    }
+    if elevada.is_some() && pedidas & abi::CAP_DISPLAY_INPUT != 0
+        && parent == V12_WM_PID.load(Ordering::Acquire) {
+        V12_COMP_PID.store(pid, Ordering::Release);
     }
     // Record the child before publication under PROCS. Never inspect a
     // mutable window slot to identify a previously launched process.

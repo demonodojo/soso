@@ -341,6 +341,34 @@ fn native_release(image: &Path, name: &str, version: &str, changes: &[(&str, &[u
     Ok(())
 }
 
+/// QEMU has no NVIDIA card. The kernel's software device goes through the same
+/// system calls, and so through the same permission. First `ask`, which starts
+/// its server by itself; then who may and who may not have the GPU.
+const GPU_SCRIPT: &str = "ask :modelo tiny\nask :max 1\nask hola\n\
+    capa Gpu -- /bin/otro-llm\n\
+    capa Gpu -- /bin/soso-update estado\n\
+    soso-llm run tiny --prompt test --gpu-soft --max 1\n\
+    capa Gpu,Telemetry -- soso-llm run tiny --prompt test --gpu-soft --max 4";
+
+fn check_gpu_grants(serial: &Path) -> Result<(), String> {
+    let log = std::fs::read_to_string(serial).map_err(|e| e.to_string())?;
+    let count = |what: &str| log.matches(what).count();
+    let server = format!("(soso-llm) recibe {:#x}", soso_abi::CAP_GPU | soso_abi::CAP_TELEMETRY);
+    // The server that `ask` started and the run through `capa`.
+    if count(&server) != 2 { return Err(format!("«{server}»: {} veces en {}", count(&server), serial.display())); }
+    let compositor = format!("(soso-comp) recibe {:#x}", soso_abi::CAP_GPU | soso_abi::CAP_DISPLAY_INPUT);
+    for what in [compositor.as_str(), "soso-wm: compositor enganchado", "V12_A1_DESKTOP_FRAME_PRESENTED"] {
+        if count(what) != 1 { return Err(format!("«{what}»: {} veces en {}", count(what), serial.display())); }
+    }
+    if count("capa: denegada máscara 0x2 ") != 2 {
+        return Err(format!("el kernel no denegó la GPU a quien no debe; ver {}", serial.display()));
+    }
+    if count("gpu: dispositivo software activado") != 1 {
+        return Err(format!("la GPU de pruebas no se usó; ver {}", serial.display()));
+    }
+    Ok(())
+}
+
 struct Machine<'a> { code: &'a Path, vars: PathBuf, dir: &'a Path, key: &'a Path }
 impl Machine<'_> {
     fn boot(&self, image: &Path, name: &str) -> Result<(Matar, PathBuf), String> {
@@ -495,7 +523,11 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
     }
     step("tras un corte a mitad, la máquina prepara sola su partición de arranque");
 
-    native_release(&disk, "actualiza-v12", "9.8.8", &[("etc/conversion-marca.txt", b"de la primera en v12\n")])?;
+    // The same program with one more byte is another program.
+    let mut altered = std::fs::read(crate::project_root().join("rootfs/bin/soso-llm")).map_err(|e| e.to_string())?;
+    altered.push(0);
+    native_release(&disk, "actualiza-v12", "9.8.8",
+        &[("etc/conversion-marca.txt", b"de la primera en v12\n"), ("bin/otro-llm", &altered)])?;
     let serial = pc.session(&disk, "segundo", "V12_CANDIDATE_SHELL_READY",
         &format!("cat {KEEP}\nsoso-update aplicar --local /var/actualiza-v12\n\
             capa SystemUpdate -- soso-update aplicar --local /var/actualiza-v12"),
@@ -506,14 +538,18 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
     }
     pc.until_restart(&disk, "v12-aplicar", &["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED"])?;
     let serial = pc.session(&disk, "v12-prueba", "V12_OTA_A2_PAIR_CONFIRMED",
-        &format!("cat {KEEP}\ncat /etc/conversion-marca.txt\ncapa SystemUpdate -- soso-update estado"),
-        &["conservado", "de la primera en v12", "9.8.8, instalada y confirmada"])?;
+        &format!("cat {KEEP}\ncat /etc/conversion-marca.txt\ncapa SystemUpdate -- soso-update estado\n{GPU_SCRIPT}"),
+        &["conservado", "de la primera en v12", "9.8.8, instalada y confirmada",
+            "permiso denegado: /bin/otro-llm", "permiso denegado: /bin/soso-update",
+            "no se pudo activar el dispositivo software", "dispositivo «soft", "soso-llm: generado"])?;
+    check_gpu_grants(&serial)?;
     // Certifying the pair holds the machine for longer than the desktop's own
     // deadline: that must not cost the user their session.
     if std::fs::read_to_string(&serial).map_err(|e| e.to_string())?.contains("no dio señales de vida") {
         return Err("acreditar la actualización cerró el escritorio".into());
     }
     step("actualización en v12: instalada, reiniciada sola y confirmada");
+    step("GPU en v12: sólo para el servidor de ask y el compositor");
 
     native_release(&disk, "actualiza-rota", "9.8.9",
         &[("etc/conversion-marca.txt", b"de la rota\n"), ("bin/init", b"esto no es un ejecutable\n")])?;

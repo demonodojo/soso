@@ -40,6 +40,19 @@ const POLITICA: &[Entrada] = &[
         sha256: option_env!("SOSO_CAPA_SOSO_UPDATE_SHA256"),
         capacidades: 1 << Capability::SystemUpdate as u8,
     },
+    // Servidor de `ask` y órdenes de modelos. La telemetría es la memoria libre:
+    // sin ella el planificador cree que no cabe nada en RAM.
+    Entrada {
+        nombre: "soso-llm",
+        sha256: option_env!("SOSO_CAPA_SOSO_LLM_SHA256"),
+        capacidades: 1 << Capability::Gpu as u8 | 1 << Capability::Telemetry as u8,
+    },
+    // Compositor del escritorio: compone en la GPU y presenta en la pantalla.
+    Entrada {
+        nombre: "soso-comp",
+        sha256: option_env!("SOSO_CAPA_SOSO_COMP_SHA256"),
+        capacidades: 1 << Capability::Gpu as u8 | 1 << Capability::DisplayInput as u8,
+    },
 ];
 
 const SECURITY_ADMIN: u64 = 1 << Capability::SecurityAdmin as u8;
@@ -60,8 +73,8 @@ pub(super) fn pedir(pid: u64, contenedor: u64, mascara: u64) -> Result<u64, i64>
     Ok(0)
 }
 
-/// Retira la petición pendiente de `pid`, si la hay. Se llama con PROCS
-/// tomado (orden PROCS → PENDIENTES).
+/// Retira la petición pendiente de `pid`, si la hay. Se llama al empezar el
+/// spawn: si falla por lo que sea, la petición no pasa a la orden siguiente.
 pub(super) fn consumir(pid: u64) -> u64 {
     PENDIENTES.lock().remove(&pid).unwrap_or(0)
 }

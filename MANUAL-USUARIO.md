@@ -1045,8 +1045,24 @@ capa SystemUpdate -- /bin/soso-update aplicar --local /tmp/release
 Las sesiones (también las SSH) no tienen capacidades del sistema. `capa`
 pide al kernel las capacidades indicadas (separadas por comas) para **un**
 programa. El kernel sólo las concede si ese binario exacto, comprobado por
-su SHA-256, figura en la política que lleva compilada. Hoy la única entrada
-es `soso-update` → `SystemUpdate`.
+su SHA-256, figura en la política que lleva compilada:
+
+| Programa | Puede pedir | Quién lo pide |
+|---|---|---|
+| `soso-update` | `SystemUpdate` | tú, con `capa` |
+| `soso-llm` | `Gpu`, `Telemetry` | `ask`, solo; el resto de órdenes, con `capa` |
+| `soso-comp` | `Gpu`, `DisplayInput` | el escritorio, solo |
+
+En un disco con SosoFS v12, `soso-llm` lanzado a mano sin `capa` no ve la GPU
+y calcula en la CPU. Para usarla:
+
+```sh
+capa Gpu,Telemetry -- soso-llm serve --model qwen --port 8080 --token-file /etc/token
+```
+
+Si cambias uno de esos binarios por otro, pierde el permiso hasta la siguiente
+actualización de soso: `ask` avisa y sigue en la CPU. En un disco con SosoFS
+v11 todo esto no hace falta: las sesiones conservan los permisos.
 
 Si no está permitido, el programa no llega a ejecutarse y verás
 `capa: permiso denegado`. `SecurityAdmin` no se concede nunca. Los procesos
