@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "xtask",
     "crates/block-dev",
+    "crates/soso-storage-pool",
     "crates/sosofs",
     "crates/sosomfs",
     "crates/soso-abi",

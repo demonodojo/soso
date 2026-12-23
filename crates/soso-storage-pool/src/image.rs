@@ -1,0 +1,284 @@
+//! Bounded experimental metadata image. Not a commit protocol or production
+//! format: the caller must establish trusted geometry and durable publication.
+//! CRC32C detects accidental corruption, not malicious tampering.
+
+use alloc::vec::Vec;
+use crate::{Allocator, Extent, Policy, Snapshot, VolumeSnapshot};
+
+const MAGIC: &[u8; 8] = b"SOSPIMG1";
+const VERSION: u32 = 1;
+const HEADER: usize = 48;
+const VOLUME: usize = 40;
+const EXTENT: usize = 24;
+const CHECKSUM: usize = 4;
+pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_VOLUMES: usize = 1024;
+pub const MAX_EXTENTS: usize = 32768;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageError {
+    TooLarge,
+    Invalid,
+    Unsupported,
+    Checksum,
+    Geometry,
+}
+
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+        }
+    }
+    !crc
+}
+
+fn put_u32(buf: &mut Vec<u8>, x: u32) {
+    buf.extend_from_slice(&x.to_le_bytes());
+}
+
+fn put_u64(buf: &mut Vec<u8>, x: u64) {
+    buf.extend_from_slice(&x.to_le_bytes());
+}
+
+/// Serialize a canonical allocator snapshot with a nonzero generation.
+/// A caller must still publish it atomically; successful encode is not a
+/// durable commit. Refuse oversize metadata before constructing the snapshot.
+pub fn encode(a: &Allocator, generation: u64) -> Result<Vec<u8>, ImageError> {
+    if generation == 0 {
+        return Err(ImageError::Invalid);
+    }
+    let volume_count = a.volumes.len();
+    if volume_count > MAX_VOLUMES {
+        return Err(ImageError::TooLarge);
+    }
+    let mut extent_count = 0usize;
+    for v in a.volumes.values() {
+        extent_count = extent_count.checked_add(v.extents.len()).ok_or(ImageError::TooLarge)?;
+        if extent_count > MAX_EXTENTS {
+            return Err(ImageError::TooLarge);
+        }
+    }
+    let len = HEADER + volume_count * VOLUME + extent_count * EXTENT + CHECKSUM;
+    if len > MAX_IMAGE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    let mut buf = Vec::with_capacity(len);
+    buf.extend_from_slice(MAGIC);
+    put_u32(&mut buf, VERSION);
+    put_u32(&mut buf, 0); // required features
+    put_u64(&mut buf, generation);
+    put_u64(&mut buf, a.start);
+    put_u64(&mut buf, a.total);
+    put_u32(&mut buf, volume_count as u32);
+    put_u32(&mut buf, len as u32);
+    for (&id, v) in &a.volumes {
+        put_u64(&mut buf, id);
+        put_u64(&mut buf, v.capacity);
+        put_u64(&mut buf, v.policy.limit);
+        put_u64(&mut buf, v.policy.guarantee);
+        put_u32(&mut buf, v.extents.len() as u32);
+        put_u32(&mut buf, 0); // reserved
+        for e in v.extents.values() {
+            put_u64(&mut buf, e.logical);
+            put_u64(&mut buf, e.physical);
+            put_u64(&mut buf, e.blocks);
+        }
+    }
+    let crc = crc32c(&buf);
+    put_u32(&mut buf, crc);
+    Ok(buf)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], ImageError> {
+        let end = self.pos.checked_add(N).ok_or(ImageError::Invalid)?;
+        let result = self.bytes.get(self.pos..end).ok_or(ImageError::Invalid)?
+            .try_into().map_err(|_| ImageError::Invalid)?;
+        self.pos = end;
+        Ok(result)
+    }
+
+    fn u32(&mut self) -> Result<u32, ImageError> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, ImageError> {
+        Ok(u64::from_le_bytes(self.take()?))
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+}
+
+/// Decode one exact image (no padding), bound all allocations and rebuild
+/// the allocator. Trusted physical geometry comes from the caller, never
+/// from the image. A valid checksum does not excuse invalid ownership.
+pub fn decode(bytes: &[u8], start: u64, blocks: u64) -> Result<(u64, Allocator), ImageError> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    if bytes.len() < HEADER + CHECKSUM {
+        return Err(ImageError::Invalid);
+    }
+    let (body, footer) = bytes.split_at(bytes.len() - CHECKSUM);
+    let expected = u32::from_le_bytes(footer.try_into().map_err(|_| ImageError::Invalid)?);
+    if crc32c(body) != expected {
+        return Err(ImageError::Checksum);
+    }
+    let mut r = Reader { bytes: body, pos: 0 };
+    if &r.take::<8>()? != MAGIC {
+        return Err(ImageError::Invalid);
+    }
+    if r.u32()? != VERSION || r.u32()? != 0 {
+        return Err(ImageError::Unsupported);
+    }
+    let generation = r.u64()?;
+    if generation == 0 {
+        return Err(ImageError::Invalid);
+    }
+    if r.u64()? != start || r.u64()? != blocks {
+        return Err(ImageError::Geometry);
+    }
+    let count = r.u32()? as usize;
+    if r.u32()? as usize != bytes.len() {
+        return Err(ImageError::Invalid);
+    }
+    if count > MAX_VOLUMES {
+        return Err(ImageError::TooLarge);
+    }
+    if count > r.remaining() / VOLUME {
+        return Err(ImageError::Invalid);
+    }
+    let mut volumes = Vec::with_capacity(count);
+    let mut prev_id = 0;
+    let mut total_extents = 0usize;
+    for i in 0..count {
+        let id = r.u64()?;
+        if id <= prev_id {
+            return Err(ImageError::Invalid);
+        }
+        prev_id = id;
+        let capacity = r.u64()?;
+        let limit = r.u64()?;
+        let guarantee = r.u64()?;
+        let n = r.u32()? as usize;
+        if r.u32()? != 0 {
+            return Err(ImageError::Unsupported);
+        }
+        total_extents = total_extents.checked_add(n).ok_or(ImageError::TooLarge)?;
+        if total_extents > MAX_EXTENTS {
+            return Err(ImageError::TooLarge);
+        }
+        let remaining_headers = (count - i - 1) * VOLUME;
+        if r.remaining() < remaining_headers
+            || n > (r.remaining() - remaining_headers) / EXTENT
+        {
+            return Err(ImageError::Invalid);
+        }
+        let mut extents = Vec::with_capacity(n);
+        let mut last_end = 0;
+        for _ in 0..n {
+            let logical = r.u64()?;
+            let physical = r.u64()?;
+            let blocks = r.u64()?;
+            if blocks == 0 || logical < last_end {
+                return Err(ImageError::Invalid);
+            }
+            last_end = logical.checked_add(blocks).ok_or(ImageError::Invalid)?;
+            extents.push(Extent { logical, physical, blocks });
+        }
+        volumes.push(VolumeSnapshot {
+            id, capacity, policy: Policy { limit, guarantee }, extents,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(ImageError::Invalid);
+    }
+    let image = Snapshot { start, blocks, volumes };
+    let a = Allocator::restore(start, blocks, &image).map_err(|_| ImageError::Invalid)?;
+    Ok((generation, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn sample() -> Allocator {
+        let mut a = Allocator::new(8, 100).unwrap();
+        a.create_volume(1, 200).unwrap();
+        a.create_volume(2, 200).unwrap();
+        a.set_policy(1, Policy { limit: 90, guarantee: 40 }).unwrap();
+        a.allocate(1, 20, 10, 16).unwrap();
+        a.allocate(2, 0, 20, 1).unwrap();
+        a
+    }
+
+    fn repair_crc(bytes: &mut [u8]) {
+        let end = bytes.len() - CHECKSUM;
+        let crc = crc32c(&bytes[..end]);
+        bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn crc_reference_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    }
+
+    #[test]
+    fn canonical_roundtrip() {
+        let a = sample();
+        let image = encode(&a, 42).unwrap();
+        let (generation, restored) = decode(&image, 8, 100).unwrap();
+        assert_eq!(generation, 42);
+        assert_eq!(restored.snapshot(), a.snapshot());
+        assert_eq!(encode(&restored, generation).unwrap(), image);
+        assert!(matches!(encode(&a, 0), Err(ImageError::Invalid)));
+    }
+
+    #[test]
+    fn corrupt_truncated_oversize_and_wrong_geometry() {
+        let image = encode(&sample(), 1).unwrap();
+        for n in 0..image.len() {
+            assert!(decode(&image[..n], 8, 100).is_err());
+        }
+        let mut damaged = image.clone();
+        damaged[20] ^= 1;
+        assert!(matches!(decode(&damaged, 8, 100), Err(ImageError::Checksum)));
+        assert!(matches!(decode(&image, 9, 100), Err(ImageError::Geometry)));
+        assert!(matches!(decode(&vec![0; MAX_IMAGE_BYTES + 1], 8, 100), Err(ImageError::TooLarge)));
+    }
+
+    #[test]
+    fn valid_crc_does_not_bypass_bounds_or_ownership() {
+        let image = encode(&sample(), 1).unwrap();
+        let mut bad = image.clone();
+        bad[12..16].copy_from_slice(&1u32.to_le_bytes());
+        repair_crc(&mut bad);
+        assert!(matches!(decode(&bad, 8, 100), Err(ImageError::Unsupported)));
+        let mut bad = image.clone();
+        bad[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        repair_crc(&mut bad);
+        assert!(matches!(decode(&bad, 8, 100), Err(ImageError::TooLarge)));
+        let mut bad = image.clone();
+        let second_physical = HEADER + VOLUME + EXTENT + VOLUME + 8;
+        bad[second_physical..second_physical + 8].copy_from_slice(&16u64.to_le_bytes());
+        repair_crc(&mut bad);
+        assert!(matches!(decode(&bad, 8, 100), Err(ImageError::Invalid)));
+        let mut bad = image.clone();
+        let extent_count = HEADER + 32;
+        bad[extent_count..extent_count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        repair_crc(&mut bad);
+        assert!(matches!(decode(&bad, 8, 100), Err(ImageError::TooLarge)));
+    }
+}

@@ -49,6 +49,21 @@ impl AtomicEvidence {
                 .is_some_and(|end| end/self.lba_bytes <= self.namespace_lbas)
     }
 
+    /// Geometry/evidence check for a page-aligned region whose publication
+    /// points each occupy exactly one native logical sector. Unlike
+    /// permits_decision_file, this does not require atomic 4 KiB writes.
+    /// Necessary evidence only: the transport must also enforce exclusive
+    /// access, durable ordering, and independent failure regions.
+    pub fn permits_ordered_region(&self, first_byte: u64, bytes: u64) -> bool {
+        matches!(self.lba_bytes, 512 | 4096)
+            && self.power_fail_lbas >= 1
+            && self.boundary_offset == 0
+            && first_byte % 4096 == 0
+            && bytes != 0 && bytes % 4096 == 0
+            && first_byte.checked_add(bytes)
+                .is_some_and(|end| end / self.lba_bytes <= self.namespace_lbas)
+    }
+
     /// Check every page in the four-slot file, not just its start. Refuse
     /// any page crossing a power-fail boundary or namespace end.
     pub fn permits_decision_file(&self, first_byte: u64) -> bool {
@@ -119,6 +134,27 @@ mod tests {
         n[26]=0;n[29]=1;
         assert!(AtomicEvidence::from_identify(&c,&n).is_none());
     }
+    #[test]
+    fn ordered_region_checks_alignment_capacity_and_native_atomicity() {
+        let (mut c, mut n) = fixture();
+        c[528] = 0;
+        n[..8].copy_from_slice(&8192u64.to_le_bytes());
+        let mut e = AtomicEvidence::from_identify(&c, &n).unwrap();
+        assert_eq!(e.power_fail_lbas, 1);
+        assert!(e.permits_ordered_region(4096, 515 * 4096));
+        assert!(!e.permits_decision_file(4096));
+        assert!(!e.permits_ordered_region(512, 515 * 4096));
+        assert!(!e.permits_ordered_region(4096, 515 * 4096 + 512));
+        assert!(!e.permits_ordered_region(4096, 0));
+        assert!(!e.permits_ordered_region(u64::MAX - 4095, 4096));
+        assert!(!e.permits_ordered_region(4096, 8192 * 512));
+        e.power_fail_lbas = 0;
+        assert!(!e.permits_ordered_region(4096, 515 * 4096));
+        n[130] = 12;
+        let e = AtomicEvidence::from_identify(&c, &n).unwrap();
+        assert!(e.permits_ordered_region(4096, 515 * 4096));
+    }
+
     #[test]
     fn rejects_metadata_and_shared_namespaces() {
         let (c,mut n)=fixture();

@@ -7198,6 +7198,68 @@ impl Drop for QemuVivo {
     }
 }
 
+/// Real NVMe command-path smoke test of the experimental pool, using
+/// exclusively fresh regular-file images. No installed root, OTA or
+/// caller-supplied disk path. A second boot must be byte-for-byte read-only.
+pub fn run_storage_pool_nvme() {
+    const PAGE: usize = 4096;
+    const PAGES: usize = 1024;
+    fn guard(tag: &[u8]) -> [u8; PAGE] {
+        let mut page = [0; PAGE];
+        page[..tag.len()].copy_from_slice(tag);
+        page
+    }
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-pool-nvme-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("unique pool fixture directory");
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::preset_qemu(), false, &["storage-pool-nvme-test"]);
+    for bytes in [512, 4096] {
+        let image = dir.join(format!("pool-{bytes}.img"));
+        let mut raw = vec![0; PAGES * PAGE];
+        raw[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SEED-v1"));
+        raw[(PAGES - 1) * PAGE..].copy_from_slice(&guard(b"SOSO-POOL-QEMU-END-v1"));
+        std::fs::write(&image, &raw).unwrap();
+        let launch = |phase: &str, tag: &str, expected: i32, marker: &str| {
+            let serial = dir.join(format!("pool-{bytes}-{phase}.log"));
+            let stderr = std::fs::File::create(dir.join(format!("pool-{bytes}-{phase}.err"))).unwrap();
+            let mut qemu = Command::new("qemu-system-x86_64");
+            qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+            super::apply_qemu_accel(&mut qemu);
+            super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-pool-{bytes}-{phase}.fd"));
+            qemu.args(["-drive", &format!("format=raw,file={},readonly=on", boot.display())])
+                .args(["-drive", &format!("format=raw,if=none,id=pool,file={},cache=writeback", image.display())])
+                .args(["-device", &format!("nvme,id=poolctl,serial={tag}")])
+                .args(["-device", &format!("nvme-ns,bus=poolctl,drive=pool,nsid=1,logical_block_size={bytes},physical_block_size={bytes}")])
+                .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+                .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+                .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+            let mut guest = QemuVivo(qemu.spawn().expect("launch pool NVMe QEMU"));
+            let result = espera_salida(&mut guest.0, Duration::from_secs(240));
+            drop(guest);
+            assert_eq!(result, Some(expected), "pool {bytes} {phase}; logs: {}", dir.display());
+            let output = std::fs::read_to_string(&serial).expect("guest serial log");
+            assert!(output.contains(marker), "missing {marker}; logs: {}", dir.display());
+        };
+
+        // Refuse the wrong controller identity even with a valid guard.
+        launch("refuse", "not-pool-fixture", 35, "POOL_NVME_REFUSED_OR_FAILED: not a tagged test NVMe");
+        assert_eq!(std::fs::read(&image).unwrap(), raw);
+        launch("seed", "soso-pool-test-only", 33, &format!("POOL_NVME_SEED_OK sector={bytes}"));
+        let mut committed = std::fs::read(&image).unwrap();
+        assert_eq!(&committed[..PAGE], &raw[..PAGE]);
+        assert_eq!(&committed[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
+        assert_ne!(committed, raw);
+        // Only the host changes the phase guard; the second guest must not
+        // change even a single byte in the committed pool region.
+        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        std::fs::write(&image, &committed).unwrap();
+        launch("verify", "soso-pool-test-only", 33, &format!("POOL_NVME_VERIFY_OK sector={bytes}"));
+        assert_eq!(std::fs::read(&image).unwrap(), committed);
+    }
+    println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
+}
+
 /// Smoke test lx-e1000e (`SOSO_LXDDE_TEST=1` tras `cargo xtask test`).
 pub fn run_lx_e1000e_smoke() {
     let root = super::project_root();

@@ -529,6 +529,7 @@ dependencies = [
  "soso-log-core",
  "soso-red-core",
  "soso-resize-core",
+ "soso-storage-pool",
  "soso-update-core",
  "soso-wm-proto",
  "soso-wpa2",
@@ -897,6 +898,13 @@ name = "soso-resize-core"
 version = "0.1.0"
 dependencies = [
  "gptdisk",
+]
+
+[[package]]
+name = "soso-storage-pool"
+version = "0.1.0"
+dependencies = [
+ "block-dev",
 ]
 
 [[package]]
