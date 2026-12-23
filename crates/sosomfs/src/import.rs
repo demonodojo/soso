@@ -652,3 +652,95 @@ pub fn reload_mounted<V: crate::volume_set::VolumeSet>(
     *catalog_blocks_out = sb.catalog_blocks;
     Ok(())
 }
+
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use block_dev::MemBlockDevice;
+
+    fn empty_import(blocks: u64) -> ImportSession {
+        let sb = Superblock {
+            generation: 1, block_size: BLOCK_SIZE as u32, total_blocks: blocks,
+            catalog_bucket_count: 1, catalog_bucket_root: 2, data_start: 66,
+            volume_count: 1, catalog_blocks: 1,
+            volumes: [VolumeDesc { volume_id: 0, device_slot: 0,
+                start_lba: 0, block_count: blocks }; 16],
+        };
+        ImportSession::begin(sb, Catalog { models: Vec::new() }, "fixture").unwrap()
+    }
+
+    #[test]
+    fn stream_matches_slice_writer_across_segment_and_alignment_padding() {
+        let len = SEGMENT_SIZE + 17;
+        let blocks = 3000;
+        let mut disk = MemBlockDevice::new(blocks);
+        let mut session = empty_import(blocks);
+        let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut offset = 0;
+        session.put_file_stream(&mut disk, "shards/data.tensor", len, |out| {
+            assert!(out.len() <= BLOCK_SIZE);
+            out.copy_from_slice(&input[offset..offset + out.len()]);
+            offset += out.len();
+            Ok(())
+        }).unwrap();
+        assert_eq!(offset, len);
+        let actual = &session.shards[0];
+        let mut reference_disk = MemBlockDevice::new(blocks);
+        let expected = write_shard_file(
+            &mut reference_disk, "shards/data.tensor", &input,
+            CACHE_STREAM, ALIGN_HUGE_2M, 0, 0, 66,
+        ).unwrap();
+        assert_eq!(actual, &expected);
+        assert_eq!(actual.extents.len(), 2);
+        let mut a = [0; BLOCK_SIZE];
+        let mut b = [0; BLOCK_SIZE];
+        for lba in 66..session.next_lba {
+            disk.read_block(lba, &mut a).unwrap();
+            reference_disk.read_block(lba, &mut b).unwrap();
+            assert_eq!(a, b);
+        }
+        let tail = 66 + SEGMENT_BLOCKS;
+        disk.read_block(tail, &mut a).unwrap();
+        assert!(a[17..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn stream_short_source_fences_catalog_commit() {
+        let mut disk = MemBlockDevice::new(128);
+        let mut session = empty_import(128);
+        let mut calls = 0;
+        assert_eq!(session.put_file_stream(&mut disk, "shards/data.bin", BLOCK_SIZE + 1, |out| {
+            calls += 1;
+            if calls == 2 { return Err(ImportError::Io); }
+            out.fill(0x71);
+            Ok(())
+        }), Err(ImportError::Io));
+        assert_eq!(calls, 2);
+        assert!(session.shards.is_empty());
+        assert_eq!(session.next_lba, 66);
+        assert_eq!(session.put_file(&mut disk, MANIFEST_FILE, b"ignored"), Err(ImportError::Io));
+        assert!(matches!(session.commit(&mut disk), Err(ImportError::Io)));
+        let mut block = [0xff; BLOCK_SIZE];
+        disk.read_block(0, &mut block).unwrap();
+        assert_eq!(block, [0; BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn stream_rejects_bad_geometry_and_paths_before_source_read() {
+        let mut disk = MemBlockDevice::new(128);
+        for (path, len, error) in [
+            ("../bad", 1, ImportError::InvalidPath),
+            ("manifest.som", 1, ImportError::InvalidPath),
+            ("shards/empty", 0, ImportError::InvalidPath),
+            ("shards/huge", usize::MAX, ImportError::NoSpace),
+            ("shards/full", 100 * BLOCK_SIZE, ImportError::NoSpace),
+        ] {
+            let mut session = empty_import(128);
+            assert_eq!(session.put_file_stream(&mut disk, path, len, |_| {
+                panic!("source read before admission");
+            }), Err(error));
+            assert_eq!(session.next_lba, 66);
+        }
+    }
+}
