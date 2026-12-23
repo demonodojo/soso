@@ -57,7 +57,8 @@ de procesos vivos.
 |---|---|
 | `soso-update-core/txn/{mod,bootrec,journal,reconcile,aplicador,punto,rescate}.rs` | Contrato `no_std` sin E/S: estados, registro de arranque (formato 2), diario, tabla de reconciliación, aplicador idempotente, puntos retenidos |
 | `soso-update-core/{record,migracion,descarga,compat,canal,identity}.rs` | Marco de registros durables (CRC32C), inventario de transición, plan de descarga y política de respuestas HTTP, compatibilidad, canales, identidad live/instalado |
-| `kernel/drivers/txnaplica.rs` | El recuperador: lee `SOSOTXN.BIN` + diario, `reconcile`, aplica/revierte/rescata **antes** de firmware e init |
+| `kernel/drivers/txnaplica.rs` | Punto de entrada: decide si toca el camino clásico (v11) o la admisión de A2 (v12) |
+| `kernel/drivers/txnclasica.rs` | El recuperador de las máquinas instaladas (v11): lee `SOSOTXN.BIN` + diario, `reconcile`, aplica/revierte/rescata **antes** de firmware e init |
 | `kernel/drivers/txnlock.rs` | Exclusión de escritores (`SYS_TXN_LOCK=91`) |
 | `kernel/drivers/updslot.rs` | Huecos de la ESP; `ENOENT` = no está, `ENOTSUP` = está y no sirve |
 | `user/soso-update` | `estado`/`comprobar`/`aplicar`/`revertir`/`transicion`/`recuperar` |
@@ -130,6 +131,17 @@ Banco host: `cargo test -p soso-update-core --features std` (208 pruebas).
 
 ## Trampas que ya costaron una tarde
 
+- **Sin `test-update` en verde no se publica.** La CI de cada push no lo
+  ejecuta (`e2e-live` sólo corre programado o a mano), así que un `check` verde
+  no dice nada de la OTA. La 0.5.0 salió con el recuperador v11 quitado y dejaba
+  kernel nuevo con rootfs viejo y el buzón en «ok». La señal en el log es que
+  falten «reconciliación → Aplicar» y «pareja confirmada».
+- **La copia del kernel tiene dueño, y hay que conservarlo.** Al confirmar, el
+  shim borraba `SOSOKRN.MET`; un `revertir` pedido arranques después sacaba el
+  tamaño quitando ceros del final, y un ELF acaba en ceros: kernel recortado que
+  no arranca. Ahora la meta queda `cerrada()` con la identidad de la copia, y
+  `kernel_apply::plan_vuelta` decide si restaurar, cancelar o no tocar el kernel
+  (si la última operación no lo cambió, la copia es de otra versión).
 - **El manifiesto supera los 256 KiB** con fuentes y toolchain (0.3.10:
   374 822 B). La lectura local por prefijo lo cortaba dentro de una entrada;
   ahora se lee el tamaño completo y se rechaza una lectura corta. Tanto

@@ -313,7 +313,15 @@ aplicador de core: referenciaba módulos `super::` inexistentes y no definía
 `recuperar` ni `confirmar`. Se sustituyó por adaptadores finos al coordinador
 de `live_disk`: recuperación temprana A2 y confirmación PID 1, ambas limitadas
 a las features de invitado desechable; los kernels normales conservan el bloqueo
-de OTA. Se añadió al host CI una compilación del kernel con
+de OTA.
+
+> **Corrección (2026-12-22).** Esa sustitución, junto con `0f26264a7`, dejó
+> también sin recuperador a las raíces **v11**, que son las instaladas: el shim
+> cambiaba el kernel y nadie aplicaba el rootfs. Salió publicado en la 0.5.0 y
+> dejó la ROG con kernel 0.5.0 y sistema 0.4.2. El camino clásico vuelve en
+> `kernel/src/drivers/txnclasica.rs`; el bloqueo de OTA sólo afecta a v12.
+
+Se añadió al host CI una compilación del kernel con
 `v12-test-ota-guest-write`. Estas correcciones aún requieren ejecución CI.
 
 ### A2 — primer ciclo real: bloqueo de diseño (2026-12-22, PR #251)
@@ -396,6 +404,15 @@ OTA nativa, después de A2.6 (ver `PLAN-CAPACIDADES-SSH.md`).
 
 **Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
 nativa de producción sigue deshabilitada.
+
+**Límite que bloquea la ROG (visto el 2026-12-23).** `ota_active_file_image` y
+`ota_publish_file_image` tratan cada fichero como una imagen en memoria de
+64 MiB como mucho, y las releases reales llevan ficheros mayores: la 0.5.0
+publica `bin/rustc` (232 591 680 B). A2 no puede actualizar una máquina con esa
+release. CI no lo ve porque su checkout no trae `rustc` en `rootfs/bin`; en un
+árbol de trabajo que sí lo tiene, `test-install-v12-a2` falla con
+`read active metadata bin/rustc: Filesystem(NoSpace)`. Hace falta leer, verificar,
+respaldar y publicar por tramos antes de A2.6.
 
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
@@ -3273,6 +3290,11 @@ ordinarios de PID 1. Sólo el camino de lanzamiento explícito de candidato
 puede acreditar un trial A2; en un arranque normal, con el escritor OTA
 deshabilitado, la llamada devolvía `EROFS` y producía el mensaje falso
 «no pude confirmar la pareja». La confirmación del buzón legado permanece.
+
+> **Corrección (2026-12-22).** La llamada no era espuria en v11: sin ella la
+> pareja se queda «probando» y el arranque siguiente deshace la actualización.
+> `init` vuelve a pedirla **antes** de tocar el buzón, y calla sólo ante el
+> `EROFS` de una raíz v12.
 
 El filtro del workflow ahora incluye `xtask/src/package_live.rs`,
 `kernel/src/drivers/updslot.rs` y `user/init/**`, para que cambios en estos

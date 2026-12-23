@@ -1049,6 +1049,18 @@ fn confirmar_actualizacion() -> bool {
     true
 }
 
+/// Confirma la **pareja** kernel+rootfs de una actualización clásica. Sin
+/// transacción pendiente no hace nada.
+fn confirmar_pareja() -> bool {
+    let r = sys::txn_confirm();
+    // EROFS: raíz v12 con el escritor OTA cerrado; ahí no hay nada que acreditar.
+    if r >= 0 || r == -abi::EROFS {
+        return true;
+    }
+    println!("init: no pude confirmar la pareja de la actualización (errno {r})");
+    false
+}
+
 fn rootfs_accesible() -> bool {
     let mut st = abi::Stat::default();
     sys::stat("/etc/soso-release", &mut st) >= 0
@@ -1211,10 +1223,11 @@ fn shell_ready_action(candidate:bool)->bool {
         println!("V12_CANDIDATE_SHELL_READY");
         return true;
     }
-    // La confirmación kernel+rootfs sólo se solicita en el arranque
-    // explícito de candidato (arriba). Un arranque normal no tiene un trial
-    // A2 que acreditar; invocar aquí SYS_TXN_CONFIRM devuelve EROFS cuando el
-    // escritor OTA está deshabilitado y sólo generaba un falso error en init.
+    // Primero la pareja y después el buzón. Sin acreditar la pareja, el
+    // arranque siguiente la encuentra «probando» y deshace el rootfs; si
+    // además el buzón dijera «ok», el kernel nuevo se quedaría con el sistema
+    // viejo. Dejándolo sin confirmar, el shim repone también el kernel.
+    if !confirmar_pareja() { return true; }
     if confirmar_actualizacion() { true } else {
         println!("init: no pude confirmar actualización en buzón");
         false

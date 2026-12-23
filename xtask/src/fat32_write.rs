@@ -924,13 +924,23 @@ pub fn read_root_file(
     let (cluster, size) = find_entry(&mut f, &offsets, file_name11, false)?
         .ok_or_else(|| format!("fichero {:?} no encontrado", ascii(file_name11)))?;
 
-    let cluster_bytes = vol.spc * vol.bps;
+    // Por la cadena, no de corrido: lo que reescriben el firmware o mtools puede
+    // quedar fragmentado, y leer seguido devuelve bytes de otro fichero.
+    let cluster_bytes = (vol.spc * vol.bps) as usize;
     let mut buf = vec![0u8; size as usize];
-    read_at(
-        &mut f,
-        vol.data_start + (cluster - 2) as u64 * cluster_bytes,
-        &mut buf,
-    )?;
+    let mut c = cluster;
+    let trozos = buf.len().div_ceil(cluster_bytes);
+    for (i, trozo) in buf.chunks_mut(cluster_bytes).enumerate() {
+        read_at(&mut f, cluster_off(&vol, c), trozo)?;
+        if i + 1 < trozos {
+            let next = fat_entry(&vol, &fat, c);
+            if next < 2 || next >= fat_cluster_max(&vol, &fat) {
+                return Err(format!(
+                    "cadena FAT de {:?} rota (cluster {c} → {next})", ascii(file_name11)));
+            }
+            c = next;
+        }
+    }
     Ok(buf)
 }
 
@@ -1891,6 +1901,35 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         assert_eq!(count, 1);
+    }
+
+    /// El kernel que reescribe el firmware en una ESP con huecos queda partido.
+    #[test]
+    fn read_root_file_sigue_la_cadena() {
+        let path = std::env::temp_dir()
+            .join(format!("soso-fat-cadena-{}.img", std::process::id()));
+        write_min_fat16(&mut std::fs::File::create(&path).unwrap());
+        // La imagen mínima no declara sectores reservados y su FAT cae encima
+        // del sector de arranque; aquí se escribe en ella.
+        write_at(&mut OpenOptions::new().write(true).open(&path).unwrap(), 14, &[1, 0]).unwrap();
+        let datos: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        write_root_file(&path, 0, b"PARTIDO ", b"BIN", &datos).unwrap();
+        // Mueve el segundo cluster tres más allá y deja basura en su sitio.
+        let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let vol = read_vol(&mut f, 0).unwrap();
+        let fat = load_fat(&mut f, &vol).unwrap();
+        let uno = (2..60).find(|c| fat_entry(&vol, &fat, *c) == c + 1).unwrap();
+        let lejos = uno + 4;
+        write_at(&mut f, cluster_off(&vol, lejos), &datos[512..]).unwrap();
+        write_at(&mut f, cluster_off(&vol, uno + 1), &[0xEE; 512]).unwrap();
+        let fat_off = vol.base + vol.reserved * vol.bps;
+        write_at(&mut f, fat_off + u64::from(uno) * 2, &(lejos as u16).to_le_bytes()).unwrap();
+        write_at(&mut f, fat_off + u64::from(lejos) * 2, &0xFFFFu16.to_le_bytes()).unwrap();
+        assert_eq!(read_root_file(&path, 0, b"PARTIDO BIN").unwrap(), datos);
+        // Una cadena cortada es un error, no bytes ajenos.
+        write_at(&mut f, fat_off + u64::from(uno) * 2, &0xFFFFu16.to_le_bytes()).unwrap();
+        assert!(read_root_file(&path, 0, b"PARTIDO BIN").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use soso_update_core::mailbox::{Mailbox, MailboxCmd};
 use soso_update_core::UPD_KERNEL_SLOT_SIZE;
 use uefi::boot;
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
+use uefi::runtime::Time;
 use uefi::{cstr16, CStr16};
 
 const BUZON: &CStr16 = cstr16!("SOSOUPD.TXT");
@@ -358,20 +359,20 @@ pub fn atender() -> Option<String> {
         },
         MailboxCmd::Ok { .. } => {
             let _ = escribir_buzon(&soso_update_core::Mailbox::format_idle());
-            let _ = escribir_kernel_meta(&KernelMeta::idle());
+            let meta = leer_kernel_meta().unwrap_or_default().cerrada();
+            let _ = escribir_kernel_meta(&meta);
             None
         }
         MailboxCmd::Idle | MailboxCmd::Revertido { .. } => None,
     }
 }
 
-/// ¿Hay una copia del kernel anterior **identificada** en la meta? El rescate
-/// sólo pide revertir el kernel si la hay: restaurar los bytes sueltos del
-/// hueco sin saber de quién son es como se acaba con una pareja mezclada.
-pub(crate) fn hay_copia_de_kernel() -> bool {
-    leer_kernel_meta()
-        .map(|m| m.backup_size > 0 && m.backup_hash.len() == 64)
-        .unwrap_or(false)
+/// ¿Hay una copia **identificada** del kernel que sustituyó la actualización a
+/// `version`? El rescate sólo pide revertir el kernel si la hay: restaurar los
+/// bytes sueltos del hueco, o los de una actualización anterior, es como se
+/// acaba con una pareja mezclada.
+pub(crate) fn hay_copia_de_kernel(version: &str) -> bool {
+    leer_kernel_meta().is_some_and(|m| m.copia_de(version))
 }
 
 /// Deja pedida la vuelta atrás del kernel para este mismo arranque.
@@ -490,15 +491,11 @@ fn revertir_desde_meta(meta: &KernelMeta) -> Result<(), String> {
 fn revertir_kernel_legacy() -> Result<(), String> {
     let backup = leer_fichero_bytes(SLOT, UPD_KERNEL_SLOT_SIZE)
         .ok_or_else(|| "no pude leer copia en SOSOKRN.BIN".to_string())?;
-    if backup.iter().all(|&b| b == 0) {
-        return Err("hueco vacío; nada que restaurar".into());
-    }
-    let len = backup
-        .iter()
-        .rposition(|&b| b != 0)
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    escribir_fichero_exacto(KERNEL, &backup[..len])
+    // Sin identidad, el tamaño lo dice el propio ELF. Quitar los ceros del final
+    // no vale: un ELF acaba en ceros y quedaba corto, sin arrancar.
+    let len = soso_update_core::kernel_apply::elf_len(&backup, backup.len() as u64)
+        .ok_or_else(|| "el hueco no contiene un kernel; nada que restaurar".to_string())?;
+    escribir_fichero_exacto(KERNEL, &backup[..len as usize])
         .map_err(|e| format!("restaurar kernel-x86_64 (legacy): {e}"))
 }
 
@@ -579,19 +576,7 @@ fn fijar_tamano(f: &mut RegularFile, size: u64) -> Result<(), &'static str> {
     if info.file_size() >= size {
         return Ok(());
     }
-    let mut buf = alloc::vec![0u8; 512];
-    let new_info = FileInfo::new(
-        &mut buf,
-        size,
-        info.physical_size(),
-        *info.create_time(),
-        *info.last_access_time(),
-        *info.modification_time(),
-        info.attribute(),
-        info.file_name(),
-    )
-    .map_err(|_| "new_info")?;
-    f.set_info(new_info).map_err(|_| "set_info")
+    cambiar_tamano(f, &info, size).map_err(|_| "set_info")
 }
 
 fn escribir_fichero_exacto(path: &CStr16, data: &[u8]) -> Result<(), &'static str> {
@@ -613,17 +598,27 @@ fn truncar_fichero(f: &mut RegularFile, size: u64) -> Result<(), &'static str> {
     if info.file_size() == size {
         return Ok(());
     }
-    let mut buf = alloc::vec![0u8; 512];
-    let new_info = FileInfo::new(
+    cambiar_tamano(f, &info, size).map_err(|_| "set_info")
+}
+
+/// Cambia el tamaño del fichero y nada más. Las fechas van a cero, que en
+/// `SetInfo` significa «no tocar»: devolver las leídas no vale, porque las
+/// entradas que crean nuestras imágenes traen 1980-0-0 y EDK2 rechaza entonces
+/// la petición entera. El síntoma era que el kernel nuevo sólo se instalaba si
+/// no era más pequeño que el anterior.
+pub(crate) fn cambiar_tamano(f: &mut RegularFile, info: &FileInfo, size: u64) -> uefi::Result {
+    let mut buf = alloc::vec![0u8; 1024];
+    let nuevo = FileInfo::new(
         &mut buf,
         size,
         info.physical_size(),
-        *info.create_time(),
-        *info.last_access_time(),
-        *info.modification_time(),
+        Time::invalid(),
+        Time::invalid(),
+        Time::invalid(),
         info.attribute(),
         info.file_name(),
     )
-    .map_err(|_| "new_info")?;
-    f.set_info(new_info).map_err(|_| "set_info")
+    .map_err(|_| uefi::Status::BUFFER_TOO_SMALL)?;
+    f.set_info(nuevo)?;
+    f.flush()
 }

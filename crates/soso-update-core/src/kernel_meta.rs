@@ -77,6 +77,27 @@ impl KernelMeta {
         }
     }
 
+    /// Operación confirmada: ya no hay nada en curso, pero el hueco sigue
+    /// guardando el kernel anterior. Se conserva de quién es la copia, o la
+    /// vuelta atrás pedida más tarde no sabría ni su tamaño.
+    pub fn cerrada(&self) -> Self {
+        if self.backup_size == 0 {
+            return Self::idle();
+        }
+        Self {
+            phase: KernelPhase::Idle,
+            new_size: 0,
+            new_hash: String::new(),
+            ..self.clone()
+        }
+    }
+
+    /// ¿La copia es la que hizo la actualización a `version`? Si la última no
+    /// cambió el kernel, la copia del hueco es de otra anterior y no toca.
+    pub fn copia_de(&self, version: &str) -> bool {
+        self.backup_size > 0 && self.backup_hash.len() == 64 && self.version == version
+    }
+
     pub fn staged(version: &str, new_size: u64, new_hash: &str) -> Self {
         Self {
             phase: KernelPhase::Staged,

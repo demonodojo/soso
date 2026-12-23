@@ -722,5 +722,74 @@ pub fn getpid() -> u32 {
                 ],
             },
         },
+        // Los dos primeros amplían la rama que dejan los pasos de arriba, así que
+        // también ponen al día un vendor parcheado antes de que existieran.
+        Paso {
+            nombre: String::from("sys/thread: sleep y yield_now"),
+            fichero: String::from("library/std/src/sys/thread/mod.rs"),
+            marca: String::from(r#"        pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now};
+        #[expect(dead_code)]
+        mod unsupported;
+        pub use unsupported::{current_os_id, set_name};
+"#),
+            accion: Accion::Reparar {
+                busca: String::from(r#"        pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism};
+        #[expect(dead_code)]
+        mod unsupported;
+        pub use unsupported::{current_os_id, set_name, sleep, yield_now};
+"#),
+                reemplazo: String::from(r#"        pub use soso::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now};
+        #[expect(dead_code)]
+        mod unsupported;
+        pub use unsupported::{current_os_id, set_name};
+"#),
+            },
+        },
+        Paso {
+            nombre: String::from("sys/paths: chdir, home_dir y temp_dir"),
+            fichero: String::from("library/std/src/sys/paths/mod.rs"),
+            marca: String::from(r#"            pub use super::soso::{
+                JoinPathsError, SplitPaths, chdir, getcwd, home_dir, join_paths, split_paths,
+                temp_dir,
+            };
+            pub use super::unsupported::current_exe;"#),
+            accion: Accion::Reparar {
+                busca: String::from(r#"            pub use super::soso::{
+                JoinPathsError, SplitPaths, getcwd, join_paths, split_paths,
+            };
+            pub use super::unsupported::{
+                chdir, current_exe, home_dir, temp_dir,
+            };"#),
+                reemplazo: String::from(r#"            pub use super::soso::{
+                JoinPathsError, SplitPaths, chdir, getcwd, home_dir, join_paths, split_paths,
+                temp_dir,
+            };
+            pub use super::unsupported::current_exe;"#),
+            },
+        },
+        Paso {
+            nombre: String::from("sys/io: is_terminal"),
+            fichero: String::from("library/std/src/sys/io/mod.rs"),
+            marca: String::from(r#"target_os = "soso" => {"#),
+            accion: Accion::InsertarAntesDeLinea {
+                ancla: String::from(r#"        target_os = "hermit" => {"#),
+                texto: String::from(r#"        target_os = "soso" => {
+            mod soso;
+            pub use soso::*;
+        }"#),
+            },
+        },
+        Paso {
+            nombre: String::from("sys/net/connection: std::net"),
+            fichero: String::from("library/std/src/sys/net/connection/mod.rs"),
+            marca: String::from(r#"target_os = "soso" => {"#),
+            accion: Accion::InsertarAntesDeLinea {
+                ancla: String::from(r#"    target_os = "motor" => {"#),
+                texto: String::from(r#"    target_os = "soso" => {
+        mod soso;
+        pub use soso::*;
+    }"#),
+            },
+        },
     ]
 }

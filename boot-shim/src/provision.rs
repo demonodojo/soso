@@ -276,18 +276,6 @@ fn truncar(f: &mut RegularFile, size: u64) -> Result<(), String> {
     if info.file_size() == size {
         return Ok(());
     }
-    let mut buf = vec![0u8; 512];
-    let nuevo = FileInfo::new(
-        &mut buf,
-        size,
-        info.physical_size(),
-        *info.create_time(),
-        *info.last_access_time(),
-        *info.modification_time(),
-        info.attribute(),
-        info.file_name(),
-    )
-    .map_err(|_| "new_info".to_string())?;
-    f.set_info(nuevo)
+    crate::actualiza::cambiar_tamano(f, &info, size)
         .map_err(|e| format!("set_info: {:?}", e.status()))
 }
