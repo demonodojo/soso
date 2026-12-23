@@ -1,14 +1,15 @@
 //! Host-testable, in-memory extent allocator for the experimental storage pool.
 //!
-//! This is NOT a persistent pool or a BlockDevice. Callers must not use it to
-//! expose data or reclaim live filesystem blocks. Durable publication, I/O
-//! lifetimes and zeroing are separate subsequent layers. Reservations protect
-//! block counts, not physical contiguity.
+//! The allocator alone is NOT a persistent pool or a BlockDevice. Experimental
+//! commit and device modules are for disposable host images only, not for
+//! mounting live filesystem blocks. Reservations protect block counts, not
+//! physical contiguity.
 #![no_std]
 
 extern crate alloc;
 
 pub mod commit;
+pub mod device;
 pub mod image;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
