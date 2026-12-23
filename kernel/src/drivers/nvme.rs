@@ -60,6 +60,10 @@ struct NvmeCtrl {
     nsid: u32,
     lba_shift: u8,
     n_lba: u64,
+    #[cfg(feature = "storage-pool-nvme-test")]
+    pool_fixture: bool,
+    #[cfg(feature = "storage-pool-nvme-test")]
+    pool_evidence: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
     #[cfg(feature = "v12-native-ota-writer-dev")]
     ota_atomic: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
     #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -264,6 +268,10 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         nsid: 1,
         lba_shift: 9,
         n_lba: 0,
+        #[cfg(feature = "storage-pool-nvme-test")]
+        pool_fixture: false,
+        #[cfg(feature = "storage-pool-nvme-test")]
+        pool_evidence: None,
         #[cfg(feature = "v12-native-ota-writer-dev")]
         ota_atomic: None,
         #[cfg(feature = "v12-native-ota-writer-dev")]
@@ -302,7 +310,7 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         4096usize.saturating_mul(1 << mdts)
     };
     ctrl.max_req_bytes = tope_ctrl.min(REBOTE_PAGINAS * dma::PAGE_SIZE);
-    #[cfg(feature = "v12-native-ota-writer-dev")]
+    #[cfg(any(feature = "v12-native-ota-writer-dev", feature = "storage-pool-nvme-test"))]
     let identify_controller = unsafe {
         // DMA completed synchronously; copy while the allocation is live.
         core::ptr::read(idc_v.as_ptr() as *const [u8;4096])
@@ -314,6 +322,14 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         // merely from a hypervisor bit or an installed root.
         ctrl.ota_guest_fixture = soso_update_core::txn::native_publish::guest_fixture::controller_matches(
             dev.vendor_id,dev.device_id,&identify_controller);
+    }
+    #[cfg(feature = "storage-pool-nvme-test")]
+    {
+        let serial = &identify_controller[4..24];
+        let tag = b"soso-pool-test-only";
+        ctrl.pool_fixture = dev.vendor_id == 0x1b36 && dev.device_id == 0x0010
+            && serial.starts_with(tag)
+            && serial[tag.len()..].iter().all(|&b| b == 0 || b == b' ');
     }
     dma::free_pages(idc_phys, 1);
     klogln!(
@@ -384,6 +400,12 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         ctrl.ota_atomic = soso_update_core::txn::nvme_atomic::AtomicEvidence::from_identify(
             &identify_controller, &identify_namespace);
         klogln!("nvme[{slot}]: OTA atomic evidence {:?}", ctrl.ota_atomic);
+    }
+    #[cfg(feature = "storage-pool-nvme-test")]
+    {
+        let ns = unsafe { core::ptr::read(id_ptr.as_ptr() as *const [u8;4096]) };
+        ctrl.pool_evidence = soso_update_core::txn::nvme_atomic::AtomicEvidence::from_identify(
+            &identify_controller, &ns);
     }
     dma::free_pages(id_phys, 1);
 
@@ -937,3 +959,22 @@ pub fn block_count_4k_slot(slot: usize) -> Option<u64> {
 // Silenciar warning si create opcodes no usados en paths.
 #[allow(dead_code)]
 const _OPC: (u8, u8) = (OPC_DELETE_SQ, OPC_IO_WRITE);
+
+
+/// Early-boot pool fixture only. No handle is exposed to VFS, syscalls,
+/// or normal boot. The dedicated test kernel exits before starting any
+/// filesystem or user task. Exactly one emulated, tagged namespace is
+/// permitted; a second NVMe controller or missing evidence refuses it.
+#[cfg(feature = "storage-pool-nvme-test")]
+pub(super) fn pool_test_evidence() -> Option<soso_update_core::txn::nvme_atomic::AtomicEvidence> {
+    if !crate::qemu::bajo_hypervisor() || present_slot(1) { return None; }
+    let ctrl = slot_ctrl(0)?.lock();
+    let evidence = ctrl.pool_evidence?;
+    if !ctrl.pool_fixture || ctrl.averiado || ctrl.nsid != 1
+        || evidence.namespace_lbas != ctrl.n_lba
+        || Some(evidence.lba_bytes) != 1u64.checked_shl(ctrl.lba_shift as u32)
+    {
+        return None;
+    }
+    Some(evidence)
+}
