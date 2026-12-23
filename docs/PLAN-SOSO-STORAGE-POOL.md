@@ -511,6 +511,57 @@ BlockDevice view. Complete P0 audit of real device, boot, VFS and OTA
 call sites before integrating SosoFS or SosoMFS. No acceptance gate
 is closed.
 
+### Prototype G: range discard, block CoW and virtual volume view (2026-12-23)
+
+The in-memory allocator supports release_range, including partial extents
+and holes. Retained fragments preserve their existing physical mapping.
+All range validation occurs before mutation; released free runs coalesce.
+
+Adjacent recoverable images may now share a subrange of one earlier
+extent, provided its owner and logical-to-physical translation are
+unchanged. Merging across earlier extent boundaries remains deliberately
+unsupported. New data initialization skips retained fragments; quarantine
+counts removed blocks rather than comparing extent identities. An active
+generation's physical blocks cannot be repurposed in the same commit.
+
+DataSession::write replaces a mapped logical block by CoW, choosing from
+the active free map before removing the old mapping; at least one shared
+spare block is required even if the volume is at its quota. A hole uses
+normal quota/reservation admission. The old block is quarantined until
+a subsequent durable retirement. This means overwrites may fail under
+pool pressure even though logical usage would not increase. The policy
+is intentionally conservative and needs a dedicated CoW reserve design.
+DataSession::discard publishes a partial release, or returns zero without
+publishing if the requested range is already a hole. Actual filesystem
+discard callers must first establish durability of their own deletion
+and drain references; there is still no kernel integration.
+
+DataSession::volume returns an exclusive borrowed VolumeDevice implementing
+the existing block_dev::BlockDevice trait. It exposes only that volume's
+logical capacity and mapping. Reads are bounded; grouped reads reject
+malformed ranges and clear output on failure. Each successful write is a
+complete synchronous CoW transaction, so flush only checks session health.
+No concurrent mounts or batched transactions, and no filesystem-level
+atomicity implied. The existing BlockError has only Io and OutOfRange;
+quota, physical ENOSPC and reservation failures are mapped to Io in the
+compatibility view. The native session API retains distinct errors.
+This view is for disposable host tests, not production mounts.
+
+Five new tests authored: range splitting/holes/coalescing, CoW at quota
+and neighbor preservation, 16 interrupted CoW write outcomes, 16
+interrupted multi-block metadata publication outcomes, and virtual volume
+isolation/bounds. Total authored tests: 31; 80 fault outcomes specified
+across the prototype tests. None executed; rustc and cargo are absent
+from PATH in the current authoring container. No acceptance gate is closed.
+
+Next: compile/test and address failures; prototype host-only SosoFS and
+SosoMFS integration with independent logical geometry and volume-specific
+workloads. Audit filesystem flush/CoW ordering and durable discard
+semantics, model import/deletion readers, and kernel cache/DMA lifetimes.
+Before production use, resolve fallback behavior under genuine media
+corruption, bounded scalable metadata, CoW headroom, error translation,
+batching, concurrent handles and all remaining P0 audit items.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -534,6 +585,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-22 | P1.3 / P1.5 transaction prototype | Partial, untested | 9b4a1b5 shared CRC; 57bff13 two-slot model; 6d709e4 retirement/overflow tests; ee269f0 module registration. Six new tests authored. Next: fake data-device I/O ordering and quarantine accounting, focused Rust checks and remaining P0 audit. |
 | 2026-12-23 | P1.3 / P1.4 / P1.5 data prototype | Partial, untested | 34318ba3521f283d7847c2791d37ac3b9b4652a1 exclusive data session and quarantine; b08ee0fe856e63bcd6d9694a89461dd0b181cdf6 fake-device tests. Three tests authored (18 data/metadata cut outcomes). Next: focused Rust checks, physical slot adapter, fallback review and remaining P0 audit. |
 | 2026-12-23 | P1.3 / P1.5 block adapter | Partial, untested | 249cca1 dependency; 740dedc lock; c41a96e adapter; 308fd7e module registration; 5376c69 fault tests. Four tests authored (18 additional fault outcomes). Next: focused Rust checks, multi-block crash tests, existing-block writes and safe discard design. |
+| 2026-12-23 | P1.4 / P2 prototype | Partial, untested | 9334ecb range release; 9a2d730 CoW and discard; 6504aa9 multi-block fault cases; 747101b virtual BlockDevice view. Five new tests authored. Next: focused Rust checks and host filesystem compatibility prototypes. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
