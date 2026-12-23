@@ -756,6 +756,60 @@ and begin SosoLogFS host prototype; audit the model import syscall
 pipeline and scalability before connecting streaming to production.
 No P0/P1/P2 acceptance gate closed.
 
+### Prototype L: native-sector publication (2026-12-23)
+
+The branch was synchronized with main at c1438858188f40ca9e138e4b735e69af685d9c96
+(main 23fc9708b00d4a2accadc4e856dff7c14464beba, PR #254).
+BlockDevice remains 4096 bytes; the new NVMe OTA ordered-record
+path supports 512-byte and 4096-byte logical sectors without requiring
+atomic 4 KiB writes on 512-byte media.
+
+The pool's device.rs now includes SectorDevice and SectorAdapter.
+The native transport must advertise evidence-backed atomic sector
+writes, fixed geometry, exclusive ownership, durable flush, and no
+cross-page failure damage. The adapter rejects unsupported sector sizes
+and absent atomicity evidence. Geometry::from_native_sectors rejects
+unaligned region starts/lengths and namespace escapes. A partial
+trailing namespace page is inaccessible. Data/payload blocks remain
+4 KiB, translated into eight 512-byte sectors or one 4096-byte sector.
+The existing 32-byte marker fits wholly inside the first native
+sector of its dedicated 4 KiB page. Retirement and publication each
+write only that sector, followed by the existing ordered flush.
+No format change, no read-modify-write, no new metadata placement.
+The reserved tail of the marker page is ignored. The legacy Adapter
+remains for host images and is not a production atomicity admission path.
+
+Added AtomicEvidence::permits_ordered_region in soso-update-core as a
+reusable necessary NVMe admission check for arbitrary aligned regions:
+native LBA size, one power-fail-atomic LBA, namespace bounds, and
+supported boundary offset. Existing OTA admission/callers remain
+unchanged. This helper is not yet wired to a kernel pool transport;
+the reported Identify evidence is not hardware accreditation.
+A production binding must enforce the lease/fence, native command
+completion, flush/FUA durability and independent failure regions.
+No direct use of the OTA lease or production OTA enabled.
+
+Four new pool unit tests authored: geometry/evidence rejection,
+single-sector marker write and reserved tail isolation, legacy/native
+format interchange, and fault injection for every native write and
+flush in a deferred-reuse transaction. 30 operations at 512 bytes
+and nine at 4096, each with eager/volatile completed writes and both
+persistence outcomes of the failed operation (156 cases). Tests check
+generation, mappings, zero holes, new/unchanged data, old-root data
+before durable retirement, and out-of-region guards. One additional
+NVMe evidence unit test checks one-sector atomic admission and bounds.
+
+Tracked authored tests: 52 (48 pool: 42 unit, six integration;
+three SosoMFS and one NVMe evidence unit test). 276 explicitly
+enumerated fault outcomes plus dynamic buffered import cases.
+No cargo/rustc available in the authoring environment; no tests
+executed. Run focused pool/SosoMFS/update-core tests; then add QEMU
+512/4096 logical-sector coverage using a disposable pool image and a
+real transport binding before claiming actual NVMe support. Current
+fault model assumes atomic native sectors and correct flush; it does
+not certify firmware, 512e power-loss behavior or physical hardware.
+No kernel mount, partition changes, production OTA or ROG deployment.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -785,6 +839,8 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 buffered publication | Partial, untested | 45e007b bounded buffered view; 7974dd3 batch tests; 4378509 complete import crash test. Four new tests authored. Next: compile/test, streaming import protocol, filesystem reclaim and SosoLogFS. |
 | 2026-12-23 | P2 streaming publication | Partial, untested | a9376df streaming view; 2e23678 unit tests; 6d48f50 SosoMFS host integration. Five tests authored; next compile/test, source streaming, reclaim and SosoLogFS. |
 | 2026-12-23 | P2 source streaming | Partial, untested | 16eed6a source API; eb45b29 SosoMFS parity/admission tests; c641b4f pool source/abort integration test. Four new tests authored. Next: focused Rust checks, reclaim design and SosoLogFS. |
+
+| 2026-12-23 | P1.3/P1.5 native-sector publication | Partial, untested | c143885 main sync; 55e649a adapter; 47cfe51 sector faults; e5d9a05 alignment; 359877b NVMe evidence; 85ec9bd format and old-root tests. Next focused checks, real transport/QEMU 512/4096, then reclaim and SosoLogFS. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
