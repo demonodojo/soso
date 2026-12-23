@@ -158,6 +158,133 @@ fn legacy_root_and_model_catalog_share_sparse_physical_pool() {
     assert!(session.space().unwrap().logical_free > 0);
 }
 
+// Block-addressed crash model for a complete SosoMFS import, with one
+// volatile image and one durable image. A failed operation may persist
+// a torn prefix or, for flush, all previous writes.
+struct ImportCrash {
+    working: MemBlockDevice,
+    durable: MemBlockDevice,
+    step: usize,
+    cut: usize,
+    persist: bool,
+}
+impl ImportCrash {
+    fn new(disk: &MemBlockDevice, cut: usize, persist: bool) -> Self {
+        Self { working: disk.clone(), durable: disk.clone(), step: 0, cut, persist }
+    }
+    fn fails(&mut self) -> bool {
+        self.step += 1;
+        self.step == self.cut
+    }
+}
+struct ImportView<'a>(&'a mut ImportCrash);
+impl BlockDevice for ImportView<'_> {
+    fn block_count(&self) -> u64 { self.0.working.block_count() }
+    fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), BlockError> {
+        self.0.working.read_block(lba, buf)
+    }
+    fn write_block(&mut self, lba: u64, buf: &Block) -> Result<(), BlockError> {
+        if self.0.fails() {
+            if self.0.persist {
+                let mut old = [0; BLOCK_SIZE];
+                self.0.durable.read_block(lba, &mut old)?;
+                old[..16].copy_from_slice(&buf[..16]);
+                self.0.durable.write_block(lba, &old)?;
+            }
+            return Err(BlockError::Io);
+        }
+        self.0.working.write_block(lba, buf)
+    }
+    fn flush(&mut self) -> Result<(), BlockError> {
+        if self.0.fails() {
+            if self.0.persist { self.0.durable = self.0.working.clone(); }
+            return Err(BlockError::Io);
+        }
+        self.0.durable = self.0.working.clone();
+        Ok(())
+    }
+}
+
+fn buffered_import<D: DataIo>(
+    session: &mut DataSession<D>, name: &str, files: &(Vec<u8>, Vec<u8>, Vec<u8>),
+) -> Result<(), sosomfs::ImportError> {
+    let (sb, catalog) = {
+        let fs = Sosomfs::mount_checked_single(SingleDev::new(session.volume(MODELS).unwrap()), 8).unwrap();
+        (*fs.superblock(), fs.catalog_ref().clone())
+    };
+    let mut dev = session.buffered_volume(MODELS, 64).unwrap();
+    let mut import = ImportSession::begin(sb, catalog, name)?;
+    import.put_file(&mut dev, "manifest.som", &files.0)?;
+    import.put_file(&mut dev, "index.som", &files.1)?;
+    import.put_file(&mut dev, "shards/data.bin", &files.2)?;
+    // write_image stages the catalog and both superblocks before its
+    // single flush. This specific import path is the tested boundary.
+    import.commit(&mut dev)?;
+    assert_eq!(dev.pending_blocks(), 0);
+    Ok(())
+}
+
+#[test]
+fn buffered_model_import_is_one_generation_and_recovers_at_every_cut() {
+    let root = Temp::new();
+    std::fs::write(root.0.join("original"), b"root fixture").unwrap();
+    let model = Temp::new();
+    std::fs::create_dir(model.0.join("shards")).unwrap();
+    let first = model_files("first", 0x37);
+    std::fs::write(model.0.join("manifest.som"), &first.0).unwrap();
+    std::fs::write(model.0.join("index.som"), &first.1).unwrap();
+    std::fs::write(model.0.join("shards/data.bin"), &first.2).unwrap();
+    let second = model_files("second", 0x62);
+
+    let mut disk = MemBlockDevice::new(METADATA_BLOCKS + DATA_BLOCKS);
+    let g = Geometry::new(0, disk.block_count(), disk.block_count()).unwrap();
+    let mut s = init(&mut disk, g);
+    {
+        let mut dev = s.volume(ROOT).unwrap();
+        build_image(&root.0, &mut dev).unwrap();
+    }
+    {
+        let mut dev = s.volume(MODELS).unwrap();
+        sosomfs::build_from_dir(&mut dev, &model.0, 1).unwrap();
+    }
+    let generation = s.generation().unwrap();
+    drop(s);
+
+    // Discover the actual number of block writes and flushes on a
+    // successful import, rather than relying on fixture layout sizes.
+    let mut baseline = ImportCrash::new(&disk, usize::MAX, false);
+    let mut s = Adapter::new(ImportView(&mut baseline), g).unwrap().open_session().unwrap();
+    buffered_import(&mut s, "second", &second).unwrap();
+    assert_eq!(s.generation(), Ok(generation + 1));
+    assert_model(&mut s, "first", &first.2);
+    assert_model(&mut s, "second", &second.2);
+    drop(s);
+    let operations = baseline.step;
+    assert!(operations > 8);
+
+    for cut in 1..=operations {
+        for persist in [false, true] {
+            let mut image = ImportCrash::new(&disk, cut, persist);
+            let mut s = Adapter::new(ImportView(&mut image), g).unwrap().open_session().unwrap();
+            assert!(buffered_import(&mut s, "second", &second).is_err());
+            drop(s);
+            let mut s = Adapter::new(Borrowed(&mut image.durable), g).unwrap().open_session().unwrap();
+            let published = cut == operations && persist;
+            assert_eq!(s.generation(), Ok(generation + u64::from(published)));
+            assert_model(&mut s, "first", &first.2);
+            if published {
+                assert_model(&mut s, "second", &second.2);
+            } else {
+                let fs = Sosomfs::mount_checked_single(SingleDev::new(s.volume(MODELS).unwrap()), 8).unwrap();
+                assert!(fs.catalog_ref().find_model("second").is_none());
+            }
+            let mut fs = sosofs::Sosofs::mount(s.volume(ROOT).unwrap()).unwrap();
+            let ino = fs.resolve("/original").unwrap();
+            assert_eq!(fs.read_file(ino).unwrap(), b"root fixture");
+        }
+    }
+}
+
 #[test]
 fn pressure_from_disposable_volume_cannot_consume_root_guarantee() {
     // The pressure producer is deliberately NOT a mounted filesystem:
