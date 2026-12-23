@@ -709,6 +709,53 @@ or production durability. Next: compile/test; integrate a source-side
 streaming importer and reclaim contract; address filesystem crash
 boundaries and start SosoLogFS host prototype.
 
+### Prototype K: source-side SosoMFS streaming (2026-12-23)
+
+`crates/sosomfs/src/import.rs` adds ImportSession::put_file_stream for
+non-manifest/index payload files. The no_std API takes a declared byte
+length and an exact-read callback (fill the requested slice or report
+an ImportError). It writes through the existing BlockDevice trait, with
+one 4 KiB scratch block, incremental CRC32C per 8 MiB segment, a whole
+shard CRC, and identical alignment/zero padding to the existing slice
+writer. No complete source payload is retained by the new method.
+It retains extent metadata; the manifest and index continue to use
+put_file and are retained for catalog/flag generation.
+
+Admission checks nonempty length, path components, duplicate names
+within the session, checked padding arithmetic, scratch floor/device
+bounds, and a per-shard extent-count/catalog-area bound before reading
+the source. A source or device failure fences the ImportSession so
+put_file/put_file_stream and commit cannot publish a successful prefix.
+The enclosing StreamingVolume must be explicitly aborted or recovered
+after a failed import; do not flush a failed import independently.
+No device flush is performed by put_file_stream. On ordinary block
+devices this API alone does not make catalog publication atomic.
+The existing put_file slice API and kernel/syscall paths are retained.
+
+Three SosoMFS unit tests authored: parity against the previous writer
+over an 8 MiB segment boundary and a 2 MiB alignment tail, short source
+fencing, and invalid path/geometry rejected before invoking the source.
+One pool integration test uses a generated source larger than the RAM
+batch limit, aborts a short-read attempt, checks unchanged committed
+metadata, retries successfully, remounts, and validates CRC-checked
+payload and zero padding. No full generated source is allocated in
+that integration test.
+
+Tracked authored tests: 47 total (44 storage-pool: 38 unit, 6
+integration; 3 new SosoMFS unit tests). Existing 120 enumerated fault
+outcomes plus dynamic buffered import cases remain unexecuted. Checked
+the local environment: cargo and rustc are not available. Run
+`cargo test --locked -p soso-storage-pool` and
+`cargo test --locked -p sosomfs --features std` before closing any gate.
+The current full-map pool codec and fixed SosoMFS catalog still impose
+scalability limits; this is not yet a production large-model importer.
+No syscall/user-space import plumbing or production integration added.
+
+Next: finish host validation, design safe upper-filesystem reclaim
+and begin SosoLogFS host prototype; audit the model import syscall
+pipeline and scalability before connecting streaming to production.
+No P0/P1/P2 acceptance gate closed.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -737,6 +784,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 host compatibility | Partial, untested | 558efc6 dev dependencies; ee2763b lock; 0c2e4bc shared v11/model and v12 tests; ac2a5f7 pressure test. Three integration tests authored. Next: compile/test, multi-block transaction semantics and filesystem crash tests. |
 | 2026-12-23 | P2 buffered publication | Partial, untested | 45e007b bounded buffered view; 7974dd3 batch tests; 4378509 complete import crash test. Four new tests authored. Next: compile/test, streaming import protocol, filesystem reclaim and SosoLogFS. |
 | 2026-12-23 | P2 streaming publication | Partial, untested | a9376df streaming view; 2e23678 unit tests; 6d48f50 SosoMFS host integration. Five tests authored; next compile/test, source streaming, reclaim and SosoLogFS. |
+| 2026-12-23 | P2 source streaming | Partial, untested | 16eed6a source API; eb45b29 SosoMFS parity/admission tests; c641b4f pool source/abort integration test. Four new tests authored. Next: focused Rust checks, reclaim design and SosoLogFS. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
