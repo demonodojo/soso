@@ -1096,6 +1096,152 @@ mod tests {
     }
 
     #[test]
+    fn streaming_sequential_writes_exceed_buffer_limit_in_one_extent() {
+        use block_dev::BlockDevice;
+        let mut io = MemSlots::default();
+        let mut a = Allocator::new(8, 400).unwrap();
+        a.create_volume(1, 400).unwrap();
+        a.create_volume(2, 400).unwrap();
+        a.set_policy(2, crate::Policy { limit: 64, guarantee: 64 }).unwrap();
+        initialize(&mut io, &a).unwrap();
+        let mut s = DataSession::open(io, 8, 400).unwrap();
+        let count = MAX_BATCH_BLOCKS as u64 + 32;
+        {
+            let mut dev = s.streaming_volume(1).unwrap();
+            for logical in 0..count {
+                dev.write_block(logical, &[(logical % 251) as u8; DATA_BLOCK_BYTES]).unwrap();
+            }
+            // Repeated write goes to the same unpublished destination.
+            dev.write_block(100, &[0x77; DATA_BLOCK_BYTES]).unwrap();
+            let mut buf = [0; DATA_BLOCK_BYTES];
+            dev.read_block(100, &mut buf).unwrap();
+            assert_eq!(buf, [0x77; DATA_BLOCK_BYTES]);
+            dev.flush().unwrap();
+            dev.flush().unwrap();
+        }
+        assert_eq!(s.generation(), Ok(2));
+        let snapshot = s.snapshot().unwrap();
+        assert_eq!(snapshot.volumes[0].extents.len(), 1);
+        assert_eq!(snapshot.volumes[0].extents[0].blocks, count);
+        assert_eq!(s.space().unwrap().reserved_free, 64);
+        let mut io = s.io;
+        io.crash();
+        let mut s = DataSession::open(io, 8, 400).unwrap();
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        for logical in 0..count {
+            s.read(1, logical, &mut buf).unwrap();
+            let value = if logical == 100 { 0x77 } else { (logical % 251) as u8 };
+            assert_eq!(buf, [value; DATA_BLOCK_BYTES]);
+        }
+    }
+
+    #[test]
+    fn streaming_abort_and_drop_never_publish_staged_data() {
+        use block_dev::{BlockDevice, BlockError};
+        let mut s = data_initial();
+        let before = s.snapshot().unwrap();
+        {
+            let mut dev = s.streaming_volume(1).unwrap();
+            dev.write_block(0, &[0x41; DATA_BLOCK_BYTES]).unwrap();
+            dev.write_block(2, &[0x42; DATA_BLOCK_BYTES]).unwrap();
+            assert_eq!(dev.write_block(200, &[0; DATA_BLOCK_BYTES]), Err(BlockError::OutOfRange));
+            assert!(dev.flush().is_err());
+            dev.abort().unwrap();
+        }
+        assert_eq!(s.snapshot().unwrap(), before);
+        assert_eq!(s.generation(), Ok(2));
+        assert_eq!(s.space().unwrap().quarantined, 0);
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+        s.read(1, 2, &mut buf).unwrap();
+        assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+        {
+            let mut dev = s.streaming_volume(1).unwrap();
+            dev.write_block(0, &[0x61; DATA_BLOCK_BYTES]).unwrap();
+        }
+        assert_eq!(s.generation(), Err(CommitError::Poisoned));
+        let mut io = s.io;
+        io.crash();
+        let mut recovered = DataSession::open(io, 8, 100).unwrap();
+        assert_eq!(recovered.snapshot().unwrap(), before);
+        recovered.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn streaming_replacements_cannot_reuse_active_blocks_or_reserves() {
+        use block_dev::BlockDevice;
+        let mut io = MemSlots::default();
+        let mut a = Allocator::new(8, 5).unwrap();
+        a.create_volume(1, 8).unwrap();
+        a.create_volume(2, 8).unwrap();
+        a.set_policy(2, crate::Policy { limit: 2, guarantee: 2 }).unwrap();
+        initialize(&mut io, &a).unwrap();
+        let mut s = DataSession::open(io, 8, 5).unwrap();
+        s.write(1, 0, &[0x11; DATA_BLOCK_BYTES]).unwrap();
+        s.write(1, 1, &[0x12; DATA_BLOCK_BYTES]).unwrap();
+        let before = s.snapshot().unwrap();
+        {
+            let mut dev = s.streaming_volume(1).unwrap();
+            // Exactly one shared spare physical block is available.
+            dev.write_block(0, &[0x21; DATA_BLOCK_BYTES]).unwrap();
+            assert!(dev.write_block(1, &[0x22; DATA_BLOCK_BYTES]).is_err());
+            assert!(dev.flush().is_err());
+            dev.abort().unwrap();
+        }
+        assert_eq!(s.snapshot().unwrap(), before);
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x11; DATA_BLOCK_BYTES]);
+        s.read(1, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0x12; DATA_BLOCK_BYTES]);
+        assert_eq!(s.space().unwrap().reserved_free, 2);
+    }
+
+    #[test]
+    fn streaming_recovers_all_old_or_all_new_after_each_io_cut() {
+        use block_dev::BlockDevice;
+        let s = data_initial();
+        // Retirement marker/flush, three data writes, flush, payload/flush,
+        // new marker/flush: ten operations, two persistence outcomes each.
+        for cut in 1..=10 {
+            for persist in [false, true] {
+                let mut io = s.io.clone();
+                io.step = 0;
+                io.cut = Some(cut);
+                io.persist_on_error = persist;
+                let mut session = DataSession::open(io, 8, 100).unwrap();
+                {
+                    let mut dev = session.streaming_volume(1).unwrap();
+                    let result = (|| {
+                        for logical in 0..3 {
+                            dev.write_block(logical, &[0x40 + logical as u8; DATA_BLOCK_BYTES])?;
+                        }
+                        dev.flush()
+                    })();
+                    assert!(result.is_err());
+                }
+                assert_eq!(session.generation(), Err(CommitError::Poisoned));
+                let mut io = session.io;
+                io.crash();
+                let mut recovered = DataSession::open(io, 8, 100).unwrap();
+                let published = cut == 10 && persist;
+                assert_eq!(recovered.generation(), Ok(if published { 3 } else { 2 }));
+                let mut buf = [0; DATA_BLOCK_BYTES];
+                for logical in 0..3 {
+                    recovered.read(1, logical, &mut buf).unwrap();
+                    let value = if published { 0x40 + logical as u8 }
+                        else if logical < 2 { 0x73 } else { 0 };
+                    assert_eq!(buf, [value; DATA_BLOCK_BYTES]);
+                }
+                recovered.read(3, 0, &mut buf).unwrap();
+                assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
     fn buffered_writes_read_own_data_and_publish_once() {
         use block_dev::BlockDevice;
         let mut s = data_initial();
