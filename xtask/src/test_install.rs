@@ -3017,15 +3017,31 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     })
 }
 
+/// Someone else's disk, enumerated before ours as on the ROG: no A2 step may
+/// ever write to it. Created on first use and compared before each launch and
+/// at the end of a lifecycle.
+fn a2_foreign_disk(image:&Path)->Result<PathBuf,String> {
+    let path=image.with_extension("ajeno.img");
+    let expected:Vec<u8>=(0..32*1024*1024u32).map(|i|(i/512) as u8^0x5a).collect();
+    if !path.exists() {std::fs::write(&path,&expected).map_err(|e|e.to_string())?;}
+    if std::fs::read(&path).map_err(|e|e.to_string())?!=expected {
+        return Err("A2 wrote to a foreign NVMe disk".into());
+    }
+    Ok(path)
+}
+
 fn launch_a2_update_guest(image:&Path,firmware_image:&Path,serial:&Path,firmware_name:&str)
     ->Result<Matar,String> {
+    let foreign=a2_foreign_disk(image)?;
     let _=std::fs::remove_file(serial);
     let mut qemu=Command::new("qemu-system-x86_64");
     qemu.args(["-machine","q35","-cpu","max","-m",&crate::qemu_mem(),"-smp",&crate::qemu_smp()]);
     crate::apply_qemu_accel(&mut qemu);
     crate::apply_firmware_named(&mut qemu,firmware_image,firmware_name);
+    qemu.args(["-drive",&format!("format=raw,if=none,id=ajeno,file={}",foreign.display())])
+        .args(["-device","nvme,serial=foreign-disk,drive=ajeno,addr=0x4"]);
     qemu.args(["-drive",&format!("format=raw,if=none,id=nvme0,file={}",image.display())])
-        .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0"]);
+        .args(["-device","nvme,serial=soso-ota-test-only,drive=nvme0,bootindex=0,addr=0x5"]);
     crate::apply_qemu_nic_with_ports(&mut qemu,SSH_PORT,SSH_PORT+1,Some(MAC),None);
     qemu.args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
         .stdout(Stdio::null()).stderr(Stdio::null());
@@ -3370,6 +3386,9 @@ fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2Loca
         return Err("A2 history kept a superseded operation or lost the current one".into());
     }
     a2_verify_root(image,&second,true,TxnState::Confirmado)?;
+    a2_foreign_disk(image)?;
+    let serial=std::fs::read_to_string(work.join("boot-a2-chain-collect.log")).map_err(|e|e.to_string())?;
+    if !serial.contains("nvme[1]") {return Err("A2 chain did not run with two NVMe disks".into());}
     println!("A2 QEMU chain: second update confirmed and the superseded operation collected OK");
     Ok(())
 }
