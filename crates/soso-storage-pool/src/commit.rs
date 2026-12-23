@@ -101,9 +101,9 @@ fn read_slot<S: SlotIo>(
     Ok(Some(Recovered { generation, slot, allocator }))
 }
 
-/// Both recoverable generations may reference the same extent only if
-/// ownership and the entire logical-to-physical mapping are unchanged.
-/// This conservative prototype rejects partial remaps of a retained run.
+/// An overlapping new extent must be wholly contained in a single old
+/// extent and preserve its owner and logical-to-physical translation.
+/// Splitting is allowed, but merging across old extent boundaries is not.
 fn validate_transition(old: &Allocator, new: &Allocator) -> Result<(), CommitError> {
     if old.start != new.start || old.total != new.total {
         return Err(CommitError::Geometry);
@@ -118,7 +118,10 @@ fn validate_transition(old: &Allocator, new: &Allocator) -> Result<(), CommitErr
         for &e in v.extents.values() {
             if let Some((_, &(owner, previous))) = ranges.range(..=e.physical).next_back() {
                 if previous.physical + previous.blocks > e.physical {
-                    if owner == id && previous == e {
+                    if owner == id
+                        && e.physical + e.blocks <= previous.physical + previous.blocks
+                        && previous.logical + (e.physical - previous.physical) == e.logical
+                    {
                         continue;
                     }
                     return Err(CommitError::RetainedExtent);
@@ -245,14 +248,21 @@ pub struct Space {
 }
 
 fn unchanged(old: &Allocator, id: VolumeId, e: Extent) -> bool {
-    old.volumes.get(&id).and_then(|v| v.extents.get(&e.logical)) == Some(&e)
+    old.volumes.get(&id)
+        .and_then(|v| v.extents.range(..=e.logical).next_back())
+        .is_some_and(|(_, p)| {
+            e.logical + e.blocks <= p.logical + p.blocks
+                && p.physical + (e.logical - p.logical) == e.physical
+        })
 }
 
 /// Valid only for a pair already checked by validate_transition.
+/// Count the retained fragments, not their original extent identities.
 fn retired_blocks(old: &Allocator, new: &Allocator) -> u64 {
-    old.volumes.iter().map(|(&id, v)| {
-        v.extents.values().filter(|&&e| !unchanged(new, id, e)).map(|e| e.blocks).sum::<u64>()
-    }).sum()
+    let retained: u64 = new.volumes.iter().map(|(&id, v)| {
+        v.extents.values().filter(|&&e| unchanged(old, id, e)).map(|e| e.blocks).sum::<u64>()
+    }).sum();
+    old.total_blocks() - old.free_blocks() - retained
 }
 
 fn is_new_block(old: &Allocator, new: &Allocator, id: VolumeId, logical: u64)
@@ -339,9 +349,56 @@ impl<D: DataIo> DataSession<D> {
         Ok(())
     }
 
+    /// Atomically replace one logical block by copy-on-write. Never write
+    /// into a physical block reachable by the active generation. A mapped
+    /// overwrite requires one shared spare block, even at the volume quota.
+    /// The old block is not made available until a later retirement.
+    pub fn write(&mut self, id: VolumeId, logical: u64, data: &DataBlock)
+        -> Result<u64, CommitError>
+    {
+        self.check()?;
+        let old = &self.active.allocator;
+        let mapped = old.translate(id, logical).map_err(CommitError::Allocation)?;
+        let mut candidate = Allocator::restore(old.start, old.total, &old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        if mapped.is_some() {
+            if old.shared_free_blocks() == 0 {
+                return Err(CommitError::Allocation(crate::Error::NoSpace));
+            }
+            // Choose from the active free map BEFORE removing the mapping.
+            let physical = *old.free.keys().next()
+                .ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
+            candidate.release_range(id, logical, 1).map_err(CommitError::Allocation)?;
+            candidate.restore_extent(id, Extent { logical, physical, blocks: 1 })
+                .map_err(CommitError::Allocation)?;
+        } else {
+            candidate.allocate(id, logical, 1, 1).map_err(CommitError::Allocation)?;
+        }
+        self.apply(self.active.generation, candidate, &[NewBlock { volume: id, logical, data }])
+    }
+
+    /// Discard a range only after its owning filesystem has committed the
+    /// removal and drained outstanding references. This host prototype has
+    /// no filesystem/DMA lifetime integration. Holes cause no publication.
+    pub fn discard(&mut self, id: VolumeId, logical: u64, blocks: u64)
+        -> Result<u64, CommitError>
+    {
+        self.check()?;
+        let old = &self.active.allocator;
+        let mut candidate = Allocator::restore(old.start, old.total, &old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        let count = candidate.release_range(id, logical, blocks)
+            .map_err(CommitError::Allocation)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        self.apply(self.active.generation, candidate, &[])?;
+        Ok(count)
+    }
+
     /// Commit metadata and initialize every new extent before publication.
-    /// Optional writes apply only to newly mapped blocks; existing mappings
-    /// are immutable in this experiment. Dropped extents are quarantined
+    /// Optional writes apply only to newly mapped physical blocks; retained
+    /// mappings are immutable. Dropped blocks are quarantined
     /// until the old marker is durably retired by a subsequent transaction.
     /// Candidate accounting can include space recoverable by that retirement.
     pub fn apply(&mut self, expected: u64, candidate: Allocator, writes: &[NewBlock<'_>])
@@ -569,6 +626,62 @@ mod tests {
         assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
         s.read(3, 0, &mut buf).unwrap();
         assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn cow_write_splits_extent_and_preserves_neighbors_at_quota() {
+        let mut s = data_initial();
+        let mut a = candidate(&s);
+        a.set_policy(1, crate::Policy { limit: 2, guarantee: 0 }).unwrap();
+        s.apply(2, a, &[]).unwrap();
+        let fresh = [0x61; DATA_BLOCK_BYTES];
+        let before = candidate(&s).translate(1, 0).unwrap();
+        assert_eq!(s.write(1, 0, &fresh), Ok(4));
+        assert_ne!(candidate(&s).translate(1, 0).unwrap(), before);
+        assert_eq!(s.space().unwrap().quarantined, 1);
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, fresh);
+        s.read(1, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+        assert_eq!(s.write(1, 2, &fresh), Err(CommitError::Allocation(crate::Error::QuotaExceeded)));
+        assert_eq!(s.discard(1, 1, 1), Ok(1));
+        assert_eq!(s.space().unwrap().quarantined, 1);
+        s.read(1, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+        assert_eq!(s.discard(1, 1, 1), Ok(0));
+        assert_eq!(s.generation(), Ok(5));
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, fresh);
+    }
+
+    #[test]
+    fn cow_overwrite_recovers_old_or_new_data_at_each_cut() {
+        let s = data_initial();
+        let fresh = [0x64; DATA_BLOCK_BYTES];
+        for cut in 1..=8 {
+            for persist in [false, true] {
+                let mut io = s.io.clone();
+                io.step = 0;
+                io.cut = Some(cut);
+                io.persist_on_error = persist;
+                let mut session = DataSession::open(io, 8, 100).unwrap();
+                assert_eq!(session.write(1, 0, &fresh), Err(CommitError::Io));
+                assert_eq!(session.generation(), Err(CommitError::Poisoned));
+                let mut io = session.io;
+                io.crash();
+                let mut recovered = DataSession::open(io, 8, 100).unwrap();
+                let published = cut == 8 && persist;
+                assert_eq!(recovered.generation(), Ok(if published { 3 } else { 2 }));
+                let mut buf = [0; DATA_BLOCK_BYTES];
+                recovered.read(1, 0, &mut buf).unwrap();
+                assert_eq!(buf, if published { fresh } else { [0x73; DATA_BLOCK_BYTES] });
+                recovered.read(1, 1, &mut buf).unwrap();
+                assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+                recovered.read(3, 0, &mut buf).unwrap();
+                assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+            }
+        }
     }
 
     #[test]
