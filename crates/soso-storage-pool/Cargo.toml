@@ -6,3 +6,8 @@ license = "GPL-2.0-only"
 
 [dependencies]
 block-dev = { path = "../block-dev" }
+
+[dev-dependencies]
+sosofs = { path = "../sosofs", features = ["std"] }
+sosomfs = { path = "../sosomfs", features = ["std"] }
+sosomodel = { path = "../sosomodel", features = ["std"] }
