@@ -183,6 +183,34 @@ pub fn parse(magic: &str, formato_max: u16, raw: &[u8]) -> Result<Framed, Record
     })
 }
 
+/// Unidad que todo NVMe escribe de forma indivisible ante un corte: un bloque
+/// lógico. Es la única garantía que piden las ranuras nativas de 4 KiB.
+pub const COMMIT_BYTES: usize = 512;
+
+/// Una ranura nativa cuyo primer sector está en blanco no llegó a publicarse:
+/// se lee como vacía aunque el resto tenga bytes (ver `write_slot_ordered`).
+/// No se aplica a las ranuras antiguas de 1 KiB, que no se escriben así.
+pub fn committed(raw: &[u8]) -> &[u8] {
+    let blank = raw.len() >= 4096
+        && raw[..COMMIT_BYTES].iter().all(|&b| b == 0 || b == b'\n' || b == 0xff);
+    if blank { &raw[..0] } else { raw }
+}
+
+/// Publica una ranura nativa sin necesitar que 4 KiB sean indivisibles.
+///
+/// 1. borra el sector 0, 2. escribe el resto, 3. escribe el sector 0. Un corte
+/// deja la ranura como estaba, sin publicar o completa, nunca mezclada. `write`
+/// recibe el desplazamiento dentro de la ranura y al volver tiene que haber
+/// dejado los datos **durables** (FUA o flush): el orden depende de eso.
+pub fn write_slot_ordered<E>(
+    slot: &[u8],
+    mut write: impl FnMut(usize, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    write(0, &[b'\n'; COMMIT_BYTES])?;
+    write(COMMIT_BYTES, &slot[COMMIT_BYTES..])?;
+    write(0, &slot[..COMMIT_BYTES])
+}
+
 /// Ranura a escribir para la secuencia `seq`: turno rotatorio, nunca encima de
 /// la última válida.
 pub fn ranura(seq: u64, ranuras: usize) -> usize {
@@ -212,4 +240,29 @@ pub fn pick(magic: &str, formato_max: u16, slots: &[&[u8]]) -> Result<(usize, Fr
         }
     }
     mejor.ok_or(error)
+}
+
+/// Todos los estados que puede dejar un corte con sectores de 512 B
+/// indivisibles, en cualquier combinación dentro de cada orden.
+#[cfg(test)]
+pub(crate) mod cut_test {
+    use super::*;
+    pub fn every_cut(before: &[u8], at: usize, slot: &[u8], mut check: impl FnMut(&[u8], bool)) {
+        let mut image = before.to_vec();
+        write_slot_ordered::<()>(slot, |off, bytes| {
+            let n = bytes.len() / COMMIT_BYTES;
+            for mask in 0u32..1 << n {
+                let mut torn = image.clone();
+                for i in (0..n).filter(|i| mask & (1 << i) != 0) {
+                    let r = i * COMMIT_BYTES..(i + 1) * COMMIT_BYTES;
+                    torn[at + off + r.start..at + off + r.end].copy_from_slice(&bytes[r]);
+                }
+                check(&torn, false);
+            }
+            image[at + off..at + off + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }).unwrap();
+        assert_eq!(&image[at..at + slot.len()], slot);
+        check(&image, true);
+    }
 }

@@ -39,6 +39,16 @@ impl AtomicEvidence {
         Some(Self { lba_bytes,namespace_lbas,power_fail_lbas,boundary_lbas,boundary_offset })
     }
 
+    /// Suficiente para `record::write_slot_ordered`: cada ranura se publica con
+    /// un solo bloque lógico, que NVMe nunca parte (AWUPF cuenta desde cero).
+    /// Sólo quedan por comprobar la alineación y los límites del namespace.
+    pub fn permits_ordered_file(&self, first_byte: u64) -> bool {
+        first_byte % 4096 == 0 && matches!(self.lba_bytes,512|4096)
+            && self.power_fail_lbas >= 1
+            && first_byte.checked_add(4*4096)
+                .is_some_and(|end| end/self.lba_bytes <= self.namespace_lbas)
+    }
+
     /// Check every page in the four-slot file, not just its start. Refuse
     /// any page crossing a power-fail boundary or namespace end.
     pub fn permits_decision_file(&self, first_byte: u64) -> bool {
@@ -81,6 +91,17 @@ mod tests {
         assert!(!AtomicEvidence::from_identify(&c,&n).unwrap().permits_decision_file(1020*512));
         n[42]=1;
         assert!(AtomicEvidence::from_identify(&c,&n).is_none());
+    }
+    #[test]
+    fn ordered_file_needs_one_block_alignment_and_room() {
+        let (mut c,n)=fixture();
+        c[528]=0;
+        let e=AtomicEvidence::from_identify(&c,&n).unwrap();
+        assert!(!e.permits_decision_file(4096));
+        assert!(e.permits_ordered_file(4096));
+        assert!(!e.permits_ordered_file(512));
+        assert!(e.permits_ordered_file(1024*512-4*4096));
+        assert!(!e.permits_ordered_file(1024*512-3*4096));
     }
     #[test]
     fn native_4kn_checks_all_four_slots_and_reserved_formats() {
