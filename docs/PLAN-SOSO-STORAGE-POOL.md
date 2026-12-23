@@ -658,6 +658,57 @@ and test suite; then validate SosoFS flush boundaries, aborted imports,
 streaming/atomic catalog publication and safe filesystem reclaim before
 production integration. P0 audit and SosoLogFS remain pending.
 
+### Prototype J: streaming unpublished data (2026-12-23)
+
+DataSession::streaming_volume supplies an exclusive BlockDevice view
+that writes full blocks directly to unpublished storage, without a RAM
+payload buffer. It retains a candidate allocator and the active map.
+Each first write retires the inactive marker durably before any data
+reuse; destinations must be free in BOTH the active and candidate maps.
+Replacement destinations cannot consume outstanding guarantees; new
+logical blocks must pass quota/reservation admission. The candidate may
+contain newly released active blocks, but these are not available as
+destinations. Repeated staged writes use their unpublished destination.
+Sequential contiguous mappings are coalesced only with other staged
+mappings, never across retained active extent boundaries. The codec's
+extent limit is checked while staging, and complete image bounds and
+transition validation are checked before publication.
+
+Read-your-writes uses the candidate map; flush persists all staged data
+before publishing one new generation. No payload is reinitialized or
+rewritten during publication: every candidate new block was supplied
+through a successful full-block write. Empty flush does not publish.
+Explicit abort drains pending writes without publishing the candidate.
+A failed write fences the view; an uncertain I/O error poisons the
+session. Dropping a started unflushed view also poisons the session
+and requires reopening a recovered device. No commit in Drop.
+A cancelled transaction may have retired the older fallback image;
+the active generation remains unchanged. Stale bytes in unpublished
+free blocks are never readable through committed mappings.
+
+Added four unit tests: sequential staging of 288 blocks in one extent,
+read-your-writes/repeated writes, abort/drop fencing, active-block and
+reservation protection, and 20 interruption outcomes (ten boundaries,
+two persistence choices). Added one host integration test building a
+SosoMFS image from a synthetic shard larger than the RAM batch limit,
+remounting and checking shard data, then importing a second small model
+through the streaming view. No changes to SosoMFS source or production
+mount paths. Existing builder reads source files by segment; existing
+ImportSession::put_file still accepts a whole input slice, so the new
+view alone does NOT make the entire runtime import path memory-bounded.
+
+Total authored tests: 43 (38 unit, 5 integration), 120 explicitly
+enumerated fault outcomes plus the dynamically enumerated buffered
+import cases. No Rust/Cargo on PATH in the authoring environment;
+no tests executed and no acceptance gate closed. The prototype
+still rewrites bounded metadata (1 MiB / 32768 extents) and holds
+maps in memory; per-block lookup/accounting, fragmentation, true
+streaming source API, I/O batching, OOM handling and large-scale
+measurements are open. Do not claim support for hundred-GB models
+or production durability. Next: compile/test; integrate a source-side
+streaming importer and reclaim contract; address filesystem crash
+boundaries and start SosoLogFS host prototype.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -685,6 +736,7 @@ and ledger updated together; unresolved decisions remain marked open.
 
 | 2026-12-23 | P2 host compatibility | Partial, untested | 558efc6 dev dependencies; ee2763b lock; 0c2e4bc shared v11/model and v12 tests; ac2a5f7 pressure test. Three integration tests authored. Next: compile/test, multi-block transaction semantics and filesystem crash tests. |
 | 2026-12-23 | P2 buffered publication | Partial, untested | 45e007b bounded buffered view; 7974dd3 batch tests; 4378509 complete import crash test. Four new tests authored. Next: compile/test, streaming import protocol, filesystem reclaim and SosoLogFS. |
+| 2026-12-23 | P2 streaming publication | Partial, untested | a9376df streaming view; 2e23678 unit tests; 6d48f50 SosoMFS host integration. Five tests authored; next compile/test, source streaming, reclaim and SosoLogFS. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
