@@ -1,0 +1,282 @@
+//! Experimental adapter for a disposable block-device image. No automatic
+//! format or discovery, no kernel mount support. The caller must exclusively
+//! own the device and provide trusted geometry and durable flush semantics.
+
+use block_dev::{Block, BlockDevice, BLOCK_SIZE};
+use crate::{
+    Allocator,
+    commit::{self, CommitError, DataBlock, DataIo, DataSession, Marker, SlotIo, MARKER_BYTES},
+    image::MAX_IMAGE_BYTES,
+};
+
+pub const PAYLOAD_BLOCKS: u64 = MAX_IMAGE_BYTES.div_ceil(BLOCK_SIZE) as u64;
+pub const SLOT_BLOCKS: u64 = 1 + PAYLOAD_BLOCKS;
+pub const METADATA_BLOCKS: u64 = 2 * SLOT_BLOCKS;
+
+// Keep the experimental data model and shared block device in agreement.
+const _: () = assert!(commit::DATA_BLOCK_BYTES == BLOCK_SIZE);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Geometry {
+    base: u64,
+    end: u64,
+}
+
+impl Geometry {
+    /// A bounded region [base, base + blocks), not necessarily the whole disk.
+    /// Two slots each contain a dedicated marker block and payload blocks,
+    /// followed by the data region. No device writes are performed.
+    pub fn new(base: u64, blocks: u64, device_blocks: u64) -> Result<Self, CommitError> {
+        let end = base.checked_add(blocks).ok_or(CommitError::Geometry)?;
+        if blocks <= METADATA_BLOCKS || end > device_blocks {
+            return Err(CommitError::Geometry);
+        }
+        Ok(Self { base, end })
+    }
+
+    pub fn data_start(self) -> u64 { self.base + METADATA_BLOCKS }
+    pub fn data_blocks(self) -> u64 { self.end - self.data_start() }
+
+    fn marker_lba(self, slot: usize) -> Result<u64, CommitError> {
+        if slot >= 2 { return Err(CommitError::Geometry); }
+        Ok(self.base + slot as u64 * SLOT_BLOCKS)
+    }
+
+    fn data_lba(self, physical: u64) -> Result<u64, CommitError> {
+        if physical < self.data_start() || physical >= self.end {
+            return Err(CommitError::Geometry);
+        }
+        Ok(physical)
+    }
+}
+
+/// Owns the supplied device. Metadata operations are deliberately unbatched.
+/// Reads invalidate the underlying cache entry before accessing it.
+/// Writes invalidate before and after the operation.
+pub struct Adapter<D: BlockDevice> {
+    dev: D,
+    geometry: Geometry,
+}
+
+impl<D: BlockDevice> Adapter<D> {
+    pub fn new(mut dev: D, geometry: Geometry) -> Result<Self, CommitError> {
+        if geometry.end > dev.block_count() {
+            return Err(CommitError::Geometry);
+        }
+        dev.invalidate_all();
+        Ok(Self { dev, geometry })
+    }
+
+    /// Explicit initialization of an empty allocator on a blank slot pair.
+    /// Not a general-purpose mkfs command. Caller must independently verify
+    /// that this region is disposable; blank markers do not prove that.
+    pub fn initialize_empty(&mut self, allocator: &Allocator) -> Result<u64, CommitError> {
+        if allocator.start != self.geometry.data_start()
+            || allocator.total != self.geometry.data_blocks()
+        {
+            return Err(CommitError::Geometry);
+        }
+        commit::initialize(self, allocator)
+    }
+
+    pub fn open_session(self) -> Result<DataSession<Self>, CommitError> {
+        let geometry = self.geometry;
+        DataSession::open(self, geometry.data_start(), geometry.data_blocks())
+    }
+
+    fn read_at(&mut self, lba: u64, buf: &mut Block) -> Result<(), CommitError> {
+        buf.fill(0);
+        if lba < self.geometry.base || lba >= self.geometry.end || lba >= self.dev.block_count() {
+            return Err(CommitError::Geometry);
+        }
+        self.dev.invalidate_block(lba);
+        if self.dev.read_block(lba, buf).is_err() {
+            buf.fill(0);
+            self.dev.invalidate_block(lba);
+            return Err(CommitError::Io);
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, lba: u64, buf: &Block) -> Result<(), CommitError> {
+        if lba < self.geometry.base || lba >= self.geometry.end || lba >= self.dev.block_count() {
+            return Err(CommitError::Geometry);
+        }
+        self.dev.invalidate_block(lba);
+        let result = self.dev.write_block(lba, buf);
+        self.dev.invalidate_block(lba);
+        result.map_err(|_| CommitError::Io)
+    }
+
+    fn payload_lba(&self, slot: usize, len: usize) -> Result<u64, CommitError> {
+        if !(52..=MAX_IMAGE_BYTES).contains(&len) {
+            return Err(CommitError::Geometry);
+        }
+        Ok(self.geometry.marker_lba(slot)? + 1)
+    }
+}
+
+impl<D: BlockDevice> SlotIo for Adapter<D> {
+    fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError> {
+        let lba = self.geometry.marker_lba(slot)?;
+        let mut block = [0; BLOCK_SIZE];
+        self.read_at(lba, &mut block)?;
+        let mut marker = [0; MARKER_BYTES];
+        marker.copy_from_slice(&block[..MARKER_BYTES]);
+        Ok(marker)
+    }
+
+    fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError> {
+        let lba = self.geometry.marker_lba(slot)?;
+        let mut block = [0; BLOCK_SIZE];
+        block[..MARKER_BYTES].copy_from_slice(marker);
+        self.write_at(lba, &block)
+    }
+
+    fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError> {
+        let lba = self.payload_lba(slot, bytes.len())?;
+        let mut block = [0; BLOCK_SIZE];
+        for (i, chunk) in bytes.chunks_mut(BLOCK_SIZE).enumerate() {
+            if let Err(e) = self.read_at(lba + i as u64, &mut block) {
+                bytes.fill(0);
+                return Err(e);
+            }
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    fn write_payload(&mut self, slot: usize, bytes: &[u8]) -> Result<(), CommitError> {
+        let lba = self.payload_lba(slot, bytes.len())?;
+        for (i, chunk) in bytes.chunks(BLOCK_SIZE).enumerate() {
+            let mut block = [0; BLOCK_SIZE];
+            block[..chunk.len()].copy_from_slice(chunk);
+            self.write_at(lba + i as u64, &block)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), CommitError> {
+        self.dev.flush().map_err(|_| CommitError::Io)
+    }
+}
+
+impl<D: BlockDevice> DataIo for Adapter<D> {
+    fn read_data(&mut self, physical: u64, block: &mut DataBlock) -> Result<(), CommitError> {
+        block.fill(0);
+        let lba = self.geometry.data_lba(physical)?;
+        self.read_at(lba, block)
+    }
+
+    fn write_data(&mut self, physical: u64, block: &DataBlock) -> Result<(), CommitError> {
+        let lba = self.geometry.data_lba(physical)?;
+        self.write_at(lba, block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use block_dev::{BlockError, MemBlockDevice};
+    use crate::commit::NewBlock;
+
+    // Exclusive borrowed view lets the tests drop a session and reopen
+    // the same bytes without exposing a raw device from DataSession.
+    struct Borrowed<'a>(&'a mut MemBlockDevice);
+    impl BlockDevice for Borrowed<'_> {
+        fn block_count(&self) -> u64 { self.0.block_count() }
+        fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), BlockError> {
+            self.0.read_block(lba, buf)
+        }
+        fn write_block(&mut self, lba: u64, buf: &Block) -> Result<(), BlockError> {
+            self.0.write_block(lba, buf)
+        }
+        fn flush(&mut self) -> Result<(), BlockError> { self.0.flush() }
+    }
+
+    #[test]
+    fn geometry_and_slot_bounds() {
+        assert_eq!(Geometry::new(0, METADATA_BLOCKS, METADATA_BLOCKS), Err(CommitError::Geometry));
+        assert_eq!(Geometry::new(u64::MAX, 2, u64::MAX), Err(CommitError::Geometry));
+        assert_eq!(Geometry::new(5, METADATA_BLOCKS + 2, METADATA_BLOCKS + 6), Err(CommitError::Geometry));
+        let g = Geometry::new(5, METADATA_BLOCKS + 2, METADATA_BLOCKS + 8).unwrap();
+        let mut dev = Adapter::new(MemBlockDevice::new(METADATA_BLOCKS + 8), g).unwrap();
+        assert_eq!(dev.write_marker(2, &[0; MARKER_BYTES]), Err(CommitError::Geometry));
+        assert_eq!(dev.write_payload(0, &[0; 51]), Err(CommitError::Geometry));
+        assert_eq!(dev.write_payload(1, &vec![0; MAX_IMAGE_BYTES + 1]), Err(CommitError::Geometry));
+        assert_eq!(dev.write_data(g.data_start() - 1, &[1; BLOCK_SIZE]), Err(CommitError::Geometry));
+        assert_eq!(dev.write_data(g.end, &[1; BLOCK_SIZE]), Err(CommitError::Geometry));
+        let wrong = Allocator::new(g.data_start() + 1, g.data_blocks()).unwrap();
+        assert_eq!(dev.initialize_empty(&wrong), Err(CommitError::Geometry));
+    }
+
+    #[test]
+    fn payload_crosses_block_boundary_without_touching_other_slot() {
+        let g = Geometry::new(2, METADATA_BLOCKS + 4, METADATA_BLOCKS + 8).unwrap();
+        let mut dev = Adapter::new(MemBlockDevice::new(METADATA_BLOCKS + 8), g).unwrap();
+        let marker = [0x33; MARKER_BYTES];
+        dev.write_marker(1, &marker).unwrap();
+        let mut input = vec![0x42; MAX_IMAGE_BYTES];
+        input[BLOCK_SIZE] = 0x11;
+        dev.write_payload(0, &input).unwrap();
+        let mut output = vec![0; input.len()];
+        dev.read_payload(0, &mut output).unwrap();
+        assert_eq!(input, output);
+        assert_eq!(dev.read_marker(1), Ok(marker));
+        let short = vec![0x27; BLOCK_SIZE + 17];
+        dev.write_payload(0, &short).unwrap();
+        let mut output = vec![0; short.len()];
+        dev.read_payload(0, &mut output).unwrap();
+        assert_eq!(short, output);
+        let mut tail = [0; BLOCK_SIZE];
+        dev.dev.read_block(g.marker_lba(0).unwrap() + 2, &mut tail).unwrap();
+        assert!(tail[17..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn image_remount_reuses_data_and_preserves_outside_region() {
+        let g = Geometry::new(3, METADATA_BLOCKS + 8, METADATA_BLOCKS + 15).unwrap();
+        let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 15);
+        disk.write_block(2, &[0x91; BLOCK_SIZE]).unwrap();
+        disk.write_block(g.end, &[0x92; BLOCK_SIZE]).unwrap();
+        disk.write_block(g.data_start(), &[0xa5; BLOCK_SIZE]).unwrap();
+        let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+        a.create_volume(1, 16).unwrap();
+        a.create_volume(2, 16).unwrap();
+        let mut adapter = Adapter::new(Borrowed(&mut disk), g).unwrap();
+        adapter.initialize_empty(&a).unwrap();
+        let mut s = adapter.open_session().unwrap();
+        a.allocate(1, 0, 2, 1).unwrap();
+        let data = [0x55; BLOCK_SIZE];
+        s.apply(1, a, &[NewBlock { volume: 1, logical: 0, data: &data }]).unwrap();
+        drop(s);
+        let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+        let mut buf = [0xff; BLOCK_SIZE];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, data);
+        s.read(1, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+        let mut a = Allocator::restore(g.data_start(), g.data_blocks(), &s.snapshot().unwrap()).unwrap();
+        let old = a.release(1, 0).unwrap();
+        s.apply(2, a, &[]).unwrap();
+        assert_eq!(s.space().unwrap().quarantined, 2);
+        drop(s);
+        let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+        let mut a = Allocator::restore(g.data_start(), g.data_blocks(), &s.snapshot().unwrap()).unwrap();
+        assert_eq!(a.allocate(2, 0, 2, 1).unwrap().physical, old.physical);
+        s.apply(3, a, &[]).unwrap();
+        s.read(2, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+        drop(s);
+        let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+        assert_eq!(s.generation(), Ok(4));
+        s.read(2, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+        drop(s);
+        disk.read_block(2, &mut buf).unwrap();
+        assert_eq!(buf, [0x91; BLOCK_SIZE]);
+        disk.read_block(g.end, &mut buf).unwrap();
+        assert_eq!(buf, [0x92; BLOCK_SIZE]);
+    }
+}
