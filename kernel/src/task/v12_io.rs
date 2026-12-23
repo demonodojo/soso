@@ -264,6 +264,19 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     true
 }
 
+/// `None`: no writable installed v12 root is mounted.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn conversion_pending() -> Option<bool> {
+    if !installed_root() || failed() { return None; }
+    Some(VOLUME.get()?.lock().conversion_pending())
+}
+
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn confirm_conversion() -> Result<bool, sosofs::FsError> {
+    if !installed_root() || failed() || ota_quarantined() { return Err(sosofs::FsError::Io); }
+    VOLUME.get().ok_or(sosofs::FsError::Io)?.lock().confirm_conversion()
+}
+
 #[cfg(feature="lxdde")]
 static FIRMWARE_ADMITTED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 

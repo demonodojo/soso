@@ -627,6 +627,43 @@ impl BlockDevice for InstalledV12RootDev {
     }
 }
 
+/// Writer for the conversion of the installed root, before anything mounts it.
+/// Pinned to that partition like the mounted root; it exists only while the
+/// boot processor is still alone, so it cannot meet another writer.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct ConversionRootDev { part: LivePart }
+
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn conversion_root(root: &LiveRootDev) -> Result<ConversionRootDev, &'static str> {
+    if crate::task::current_pid() != 0 || crate::fs::FS.get().is_some()
+        || crate::task::v12_io::root_test() {
+        return Err("root already mounted");
+    }
+    Ok(ConversionRootDev { part: installed_v12_root(root)?.part })
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl BlockDevice for ConversionRootDev {
+    fn block_count(&self) -> u64 { self.part.sectors / (BLOCK_SIZE / SECTOR) as u64 }
+    fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
+        read_block_512(&self.part, b, out)
+    }
+    fn max_blocks_per_request(&self) -> usize { LiveRootDev { backend: self.part.backend }.max_blocks_per_request() }
+    fn read_blocks(&mut self, b: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        read_blocks_512(&self.part, b, out)
+    }
+    fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
+        let relative = b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+        let absolute = self.part.checked_lba(relative, BLOCK_SIZE)?;
+        let LiveBackend::Nvme(slot) = self.part.backend else { return Err(BlockError::Io); };
+        nvme_write_sectors(slot, absolute, data).map_err(|_| BlockError::Io)
+    }
+    fn flush(&mut self) -> Result<(), BlockError> {
+        let slot = self.part.backend.nvme_slot().ok_or(BlockError::Io)?;
+        crate::drivers::nvme::flush_slot(slot).map_err(|_| BlockError::Io)
+    }
+}
+
 /// Certified, pinned decision file on the same installed disk as the
 /// native root. No public raw LBA or arbitrary-sector write operation.
 #[cfg(feature = "v12-installed-root")]
@@ -711,8 +748,8 @@ impl NativeOtaDecision {
         use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
         let (raw_mailbox, raw_meta) = self.read_native_pair()?;
         // A transitional installed v12 disk may still have the legacy
-        // physical decision layout. Even there the kernel mailbox must
-        // be idle; legacy decision/release reconciliation follows below.
+        // physical decision layout. Even there no kernel update may be in
+        // progress; legacy decision/release reconciliation follows below.
         if self.layout==BootLayout::Native {
             // Format 4 is understood only by this A2-capable kernel. A1
             // kernels keep rejecting it through native_readonly.
@@ -738,7 +775,7 @@ impl NativeOtaDecision {
         let guard=if self.layout==BootLayout::Native {
             boot_guard::native_readonly(decision,&raw_mailbox,&raw_meta)
         } else {
-            boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+            boot_guard::settled_legacy_pair(&raw_mailbox,&raw_meta)
         };
         match guard {
             Ok(()) => Ok(()),

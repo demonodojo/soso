@@ -22,6 +22,9 @@ use std::time::Duration;
 
 use crate::test::{esperar_en_fichero, ssh_exec, ssh_guion, ssh_guion_hasta};
 
+#[path = "test_conversion.rs"]
+pub(crate) mod conversion;
+
 const SSH_PORT: u16 = 2242;
 const MAC: &str = "52:54:00:12:34:42";
 /// Margen sobre el tamaño real del live al dimensionar el NVMe destino: sirve
@@ -254,6 +257,17 @@ pub fn run(test_v12: bool) {
             marca(&format!("arranque 4: transición — {e}"), false);
             eprintln!("      ver log serie: {}", serial4.display());
             fallos += 1;
+        }
+    }
+
+    // --- 6. la propia máquina pasa su disco a v12 --------------------------
+    if fallos == 0 {
+        match conversion::run(&ovmf_code, &vars, &dir, &target, &key, None) {
+            Ok(()) => marca("conversión a v12 pedida desde soso, con vuelta a v11", true),
+            Err(e) => {
+                marca(&format!("conversión a v12 pedida desde soso — {e}"), false);
+                fallos += 1;
+            }
         }
     }
 

@@ -220,6 +220,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
     let pareja_coherente = true;
+    #[cfg(feature = "v12-installed-root")]
+    drivers::conversion::check_mounted(pareja_coherente);
     if !pareja_coherente && task::v12_io::root_test() {
         task::v12_io::quarantine_ota_root();
         println!("V12_OTA_ROOT_QUARANTINED");

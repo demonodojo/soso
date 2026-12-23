@@ -445,8 +445,19 @@ también lo ejercita aunque no tenga `rustc`.
   kernel, sin features añadidas, y `test-update` cubre las raíces v11. Las dos
   suites pasan en QEMU. Con raíz v12 el acceso raw queda cerrado en ambos NVMe:
   antes sólo lo estaba el primero, y en la ROG la raíz está en el segundo.
-- [ ] **R2. Conversión v11→v12 al arrancar, pedida por `soso-update`.** Sin USB,
-  con copia para volver a v11 y recuperable tras un corte en cualquier punto.
+- [x] **R2. Conversión v11→v12 al arrancar, pedida por `soso-update`.** Sin USB
+  ni segunda copia (`crates/sosofs/src/convert.rs`, `drivers/conversion.rs`).
+  Sólo se escriben bloques libres en v11 más los dos superbloques, y las dos
+  cabeceras v11 viajan dentro de cada superbloque nuevo. El kernel consume la
+  petición, convierte antes de montar y reinicia; v12 arranca a prueba con los
+  bloques de v11 reservados, y PID 1 la acredita. Sin acreditación, el arranque
+  siguiente vuelve a v11. Tras acreditarla no hay vuelta.
+  La ESP no se toca: pasarla a la disposición nativa corresponde a R3, después
+  de la acreditación, porque un kernel sobre v11 rechaza esa disposición.
+  Hasta R3 la máquina convertida no recibe actualizaciones: la orden exige
+  `--experimental` y no debe usarse en la ROG.
+  Hecha en QEMU el 2026-12-23 (`cargo xtask test-conversion`, también dentro de
+  `test-install`); sin prueba en placa.
 - [ ] **R3. OTA A2 en el kernel normal**, fuera de la feature de pruebas.
 - [ ] **R4. Uso habitual en v12:** GPU para `ask` y el compositor, importación y
   borrado de modelos, audio y apagado, con capacidades concedidas por servicio.

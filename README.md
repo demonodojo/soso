@@ -342,7 +342,8 @@ Details: [`docs/L6-native-autonomy.md`](docs/L6-native-autonomy.md),
 | `cargo xtask flash-usb-live /dev/sdX --yes` | Flash a live USB (model sized to the stick) |
 | `cargo xtask flash-usb-live /dev/sdX --yes --skip-models` | Incremental: ESP + rootfs only |
 | `cargo xtask release [--publish]` | Pack a release; `--publish` uploads a GitHub Release |
-| `cargo xtask test-install` | E2E native install (OVMF, 3 boots) |
+| `cargo xtask test-install` | E2E native install (OVMF), plus converting the installed disk to SosoFS v12 |
+| `cargo xtask test-conversion` | Only that conversion, on the disk left by the last `test-install` |
 | `cargo xtask test-update` | E2E OTA: apply, kernel recovery, invalid manifest |
 | `cargo xtask test-resize` | Grow/recovery of sosofs (host cuts + QEMU) |
 | `cargo xtask test-usb` | USB mass storage / xHCI |

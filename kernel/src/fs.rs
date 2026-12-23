@@ -485,6 +485,8 @@ fn mount_live() {
         println!("fs: live sin partición root");
         return;
     };
+    #[cfg(feature = "v12-installed-root")]
+    crate::drivers::conversion::resume(&mut root);
     match sosofs::migration::probe(&mut root) {
         Ok(markers) if markers.iter().any(|m| matches!(m,
             FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) => {
@@ -542,6 +544,8 @@ fn mount_live() {
         println!("fs: live sin partición root");
         return;
     };
+    #[cfg(feature = "v12-installed-root")]
+    crate::drivers::conversion::attend_request(&root);
     let part_blocks = root.block_count();
     let cached = CachedBlockDevice::with_capacity(RootDev::Live(root), 512);
     match Sosofs::mount(cached) {

@@ -70,6 +70,13 @@ pub struct Sosofs<D: BlockDevice> {
     /// Asignación de la generación comprometida: nada marcado aquí puede
     /// reutilizarse hasta después del próximo commit (regla de oro CoW).
     pub(crate) frozen: alloc::vec::Vec<u8>,
+    /// A converted root that is not accredited yet. Every published
+    /// superblock carries it, so that any later boot can still return to v11.
+    pub(crate) conversion: Option<crate::convert::Record>,
+    /// Blocks of the v11 generation (same layout as `bitmap`, or empty). They
+    /// are never allocated while the conversion can still be undone, even
+    /// though v12 may consider them free.
+    pub(crate) pinned: Vec<u8>,
     pub(crate) dirty: bool,
     /// A v12 I/O failure may have published a generation. Never retry
     /// using the old frozen bitmap; require a fresh mount.
@@ -105,6 +112,7 @@ impl<D: BlockDevice> Sosofs<D> {
     // Only the explicit offline administration path may call this for v12.
     pub(crate) fn mount_format(mut dev: D, magic: [u8; 8]) -> Result<Self, FsError> {
         let mut best: Option<Superblock> = None;
+        let mut conversion = None;
         for slot in 0..2 {
             let mut buf: Box<Block> = Box::new([0; BLOCK_SIZE]);
             if dev.read_block(slot, &mut buf).is_err() {
@@ -123,6 +131,7 @@ impl<D: BlockDevice> Sosofs<D> {
             {
                 sb.magic = magic;
                 best = Some(sb);
+                conversion = if magic == MAGIC_V12 { crate::convert::Record::parse(&buf) } else { None };
             }
         }
         let sb = best.ok_or(FsError::NoValidSuperblock)?;
@@ -152,7 +161,13 @@ impl<D: BlockDevice> Sosofs<D> {
         let mut frozen = Vec::new();
         frozen.try_reserve_exact(bitmap_len).map_err(|_| FsError::NoSpace)?;
         frozen.extend_from_slice(&bitmap);
+        let pinned = match &conversion {
+            Some(record) => record.pinned_blocks(&mut dev)?,
+            None => Vec::new(),
+        };
         Ok(Self {
+            conversion,
+            pinned,
             tree_root: sb.tree_root.get(),
             nodos_leidos: 0,
             nodos_libres: Vec::new(),
@@ -203,8 +218,14 @@ impl<D: BlockDevice> Sosofs<D> {
     /// Bloques libres en la generación en construcción.
     pub fn free_blocks(&self) -> u64 {
         let total = self.sb.block_count.get();
-        (0..total).filter(|&b| self.bitmap[(b / 8) as usize] & (1 << (b % 8)) == 0).count()
+        (0..total).filter(|&b| self.bitmap[(b / 8) as usize] & (1 << (b % 8)) == 0
+            && !self.is_pinned(b)).count()
             as u64
+    }
+
+    /// Held for a possible return to v11: neither free nor allocatable.
+    pub(crate) fn is_pinned(&self, b: u64) -> bool {
+        self.pinned.get((b / 8) as usize).is_some_and(|byte| byte & (1 << (b % 8)) != 0)
     }
 
     // ---- árbol ----

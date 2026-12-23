@@ -455,9 +455,10 @@ fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
 /// On a v12 root PID 1 holds no capabilities, yet only PID 1 may accredit the
 /// trial it just booted. Admit that single argument-less call instead of
 /// granting init SystemUpdate, which would also let it write the ESP and arm.
-/// The handler still requires the disposable fixture and an admitted trial.
+/// The handler still requires an admitted trial: a converted root, or an
+/// update on the disposable fixture.
 fn pid1_trial_confirmation(contenedor: u64, nr: u64) -> bool {
-    cfg!(feature = "v12-test-ota-guest-write")
+    cfg!(feature = "v12-installed-root")
         && contenedor == 0 && nr == abi::SYS_TXN_CONFIRM && super::current_pid() == 1
 }
 
@@ -501,7 +502,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         .is_some_and(|dev| !host_device_allowed(credentials, contenedor, dev))
         // A fixed, public policy string is not a firmware read capability.
         // Confined namespaces retain the ordinary syscall restrictions.
-        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY)
+        && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && matches!(a1,abi::UPD_WHICH_POLICY|abi::UPD_WHICH_CONVERSION))
         // The updater must know whether an update and its undo fit.
         && !(contenedor==0 && f.nr==abi::SYS_FSINFO
             && credentials.allows(contenedor, super::Capability::SystemUpdate))
@@ -4329,7 +4330,7 @@ fn sys_upd_write(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64
         && !crate::drivers::updslot::native_stage_write_allowed(which) {
         return Err(-abi::EROFS);
     }
-    if which==abi::UPD_WHICH_POLICY {return Err(-abi::EINVAL);}
+    if matches!(which,abi::UPD_WHICH_POLICY|abi::UPD_WHICH_CONVERSION) {return Err(-abi::EINVAL);}
     if len == 0 {
         return Ok(0);
     }
@@ -4356,7 +4357,7 @@ fn sys_upd_write(_which: u64, _offset: u64, _buf: u64, _len: u64) -> Result<u64,
 
 #[cfg(feature = "drv-live-disk")]
 fn sys_upd_read(which: u64, offset: u64, buf: u64, len: u64) -> Result<u64, i64> {
-    if which==abi::UPD_WHICH_POLICY && (offset!=0 || len!=abi::UPD_POLICY_SIZE as u64) {
+    if matches!(which,abi::UPD_WHICH_POLICY|abi::UPD_WHICH_CONVERSION) && (offset!=0 || len!=abi::UPD_POLICY_SIZE as u64) {
         return Err(-abi::EINVAL);
     }
     if len == 0 || len % 512 != 0 || offset % 512 != 0 {
@@ -5866,6 +5867,9 @@ fn sys_txn_confirm() -> Result<u64, i64> {
             && crate::drivers::nvme::is_ota_guest_fixture() {
             return if crate::drivers::txnaplica::confirmar(){Ok(0)}else{Err(-abi::EIO)};
         }
+        // A root converted from v11 is accredited by the same evidence.
+        #[cfg(feature = "v12-installed-root")]
+        if !crate::drivers::conversion::confirm() {return Err(-abi::EIO);}
         // Read-only V12 boots have no public confirmation writer.
         return Ok(0);
     }

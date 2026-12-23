@@ -62,7 +62,8 @@ impl<D: BlockDevice> Sosofs<D> {
             let mut b = base;
             'candidato: while b.checked_add(n).is_some_and(|end| end <= total) {
                 for i in 0..n {
-                    if Self::bit(&self.bitmap, b + i) || Self::bit(&self.frozen, b + i) {
+                    if Self::bit(&self.bitmap, b + i) || Self::bit(&self.frozen, b + i)
+                        || self.is_pinned(b + i) {
                         b = b + i + 1;
                         continue 'candidato;
                     }
@@ -467,6 +468,7 @@ impl<D: BlockDevice> Sosofs<D> {
         };
         let mut block: Block = [0; BLOCK_SIZE];
         sb.write_to_block(&mut block);
+        if let Some(record) = &self.conversion { record.write_to_block(&mut block); }
         self.dev.write_block(new_gen % 2, &block).map_err(|_| FsError::Io)?;
         self.dev.flush().map_err(|_| FsError::Io)?;
 
@@ -475,6 +477,24 @@ impl<D: BlockDevice> Sosofs<D> {
         self.transaction_allocated = 0;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Accept a conversion for good. Two generations are published without the
+    /// record, so neither superblock offers the way back, and only then do the
+    /// v11 blocks become allocatable. A cut in between leaves either a pending
+    /// conversion or an accepted one, both with every v11 block still intact.
+    pub(crate) fn confirm_conversion(&mut self) -> Result<bool, FsError> {
+        if self.sb.magic != MAGIC_V12 || self.dirty { return Err(FsError::Corrupt); }
+        let Some(record) = self.conversion.take() else { return Ok(false); };
+        self.dirty = true;
+        if let Err(e) = self.commit() {
+            self.conversion = Some(record);
+            return Err(e);
+        }
+        self.dirty = true;
+        self.commit()?;
+        self.pinned = Vec::new();
+        Ok(true)
     }
 
     /// Descarta la transacción en curso: vuelve al estado comprometido.

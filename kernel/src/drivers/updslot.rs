@@ -348,6 +348,16 @@ pub fn read(which: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
         out[..policy.len()].copy_from_slice(policy);
         return Ok(out.len());
     }
+    if which==abi::UPD_WHICH_CONVERSION {
+        if offset!=0 || out.len()!=abi::UPD_POLICY_SIZE {return Err(-abi::EINVAL);}
+        out.fill(0);
+        #[cfg(feature="v12-installed-root")]
+        let state=super::conversion::describe();
+        #[cfg(not(feature="v12-installed-root"))]
+        let state=abi::UPD_CONVERSION_UNAVAILABLE;
+        out[..state.len()].copy_from_slice(state);
+        return Ok(out.len());
+    }
     if out.is_empty() {
         return Ok(0);
     }

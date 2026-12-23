@@ -2046,6 +2046,20 @@ esto todavía no basta — está anotado como pendiente.
 El cliente de rescate del USB live se conserva en la imagen base; no depende de
 que esté instalado el paquete `soso-update` del sistema averiado.
 
+**Pasar el disco a SosoFS v12 (experimental).** `soso-update convertir
+--experimental` deja pedida la conversión del disco del sistema. Reinicia con
+`reboot`: el arranque siguiente la hace, sin USB, y vuelve a reiniciar solo; no
+apagues la máquina mientras lo pone en pantalla. Los datos, los modelos y la
+configuración se conservan. Si se corta la luz o v12 no llega a la shell, el
+arranque siguiente devuelve el disco a v11 como estaba antes de convertir, y lo
+que se hubiera escrito en v12 durante esa prueba se pierde. `soso-update estado`
+dice en qué punto está y `soso-update convertir --cancelar` retira la petición
+si aún no has reiniciado.
+
+No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
+se puede volver a v11**, y por ahora un disco v12 no recibe actualizaciones ni
+tiene GPU, audio o gestión de modelos.
+
 **Mientras hay una actualización armada.** Desde que `aplicar` guarda la copia
 de vuelta atrás y hasta que reinicias, los programas y bibliotecas del sistema
 (`/bin`, `/lib` y la parte de `/etc` que trae la release) **no se pueden

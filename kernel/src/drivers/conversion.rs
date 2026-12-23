@@ -1,0 +1,177 @@
+//! Conversion of the installed root from v11 to v12, at boot.
+//!
+//! `soso-update convertir` leaves a request on the v11 root. The next boot
+//! consumes it, converts before mounting anything and restarts; that boot
+//! mounts v12 on trial. PID 1 accredits it with the same evidence as an update.
+//! If anything prevents that, the following boot goes back to v11 on its own.
+//! What makes going back possible is in `sosofs::convert`.
+use super::live_disk::{conversion_root, LiveRootDev};
+use alloc::format;
+use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
+use soso_abi as abi;
+use sosofs::convert::{self, State};
+use sosofs::Sosofs;
+
+/// Inodes, and 4 KiB blocks prepared in memory: 256 MiB of a 512 MiB heap.
+const LIMIT: usize = 65_536;
+
+/// This boot is the one attempt that the converted root gets.
+static TRIAL: AtomicBool = AtomicBool::new(false);
+
+/// Before the root is mounted: start a trial, or undo one that never finished.
+/// Volumes that no conversion is touching are left for the caller to judge.
+pub fn resume(root: &mut LiveRootDev) {
+    let state = match convert::state(root) {
+        Ok(state @ (State::Ready | State::Trying | State::Interrupted)) => state,
+        _ => return,
+    };
+    crate::println!("V12_CONVERSION_FOUND {state:?}");
+    let mut disk = match conversion_root(root) {
+        Ok(disk) => disk,
+        Err(e) => return crate::println!("V12_CONVERSION_BLOCKED: {e}"),
+    };
+    if state == State::Ready {
+        match convert::begin_trial(&mut disk) {
+            Ok(()) => TRIAL.store(true, Ordering::Release),
+            Err(e) => {
+                crate::println!("V12_CONVERSION_TRIAL_FAILED: {e:?}");
+                crate::arch::power::solicitar(true);
+            }
+        }
+        return;
+    }
+    match convert::roll_back(&mut disk) {
+        Ok(generation) => {
+            crate::println!("V12_CONVERSION_UNDONE generation={generation}");
+            crate::arch::power::solicitar(true);
+        }
+        // Nothing was written. A complete v12 root whose v11 side is damaged is
+        // still the best this disk has; an unfinished one stays unmounted.
+        Err(e) => {
+            crate::println!("V12_CONVERSION_UNDO_REFUSED: {e:?}");
+            if state == State::Trying { TRIAL.store(false, Ordering::Release); }
+        }
+    }
+}
+
+/// With a v11 root about to be mounted: convert it if it was asked to.
+/// Returns to let v11 boot when there is no request or it is refused.
+pub fn attend_request(root: &LiveRootDev) {
+    // Only an installed, certified root can take a conversion; anywhere else
+    // the request is not even read.
+    let Ok(mut disk) = conversion_root(root) else { return; };
+    {
+        let Ok(mut fs) = Sosofs::mount(Lent(&mut disk)) else { return; };
+        let Ok(ino) = fs.resolve(abi::CONVERSION_PATH) else { return; };
+        if fs.read_file(ino).ok().as_deref() != Some(abi::CONVERSION_REQUEST) { return; }
+    }
+    crate::println!("V12_CONVERSION_REQUESTED");
+    let blocked = pending_update();
+    let outcome = match &blocked {
+        Some(reason) => format!("{}{reason}\n", abi::CONVERSION_REFUSED),
+        None => String::from_utf8_lossy(abi::CONVERSION_STARTED).into_owned(),
+    };
+    if let Err(e) = record(&mut disk, &outcome) {
+        return crate::println!("V12_CONVERSION_REFUSED: request not consumed ({e:?})");
+    }
+    if let Some(reason) = blocked { return crate::println!("V12_CONVERSION_REFUSED: {reason}"); }
+    let start = crate::arch::tsc::uptime_ms();
+    crate::println!("conversion: preparando la raíz v12; no apagues la máquina");
+    match convert::convert(&mut disk, LIMIT, &sosofs::policy::ProductionPolicy::default()) {
+        Ok(r) => {
+            crate::println!("V12_CONVERSION_DONE generation={} inodes={} blocks={} ms={}",
+                r.candidate_generation, r.inodes, r.staged_blocks,
+                crate::arch::tsc::uptime_ms() - start);
+            crate::arch::power::solicitar(true);
+        }
+        Err(e) => {
+            crate::println!("V12_CONVERSION_REFUSED: {e:?}");
+            // Refused before the first write: v11 is as it was and says why.
+            // Cut in the middle: only a restart can put it back.
+            if convert::state(&mut disk) != Ok(State::Legacy) { crate::arch::power::solicitar(true); }
+            let reason = match e {
+                sosofs::FsError::NoSpace => "no hay sitio en el disco o hay demasiados ficheros",
+                sosofs::FsError::BadChecksum { .. } => "hay un fichero dañado en el disco",
+                sosofs::FsError::Io => "error de lectura del disco",
+                _ => "el sistema de ficheros no está íntegro",
+            };
+            let _ = record(&mut disk, &format!("{}{reason}\n", abi::CONVERSION_REFUSED));
+        }
+    }
+}
+
+/// The trial needs a mounted root that update recovery accepts. Restarting now
+/// brings v11 back without waiting for anyone.
+pub fn check_mounted(coherent: bool) {
+    if !TRIAL.load(Ordering::Acquire) { return; }
+    if coherent && crate::task::v12_io::conversion_pending() == Some(true) {
+        return crate::println!("V12_CONVERSION_TRIAL_MOUNTED");
+    }
+    crate::println!("V12_CONVERSION_TRIAL_REJECTED: vuelvo a v11");
+    crate::arch::power::solicitar(true);
+}
+
+/// PID 1 reached a working shell. False only if the trial could not be closed.
+pub fn confirm() -> bool {
+    if crate::task::v12_io::conversion_pending() != Some(true) { return true; }
+    match crate::task::v12_io::confirm_conversion() {
+        Ok(_) => { crate::println!("V12_CONVERSION_CONFIRMED"); true }
+        Err(e) => { crate::println!("V12_CONVERSION_CONFIRM_FAILED: {e:?}"); false }
+    }
+}
+
+pub fn describe() -> &'static [u8] {
+    match crate::task::v12_io::conversion_pending() {
+        Some(true) => abi::UPD_CONVERSION_TRIAL,
+        Some(false) => abi::UPD_CONVERSION_NATIVE,
+        None => {
+            let installed = super::modo::instalado_declarado()
+                && super::live_disk::nvme_root_slot().is_some()
+                && !super::live_disk::protected_root();
+            if installed && crate::fs_resize::v12_installed_resize_idle() {
+                abi::UPD_CONVERSION_AVAILABLE
+            } else { abi::UPD_CONVERSION_UNAVAILABLE }
+        }
+    }
+}
+
+/// An update that is armed, on trial or being undone owns the root and the ESP.
+fn pending_update() -> Option<&'static str> {
+    use soso_update_core::txn::bootrec::Decision;
+    use soso_update_core::txn::reconcile::EstadoEsp;
+    match super::txnaplica::leer_bootrec() {
+        EstadoEsp::Ausente => {}
+        EstadoEsp::Registro(r) if matches!(r.decision,
+            Decision::Idle | Decision::Confirmado | Decision::Revertido) => {}
+        EstadoEsp::Registro(_) => return Some("hay una actualización sin terminar"),
+        EstadoEsp::Roto => return Some("el registro de actualizaciones no se puede leer"),
+    }
+    let mut mailbox = alloc::vec![0; abi::UPD_MAILBOX_SIZE];
+    let mut meta = alloc::vec![0; abi::UPD_KERNEL_META_SIZE];
+    if super::updslot::read(abi::UPD_WHICH_MAILBOX, 0, &mut mailbox) != Ok(mailbox.len())
+        || super::updslot::read(abi::UPD_WHICH_META, 0, &mut meta) != Ok(meta.len()) {
+        return Some("no puedo leer el estado del kernel en la partición de arranque");
+    }
+    soso_update_core::boot_guard::settled_legacy_pair(&mailbox, &meta).err()
+        .map(|_| "hay un cambio de kernel sin terminar")
+}
+
+fn record<D: block_dev::BlockDevice>(disk: &mut D, text: &str) -> Result<(), sosofs::FsError> {
+    let mut fs = Sosofs::mount(Lent(disk))?;
+    let ino = fs.resolve(abi::CONVERSION_PATH)?;
+    fs.replace_contents(ino, text.as_bytes(), crate::time::wall_secs())
+}
+
+/// Lends the device to a short-lived mount.
+struct Lent<'a, D>(&'a mut D);
+impl<D: block_dev::BlockDevice> block_dev::BlockDevice for Lent<'_, D> {
+    fn block_count(&self) -> u64 { self.0.block_count() }
+    fn read_block(&mut self, b: u64, out: &mut block_dev::Block) -> Result<(), block_dev::BlockError> {
+        self.0.read_block(b, out)
+    }
+    fn write_block(&mut self, b: u64, data: &block_dev::Block) -> Result<(), block_dev::BlockError> {
+        self.0.write_block(b, data)
+    }
+    fn flush(&mut self) -> Result<(), block_dev::BlockError> { self.0.flush() }
+}

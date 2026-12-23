@@ -33,6 +33,33 @@ pub fn idle_kernel_pair(mailbox: &[u8], metadata: &[u8]) -> Result<(), GuardErro
     Ok(())
 }
 
+/// A classic installation that has taken updates keeps their outcome: `OK` or
+/// `REVERTIDO` in the mailbox, and in the metadata whose kernel the retained
+/// copy is. A converted root inherits that ESP, so finished is as good as idle
+/// there. Anything in progress, or not written exactly as we write it, is not.
+pub fn settled_legacy_pair(mailbox: &[u8], metadata: &[u8]) -> Result<(), GuardError> {
+    use crate::{KernelMeta, KernelPhase, Mailbox, MailboxCmd};
+    if mailbox.len() != crate::UPD_MAILBOX_SIZE { return Err(GuardError::Mailbox); }
+    if !idle_text(mailbox, "SOSOUPD v1", None) {
+        let text = core::str::from_utf8(mailbox).map_err(|_| GuardError::Mailbox)?;
+        let expected = match Mailbox::parse(text).cmd {
+            MailboxCmd::Ok { version } => Mailbox::format_ok(&version),
+            MailboxCmd::Revertido { version } => Mailbox::format_revertido(&version),
+            _ => return Err(GuardError::Mailbox),
+        };
+        if expected != mailbox { return Err(GuardError::Mailbox); }
+    }
+    if metadata.len() != META_SIZE { return Err(GuardError::Metadata); }
+    if !idle_text(metadata, "SOSOKRN v1", Some("phase=idle")) {
+        let text = core::str::from_utf8(metadata).map_err(|_| GuardError::Metadata)?;
+        let meta = KernelMeta::parse(text).map_err(|_| GuardError::Metadata)?;
+        if meta.phase != KernelPhase::Idle || meta.format() != metadata {
+            return Err(GuardError::Metadata);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupError { Size, Digest, Read, Mismatch }
 
@@ -101,6 +128,29 @@ pub fn native_readonly(record: &[u8], mailbox: &[u8], metadata: &[u8]) -> Result
 mod tests {
     use super::*;
     use crate::txn::TxnId;
+    #[test]
+    fn a_finished_classic_update_is_settled_and_a_live_one_is_not() {
+        use crate::{KernelMeta, Mailbox};
+        let closed = {
+            let mut meta = KernelMeta::staged("0.5.1", 9, &"a".repeat(64));
+            meta.backup_size = 7;
+            meta.backup_hash = "b".repeat(64);
+            meta
+        };
+        let idle = KernelMeta::idle().format();
+        for mailbox in [Mailbox::format_idle(), Mailbox::format_ok("0.5.1"), Mailbox::format_revertido("0.5.0")] {
+            assert_eq!(settled_legacy_pair(&mailbox, &idle), Ok(()));
+            assert_eq!(settled_legacy_pair(&mailbox, &closed.cerrada().format()), Ok(()));
+            assert_eq!(settled_legacy_pair(&mailbox, &closed.format()), Err(GuardError::Metadata));
+        }
+        assert_eq!(idle_kernel_pair(&Mailbox::format_ok("0.5.1"), &idle), Err(GuardError::Mailbox));
+        for mailbox in [Mailbox::format_probando("1"), Mailbox::format_revertir(), Mailbox::format_kernel(1, "x", "1")] {
+            assert_eq!(settled_legacy_pair(&mailbox, &idle), Err(GuardError::Mailbox));
+        }
+        let mut padded = Mailbox::format_ok("0.5.1");
+        *padded.last_mut().unwrap() = b'x';
+        assert_eq!(settled_legacy_pair(&padded, &idle), Err(GuardError::Mailbox));
+    }
     #[test]
     fn retained_kernel_hashes_exact_payload_and_bounds_reads() {
         use crate::txn::journal::Contenido;

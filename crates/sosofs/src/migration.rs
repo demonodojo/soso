@@ -105,9 +105,9 @@ pub struct PreparationReport {
 // Bounded scratch overlay. The original device is only ever read.
 // Even the ordinary v11 commit is redirected into this private overlay;
 // its candidate superblock must NEVER be copied to the original device.
-struct Scratch<'a, D> {
+pub(crate) struct Scratch<'a, D> {
     source: &'a mut D,
-    blocks: alloc::collections::BTreeMap<u64, alloc::boxed::Box<Block>>,
+    pub(crate) blocks: alloc::collections::BTreeMap<u64, alloc::boxed::Box<Block>>,
     limit: usize,
     writes: usize,
     fail_after: Option<usize>,
@@ -160,12 +160,12 @@ fn walk_inode_payloads<D: BlockDevice>(
     })
 }
 
-enum TreeRecord<'a> {
+pub(crate) enum TreeRecord<'a> {
     Node(u64),
     Item(Key, &'a [u8; ITEM_PAYLOAD]),
 }
 
-fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
+pub(crate) fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
     mut visit: impl for<'a> FnMut(TreeRecord<'a>) -> Result<(), FsError>,
 ) -> Result<(), FsError> {
     use zerocopy::FromBytes;
@@ -410,7 +410,7 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     stage(dev, limit, fail_after, policy).map(|(report, _)| report)
 }
 
-fn stage<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, mut policy: F)
+pub(crate) fn stage<D: BlockDevice, F>(dev: &mut D, limit: usize, fail_after: Option<usize>, mut policy: F)
     -> Result<(PreparationReport, Scratch<'_, D>), FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     use zerocopy::FromBytes;
@@ -422,7 +422,11 @@ where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
     let mut fs = Sosofs::mount(scratch)?;
     if fs.generation() != source.generation { return Err(FsError::Corrupt); }
     let mut expected = inode_payloads(&mut fs, limit)?;
-    for (key, payload) in &mut expected {
+    for (n, (key, payload)) in expected.iter_mut().enumerate() {
+        // Each insertion rewrites a path of nodes. Return the search to the
+        // start now and then, so that the nodes this same transaction already
+        // discarded are reused instead of staging ever more blocks in memory.
+        if n % 64 == 0 { fs.alloc_hint = 2; }
         let (inode, _) = InodeItem::read_from_prefix(payload).map_err(|_| FsError::Corrupt)?;
         if !matches!(inode.file_type, FT_FILE | FT_DIR | FT_SYMLINK)
             || payload[24..40].iter().any(|b| *b != 0) { return Err(FsError::Corrupt); }
@@ -606,12 +610,12 @@ pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut 
 
 
 /// Read a block without trusting a prior cached copy.
-fn uncached<D: BlockDevice>(dev: &mut D, block: u64, out: &mut Block) -> Result<(), FsError> {
+pub(crate) fn uncached<D: BlockDevice>(dev: &mut D, block: u64, out: &mut Block) -> Result<(), FsError> {
     dev.invalidate_block(block);
     dev.read_block(block, out).map_err(|_| FsError::Io)
 }
 
-fn durable_write<D: BlockDevice>(dev: &mut D, block: u64, data: &Block) -> Result<(), FsError> {
+pub(crate) fn durable_write<D: BlockDevice>(dev: &mut D, block: u64, data: &Block) -> Result<(), FsError> {
     dev.write_block(block, data).map_err(|_| FsError::Io)?;
     dev.flush().map_err(|_| FsError::Io)?;
     let mut actual = [0; BLOCK_SIZE];
@@ -620,7 +624,7 @@ fn durable_write<D: BlockDevice>(dev: &mut D, block: u64, data: &Block) -> Resul
     Ok(())
 }
 
-fn latest_legacy_slot(headers: &[Block; 2]) -> Result<usize, FsError> {
+pub(crate) fn latest_legacy_slot(headers: &[Block; 2]) -> Result<usize, FsError> {
     match (Superblock::parse(&headers[0]), Superblock::parse(&headers[1])) {
         (Some(a), Some(b)) => {
             if a.generation == b.generation && headers[0][..Superblock::SIZE] != headers[1][..Superblock::SIZE] {
@@ -822,6 +826,11 @@ impl<D: BlockDevice> RestrictedV12<D> {
     pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
         verify_integrity(&mut self.0, limit)
     }
+    /// The volume is a converted v11 root still waiting for accreditation.
+    pub fn conversion_pending(&self) -> bool { self.0.conversion.is_some() }
+    /// Accept the conversion: from here on there is no way back to v11.
+    /// Returns false when there was nothing to accept.
+    pub fn confirm_conversion(&mut self) -> Result<bool, FsError> { self.0.confirm_conversion() }
     pub fn authorized<'a, 'id>(&'a mut self, id: crate::permissions::Identity<'id>, umask: u16)
         -> crate::permissions::AuthorizedV12<'a, 'id, D> {
         crate::permissions::AuthorizedV12::new(&mut self.0, id, umask)
@@ -1563,8 +1572,8 @@ mod tests {
         fs.into_device()
     }
 
-    /// An installed rootfs stages more blocks than the kernel bound allows;
-    /// the offline tools must accept it, and the kernel open must not.
+    /// The staging limit is enforced, and the bounded kernel open refuses the
+    /// limits reserved for the offline tools.
     #[test]
     fn offline_limit_migrates_volume_larger_than_kernel_limit() {
         let mut dev = image_with_blocks(65_536);
@@ -1578,8 +1587,9 @@ mod tests {
         let policy = |_: u64, i: &InodeItem| Ok(InodePermissions { uid: 0, gid: 0,
             mode: if i.file_type == FT_DIR { 0o755 } else { 0o644 } });
         let report = prepare(&mut dev, OFFLINE_LIMIT, policy).unwrap();
-        assert!(report.staged_blocks > KERNEL_LIMIT, "{report:?}");
-        assert!(prepare(&mut dev, KERNEL_LIMIT, policy).is_err());
+        // Discarded nodes are reused, so staging is bounded by the metadata.
+        assert!(report.staged_blocks < report.inodes, "{report:?}");
+        assert!(prepare(&mut dev, report.staged_blocks - 1, policy).is_err());
         assert_eq!(prepare(&mut dev, OFFLINE_LIMIT + 1, policy), Err(FsError::NoSpace));
         let mut dst = MemBlockDevice::new(dev.block_count());
         publish_copy(&mut dev, &mut dst, OFFLINE_LIMIT, policy).unwrap();
@@ -1608,6 +1618,8 @@ mod tests {
         let perms = |_: u64, inode: &InodeItem| Ok(InodePermissions { uid: 0, gid: 0,
             mode: if inode.file_type == FT_DIR { 0o755 } else { 0o644 } });
         let mut dst = MemBlockDevice::new(src.block_count());
+        // More inodes than the kernel bound: only the offline limit takes it.
+        assert!(prepare(&mut src, KERNEL_LIMIT, perms).is_err());
         publish_copy(&mut src, &mut dst, OFFLINE_LIMIT, perms).unwrap();
         drop(src);
         assert!(RestrictedV12::open(dst.clone(), KERNEL_LIMIT).is_err());

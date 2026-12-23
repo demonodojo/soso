@@ -488,6 +488,22 @@ pub const UPD_WHICH_MODE: u64 = 4;
 pub const UPD_WHICH_POLICY: u64 = 5;
 /// Read-only native 16 KiB format-4 transaction decision (never writable via upd_write).
 pub const UPD_WHICH_TXN_NATIVE: u64 = 6;
+/// Read-only: what this kernel can do about converting its root to v12 (one
+/// 512-byte sector, offset zero). Older kernels return EINVAL.
+pub const UPD_WHICH_CONVERSION: u64 = 9;
+/// A v11 root on a disk this kernel can convert when asked.
+pub const UPD_CONVERSION_AVAILABLE: &[u8] = b"SOSO-CONVERSION v1\nstate=available\n";
+pub const UPD_CONVERSION_UNAVAILABLE: &[u8] = b"SOSO-CONVERSION v1\nstate=unavailable\n";
+/// Converted and running, but not accredited: the next boot returns to v11.
+pub const UPD_CONVERSION_TRIAL: &[u8] = b"SOSO-CONVERSION v1\nstate=trial\n";
+pub const UPD_CONVERSION_NATIVE: &[u8] = b"SOSO-CONVERSION v1\nstate=native\n";
+/// Request and outcome of a conversion, on the v11 root. The kernel only acts
+/// on the exact request, and replaces it before converting: a conversion that
+/// does not work out is never retried on its own.
+pub const CONVERSION_PATH: &str = "/var/lib/soso-conversion";
+pub const CONVERSION_REQUEST: &[u8] = b"pedida\n";
+pub const CONVERSION_STARTED: &[u8] = b"en-curso\n";
+pub const CONVERSION_REFUSED: &str = "rechazada: ";
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
 pub const UPD_POLICY_LEGACY: &[u8] = b"SOSO-OTA-POLICY v1\nstate=legacy\n";

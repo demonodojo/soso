@@ -78,6 +78,7 @@ fn main(args: &[String]) -> u8 {
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
+                mostrar_conversion();
                 return 0;
             }
             if matches!(cmd,"help"|"--help"|"-h") { print_usage();return 0; }
@@ -93,6 +94,7 @@ fn main(args: &[String]) -> u8 {
         "revertir" => cmd_revertir(rest),
         "transicion" | "transición" => cmd_transicion(rest),
         "recuperar" => cmd_recuperar(rest),
+        "convertir" => cmd_convertir(rest),
         "help" | "--help" | "-h" => {
             print_usage();
             0
@@ -167,6 +169,7 @@ fn print_usage() {
     println!("  soso-update revertir");
     println!("  soso-update transicion [--disco <id>]   (--disco, sólo desde el live)");
     println!("  soso-update recuperar --disco <id> [--pedir]   (desde el live)");
+    println!("  soso-update convertir --experimental [--yes] | --cancelar   (disco a SosoFS v12)");
 }
 
 /// De qué disco arrancó el sistema — mismo `sys::disk_list` + `DISK_FLAG_BOOT`
@@ -255,7 +258,130 @@ fn cmd_estado() -> u8 {
             println!("estado: {s}");
         }
     }
+    mostrar_conversion();
     0
+}
+
+// ---------------------------------------------------- conversión a SosoFS v12
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Conversion { Disponible, NoDisponible, APrueba, Hecha }
+
+/// Lo que este kernel sabe hacer con su raíz. Uno anterior no conoce la
+/// consulta, y eso significa que tampoco atendería la petición.
+fn estado_conversion()->Conversion {
+    let mut bytes=[0;soso_abi::UPD_POLICY_SIZE];
+    let n=sys::upd_read(soso_abi::UPD_WHICH_CONVERSION,0,&mut bytes);
+    interpretar_conversion(n,&bytes)
+}
+fn interpretar_conversion(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->Conversion {
+    if n!=bytes.len() as i64 {return Conversion::NoDisponible;}
+    let es=|v:&[u8]|bytes.starts_with(v)&&bytes[v.len()..].iter().all(|&b|b==0);
+    if es(soso_abi::UPD_CONVERSION_AVAILABLE) {Conversion::Disponible}
+    else if es(soso_abi::UPD_CONVERSION_TRIAL) {Conversion::APrueba}
+    else if es(soso_abi::UPD_CONVERSION_NATIVE) {Conversion::Hecha}
+    else {Conversion::NoDisponible}
+}
+
+fn mostrar_conversion() {
+    match estado_conversion() {
+        Conversion::Hecha=>{println!("disco: SosoFS v12");return;}
+        Conversion::APrueba=>{
+            println!("disco: SosoFS v12 a prueba; si no se acredita, el próximo arranque vuelve a v11");
+            return;
+        }
+        _=>{}
+    }
+    let Some(texto)=read_file(soso_abi::CONVERSION_PATH,256) else {return;};
+    if texto.as_bytes()==soso_abi::CONVERSION_REQUEST {
+        println!("conversión a v12: pedida; se hará en el próximo arranque");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_STARTED {
+        println!("conversión a v12: se intentó y no llegó a acreditarse; el sistema sigue en v11");
+    } else if let Some(motivo)=texto.strip_prefix(soso_abi::CONVERSION_REFUSED) {
+        println!("conversión a v12: rechazada, {}",motivo.trim());
+    }
+}
+
+/// Deja pedida la conversión. La hace el kernel en el próximo arranque, antes
+/// de montar nada, y sólo una vez: consume la petición antes de empezar.
+fn cmd_convertir(args:&[String])->u8 {
+    let tiene=|n:&str|args.iter().any(|a|a==n);
+    if let Some(otro)=args.iter().find(|a|!matches!(a.as_str(),"--experimental"|"--yes"|"--cancelar")) {
+        println!("soso-update: opción desconocida {otro}");
+        return 2;
+    }
+    if tiene("--cancelar") {
+        if !file_exists(soso_abi::CONVERSION_PATH) {println!("no hay ninguna conversión pedida");return 0;}
+        if sys::unlink(soso_abi::CONVERSION_PATH)<0 {
+            println!("soso-update: no pude retirar la petición");
+            return 1;
+        }
+        println!("conversión cancelada");
+        return 0;
+    }
+    match estado_conversion() {
+        Conversion::Disponible=>{}
+        Conversion::Hecha|Conversion::APrueba=>{println!("este disco ya está en SosoFS v12");return 0;}
+        Conversion::NoDisponible=>{
+            println!("soso-update: aquí no se puede convertir el disco");
+            println!("  hace falta soso instalado en un NVMe y un kernel que sepa hacerlo");
+            return 1;
+        }
+    }
+    // Una raíz v12 todavía no recibe actualizaciones: sin decirlo, quien
+    // convierta se queda en esta versión sin saberlo.
+    if !tiene("--experimental") {
+        println!("soso-update: la conversión a SosoFS v12 es experimental");
+        println!("  después, esta máquina no podrá actualizarse con soso-update ni volver a v11,");
+        println!("  y todavía no tiene GPU, audio ni gestión de modelos");
+        println!("  si aun así la quieres: soso-update convertir --experimental");
+        return 1;
+    }
+    match leer_bootrec_para_mutacion() {
+        Ok(None)=>{}
+        Ok(Some(r)) if matches!(r.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)=>{}
+        Ok(Some(_))=>{
+            println!("soso-update: hay una actualización sin terminar; reinicia antes de convertir");
+            return 1;
+        }
+        Err(e)=>{println!("soso-update: {e}");return 1;}
+    }
+    if !tiene("--yes") {
+        println!("El próximo arranque convertirá el disco del sistema a SosoFS v12 y reiniciará.");
+        println!("Si v12 no llega a funcionar, el siguiente arranque vuelve solo a v11.");
+        println!("Una vez que arranque bien no hay vuelta a v11 ni actualizaciones.");
+        print!("¿Convertir? [s/N] ");
+        let resp:String=match libsoso::linea::Lector::new().siguiente() {
+            Ok(Some(t))=>t.trim().into(),
+            _=>String::new(),
+        };
+        if !matches!(resp.chars().next(),Some('s'|'S'|'y'|'Y')) {
+            println!("cancelado; no se ha escrito nada");
+            return 0;
+        }
+    }
+    let _=sys::unlink(soso_abi::CONVERSION_PATH);
+    if escribir(soso_abi::CONVERSION_PATH,soso_abi::CONVERSION_REQUEST).is_err()
+        || read_file_bytes(soso_abi::CONVERSION_PATH,64).as_deref()!=Some(soso_abi::CONVERSION_REQUEST) {
+        println!("soso-update: no pude guardar la petición");
+        return 1;
+    }
+    println!("conversión pedida: reinicia con «reboot»");
+    0
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    #[test]
+    fn only_an_exact_answer_offers_the_conversion() {
+        let mut bytes=[0;soso_abi::UPD_POLICY_SIZE];
+        bytes[..soso_abi::UPD_CONVERSION_AVAILABLE.len()].copy_from_slice(soso_abi::UPD_CONVERSION_AVAILABLE);
+        assert_eq!(interpretar_conversion(512,&bytes),Conversion::Disponible);
+        assert_eq!(interpretar_conversion(-soso_abi::EINVAL,&bytes),Conversion::NoDisponible);
+        bytes[511]=1;
+        assert_eq!(interpretar_conversion(512,&bytes),Conversion::NoDisponible);
+    }
 }
 
 fn native_layout_present()->bool {

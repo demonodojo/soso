@@ -25,9 +25,9 @@ pub mod descarga;
 pub mod boot_guard;
 #[cfg(feature = "full")]
 pub mod kernel_apply;
-#[cfg(feature = "full")]
+#[cfg(feature = "txn")]
 pub mod kernel_meta;
-#[cfg(feature = "full")]
+#[cfg(feature = "txn")]
 pub mod mailbox;
 #[cfg(feature = "full")]
 pub mod manifest;
@@ -61,9 +61,9 @@ pub use kernel_apply::{
     after_interrupt, plan_apply, restore_from_slot, verify_staged_kernel, AfterInterrupt,
     ApplyError, ApplyPlan,
 };
-#[cfg(feature = "full")]
+#[cfg(feature = "txn")]
 pub use kernel_meta::{backup_digest, KernelMeta, KernelPhase, MetaError, KERNEL_META_MAGIC, KERNEL_META_SIZE};
-#[cfg(feature = "full")]
+#[cfg(feature = "txn")]
 pub use mailbox::{Mailbox, MailboxCmd};
 #[cfg(feature = "full")]
 pub use manifest::{FileEntry, Manifest, MANIFEST_MAGIC, ValidateError};

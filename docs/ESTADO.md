@@ -20,6 +20,8 @@ No se acredita todavía el arranque instalado ni la migración física.
 Desde el 2026-12-23 el kernel normal (`live-usb`) arranca raíces v11 y v12
 instaladas según el superbloque; en v12, OTA y GPU deshabilitadas. Se sigue
 instalando v11.
+`soso-update convertir --experimental` convierte la raíz instalada al arrancar,
+con vuelta automática a v11 si no se acredita. Sólo probado en QEMU.
 Prioridad: CI completo, regresiones, copia/restauración verificadas
 y hardware desechable. A2 (OTA) y B (contenedores avanzados) se aplazan.
 [Plan y criterios](PLAN-SOSOFS-V12-ROG.md).
