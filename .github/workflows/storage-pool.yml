@@ -1,0 +1,76 @@
+name: Storage pool
+
+on:
+  pull_request:
+    paths:
+      - 'crates/soso-storage-pool/**'
+      - 'crates/block-dev/**'
+      - 'crates/sosofs/**'
+      - 'crates/sosomfs/**'
+      - 'crates/sosomodel/**'
+      - 'crates/soso-update-core/**'
+      - 'kernel/**'
+      - 'xtask/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/storage-pool.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pool-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and revision
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          git rev-parse HEAD
+          rustc --version
+      - name: Check no-std pool
+        run: cargo check --locked -p soso-storage-pool --lib --target x86_64-unknown-none
+      - name: Pool unit and filesystem integration tests
+        run: cargo test --locked -p soso-storage-pool
+      - name: SosoMFS streaming and existing filesystem regression
+        run: cargo test --locked -p sosomfs --features std
+      - name: SosoFS regression
+        run: cargo test --locked -p sosofs --features std
+      - name: NVMe atomic evidence and update regression
+        run: cargo test --locked -p soso-update-core --features std
+      - name: Check optional guest kernel
+        run: |
+          (cd kernel && cargo check --locked --features storage-pool-nvme-test)
+          cargo check --locked -p xtask
+
+  pool-qemu:
+    needs: pool-host
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and revision
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          git rev-parse HEAD
+      - name: QEMU dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf gdisk
+      - name: Native-sector NVMe smoke and reboot
+        env:
+          SOSO_QEMU_ACCEL: tcg
+          SOSO_TEST_JOBS: "1"
+        run: cargo xtask test-storage-pool-nvme
+      - name: Preserve guest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-pool-nvme-logs
+          path: |
+            target/test-pool-nvme-*/*.log
+            target/test-pool-nvme-*/*.err
+          if-no-files-found: warn
