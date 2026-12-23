@@ -324,9 +324,9 @@ impl<D: DataIo> DataSession<D> {
     pub fn read(&mut self, id: VolumeId, logical: u64, buf: &mut DataBlock)
         -> Result<(), CommitError>
     {
-        self.check()?;
         // Never return bytes from a previous read for a hole or failed read.
         buf.fill(0);
+        self.check()?;
         let physical = self.active.allocator.translate(id, logical)
             .map_err(CommitError::Allocation)?;
         if let Some(physical) = physical {
@@ -406,6 +406,8 @@ mod tests {
     struct MemSlots {
         working: [Slot; 2],
         durable: [Slot; 2],
+        working_data: BTreeMap<u64, DataBlock>,
+        durable_data: BTreeMap<u64, DataBlock>,
         step: usize,
         cut: Option<usize>,
         persist_on_error: bool,
@@ -419,6 +421,7 @@ mod tests {
         }
         fn crash(&mut self) {
             self.working = self.durable.clone();
+            self.working_data = self.durable_data.clone();
             self.cut = None;
             self.step = 0;
             self.read_error = false;
@@ -459,11 +462,164 @@ mod tests {
         }
         fn flush(&mut self) -> Result<(), CommitError> {
             if self.cuts_here() {
-                if self.persist_on_error { self.durable = self.working.clone(); }
+                if self.persist_on_error {
+                    self.durable = self.working.clone();
+                    self.durable_data = self.working_data.clone();
+                }
                 return Err(CommitError::Io);
             }
             self.durable = self.working.clone();
+            self.durable_data = self.working_data.clone();
             Ok(())
+        }
+    }
+
+    impl DataIo for MemSlots {
+        fn read_data(&mut self, physical: u64, block: &mut DataBlock) -> Result<(), CommitError> {
+            if self.read_error { return Err(CommitError::Io); }
+            // Unwritten media contains a nonzero pattern.
+            *block = self.working_data.get(&physical).copied().unwrap_or([0xa5; DATA_BLOCK_BYTES]);
+            Ok(())
+        }
+        fn write_data(&mut self, physical: u64, block: &DataBlock) -> Result<(), CommitError> {
+            if self.cuts_here() {
+                if self.persist_on_error {
+                    let old = self.durable_data.entry(physical).or_insert([0xa5; DATA_BLOCK_BYTES]);
+                    old[..DATA_BLOCK_BYTES / 2].copy_from_slice(&block[..DATA_BLOCK_BYTES / 2]);
+                }
+                return Err(CommitError::Io);
+            }
+            self.working_data.insert(physical, *block);
+            Ok(())
+        }
+    }
+
+    fn candidate(s: &DataSession<MemSlots>) -> Allocator {
+        Allocator::restore(8, 100, &s.snapshot().unwrap()).unwrap()
+    }
+
+    fn data_initial() -> DataSession<MemSlots> {
+        let mut io = MemSlots::default();
+        let mut a = Allocator::new(8, 100).unwrap();
+        a.create_volume(1, 200).unwrap();
+        a.create_volume(2, 200).unwrap();
+        a.create_volume(3, 200).unwrap();
+        initialize(&mut io, &a).unwrap();
+        let mut s = DataSession::open(io, 8, 100).unwrap();
+        let mut a = candidate(&s);
+        a.allocate(1, 0, 2, 1).unwrap();
+        a.allocate(3, 0, 1, 1).unwrap();
+        let secret = [0x73; DATA_BLOCK_BYTES];
+        let keep = [0x29; DATA_BLOCK_BYTES];
+        s.apply(1, a, &[
+            NewBlock { volume: 1, logical: 0, data: &secret },
+            NewBlock { volume: 1, logical: 1, data: &secret },
+            NewBlock { volume: 3, logical: 0, data: &keep },
+        ]).unwrap();
+        s
+    }
+
+    #[test]
+    fn data_holes_zero_and_retained_blocks_are_not_writable() {
+        let mut s = data_initial();
+        let mut buf = [0xff; DATA_BLOCK_BYTES];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+        s.read(2, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+        let a = candidate(&s);
+        assert_eq!(s.apply(2, a, &[NewBlock { volume: 1, logical: 0, data: &buf }]),
+            Err(CommitError::InvalidDataWrite));
+        assert_eq!(s.generation(), Ok(2));
+        let mut a = candidate(&s);
+        a.allocate(2, 0, 1, 1).unwrap();
+        assert_eq!(s.apply(2, a, &[
+            NewBlock { volume: 2, logical: 0, data: &buf },
+            NewBlock { volume: 2, logical: 0, data: &buf },
+        ]), Err(CommitError::InvalidDataWrite));
+        assert_eq!(s.generation(), Ok(2));
+    }
+
+    #[test]
+    fn quarantine_accounted_on_remount_and_reuse_is_zeroed() {
+        let mut s = data_initial();
+        let mut a = candidate(&s);
+        let old = a.release(1, 0).unwrap();
+        a.set_policy(1, crate::Policy { limit: 100, guarantee: 99 }).unwrap();
+        s.apply(2, a, &[]).unwrap();
+        let expected = Space { logical_free: 99, quarantined: 2, immediately_free: 97,
+            reserved_free: 99, immediately_shared: 0 };
+        assert_eq!(s.space(), Ok(expected));
+        let mut io = s.io;
+        io.crash();
+        let mut s = DataSession::open(io, 8, 100).unwrap();
+        assert_eq!(s.space(), Ok(expected));
+        let mut a = candidate(&s);
+        a.set_policy(1, crate::Policy { limit: 100, guarantee: 0 }).unwrap();
+        assert_eq!(a.allocate(2, 0, 2, 1).unwrap().physical, old.physical);
+        let fresh = [0x44; DATA_BLOCK_BYTES];
+        s.apply(3, a, &[NewBlock { volume: 2, logical: 0, data: &fresh }]).unwrap();
+        assert_eq!(s.space().unwrap().quarantined, 0);
+        let mut buf = [0xff; DATA_BLOCK_BYTES];
+        s.read(2, 0, &mut buf).unwrap();
+        assert_eq!(buf, fresh);
+        s.read(2, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+        s.read(3, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn crash_at_each_data_and_metadata_boundary_preserves_contents() {
+        let mut s = data_initial();
+        let mut a = candidate(&s);
+        let old = a.release(1, 0).unwrap();
+        s.apply(2, a, &[]).unwrap();
+        let mut a = candidate(&s);
+        assert_eq!(a.allocate(2, 0, 2, 1).unwrap().physical, old.physical);
+        let image = a.snapshot();
+        let fresh = [0x44; DATA_BLOCK_BYTES];
+        // retire marker/flush, two data writes/flush, payload/flush,
+        // new marker/flush: nine fault boundaries, two outcomes each.
+        for cut in 1..=9 {
+            for persist in [false, true] {
+                let mut io = s.io.clone();
+                io.step = 0;
+                io.cut = Some(cut);
+                io.persist_on_error = persist;
+                let mut session = DataSession::open(io, 8, 100).unwrap();
+                let a = Allocator::restore(8, 100, &image).unwrap();
+                assert_eq!(session.apply(3, a, &[NewBlock { volume: 2, logical: 0, data: &fresh }]),
+                    Err(CommitError::Io));
+                assert_eq!(session.generation(), Err(CommitError::Poisoned));
+                assert_eq!(session.space(), Err(CommitError::Poisoned));
+                let mut buf = [0xff; DATA_BLOCK_BYTES];
+                assert_eq!(session.read(3, 0, &mut buf), Err(CommitError::Poisoned));
+                assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+                let mut io = session.io;
+                io.crash();
+                let mut recovered = DataSession::open(io, 8, 100).unwrap();
+                let new = cut == 9 && persist;
+                assert_eq!(recovered.generation(), Ok(if new { 4 } else { 3 }));
+                recovered.read(2, 0, &mut buf).unwrap();
+                assert_eq!(buf, if new { fresh } else { [0; DATA_BLOCK_BYTES] });
+                recovered.read(2, 1, &mut buf).unwrap();
+                assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+                recovered.read(1, 0, &mut buf).unwrap();
+                assert_eq!(buf, [0; DATA_BLOCK_BYTES]);
+                recovered.read(3, 0, &mut buf).unwrap();
+                assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+                // If generation 2 is still recoverable, its old data must
+                // still be intact: retirement had not yet become durable.
+                if recovered.io.durable[1].marker != [0; MARKER_BYTES]
+                    && read_u64(&recovered.io.durable[1].marker[8..16]) == 2
+                {
+                    assert_eq!(recovered.io.durable_data.get(&old.physical),
+                        Some(&[0x73; DATA_BLOCK_BYTES]));
+                }
+            }
         }
     }
 
