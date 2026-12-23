@@ -23,6 +23,7 @@ pub enum CommitError {
     NotBlank,
     Poisoned,
     InvalidDataWrite,
+    BatchLimit,
     Allocation(crate::Error),
     Image(ImageError),
 }
@@ -358,6 +359,64 @@ impl<D: DataIo> DataSession<D> {
         Ok(VolumeDevice { session: self, id, capacity })
     }
 
+    /// Bounded buffered device. Writes are volatile until a successful
+    /// flush, which publishes all dirty blocks in one pool generation.
+    /// Dropping an unflushed batch aborts it; it never commits on Drop.
+    pub fn buffered_volume(&mut self, id: VolumeId, limit: usize)
+        -> Result<BufferedVolume<'_, D>, CommitError>
+    {
+        self.check()?;
+        if limit == 0 || limit > MAX_BATCH_BLOCKS {
+            return Err(CommitError::BatchLimit);
+        }
+        let capacity = self.active.allocator.usage(id)
+            .map_err(CommitError::Allocation)?.capacity;
+        Ok(BufferedVolume {
+            session: self, id, capacity, limit, dirty: BTreeMap::new(), failed: false,
+        })
+    }
+
+    /// Publish one bounded set of distinct logical writes. Allocate holes
+    /// first, then select ALL replacement destinations from the remaining
+    /// free map before releasing any active mapping. This preserves the
+    /// active generation and all outstanding physical guarantees.
+    fn write_batch(&mut self, id: VolumeId, dirty: &BTreeMap<u64, alloc::boxed::Box<DataBlock>>)
+        -> Result<u64, CommitError>
+    {
+        self.check()?;
+        if dirty.is_empty() { return Ok(self.active.generation); }
+        if dirty.len() > MAX_BATCH_BLOCKS { return Err(CommitError::BatchLimit); }
+        let old = &self.active.allocator;
+        let mut candidate = Allocator::restore(old.start, old.total, &old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        let mut replacements = Vec::new();
+        for &logical in dirty.keys() {
+            if old.translate(id, logical).map_err(CommitError::Allocation)?.is_some() {
+                replacements.push(logical);
+            } else {
+                candidate.allocate(id, logical, 1, 1).map_err(CommitError::Allocation)?;
+            }
+        }
+        if replacements.len() as u64 > candidate.shared_free_blocks() {
+            return Err(CommitError::Allocation(crate::Error::NoSpace));
+        }
+        let destinations: Vec<u64> = candidate.free.iter()
+            .flat_map(|(&start, &len)| start..start + len)
+            .take(replacements.len()).collect();
+        if destinations.len() != replacements.len() {
+            return Err(CommitError::Allocation(crate::Error::NoSpace));
+        }
+        for (logical, physical) in replacements.into_iter().zip(destinations) {
+            candidate.release_range(id, logical, 1).map_err(CommitError::Allocation)?;
+            candidate.restore_extent(id, Extent { logical, physical, blocks: 1 })
+                .map_err(CommitError::Allocation)?;
+        }
+        let writes: Vec<NewBlock<'_>> = dirty.iter().map(|(&logical, data)| {
+            NewBlock { volume: id, logical, data: data.as_ref() }
+        }).collect();
+        self.apply(self.active.generation, candidate, &writes)
+    }
+
     /// Atomically replace one logical block by copy-on-write. Never write
     /// into a physical block reachable by the active generation. A mapped
     /// overwrite requires one shared spare block, even at the volume quota.
@@ -511,6 +570,95 @@ impl<D: DataIo> block_dev::BlockDevice for VolumeDevice<'_, D> {
             return Err(block_dev::BlockError::OutOfRange);
         }
         self.session.check().map_err(block_error)?;
+        for (i, chunk) in buf.chunks_exact_mut(size).enumerate() {
+            let block: &mut block_dev::Block = chunk.try_into()
+                .map_err(|_| block_dev::BlockError::OutOfRange)?;
+            if let Err(e) = self.read_block(start + i as u64, block) {
+                buf.fill(0);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Prototype memory bound: at most 1 MiB of staged block payloads per
+/// exclusive view, plus map overhead. Not suitable for large model import.
+pub const MAX_BATCH_BLOCKS: usize = 256;
+
+/// A flush-delimited BlockDevice view. Reads see staged writes; all dirty
+/// blocks become durable together on flush. A rejected write or failed
+/// flush fences this view so a caller cannot publish a successful prefix
+/// by ignoring an error. A durable I/O error also poisons the session.
+pub struct BufferedVolume<'a, D: DataIo> {
+    session: &'a mut DataSession<D>,
+    id: VolumeId,
+    capacity: u64,
+    limit: usize,
+    dirty: BTreeMap<u64, alloc::boxed::Box<DataBlock>>,
+    failed: bool,
+}
+
+impl<D: DataIo> BufferedVolume<'_, D> {
+    pub fn pending_blocks(&self) -> usize { self.dirty.len() }
+
+    fn healthy(&self) -> Result<(), block_dev::BlockError> {
+        if self.failed { return Err(block_dev::BlockError::Io); }
+        self.session.check().map_err(block_error)
+    }
+}
+
+impl<D: DataIo> block_dev::BlockDevice for BufferedVolume<'_, D> {
+    fn block_count(&self) -> u64 { self.capacity }
+
+    fn read_block(&mut self, logical: u64, buf: &mut block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        self.healthy()?;
+        if logical >= self.capacity { return Err(block_dev::BlockError::OutOfRange); }
+        if let Some(data) = self.dirty.get(&logical) {
+            buf.copy_from_slice(data.as_ref());
+            return Ok(());
+        }
+        self.session.read(self.id, logical, buf).map_err(block_error)
+    }
+
+    fn write_block(&mut self, logical: u64, buf: &block_dev::Block)
+        -> Result<(), block_dev::BlockError>
+    {
+        self.healthy()?;
+        if logical >= self.capacity {
+            self.failed = true;
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        if !self.dirty.contains_key(&logical) && self.dirty.len() >= self.limit {
+            self.failed = true;
+            return Err(block_dev::BlockError::Io);
+        }
+        self.dirty.insert(logical, alloc::boxed::Box::new(*buf));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), block_dev::BlockError> {
+        self.healthy()?;
+        match self.session.write_batch(self.id, &self.dirty) {
+            Ok(_) => { self.dirty.clear(); Ok(()) }
+            Err(e) => { self.failed = true; Err(block_error(e)) }
+        }
+    }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8])
+        -> Result<(), block_dev::BlockError>
+    {
+        buf.fill(0);
+        self.healthy()?;
+        let size = block_dev::BLOCK_SIZE;
+        if buf.len() % size != 0
+            || start.checked_add((buf.len() / size) as u64).is_none_or(|end| end > self.capacity)
+        {
+            return Err(block_dev::BlockError::OutOfRange);
+        }
         for (i, chunk) in buf.chunks_exact_mut(size).enumerate() {
             let block: &mut block_dev::Block = chunk.try_into()
                 .map_err(|_| block_dev::BlockError::OutOfRange)?;
