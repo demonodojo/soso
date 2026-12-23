@@ -286,6 +286,60 @@ fn buffered_model_import_is_one_generation_and_recovers_at_every_cut() {
 }
 
 #[test]
+fn streaming_model_builder_exceeds_ram_batch_limit_and_remounts() {
+    // The existing builder already reads source files by segment. This
+    // exercises its block-device output without a full-image RAM batch.
+    // The synthetic input fixture itself is not a memory benchmark.
+    use soso_storage_pool::commit::MAX_BATCH_BLOCKS;
+    let model = Temp::new();
+    std::fs::create_dir(model.0.join("shards")).unwrap();
+    let (manifest, index, _) = model_files("large", 0x37);
+    let shard = pack_shard(&vec![0x37; (MAX_BATCH_BLOCKS + 32) * BLOCK_SIZE]);
+    std::fs::write(model.0.join("manifest.som"), manifest).unwrap();
+    std::fs::write(model.0.join("index.som"), index).unwrap();
+    std::fs::write(model.0.join("shards/data.bin"), &shard).unwrap();
+    let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 400);
+    let g = Geometry::new(0, disk.block_count(), disk.block_count()).unwrap();
+    let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+    a.create_volume(ROOT, ROOT_BLOCKS).unwrap();
+    a.create_volume(MODELS, MODEL_BLOCKS).unwrap();
+    a.set_policy(ROOT, Policy { limit: 64, guarantee: 48 }).unwrap();
+    let mut adapter = Adapter::new(Borrowed(&mut disk), g).unwrap();
+    adapter.initialize_empty(&a).unwrap();
+    let mut s = adapter.open_session().unwrap();
+    {
+        let mut dev = s.streaming_volume(MODELS).unwrap();
+        let report = sosomfs::build_from_dir(&mut dev, &model.0, 1).unwrap();
+        assert_eq!(report.models, 1);
+    }
+    assert_eq!(s.generation(), Ok(2));
+    assert_eq!(s.space().unwrap().reserved_free, 48);
+    assert!(s.snapshot().unwrap().volumes[1].extents.len() < 16);
+    drop(s);
+    let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+    assert_model(&mut s, "large", &shard);
+    let second = model_files("second", 0x62);
+    let (sb, catalog) = {
+        let fs = Sosomfs::mount_checked_single(SingleDev::new(s.volume(MODELS).unwrap()), 8).unwrap();
+        (*fs.superblock(), fs.catalog_ref().clone())
+    };
+    {
+        let mut dev = s.streaming_volume(MODELS).unwrap();
+        let mut import = ImportSession::begin(sb, catalog, "second").unwrap();
+        import.put_file(&mut dev, "manifest.som", &second.0).unwrap();
+        import.put_file(&mut dev, "index.som", &second.1).unwrap();
+        import.put_file(&mut dev, "shards/data.bin", &second.2).unwrap();
+        import.commit(&mut dev).unwrap();
+    }
+    assert_eq!(s.generation(), Ok(3));
+    drop(s);
+    let mut s = Adapter::new(Borrowed(&mut disk), g).unwrap().open_session().unwrap();
+    assert_model(&mut s, "large", &shard);
+    assert_model(&mut s, "second", &second.2);
+    assert_eq!(s.space().unwrap().reserved_free, 48);
+}
+
+#[test]
 fn pressure_from_disposable_volume_cannot_consume_root_guarantee() {
     // The pressure producer is deliberately NOT a mounted filesystem:
     // discard is still unsafe without an upper-layer lifetime contract.
