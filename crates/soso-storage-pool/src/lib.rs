@@ -77,7 +77,7 @@ struct Volume {
 
 /// All ranges are half-open, in 4 KiB blocks. The allocator owns only
 /// [start, end); its caller excludes headers and reserved metadata.
-/// Mutation requires exclusive access. Extents are currently freed whole.
+/// Mutation requires exclusive access. Range release changes metadata only.
 pub struct Allocator {
     free: BTreeMap<u64, u64>,
     volumes: BTreeMap<VolumeId, Volume>,
@@ -301,10 +301,52 @@ impl Allocator {
         let volume = self.volumes.get_mut(&id).ok_or(Error::UnknownVolume)?;
         let extent = volume.extents.remove(&logical).ok_or(Error::NotMapped)?;
         volume.used -= extent.blocks;
-        self.free_blocks += extent.blocks;
+        self.return_run(extent.physical, extent.blocks);
+        Ok(extent)
+    }
 
-        let mut start = extent.physical;
-        let mut len = extent.blocks;
+    /// Discard a logical range in this candidate allocator. Holes are a
+    /// no-op; retained fragments preserve their original physical mapping.
+    /// All range checks precede mutation. This does not authorize physical
+    /// reuse until the data session has committed and retired old roots.
+    pub fn release_range(&mut self, id: VolumeId, logical: u64, blocks: u64)
+        -> Result<u64, Error>
+    {
+        let end = logical.checked_add(blocks).ok_or(Error::InvalidRange)?;
+        let volume = self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
+        if blocks == 0 || end > volume.capacity {
+            return Err(Error::InvalidRange);
+        }
+        let affected: Vec<Extent> = volume.extents.range(..end)
+            .filter_map(|(_, &e)| (e.logical + e.blocks > logical).then_some(e))
+            .collect();
+        let mut removed = 0;
+        for e in affected {
+            let from = logical.max(e.logical);
+            let to = end.min(e.logical + e.blocks);
+            let count = to - from;
+            let v = self.volumes.get_mut(&id).expect("validated volume");
+            v.extents.remove(&e.logical);
+            if e.logical < from {
+                v.extents.insert(e.logical, Extent {
+                    logical: e.logical, physical: e.physical, blocks: from - e.logical,
+                });
+            }
+            if to < e.logical + e.blocks {
+                v.extents.insert(to, Extent {
+                    logical: to, physical: e.physical + (to - e.logical),
+                    blocks: e.logical + e.blocks - to,
+                });
+            }
+            v.used -= count;
+            self.return_run(e.physical + (from - e.logical), count);
+            removed += count;
+        }
+        Ok(removed)
+    }
+
+    fn return_run(&mut self, mut start: u64, mut len: u64) {
+        self.free_blocks += len;
         if let Some((&left, &left_len)) = self.free.range(..start).next_back() {
             if left + left_len == start {
                 self.free.remove(&left);
@@ -317,7 +359,6 @@ impl Allocator {
             len += right_len;
         }
         self.free.insert(start, len);
-        Ok(extent)
     }
 }
 
@@ -495,6 +536,28 @@ mod tests {
         let mut bad = image.clone();
         bad.volumes[0].policy.limit = 9;
         assert!(matches!(Allocator::restore(8, 100, &bad), Err(Error::InvalidSnapshot)));
+    }
+
+    #[test]
+    fn partial_release_preserves_fragments_and_crosses_holes() {
+        let mut a = Allocator::new(8, 40).unwrap();
+        a.create_volume(1, 80).unwrap();
+        let left = a.allocate(1, 0, 10, 1).unwrap();
+        let right = a.allocate(1, 20, 10, 1).unwrap();
+        assert_eq!(a.release_range(1, 4, 20), Ok(10));
+        assert_eq!(a.used_blocks(1), Ok(10));
+        assert_eq!(a.free_blocks(), 30);
+        assert_eq!(a.translate(1, 3), Ok(Some(left.physical + 3)));
+        assert_eq!(a.translate(1, 4), Ok(None));
+        assert_eq!(a.translate(1, 23), Ok(None));
+        assert_eq!(a.translate(1, 24), Ok(Some(right.physical + 4)));
+        assert_eq!(a.release_range(1, 4, 20), Ok(0));
+        let before = a.snapshot();
+        assert_eq!(a.release_range(1, 79, 2), Err(Error::InvalidRange));
+        assert_eq!(a.release_range(1, 0, 0), Err(Error::InvalidRange));
+        assert_eq!(a.snapshot(), before);
+        assert_eq!(a.release_range(1, 0, 80), Ok(10));
+        assert_eq!(a.allocate(1, 0, 40, 1).unwrap().physical, 8);
     }
 
     #[test]
