@@ -562,6 +562,55 @@ Before production use, resolve fallback behavior under genuine media
 corruption, bounded scalable metadata, CoW headroom, error translation,
 batching, concurrent handles and all remaining P0 audit items.
 
+### Prototype H: host filesystem compatibility (2026-12-23)
+
+Added host-only dev-dependencies on sosofs, sosomfs and sosomodel and
+updated the lockfile. No kernel, installer or filesystem production code
+changed. The integration suite is in
+`crates/soso-storage-pool/tests/filesystems.rs`.
+
+- Legacy SosoFS v11 and SosoMFS builders target the same pool through
+  exclusive borrowed VolumeDevice handles. Logical capacities 256 and
+  512 blocks share a 160-block physical data area (plus 514 metadata
+  blocks). The test exercises root file creation and commit, strict
+  SosoMFS mount, CRC-checked reads across logical block boundaries,
+  successful import of a second synthetic model, and successive remounts.
+  Root mutations must not alter model mappings. Fixtures contain synthetic
+  packed shards, not runnable LLMs.
+- Native SosoFS v12 builder and read-only integrity checker on a pool
+  volume, including remount and isolation of the empty model volume.
+  This does not yet test v12 mounted writable operations.
+- A disposable scratch volume fills the shared headroom, verifies that
+  allocation cannot consume the root guarantee, releases the scratch
+  mappings and exercises root access and file creation after pressure.
+  This is a raw test volume, not a mounted log/model filesystem; no live
+  filesystem discard authorization is implied. The raw root allocation
+  used to exercise the reservation is at unused high logical LBAs.
+
+Important audit finding: SosoMFS fs::write_image currently writes the
+catalog at its existing logical address, then both superblocks and flushes.
+ImportSession::commit uses that path. The current pool publishes each
+individual block write independently; it does not make the entire
+multi-block catalog publication atomic. The successful-import test is
+not proof of crash-safe model import. A future host transaction/batching
+interface must preserve old data and old mappings until the complete
+catalog and superblocks are ready, with explicit flush and failure
+semantics, or SosoMFS must adopt its own durable publication protocol.
+SosoFS commit also needs upper/lower-layer ordering and fault tests,
+especially for v12. The current physical allocations are retained even
+when a filesystem marks blocks free internally: safe reclaim requires a
+filesystem-specific ownership/lifetime contract. No simultaneous mounts,
+DMA, or production storage deployment is supported.
+
+Three integration tests authored; total 34 tests (31 unit plus 3
+integration), 80 previously specified fault outcomes. No Rust or Cargo
+available on PATH in the authoring container; none executed. Run
+`cargo test --locked -p soso-storage-pool` and
+`cargo check --locked -p soso-storage-pool --lib` before advancing
+acceptance. No gates closed. Next: host validation, buffered atomic
+multi-block publication, fault injection at filesystem transaction
+boundaries, safe filesystem reclaim, and remaining P0 audit.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -586,6 +635,8 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P1.3 / P1.4 / P1.5 data prototype | Partial, untested | 34318ba3521f283d7847c2791d37ac3b9b4652a1 exclusive data session and quarantine; b08ee0fe856e63bcd6d9694a89461dd0b181cdf6 fake-device tests. Three tests authored (18 data/metadata cut outcomes). Next: focused Rust checks, physical slot adapter, fallback review and remaining P0 audit. |
 | 2026-12-23 | P1.3 / P1.5 block adapter | Partial, untested | 249cca1 dependency; 740dedc lock; c41a96e adapter; 308fd7e module registration; 5376c69 fault tests. Four tests authored (18 additional fault outcomes). Next: focused Rust checks, multi-block crash tests, existing-block writes and safe discard design. |
 | 2026-12-23 | P1.4 / P2 prototype | Partial, untested | 9334ecb range release; 9a2d730 CoW and discard; 6504aa9 multi-block fault cases; 747101b virtual BlockDevice view. Five new tests authored. Next: focused Rust checks and host filesystem compatibility prototypes. |
+
+| 2026-12-23 | P2 host compatibility | Partial, untested | 558efc6 dev dependencies; ee2763b lock; 0c2e4bc shared v11/model and v12 tests; ac2a5f7 pressure test. Three integration tests authored. Next: compile/test, multi-block transaction semantics and filesystem crash tests. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
