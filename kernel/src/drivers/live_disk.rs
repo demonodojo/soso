@@ -192,10 +192,11 @@ fn read_certified_table(backend: LiveBackend, sectors: u64, lba: u64)
 /// ring3 fixture layout: p2 alone, no ESP/models, on a controller whose
 /// raw access is already blocked by the root-test guard.
 pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<bool, &'static str> {
-    validate_v12_partition(root, false).map(|(_, fixture)| fixture)
+    validate_v12_partition(root, false, true).map(|(_, fixture)| fixture)
 }
 
-fn validate_v12_partition(root: &LiveRootDev, installed: bool) -> Result<(LivePart,bool), &'static str> {
+/// `aligned` is false only for the v11 root that a conversion will move first.
+fn validate_v12_partition(root: &LiveRootDev, installed: bool, aligned: bool) -> Result<(LivePart,bool), &'static str> {
     let part = root.part().ok_or("missing cached root")?;
     let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
     let final_lba = sectors.checked_sub(1).ok_or("empty disk")?;
@@ -210,7 +211,7 @@ fn validate_v12_partition(root: &LiveRootDev, installed: bool) -> Result<(LivePa
     let count = gptdisk::entry_last_lba(entry).checked_sub(first)
         .and_then(|n| n.checked_add(1)).ok_or("GPT root range overflow")?;
     let per_block = (BLOCK_SIZE / SECTOR) as u64;
-    if first % per_block != 0 || count % per_block != 0 || count < 2 * per_block {
+    if aligned && (first % per_block != 0 || count % per_block != 0) || count < 2 * per_block {
         return Err("GPT root is not block aligned");
     }
     if part.first_lba != first || part.sectors != count || part.guid != gptdisk::entry_unique(entry) {
@@ -560,14 +561,19 @@ pub(crate) struct InstalledV12RootDev {
 
 #[cfg(feature = "v12-installed-root")]
 pub(crate) fn installed_v12_root(root: &LiveRootDev) -> Result<InstalledV12RootDev, &'static str> {
-    let (part, _) = validate_v12_partition(root, true)?;
+    installed_root_part(root, true).map(|part| InstalledV12RootDev { part })
+}
+
+#[cfg(feature = "v12-installed-root")]
+fn installed_root_part(root: &LiveRootDev, aligned: bool) -> Result<LivePart, &'static str> {
+    let (part, _) = validate_v12_partition(root, true, aligned)?;
     if !super::modo::instalado_declarado() {
         return Err("installed identity missing or belongs to another ESP");
     }
     if !crate::fs_resize::v12_installed_resize_idle() {
         return Err("resize journal missing, corrupt or not idle");
     }
-    Ok(InstalledV12RootDev { part })
+    Ok(part)
 }
 
 #[cfg(feature = "v12-installed-root")]
@@ -635,11 +641,85 @@ pub(crate) struct ConversionRootDev { part: LivePart }
 
 #[cfg(feature = "v12-installed-root")]
 pub(crate) fn conversion_root(root: &LiveRootDev) -> Result<ConversionRootDev, &'static str> {
+    before_any_mount()?;
+    Ok(ConversionRootDev { part: installed_v12_root(root)?.part })
+}
+
+#[cfg(feature = "v12-installed-root")]
+fn before_any_mount() -> Result<(), &'static str> {
     if crate::task::current_pid() != 0 || crate::fs::FS.get().is_some()
         || crate::task::v12_io::root_test() {
         return Err("root already mounted");
     }
-    Ok(ConversionRootDev { part: installed_v12_root(root)?.part })
+    Ok(())
+}
+
+/// Installed root that starts off a 4 KiB boundary, and where it would go
+/// inside its own partition. Both views share their sectors.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct Realignment { from: LivePart, to: LivePart, sectors: u64 }
+
+/// `None` if this root cannot be converted, or needs no realignment. Reads
+/// only: it is also what tells user space whether converting is possible.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn realignment(root: &LiveRootDev) -> Option<Realignment> {
+    let from = installed_root_part(root, false).ok()?;
+    let last = from.first_lba.checked_add(from.sectors)?.checked_sub(1)?;
+    let (first, end) = soso_resize_core::realign::aligned_extent(from.first_lba, last)?;
+    // The new superblocks go in sectors next to those of v11: a disk with
+    // bigger sectors would have to rewrite both.
+    let LiveBackend::Nvme(slot) = from.backend else { return None; };
+    if crate::drivers::nvme::lba_size_slot(slot as usize) != Some(SECTOR) { return None; }
+    Some(Realignment { from, to: LivePart { first_lba: first, sectors: end + 1 - first, ..from },
+        sectors: backend_sectors(from.backend)? })
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl Realignment {
+    /// The old and the new position, for the copy.
+    pub(crate) fn views(&self) -> Result<(ConversionRootDev, ConversionRootDev), &'static str> {
+        before_any_mount()?;
+        Ok((ConversionRootDev { part: self.from }, ConversionRootDev { part: self.to }))
+    }
+
+    /// The commit. On error the table may be half written: restart.
+    pub(crate) fn publish(self) -> Result<(), &'static str> {
+        before_any_mount()?;
+        let extent = |p: &LivePart| (p.first_lba, p.first_lba + p.sectors - 1);
+        soso_resize_core::realign::move_partition(&mut BootDisk(self.from.backend), self.sectors, GPT_ROOT,
+            extent(&self.from), extent(&self.to)).map_err(|_| "GPT entry not moved")
+    }
+}
+
+/// Finish a move of the root entry that lost power between the GPT copies.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn settle_root_entry(root: &LiveRootDev) -> Result<bool, &'static str> {
+    before_any_mount()?;
+    if root.backend.nvme_slot().is_none() || !super::modo::instalado_declarado() {
+        return Err("not an installed root");
+    }
+    let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
+    soso_resize_core::realign::settle(&mut BootDisk(root.backend), sectors, GPT_ROOT)
+        .map_err(|_| "GPT copies disagree")
+}
+
+/// The GPT of the installed disk, sector by sector. Only the functions above.
+#[cfg(feature = "v12-installed-root")]
+struct BootDisk(LiveBackend);
+
+#[cfg(feature = "v12-installed-root")]
+impl soso_resize_core::Disk512 for BootDisk {
+    fn read_sector(&self, lba: u64, buf: &mut [u8; SECTOR]) -> Result<(), soso_resize_core::Error> {
+        sector_reader(self.0, lba, buf).map_err(|_| soso_resize_core::Error::Io)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR]) -> Result<(), soso_resize_core::Error> {
+        let LiveBackend::Nvme(slot) = self.0 else { return Err(soso_resize_core::Error::Io); };
+        nvme_write_sector(slot, lba, buf).map_err(|_| soso_resize_core::Error::Io)
+    }
+    fn flush(&mut self) -> Result<(), soso_resize_core::Error> {
+        let slot = self.0.nvme_slot().ok_or(soso_resize_core::Error::Io)?;
+        crate::drivers::nvme::flush_slot(slot).map_err(|_| soso_resize_core::Error::Io)
+    }
 }
 
 #[cfg(feature = "v12-installed-root")]
@@ -652,15 +732,28 @@ impl BlockDevice for ConversionRootDev {
     fn read_blocks(&mut self, b: u64, out: &mut [u8]) -> Result<(), BlockError> {
         read_blocks_512(&self.part, b, out)
     }
-    fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
-        let relative = b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
-        let absolute = self.part.checked_lba(relative, BLOCK_SIZE)?;
-        let LiveBackend::Nvme(slot) = self.part.backend else { return Err(BlockError::Io); };
-        nvme_write_sectors(slot, absolute, data).map_err(|_| BlockError::Io)
-    }
+    fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> { self.write(b, data) }
     fn flush(&mut self) -> Result<(), BlockError> {
         let slot = self.part.backend.nvme_slot().ok_or(BlockError::Io)?;
         crate::drivers::nvme::flush_slot(slot).map_err(|_| BlockError::Io)
+    }
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl sosofs::realign::AlignedRoot for ConversionRootDev {
+    fn write_first_sector(&mut self, b: u64, data: &[u8; SECTOR]) -> Result<(), BlockError> {
+        self.write(b, data)
+    }
+    fn write_blocks(&mut self, b: u64, data: &[u8]) -> Result<(), BlockError> { self.write(b, data) }
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl ConversionRootDev {
+    fn write(&self, b: u64, data: &[u8]) -> Result<(), BlockError> {
+        let relative = b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+        let absolute = self.part.checked_lba(relative, data.len())?;
+        let LiveBackend::Nvme(slot) = self.part.backend else { return Err(BlockError::Io); };
+        nvme_write_sectors(slot, absolute, data).map_err(|_| BlockError::Io)
     }
 }
 
@@ -1670,7 +1763,7 @@ pub(crate) struct CandidateModelsDev { part:LivePart }
 pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
     if !crate::task::v12_io::root_candidate(){return Err("no candidate root");}
     let root=root_dev().ok_or("no installed root")?;
-    let (root_part,_)=validate_v12_partition(&root,true)?;
+    let (root_part,_)=validate_v12_partition(&root,true,true)?;
     let sectors=backend_sectors(root_part.backend).ok_or("unknown capacity")?;
     let (a,entries)=read_certified_table(root_part.backend,sectors,1)?;
     let (b,backup)=read_certified_table(root_part.backend,sectors,sectors.checked_sub(1).ok_or("empty disk")?)?;
@@ -1683,10 +1776,11 @@ pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
     let part=current_part(GPT_MODELS).ok_or("no cached models partition")?;
     let per=(BLOCK_SIZE/SECTOR) as u64;
     // A final partial block is never exposed by block_count/read bounds.
-    if first%per!=0 || count<2*per
+    // Off a 4 KiB boundary is fine here: this device only reads.
+    if count<2*per
         || part.backend!=root_part.backend || part.first_lba!=first || part.sectors!=count
         || part.guid!=gptdisk::entry_unique(e) {
-        return Err("models partition changed or not aligned");
+        return Err("models partition changed or too small");
     }
     Ok(CandidateModelsDev{part})
 }

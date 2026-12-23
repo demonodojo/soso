@@ -2058,9 +2058,12 @@ si aún no has reiniciado.
 
 No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
 se puede volver a v11**, y por ahora v12 no tiene GPU, audio ni gestión de
-modelos. Hace falta además que el disco esté particionado con alineación de
-4 KiB; las instalaciones anteriores al 17 de diciembre de 2026 no lo están y la
-orden las rechaza.
+modelos. Hace falta además soso instalado en un NVMe. En las instalaciones
+antiguas la partición del sistema no está alineada a 4 KiB: la máquina la alinea
+primero y reinicia una vez más. Para eso necesita tanto espacio libre como datos
+haya en el sistema (los modelos no cuentan); si no lo hay, lo dice en
+`soso-update estado` y no cambia nada. Si se corta la luz mientras alinea, el
+sistema sigue como estaba y puedes volver a pedirla.
 
 Después de estrenar v12, el arranque siguiente prepara la partición de arranque
 para las actualizaciones y reinicia una vez más por su cuenta. Las copias de

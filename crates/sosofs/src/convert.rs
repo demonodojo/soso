@@ -219,13 +219,19 @@ impl<D: BlockDevice> BlockDevice for AsLegacy<'_, D> {
 /// Order-sensitive summary of a tree without holding it in memory, so that a
 /// large root can be compared with its candidate inside the kernel heap.
 #[derive(PartialEq, Eq)]
-struct Summary { items: u64, digest: u64, extents: Vec<(u64, u32, u32)> }
+pub(crate) struct Summary {
+    pub(crate) items: u64,
+    pub(crate) digest: u64,
+    pub(crate) extents: Vec<(u64, u32, u32)>,
+}
 
-fn summarize<D: BlockDevice>(fs: &mut Sosofs<D>, v12: bool) -> Result<Summary, FsError> {
+/// `elsewhere`: the same tree at other blocks gives the same digest.
+pub(crate) fn summarize<D: BlockDevice>(fs: &mut Sosofs<D>, v12: bool, elsewhere: bool, limit: usize)
+    -> Result<Summary, FsError> {
     use zerocopy::FromBytes;
     let mut out = Summary { items: 0, digest: 0xcbf2_9ce4_8422_2325, extents: Vec::new() };
     let total = fs.block_count();
-    walk_tree(fs, OFFLINE_LIMIT, |record| {
+    walk_tree(fs, limit, |record| {
         let TreeRecord::Item(key, payload) = record else { return Ok(()); };
         let mut payload = *payload;
         if key.kind == KIND_INODE {
@@ -242,6 +248,7 @@ fn summarize<D: BlockDevice>(fs: &mut Sosofs<D>, v12: bool) -> Result<Summary, F
             }
             out.extents.try_reserve(1).map_err(|_| FsError::NoSpace)?;
             out.extents.push((start, n, e.crc.get()));
+            if elsewhere { payload[..8].fill(0); }
         } else if key.kind != KIND_DIRENT { return Err(FsError::Corrupt); }
         let mut mix = |bytes: &[u8]| for &b in bytes {
             out.digest = (out.digest ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -261,7 +268,7 @@ fn summarize<D: BlockDevice>(fs: &mut Sosofs<D>, v12: bool) -> Result<Summary, F
 }
 
 /// Read every file block and check it against its checksum.
-fn check_data<D: BlockDevice>(dev: &mut D, extents: &[(u64, u32, u32)]) -> Result<(), FsError> {
+pub(crate) fn check_data<D: BlockDevice>(dev: &mut D, extents: &[(u64, u32, u32)]) -> Result<(), FsError> {
     let mut bytes = alloc::vec![0; EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE];
     for &(start, n, crc) in extents {
         let data = &mut bytes[..n as usize * BLOCK_SIZE];
@@ -294,7 +301,7 @@ pub fn convert<D: BlockDevice>(dev: &mut D, limit: usize, policy: &ProductionPol
     }
     let pinned = record.pinned_blocks(dev)?;
     let facts = classify(dev, limit)?;
-    let before = summarize(&mut Sosofs::mount(ReadOnly(dev))?, false)?;
+    let before = summarize(&mut Sosofs::mount(ReadOnly(dev))?, false, false, OFFLINE_LIMIT)?;
     check_data(dev, &before.extents)?;
 
     let shared = RefCell::new(&mut *dev);
@@ -315,7 +322,7 @@ pub fn convert<D: BlockDevice>(dev: &mut D, limit: usize, policy: &ProductionPol
         return Err(FsError::Corrupt);
     }
     let mut candidate = Sosofs::mount_format(scratch, MAGIC_V12)?;
-    if summarize(&mut candidate, true)? != before { return Err(FsError::Corrupt); }
+    if summarize(&mut candidate, true, false, OFFLINE_LIMIT)? != before { return Err(FsError::Corrupt); }
     let staged = candidate.into_device().blocks;
     drop(before);
 
@@ -368,7 +375,7 @@ pub fn roll_back<D: BlockDevice>(dev: &mut D) -> Result<u64, FsError> {
     let original = record.original().ok_or(FsError::Corrupt)?;
     let mut legacy = AsLegacy { dev: &mut *dev, record };
     if preflight(&mut legacy)?.generation != original.generation.get() { return Err(FsError::Corrupt); }
-    let summary = summarize(&mut Sosofs::mount(ReadOnly(&mut legacy))?, false)?;
+    let summary = summarize(&mut Sosofs::mount(ReadOnly(&mut legacy))?, false, false, OFFLINE_LIMIT)?;
     check_data(dev, &summary.extents)?;
     drop(summary);
 
@@ -594,7 +601,7 @@ mod tests {
         // Data already damaged under v11.
         let mut dev = image(256, 8);
         let big = { let mut fs = Sosofs::mount(dev.clone()).unwrap(); fs.resolve("/big").unwrap() };
-        let extents = summarize(&mut Sosofs::mount(dev.clone()).unwrap(), false).unwrap().extents;
+        let extents = summarize(&mut Sosofs::mount(dev.clone()).unwrap(), false, false, OFFLINE_LIMIT).unwrap().extents;
         assert!(big > 0);
         let start = extents.iter().max_by_key(|e| e.1).unwrap().0;
         dev.data_mut()[start as usize * BLOCK_SIZE] ^= 1;
@@ -624,7 +631,7 @@ mod tests {
     #[test]
     fn a_damaged_v11_generation_is_not_restored() {
         let mut dev = image(256, 8);
-        let extents = summarize(&mut Sosofs::mount(dev.clone()).unwrap(), false).unwrap().extents;
+        let extents = summarize(&mut Sosofs::mount(dev.clone()).unwrap(), false, false, OFFLINE_LIMIT).unwrap().extents;
         convert(&mut dev, LIMIT, &ProductionPolicy::default()).unwrap();
         begin_trial(&mut dev).unwrap();
         dev.data_mut()[extents[0].0 as usize * BLOCK_SIZE] ^= 1;

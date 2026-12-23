@@ -457,6 +457,21 @@ también lo ejercita aunque no tenga `rustc`.
   La orden exige `--experimental` y no debe usarse en la ROG hasta cerrar R5.
   Hecha en QEMU el 2026-12-23 (`cargo xtask test-conversion`, también dentro de
   `test-install`); sin prueba en placa.
+- [x] **R2b. Alinear la raíz antes de convertir** (`crates/sosofs/src/realign.rs`,
+  `crates/soso-resize-core/src/realign.rs`). Las instalaciones antiguas, como la
+  ROG, tienen la raíz 2 sectores después de un múltiplo de 4 KiB. Con la misma
+  petición, el kernel copia el árbol v11 a bloques alineados de su propia
+  partición, sólo donde los dos bloques antiguos que pisa están libres; relee
+  todo con sus CRC y al final cambia la entrada de la GPT, primero en la copia
+  de respaldo. Hasta ese cambio sigue valiendo la raíz de siempre. Un corte
+  entre las dos tablas se termina en el arranque siguiente. Después reinicia y
+  convierte como en R2. La raíz pierde como mucho un bloque, no hace falta copia
+  externa y no se mueve ninguna otra partición. Hace falta tanto espacio libre
+  como datos haya; si no cabe, se niega sin tocar nada. Sólo discos de 512 B.
+  La partición de modelos puede quedarse desalineada: v12 sólo la lee.
+  Hecha en QEMU el 2026-12-23 con `cargo xtask test-conversion`, que ahora parte
+  de un disco desplazado como el de la ROG y corta la alineación en tres puntos;
+  sin prueba en placa.
 - [x] **R3. OTA A2 en el kernel normal**, fuera de la feature de pruebas.
   `live-usb` incluye `v12-ota`: el kernel aplica, confirma y deshace, y reinicia
   solo entre pasos. Una máquina recién convertida conserva la ESP y el shim de
@@ -480,10 +495,7 @@ también lo ejercita aunque no tenga `rustc`.
   borrado de modelos, audio y apagado, con capacidades concedidas por servicio.
   Sin esto `ask` iría por CPU en la ROG.
 - [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
-  **Bloqueo conocido para la ROG:** su raíz empieza en el sector 393250, a 2
-  sectores de un múltiplo de 4 KiB, y el kernel rechaza así cualquier v12. Hay
-  que decidir entre realinear al convertir (se mueve toda la raíz, con copia
-  previa en otra partición) o admitir la desalineación en discos de 512 B.
+  La raíz desalineada de la ROG (sector 393250) ya no bloquea: ver R2b.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 

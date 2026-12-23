@@ -552,12 +552,13 @@ fn mount_live() {
         return;
     }
     let models_already = MODELS.get().is_some();
-    let Some(root) = crate::drivers::live_disk::root_dev() else {
+    #[cfg_attr(not(feature = "v12-installed-root"), allow(unused_mut))]
+    let Some(mut root) = crate::drivers::live_disk::root_dev() else {
         println!("fs: live sin partición root");
         return;
     };
     #[cfg(feature = "v12-installed-root")]
-    crate::drivers::conversion::attend_request(&root);
+    crate::drivers::conversion::attend_request(&mut root);
     let part_blocks = root.block_count();
     let cached = CachedBlockDevice::with_capacity(RootDev::Live(root), 512);
     match Sosofs::mount(cached) {

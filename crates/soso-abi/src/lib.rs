@@ -502,6 +502,9 @@ pub const UPD_CONVERSION_NATIVE: &[u8] = b"SOSO-CONVERSION v1\nstate=native\n";
 /// does not work out is never retried on its own.
 pub const CONVERSION_PATH: &str = "/var/lib/soso-conversion";
 pub const CONVERSION_REQUEST: &[u8] = b"pedida\n";
+/// The kernel is moving the root to a 4 KiB boundary first. Found on a root that
+/// already is on one, it is a request; anywhere else, a move that was cut.
+pub const CONVERSION_REALIGNING: &[u8] = b"alineando\n";
 pub const CONVERSION_STARTED: &[u8] = b"en-curso\n";
 pub const CONVERSION_REFUSED: &str = "rechazada: ";
 pub const UPD_POLICY_SIZE: usize = 512;

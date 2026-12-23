@@ -5,7 +5,11 @@
 //! mounts v12 on trial. PID 1 accredits it with the same evidence as an update.
 //! If anything prevents that, the following boot goes back to v11 on its own.
 //! What makes going back possible is in `sosofs::convert`.
-use super::live_disk::{conversion_root, LiveRootDev};
+//!
+//! Older installers left the root off a 4 KiB boundary, where v12 does not
+//! work. There the request takes one more restart: this boot moves the v11 root
+//! to a boundary (`sosofs::realign`) and the next one converts it.
+use super::live_disk::{self, conversion_root, LiveRootDev};
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -57,24 +61,95 @@ pub fn resume(root: &mut LiveRootDev) {
 
 /// With a v11 root about to be mounted: convert it if it was asked to.
 /// Returns to let v11 boot when there is no request or it is refused.
-pub fn attend_request(root: &LiveRootDev) {
-    // Only an installed, certified root can take a conversion; anywhere else
-    // the request is not even read.
-    let Ok(mut disk) = conversion_root(root) else { return; };
-    #[cfg(feature = "v12-ota")]
-    let carries_shim;
-    {
-        let Ok(mut fs) = Sosofs::mount(Lent(&mut disk)) else { return; };
-        let Ok(ino) = fs.resolve(abi::CONVERSION_PATH) else { return; };
-        if fs.read_file(ino).ok().as_deref() != Some(abi::CONVERSION_REQUEST) { return; }
-        #[cfg(feature = "v12-ota")]
-        { carries_shim = fs.resolve(super::espnativa::SHIM).is_ok(); }
+pub fn attend_request(root: &mut LiveRootDev) {
+    // Only an installed root can take a conversion; anywhere else the request
+    // is not even read.
+    if !super::modo::instalado_declarado() { return; }
+    let Some((request, carries_shim)) = read_request(root) else { return; };
+    let moving = request == abi::CONVERSION_REALIGNING;
+    if !moving && request != abi::CONVERSION_REQUEST { return; }
+    if moving {
+        match live_disk::settle_root_entry(root) {
+            Ok(false) => {}
+            Ok(true) => crate::println!("V12_REALIGN_TABLE_SETTLED"),
+            Err(e) => return crate::println!("V12_CONVERSION_BLOCKED: {e}"),
+        }
     }
-    crate::println!("V12_CONVERSION_REQUESTED");
+    if let Some(plan) = live_disk::realignment(root) {
+        return realign(plan, moving, carries_shim);
+    }
+    if let Ok(disk) = conversion_root(root) { convert_now(disk, carries_shim); }
+}
+
+fn read_request(root: &mut LiveRootDev) -> Option<(alloc::vec::Vec<u8>, bool)> {
+    let mut fs = Sosofs::mount(Lent(root)).ok()?;
+    let ino = fs.resolve(abi::CONVERSION_PATH).ok()?;
+    if fs.stat_inode(ino).ok()?.size.get() > 256 { return None; }
+    let request = fs.read_file(ino).ok()?;
+    #[cfg(feature = "v12-ota")]
+    let carries_shim = fs.resolve(super::espnativa::SHIM).is_ok();
+    #[cfg(not(feature = "v12-ota"))]
+    let carries_shim = true;
+    Some((request, carries_shim))
+}
+
+/// Why this machine should not be converted now, whatever its disk is like.
+fn obstacle(carries_shim: bool) -> Option<&'static str> {
     let blocked = pending_update();
     #[cfg(feature = "v12-ota")]
-    let blocked = blocked.or_else(super::espnativa::obstacle)
-        .or((!carries_shim).then_some("esta versión no trae el cargador de arranque"));
+    let blocked = blocked.or_else(super::espnativa::obstacle);
+    blocked.or((!carries_shim).then_some("esta versión no trae el cargador de arranque"))
+}
+
+/// Move the v11 root to a 4 KiB boundary and restart. Until the partition
+/// entry changes, the root in use is the one of always.
+fn realign(plan: live_disk::Realignment, cut: bool, carries_shim: bool) {
+    let (mut old, mut new) = match plan.views() {
+        Ok(views) => views,
+        Err(e) => return crate::println!("V12_CONVERSION_BLOCKED: {e}"),
+    };
+    let refuse = |old: &mut _, reason: &str| {
+        crate::println!("V12_CONVERSION_REFUSED: {reason}");
+        if let Err(e) = record(old, &format!("{}{reason}\n", abi::CONVERSION_REFUSED)) {
+            crate::println!("V12_CONVERSION_REFUSED: request not consumed ({e:?})");
+        }
+    };
+    if cut { return refuse(&mut old, "se cortó mientras alineaba el disco; no se ha perdido nada, puedes repetirla"); }
+    if let Some(reason) = obstacle(carries_shim) { return refuse(&mut old, reason); }
+    // The copy carries this text to the new position, where it is a request.
+    if let Err(e) = record(&mut old, &String::from_utf8_lossy(abi::CONVERSION_REALIGNING)) {
+        return crate::println!("V12_CONVERSION_REFUSED: request not consumed ({e:?})");
+    }
+    let start = crate::arch::tsc::uptime_ms();
+    crate::println!("V12_REALIGN_STARTED");
+    crate::println!("conversión: alineando el disco; no apagues la máquina");
+    match sosofs::realign::relocate(&mut old, &mut new, sosofs::migration::KERNEL_STREAM_LIMIT) {
+        Ok(r) => crate::println!("V12_REALIGN_COPIED generation={} blocks={} ms={}",
+            r.generation, r.blocks, crate::arch::tsc::uptime_ms() - start),
+        Err(e) => {
+            crate::println!("V12_REALIGN_FAILED: {e:?}");
+            return refuse(&mut old, reason_of(e));
+        }
+    }
+    match plan.publish() {
+        Ok(()) => crate::println!("V12_REALIGN_DONE"),
+        Err(e) => crate::println!("V12_REALIGN_TABLE_UNSETTLED: {e}"),
+    }
+    crate::arch::power::solicitar(true);
+}
+
+fn reason_of(e: sosofs::FsError) -> &'static str {
+    match e {
+        sosofs::FsError::NoSpace => "no hay sitio en el disco o hay demasiados ficheros",
+        sosofs::FsError::BadChecksum { .. } => "hay un fichero dañado en el disco",
+        sosofs::FsError::Io => "error de lectura del disco",
+        _ => "el sistema de ficheros no está íntegro",
+    }
+}
+
+fn convert_now(mut disk: live_disk::ConversionRootDev, carries_shim: bool) {
+    crate::println!("V12_CONVERSION_REQUESTED");
+    let blocked = obstacle(carries_shim);
     let outcome = match &blocked {
         Some(reason) => format!("{}{reason}\n", abi::CONVERSION_REFUSED),
         None => String::from_utf8_lossy(abi::CONVERSION_STARTED).into_owned(),
@@ -97,12 +172,7 @@ pub fn attend_request(root: &LiveRootDev) {
             // Refused before the first write: v11 is as it was and says why.
             // Cut in the middle: only a restart can put it back.
             if convert::state(&mut disk) != Ok(State::Legacy) { crate::arch::power::solicitar(true); }
-            let reason = match e {
-                sosofs::FsError::NoSpace => "no hay sitio en el disco o hay demasiados ficheros",
-                sosofs::FsError::BadChecksum { .. } => "hay un fichero dañado en el disco",
-                sosofs::FsError::Io => "error de lectura del disco",
-                _ => "el sistema de ficheros no está íntegro",
-            };
+            let reason = reason_of(e);
             let _ = record(&mut disk, &format!("{}{reason}\n", abi::CONVERSION_REFUSED));
         }
     }
@@ -139,7 +209,8 @@ pub fn describe() -> &'static [u8] {
                 // The same partition checks that the boot will make: accepting
                 // a request that no boot can attend would be silent.
                 && super::live_disk::root_dev()
-                    .is_some_and(|root| super::live_disk::installed_v12_root(&root).is_ok());
+                    .is_some_and(|root| super::live_disk::installed_v12_root(&root).is_ok()
+                        || super::live_disk::realignment(&root).is_some());
             if installed && crate::fs_resize::v12_installed_resize_idle() {
                 abi::UPD_CONVERSION_AVAILABLE
             } else { abi::UPD_CONVERSION_UNAVAILABLE }

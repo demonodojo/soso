@@ -308,6 +308,8 @@ fn mostrar_conversion() {
     let Some(texto)=read_file(soso_abi::CONVERSION_PATH,256) else {return;};
     if texto.as_bytes()==soso_abi::CONVERSION_REQUEST {
         println!("conversión a v12: pedida; se hará en el próximo arranque");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_REALIGNING {
+        println!("conversión a v12: sin terminar; continúa en el próximo arranque");
     } else if texto.as_bytes()==soso_abi::CONVERSION_STARTED {
         println!("conversión a v12: se intentó y no llegó a acreditarse; el sistema sigue en v11");
     } else if let Some(motivo)=texto.strip_prefix(soso_abi::CONVERSION_REFUSED) {
@@ -337,8 +339,7 @@ fn cmd_convertir(args:&[String])->u8 {
         Conversion::Hecha|Conversion::APrueba=>{println!("este disco ya está en SosoFS v12");return 0;}
         Conversion::NoDisponible=>{
             println!("soso-update: aquí no se puede convertir el disco");
-            println!("  hace falta soso instalado en un NVMe, con el particionado alineado a 4 KiB,");
-            println!("  y un kernel que sepa hacerlo");
+            println!("  hace falta soso instalado en un NVMe y un kernel que sepa hacerlo");
             return 1;
         }
     }
@@ -361,6 +362,7 @@ fn cmd_convertir(args:&[String])->u8 {
     }
     if !tiene("--yes") {
         println!("El próximo arranque convertirá el disco del sistema a SosoFS v12 y reiniciará.");
+        println!("En instalaciones antiguas antes alinea la partición y reinicia una vez más.");
         println!("Si v12 no llega a funcionar, el siguiente arranque vuelve solo a v11.");
         println!("Una vez que arranque bien no hay vuelta a v11.");
         print!("¿Convertir? [s/N] ");

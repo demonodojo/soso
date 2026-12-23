@@ -11,6 +11,8 @@
 
 extern crate alloc;
 
+pub mod realign;
+
 use gptdisk::{Header, entry, entry_first_lba, entry_last_lba, entry_mut, set_entry_first_lba,
               set_entry_last_lba};
 

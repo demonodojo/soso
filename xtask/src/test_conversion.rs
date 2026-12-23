@@ -5,6 +5,10 @@
 //! tool. The machine first takes a real classic update, because that is what
 //! an existing installation looks like, and then converts. Returning to v11 is
 //! exercised from disks cut in the middle of a conversion and of a trial.
+//!
+//! The disk is first given the layout of old installers, with every partition
+//! two sectors past a 4 KiB boundary, as the ROG has it: the machine has to
+//! align its root before it converts it.
 use super::*;
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::convert::{self, State};
@@ -41,6 +45,114 @@ impl BlockDevice for Root {
         self.file.write_all_at(data, self.offset + b * BLOCK_SIZE as u64).map_err(|_| BlockError::Io)
     }
     fn flush(&mut self) -> Result<(), BlockError> { Ok(()) }
+}
+impl sosofs::realign::AlignedRoot for Root {
+    fn write_first_sector(&mut self, b: u64, data: &[u8; 512]) -> Result<(), BlockError> {
+        use std::os::unix::fs::FileExt;
+        if let Some(left) = &mut self.writes { *left = left.checked_sub(1).ok_or(BlockError::Io)?; }
+        self.file.write_all_at(data, self.offset + b * BLOCK_SIZE as u64).map_err(|_| BlockError::Io)
+    }
+}
+
+/// The whole image by sectors. Fails after `writes`.
+struct Sectors { file: std::fs::File, writes: usize }
+impl soso_resize_core::Disk512 for Sectors {
+    fn read_sector(&self, lba: u64, buf: &mut [u8; 512]) -> Result<(), soso_resize_core::Error> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(buf, lba * 512).map_err(|_| soso_resize_core::Error::Io)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> Result<(), soso_resize_core::Error> {
+        use std::os::unix::fs::FileExt;
+        self.writes = self.writes.checked_sub(1).ok_or(soso_resize_core::Error::Io)?;
+        self.file.write_all_at(buf, lba * 512).map_err(|_| soso_resize_core::Error::Io)
+    }
+}
+
+const SKEW: u64 = 6;
+
+/// A copy of `source` with every partition six sectors earlier, contents
+/// included: two sectors past a boundary, where old installers put them.
+fn misaligned_copy(source: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let io = |e: std::io::Error| e.to_string();
+    let input = std::fs::File::open(source).map_err(io)?;
+    let len = input.metadata().map_err(io)?.len();
+    let output = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+        .open(target).map_err(io)?;
+    output.set_len(len).map_err(io)?;
+    let mut head = vec![0; 512 * 34];
+    input.read_exact_at(&mut head, 0).map_err(io)?;
+    output.write_all_at(&head[..512], 0).map_err(io)?;
+    let sectors = len / 512;
+    let primary = gptdisk::validate_header(&head[512..1024], sectors, 1).map_err(|e| e.to_string())?;
+    let mut last = [0; 512];
+    input.read_exact_at(&mut last, len - 512).map_err(io)?;
+    let backup = gptdisk::validate_header(&last, sectors, sectors - 1).map_err(|e| e.to_string())?;
+    let mut entries = vec![0; primary.entries_bytes()];
+    input.read_exact_at(&mut entries, primary.entries_lba * 512).map_err(io)?;
+    let mut chunk = vec![0; 1 << 20];
+    for i in 0..primary.num_entries as usize {
+        let e = gptdisk::entry_mut(&mut entries, &primary, i).ok_or("GPT")?;
+        if !gptdisk::entry_used(e) { continue; }
+        let (first, end) = (gptdisk::entry_first_lba(e), gptdisk::entry_last_lba(e) + 1);
+        if first % 8 != 0 { return Err(format!("la partición {} ya está desalineada", i + 1)); }
+        gptdisk::set_entry_first_lba(e, first - SKEW);
+        gptdisk::set_entry_last_lba(e, end - 1 - SKEW);
+        let mut at = first * 512;
+        while at < end * 512 {
+            let n = chunk.len().min((end * 512 - at) as usize);
+            input.read_exact_at(&mut chunk[..n], at).map_err(io)?;
+            for (k, part) in chunk[..n].chunks(65_536).enumerate() {
+                if part.iter().any(|&b| b != 0) {
+                    output.write_all_at(part, at + k as u64 * 65_536 - SKEW * 512).map_err(io)?;
+                }
+            }
+            at += n as u64;
+        }
+        if i == 0 {
+            // Sectors before the volume, in its own boot sector.
+            output.write_all_at(&((first - SKEW) as u32).to_le_bytes(), (first - SKEW) * 512 + 28).map_err(io)?;
+        }
+    }
+    for h in [&backup, &primary] {
+        output.write_all_at(&entries, h.entries_lba * 512).map_err(io)?;
+        output.write_all_at(&h.render(&entries), h.my_lba * 512).map_err(io)?;
+    }
+    if root_offset(target)? == 0 { return Err("la raíz de la prueba quedó alineada".into()); }
+    Ok(())
+}
+
+fn root_offset(image: &Path) -> Result<u64, String> {
+    Ok(crate::package_live::partition_range(image, 2).ok_or("sin raíz")?.0 % 8)
+}
+
+/// What the kernel does on its first boot after the request, cut by a power
+/// failure: while copying (`None`), or after so many writes to the partition
+/// tables. Two is the whole backup copy; three, the primary entries as well.
+fn cut_alignment(image: &Path, table_writes: Option<usize>) -> Result<(), String> {
+    let copying = table_writes.is_none();
+    leave_request(image, soso_abi::CONVERSION_REALIGNING)?;
+    let (first, last) = crate::package_live::partition_range(image, 2).ok_or("sin raíz")?;
+    let to = soso_resize_core::realign::aligned_extent(first, last).ok_or("nada que alinear")?;
+    let mut old = Root::open(image, Some(0))?;
+    let mut new = Root::open(image, copying.then_some(4000))?;
+    new.offset = to.0 * 512;
+    new.blocks = (to.1 + 1 - to.0) / 8;
+    let copied = sosofs::realign::relocate(&mut old, &mut new, sosofs::migration::KERNEL_STREAM_LIMIT);
+    if copied.is_err() != copying { return Err(format!("copia alineada: {copied:?}")); }
+    let Some(writes) = table_writes else { return Ok(()); };
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(image).map_err(|e| e.to_string())?;
+    let sectors = file.metadata().map_err(|e| e.to_string())?.len() / 512;
+    match soso_resize_core::realign::move_partition(&mut Sectors { file, writes }, sectors, 1, (first, last), to) {
+        Err(soso_resize_core::Error::Io) => Ok(()),
+        other => Err(format!("el cambio de la GPT no se cortó: {other:?}")),
+    }
+}
+
+fn leave_request(image: &Path, text: &[u8]) -> Result<(), String> {
+    let mut fs = sosofs::Sosofs::mount(Root::open(image, None)?).map_err(|e| format!("{e:?}"))?;
+    let ino = fs.resolve(soso_abi::CONVERSION_PATH).map_err(|e| format!("petición: {e:?}"))?;
+    fs.replace_contents(ino, text, 1).map_err(|e| format!("{e:?}"))
 }
 
 fn state(image: &Path) -> Result<State, String> {
@@ -250,7 +362,9 @@ impl Machine<'_> {
         for mark in marks {
             if !log.contains(mark) { return Err(format!("{name}: falta «{mark}»; ver {}", serial.display())); }
         }
-        if let Some(line) = log.lines().find(|l| l.contains("V12_CONVERSION_DONE")) { println!("      {line}"); }
+        for line in log.lines().filter(|l| l.contains("V12_CONVERSION_DONE") || l.contains("V12_REALIGN_COPIED")) {
+            println!("      {line}");
+        }
         Ok(())
     }
 
@@ -284,35 +398,65 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
     std::fs::copy(vars, &own).map_err(|e| e.to_string())?;
     let pc = Machine { code, vars: own, dir, key };
     let disk = dir.join("nvme-conversion.img");
-    crate::copy_sparse(installed, &disk);
+    misaligned_copy(installed, &disk)?;
     install_release(&disk, dir, newer)?;
     age_esp(&disk)?;
 
     pc.session(&disk, "actualizar", "sosh —",
-        &format!("echo conservado > {KEEP}\nsoso-update convertir\nsoso-update aplicar --local {RELEASE} --forzar"),
-        &["la conversión a SosoFS v12 es experimental", "soso-update: listo"])?;
+        &format!("echo conservado > {KEEP}\nsoso-update aplicar --local {RELEASE} --forzar"),
+        &["soso-update: listo"])?;
     // Asked while the update is still on trial would be refused; once it is
     // accredited the request is accepted.
     let serial = pc.session(&disk, "pedir", "txn: pareja confirmada",
-        "soso-update convertir --experimental --yes\nsoso-update estado",
-        &["conversión pedida", "pedida; se hará en el próximo arranque"])?;
+        "soso-update convertir\nsoso-update convertir --experimental --yes\nsoso-update estado",
+        &["la conversión a SosoFS v12 es experimental", "conversión pedida", "pedida; se hará en el próximo arranque"])?;
     exigir(&serial, VERSION)?;
     expect(&disk, State::Legacy, "tras pedirla")?;
     step("máquina con una actualización clásica acreditada; conversión pedida");
 
+    let copying = dir.join("nvme-conversion-alinear-corte.img");
+    let backup_only = dir.join("nvme-conversion-tabla-corte-1.img");
+    let table = dir.join("nvme-conversion-tabla-corte-2.img");
+    for (image, table_writes) in [(&copying, None), (&backup_only, Some(2)), (&table, Some(3))] {
+        crate::copy_sparse(&disk, image);
+        cut_alignment(image, table_writes)?;
+    }
+    pc.session(&copying, "alinear-corte", "sosh —", &format!("cat {KEEP}\nsoso-update estado"),
+        &["conservado", "se cortó mientras alineaba el disco"])?;
+    if root_offset(&copying)? == 0 { return Err("un corte al copiar movió la raíz".into()); }
+    std::fs::remove_file(&copying).map_err(|e| e.to_string())?;
+    step("corte mientras alineaba: sigue en v11 y en su sitio");
+    // Both tables are valid and differ: firmware leaves that to us.
+    let serial = pc.session(&backup_only, "tabla-corte-1", "sosh —", &format!("cat {KEEP}\nsoso-update estado"),
+        &["conservado", "se cortó mientras alineaba el disco"])?;
+    exigir(&serial, "V12_REALIGN_TABLE_SETTLED")?;
+    if root_offset(&backup_only)? == 0 { return Err("la raíz se movió sin tabla principal".into()); }
+    std::fs::remove_file(&backup_only).map_err(|e| e.to_string())?;
+    step("corte antes de tocar la tabla principal: soso las iguala y sigue en v11");
+    // The primary table is damaged: firmware may repair it from the backup
+    // before we boot. Either way the move ends and the conversion goes on.
+    pc.until_restart(&table, "tabla-corte-2", &["V12_CONVERSION_DONE"])?;
+    if root_offset(&table)? != 0 { return Err("la raíz no quedó alineada".into()); }
+    expect(&table, State::Ready, "tras el corte en la GPT")?;
+    std::fs::remove_file(&table).map_err(|e| e.to_string())?;
+    step("corte a mitad de la tabla principal: se termina el cambio y convierte");
+
+    pc.until_restart(&disk, "alinear", &["V12_REALIGN_STARTED", "V12_REALIGN_COPIED", "V12_REALIGN_DONE"])?;
+    if root_offset(&disk)? != 0 { return Err("la raíz no quedó alineada".into()); }
+    expect(&disk, State::Legacy, "tras alinear")?;
+    step("el kernel alineó la raíz a 4 KiB, todavía en v11");
+
     // Cut with part of the metadata written, from the very same disk.
     let cut = dir.join("nvme-conversion-corte.img");
     crate::copy_sparse(&disk, &cut);
-    {
-        // The kernel consumes the request before it starts converting.
-        let mut fs = sosofs::Sosofs::mount(Root::open(&cut, None)?).map_err(|e| format!("{e:?}"))?;
-        let ino = fs.resolve(soso_abi::CONVERSION_PATH).map_err(|e| format!("petición: {e:?}"))?;
-        fs.replace_contents(ino, soso_abi::CONVERSION_STARTED, 1).map_err(|e| format!("{e:?}"))?;
-    }
+    // The kernel consumes the request before it starts converting.
+    leave_request(&cut, soso_abi::CONVERSION_STARTED)?;
     let failed = convert::convert(&mut Root::open(&cut, Some(300))?, 65_536, &Default::default());
     if failed.is_ok() { return Err("la conversión no llegó a cortarse".into()); }
     expect(&cut, State::Interrupted, "corte durante la conversión")?;
 
+    // What a disk that was always aligned would have here.
+    leave_request(&disk, soso_abi::CONVERSION_REQUEST)?;
     pc.until_restart(&disk, "convertir", &["V12_CONVERSION_REQUESTED", "V12_CONVERSION_DONE"])?;
     expect(&disk, State::Ready, "tras convertir")?;
     step("el propio kernel convirtió el disco y reinició");
