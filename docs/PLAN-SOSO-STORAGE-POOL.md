@@ -411,6 +411,61 @@ block device (including actual data integrity checks), and finish P0 audit.
 Run the focused Rust checks before relying on this code. Keep the two-slot
 format experimental until the recovery and scalability gates are reviewed.
 
+### Prototype E: exclusive data session and quarantine (2026-12-23)
+
+`commit.rs` now has a host-model DataIo interface (synchronous 4 KiB
+blocks) and DataSession that owns the device, active allocator and generation.
+There is no production BlockDevice adapter and no public mutable allocator
+or device handle. The backing implementation must provide exclusive access,
+disjoint metadata/data regions, and a flush covering both.
+
+- On open, reconstruct the quarantined block count from the previous
+  recoverable image, after validating transition compatibility. Report
+  logical free, quarantined, immediately free, outstanding reservations
+  and conservative immediately shared capacity separately. Logical free
+  may be larger than immediately allocatable space; fulfilling a guarantee
+  can require retiring the older image. Guarantees remain counts, not
+  promises of immediate contiguous allocation.
+- Validate a complete candidate, expected generation, ownership, image
+  bounds and optional data-write list before mutating anything. Writes to
+  existing mapped blocks, holes and duplicate new blocks are rejected.
+  Only exact retained extents are supported; no in-place updates or partial
+  remaps. The candidate may plan to use space released by older generation
+  retirement, but cannot repurpose an extent in the active generation.
+- Clear and flush the older marker first, then initialize every newly
+  mapped data block with zero or the supplied full-block content. Flush
+  all data before publishing metadata with the existing A/B protocol.
+  Reads of holes return zero; failed reads clear the caller buffer.
+  No stale bytes are made visible by a newly published mapping.
+- Once mutation starts, a failed I/O permanently poisons the session.
+  Its public read, snapshot, space, generation and apply operations
+  reject further use; a failed data read also poisons it. Reopening must
+  be from a device recovered/reset by its owner, not unresolved volatile
+  state. The prototype does not implement a production reset or DMA drain.
+
+Three new tests extend MemSlots with volatile/durable data blocks and
+nonzero unwritten media: holes and invalid writes, quarantine accounting
+after remount and zeroed reuse, and 18 injected interruption outcomes
+(nine data/metadata write and flush boundaries, with/without persistence).
+The last test checks actual data patterns for both new and unaffected
+volumes, old data when its generation remains eligible, and poisoning.
+Total authored tests: 22. No Rust compiler/Cargo available locally; no
+tests have been executed and no acceptance gate is closed.
+
+Limitations: candidate maps are full in-memory copies, writes are
+synchronous whole-block initialization only, and writes to existing
+logical blocks are not supported. No scalable I/O batching, OOM handling,
+hardware validation, reader/DMA lifetime management, production
+device geometry, or filesystem transaction coupling yet. Reservation
+accounting is conservative while retired blocks remain quarantined.
+Do not mount an actual SosoFS/SosoMFS volume on this prototype.
+
+Next: compile/test the crate; review crash/fallback assumptions, including
+torn marker detection vs genuine media corruption; implement bounded
+physical-device slot layout and test adapter with real block geometry,
+then design existing-block writes and safe discard before integrating
+legacy filesystems. Finish the P0 storage/boot audit.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -432,6 +487,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-22 | P1.2 / P1.4 prototype | Partial, untested | d2048dd716999792da88e9422c13e6883fe218ae quotas/guarantees; ebb3101982ce0f3d58567d8d93b68abb996f0985 snapshot/restore; 5 additional tests authored. Next: bounded codec, recovery model, remaining P0 audit and Rust verification. |
 | 2026-12-22 | P1.2 / P1.3 image prototype | Partial, untested | 91adccd86ba45168bcf6958efd759677918e8a3a codec; e809a0d02d44e3b64a397bcee883ecba5d4e7f68 module registration. Four additional tests; next two-slot recovery model and deferred frees. |
 | 2026-12-22 | P1.3 / P1.5 transaction prototype | Partial, untested | 9b4a1b5 shared CRC; 57bff13 two-slot model; 6d709e4 retirement/overflow tests; ee269f0 module registration. Six new tests authored. Next: fake data-device I/O ordering and quarantine accounting, focused Rust checks and remaining P0 audit. |
+| 2026-12-23 | P1.3 / P1.4 / P1.5 data prototype | Partial, untested | 34318ba3521f283d7847c2791d37ac3b9b4652a1 exclusive data session and quarantine; b08ee0fe856e63bcd6d9694a89461dd0b181cdf6 fake-device tests. Three tests authored (18 data/metadata cut outcomes). Next: focused Rust checks, physical slot adapter, fallback review and remaining P0 audit. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
