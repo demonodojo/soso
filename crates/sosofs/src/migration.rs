@@ -817,6 +817,8 @@ impl<D: BlockDevice> RestrictedV12<D> {
         })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
+    /// Total and free 4 KiB blocks.
+    pub fn space(&self) -> (u64, u64) { (self.0.block_count(), self.0.free_blocks()) }
     pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
         verify_integrity(&mut self.0, limit)
     }
@@ -3480,6 +3482,53 @@ mod tests {
         assert_eq!(fs.authorized(user, 0o077).path_metadata("/scratch", true).unwrap().1.nlink(), 2);
     }
 
+    /// One call may span several 128 KiB extents at any alignment.
+    #[test]
+    fn v12_descriptor_io_spans_extents_and_matches_a_flat_model() {
+        use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError, DESCRIPTOR_IO_MAX};
+        let mut src = image_with_blocks(2048);
+        let mut dst = MemBlockDevice::new(2048);
+        publish_copy(&mut src, &mut dst, 128, policy).unwrap();
+        let mut editor = OfflineV12::open(dst, 128).unwrap();
+        editor.set_permissions(ROOT_INODE, InodePermissions { uid: 0, gid: 0, mode: 0o1777 }).unwrap();
+        let mut fs = RestrictedV12::open(editor.into_device(), 1024).unwrap();
+        let user = Identity { uid: 1000, gid: 100, groups: &[] };
+        let owner = DescriptorOwner { process: 7, epoch: 1, namespace: 0 };
+        let mut model: Vec<u8> = Vec::new();
+        let fill = |seed: usize, n: usize| -> Vec<u8> { (0..n).map(|i| (i * 7 + seed * 31 + i / 253) as u8).collect() };
+        let fd = fs.open_mutating_scoped_descriptor(owner, user, "/big", FileAccess::ReadWrite,
+            true, true, false, 0o600, 0o077, 1, None).unwrap();
+        for (seed, (offset, len)) in [(0, DESCRIPTOR_IO_MAX), (DESCRIPTOR_IO_MAX, 5001),
+            (131_071, DESCRIPTOR_IO_MAX), (1, 131_072), (393_000, 200_000), (4096, 4096)].into_iter().enumerate() {
+            let data = fill(seed, len);
+            assert_eq!(fs.descriptor(owner, fd, user).unwrap().write_at(offset, &data, 2).unwrap(), len, "{offset}");
+            model.resize(model.len().max(offset + len), 0);
+            model[offset..offset + len].copy_from_slice(&data);
+            assert!(fs.authorized(user, 0o077).read("/big").unwrap() == model, "{offset}+{len}");
+        }
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let fd = fs.open_descriptor(owner, user, "/big", FileAccess::Write).unwrap();
+        for seed in 9..11 {
+            let data = fill(seed, DESCRIPTOR_IO_MAX - seed);
+            fs.descriptor(owner, fd, user).unwrap().append(&data, 3).unwrap();
+            model.extend(&data);
+        }
+        fs.close_descriptor(owner, fd, user).unwrap();
+        let fd = fs.open_descriptor(owner, user, "/big", FileAccess::Read).unwrap();
+        for step in [DESCRIPTOR_IO_MAX, 100_003] {
+            let (mut got, mut buf) = (Vec::<u8>::new(), alloc::vec![0; step]);
+            loop {
+                let n = fs.descriptor(owner, fd, user).unwrap().read_at(got.len(), &mut buf).unwrap();
+                if n == 0 { break; }
+                got.extend(&buf[..n]);
+            }
+            assert!(got == model, "{step}");
+        }
+        assert_eq!(fs.descriptor(owner, fd, user).unwrap()
+            .read_at(0, &mut alloc::vec![0; DESCRIPTOR_IO_MAX + 1]), Err(AuthorizationError::InvalidPath));
+        fs.verify_integrity(1024).unwrap();
+    }
+
     #[test]
     fn v12_positioned_write_preserves_links_metadata_and_permissions() {
         use crate::permissions::{Identity, DescriptorOwner, FileAccess, AuthorizationError};
@@ -3510,7 +3559,7 @@ mod tests {
             let mut file = fs.descriptor(owner, fd, user).unwrap();
             assert_eq!(file.write_at(17, b"x", 99), Err(AuthorizationError::InvalidPath));
             assert_eq!(file.write_at(usize::MAX, b"x", 99), Err(AuthorizationError::InvalidPath));
-            assert_eq!(file.write_at(0, &[0; 4097], 99), Err(AuthorizationError::InvalidPath));
+            assert_eq!(file.write_at(0, &alloc::vec![0; crate::permissions::DESCRIPTOR_IO_MAX + 1], 99), Err(AuthorizationError::InvalidPath));
             assert_eq!(file.write_at(0, &[], 99).unwrap(), 0);
             assert_eq!(file.metadata().unwrap().1.mtime.get(), 17);
             assert_eq!(file.write_at(9, b"DATA", 101).unwrap(), 4);

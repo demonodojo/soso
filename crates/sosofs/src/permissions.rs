@@ -1879,6 +1879,11 @@ pub struct AuthorizedV12<'a, 'id, D: BlockDevice> {
     read_only: bool,
     quota_bytes: u64,
 }
+/// Largest single read, append or positioned write through a descriptor.
+/// Each call walks the extent list and rewrites or verifies whole extents of
+/// up to 128 KiB, so one page per call made large files quadratic.
+pub const DESCRIPTOR_IO_MAX: usize = 256 * 1024;
+
 impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     pub(crate) fn new(fs: &'a mut Sosofs<D>, identity: Identity<'id>, umask: u16) -> Self {
         Self { fs, identity, umask, root: ROOT_INODE, read_only: false, quota_bytes: 0 }
@@ -3024,11 +3029,11 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         Ok(result)
     }
 
-    /// Return at most the requested bytes, bounded to one page per call.
+    /// Return at most the requested bytes, bounded to `DESCRIPTOR_IO_MAX` per call.
     pub fn read_at(&mut self, offset: usize, out: &mut [u8]) -> Result<usize> {
         if self.mode == FileAccess::Directory { return Err(FsError::NotAFile.into()); }
         self.check(Access::READ)?;
-        if out.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        if out.len() > DESCRIPTOR_IO_MAX { return Err(AuthorizationError::InvalidPath); }
         let size = self.fs.stat_inode(self.ino)?.size.get();
         let n = size.saturating_sub(offset as u64).min(out.len() as u64) as usize;
         if n != 0 { self.fs.read_file_range(self.ino, offset, n, &mut out[..n])?; }
@@ -3038,7 +3043,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
     pub fn append(&mut self, data: &[u8], mtime: u64) -> Result<()> {
         self.check(Access::WRITE)?;
         self.fs.guard_image_write(self.ino)?;
-        if data.len() > 4096 { return Err(AuthorizationError::InvalidPath); }
+        if data.len() > DESCRIPTOR_IO_MAX { return Err(AuthorizationError::InvalidPath); }
         check_quota_growth(self.fs, self.scope, data.len() as u64)?;
         let ino=self.ino;
         with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.append_file(ino,data,mtime)?))
@@ -3054,7 +3059,7 @@ impl<D: BlockDevice> AuthorizedFile<'_, '_, D> {
         let size = usize::try_from(self.fs.stat_inode(self.ino)?.size.get())
             .map_err(|_| AuthorizationError::InvalidPath)?;
         let end = offset.checked_add(data.len()).ok_or(AuthorizationError::InvalidPath)?;
-        if data.len() > 4096 || offset > size { return Err(AuthorizationError::InvalidPath); }
+        if data.len() > DESCRIPTOR_IO_MAX || offset > size { return Err(AuthorizationError::InvalidPath); }
         check_quota_growth(self.fs, self.scope, end.saturating_sub(size) as u64)?;
         let ino=self.ino;
         with_transaction_limit(self.fs,self.transaction_limit,|fs|Ok(fs.write_v12_at(ino,offset,data,mtime)?))

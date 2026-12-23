@@ -1452,7 +1452,7 @@ impl<D: BlockDevice> Sosofs<D> {
     pub(crate) fn write_v12_at(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
         -> Result<usize, FsError> {
         if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
-        if data.len() > BLOCK_SIZE { return Err(FsError::NoSpace); }
+        if data.len() > crate::permissions::DESCRIPTOR_IO_MAX { return Err(FsError::NoSpace); }
         let result = self.write_v12_at_inner(ino, offset, data, mtime);
         self.finish(result)
     }
@@ -1494,8 +1494,8 @@ impl<D: BlockDevice> Sosofs<D> {
         }
         if expected < size || base % BLOCK_SIZE != 0 { return Err(FsError::Corrupt); }
         let length = end.max(old_end).checked_sub(base).ok_or(FsError::Corrupt)?;
-        // At most two boundary extents plus one page of input.
-        if length > (2 * EXTENT_MAX_BLOCKS as usize + 1) * BLOCK_SIZE {
+        // At most two boundary extents plus the input.
+        if length > 2 * EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE + data.len() {
             return Err(FsError::Corrupt);
         }
         let mut bytes = Vec::new();

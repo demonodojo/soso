@@ -502,6 +502,9 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         // A fixed, public policy string is not a firmware read capability.
         // Confined namespaces retain the ordinary syscall restrictions.
         && !(contenedor==0 && f.nr==abi::SYS_UPD_READ && a1==abi::UPD_WHICH_POLICY)
+        // The updater must know whether an update and its undo fit.
+        && !(contenedor==0 && f.nr==abi::SYS_FSINFO
+            && credentials.allows(contenedor, super::Capability::SystemUpdate))
         && !pid1_trial_confirmation(contenedor, f.nr))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
         || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
@@ -831,6 +834,13 @@ fn user_range_ok(ptr: u64, len: u64, need_write: bool) -> bool {
 /// Techo de un búfer de syscall normal (`read`, `write`, `send`…). Es una guarda
 /// de cordura contra longitudes disparatadas, no un límite del hardware.
 const MAX_SYSCALL_BUF: u64 = 16 * 1024 * 1024;
+/// Largest v12 read or write per call; longer requests are short, as usual.
+const V12_IO_MAX: u64 = sosofs::permissions::DESCRIPTOR_IO_MAX as u64;
+/// Every write is one transaction. Containers have a budget per transaction,
+/// so they keep committing page by page.
+fn v12_write_limit() -> u64 {
+    if super::current_contenedor() == 0 { V12_IO_MAX } else { 4096 }
+}
 // Random-access buffers live in the kernel heap, outside user-page quotas.
 // Host retains the existing 256 MiB compiler workload ceiling.
 fn file_buffer_limit() -> usize {
@@ -1849,7 +1859,7 @@ fn sys_write_plazo(
 ) -> Result<u64, i64> {
     if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
-        let data = user_slice(buf, len.min(4096))?;
+        let data = user_slice(buf, len.min(v12_write_limit()))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos, .. } = slot else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
@@ -2071,7 +2081,7 @@ fn sys_write_plazo(
 fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i64> {
     if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
-        let mut dst = user_slice_mut(buf, len.min(4096))?;
+        let mut dst = user_slice_mut(buf, len.min(V12_IO_MAX))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, pos, .. } = slot else { return Err(-abi::EBADF); };
             let mut pos = pos.lock();
@@ -5870,15 +5880,14 @@ fn sys_txn_confirm() -> Result<u64, i64> {
 
 /// Espacio del sosofs raíz, para la comprobación previa de una actualización.
 fn sys_fsinfo(out: u64) -> Result<u64, i64> {
-    let fs = crate::fs::FS.get().ok_or(-abi::EIO)?;
-    let info = {
-        let fs = fs.lock();
-        abi::FsInfo {
-            total_blocks: fs.block_count(),
-            free_blocks: fs.free_blocks(),
-            block_size: 4096,
-        }
+    // A v12 root is not mounted in the classic `FS`.
+    let (total_blocks, free_blocks) = if super::v12_io::root_test() {
+        super::v12_io::root_space().ok_or(-abi::EIO)?
+    } else {
+        let fs = crate::fs::FS.get().ok_or(-abi::EIO)?.lock();
+        (fs.block_count(), fs.free_blocks())
     };
+    let info = abi::FsInfo { total_blocks, free_blocks, block_size: 4096 };
     if !user_range_ok(out, core::mem::size_of::<abi::FsInfo>() as u64, true) {
         return Err(-abi::EFAULT);
     }
@@ -6342,7 +6351,7 @@ fn sys_pwrite(fd: u64, buf: u64, len: u64, offset: u64, linux: bool) -> Result<u
     if with_fd(fd, |slot| Ok(matches!(slot, Fd::V12Read { .. })))? {
         let (owner, credentials) = super::current_file_authority()?;
         let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
-        let data = user_slice(buf, len.min(4096))?;
+        let data = user_slice(buf, len.min(v12_write_limit()))?;
         return with_fd(fd, |slot| {
             let Fd::V12Read { lease, .. } = slot else { return Err(-abi::EBADF); };
             // Linux pwrite on an O_APPEND file appends regardless of offset,
@@ -6700,7 +6709,7 @@ fn linux_v12_pread(fd: u64, buf: u64, len: u64, offset: u64) -> Result<u64,i64> 
     if (offset as i64) < 0 { return Err(-abi::EINVAL); }
     let (owner, credentials) = super::current_file_authority()?;
     let offset = usize::try_from(offset).map_err(|_| -abi::EINVAL)?;
-    let mut dst = user_slice_mut(buf, len.min(4096))?;
+    let mut dst = user_slice_mut(buf, len.min(V12_IO_MAX))?;
     let n = with_fd(fd, |slot| {
         let Fd::V12Read { lease, .. } = slot else { return Err(-abi::ENOSYS); };
         lease.read(owner, credentials, offset, dst.as_mut_slice())

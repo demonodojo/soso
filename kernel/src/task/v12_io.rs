@@ -105,6 +105,13 @@ static INSTALLED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::Atomic
 pub(crate) fn installed_root() -> bool {
     INSTALLED_ROOT.load(core::sync::atomic::Ordering::Acquire)
 }
+/// Total and free blocks of the mounted v12 root.
+pub(crate) fn root_space() -> Option<(u64, u64)> {
+    #[cfg(feature = "drv-virtio-blk")]
+    { VOLUME.get().map(|volume| volume.lock().space()) }
+    #[cfg(not(feature = "drv-virtio-blk"))]
+    { None }
+}
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
 pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
