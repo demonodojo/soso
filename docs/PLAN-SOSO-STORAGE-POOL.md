@@ -611,6 +611,53 @@ acceptance. No gates closed. Next: host validation, buffered atomic
 multi-block publication, fault injection at filesystem transaction
 boundaries, safe filesystem reclaim, and remaining P0 audit.
 
+### Prototype I: bounded flush-atomic block batches (2026-12-23)
+
+DataSession::buffered_volume adds a separate, exclusive BlockDevice
+view. It buffers up to a caller-selected limit of 256 distinct blocks
+(1 MiB payload plus map overhead), provides read-your-writes, replaces
+repeated staged writes, and commits all dirty mappings/data in one pool
+generation on flush. Empty flush is a no-op on a healthy session; Drop
+never publishes staged data. A rejected write or failed flush fences
+the view so that a caller cannot publish a successful prefix by ignoring
+an error. A durable I/O failure also poisons the underlying session.
+The original synchronous VolumeDevice remains available.
+
+Batch admission first allocates holes with normal quota/guarantee checks,
+then chooses all replacement destinations from the remaining active-free
+runs before releasing any active mapping. The batch requires enough
+shared CoW headroom for every replacement; it cannot consume other
+volumes' guarantees or reassign a block reachable by the active image.
+Data initialization and A/B publication use DataSession::apply.
+Only one volume and one flush boundary are covered, not arbitrary
+transactions spanning multiple filesystem flushes. Buffer allocation
+failure/OOM handling, scalable maps and streaming large imports remain
+open. No silent splitting of a batch on memory pressure.
+
+Three unit tests added: read-your-writes/one generation/drop abort;
+batch limit and quota admission failure without prefix publication;
+20 simulated interruption outcomes on a three-block batch with two
+replacements and one new mapping. One host integration test adds a
+successful buffered SosoMFS import and enumerates every actual physical
+write/flush boundary of that fixture, with two persistence outcomes
+per boundary. It checks catalog visibility, checked shard reads for
+both models when published, and unchanged SosoFS content after remount.
+The count of integration fault cases is derived from a successful
+baseline at runtime, not yet measured. This import path uses no flush
+until write_image publishes the catalog and both superblocks; the
+specific small import therefore fits one buffered transaction.
+Ordinary large model imports must not use this bounded RAM approach
+unchanged. A future streaming transaction can stage unreachable model
+data durably and publish only the final mappings/catalog in one commit.
+
+Total authored tests: 38 (34 unit, 4 integration). 100 explicitly
+enumerated fault outcomes, plus the dynamically enumerated import
+cases. No Rust toolchain on PATH in the authoring container; none
+executed. No acceptance gate closed. Run the focused cargo checks
+and test suite; then validate SosoFS flush boundaries, aborted imports,
+streaming/atomic catalog publication and safe filesystem reclaim before
+production integration. P0 audit and SosoLogFS remain pending.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -637,6 +684,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P1.4 / P2 prototype | Partial, untested | 9334ecb range release; 9a2d730 CoW and discard; 6504aa9 multi-block fault cases; 747101b virtual BlockDevice view. Five new tests authored. Next: focused Rust checks and host filesystem compatibility prototypes. |
 
 | 2026-12-23 | P2 host compatibility | Partial, untested | 558efc6 dev dependencies; ee2763b lock; 0c2e4bc shared v11/model and v12 tests; ac2a5f7 pressure test. Three integration tests authored. Next: compile/test, multi-block transaction semantics and filesystem crash tests. |
+| 2026-12-23 | P2 buffered publication | Partial, untested | 45e007b bounded buffered view; 7974dd3 batch tests; 4378509 complete import crash test. Four new tests authored. Next: compile/test, streaming import protocol, filesystem reclaim and SosoLogFS. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
