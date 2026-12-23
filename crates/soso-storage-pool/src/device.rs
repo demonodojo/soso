@@ -338,6 +338,40 @@ mod tests {
     }
 
     #[test]
+    fn multi_block_metadata_publication_survives_each_cut() {
+        let g = Geometry::new(0, METADATA_BLOCKS + 8, METADATA_BLOCKS + 8).unwrap();
+        let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 8);
+        let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+        a.create_volume(1, 16).unwrap();
+        let old = a.snapshot();
+        let mut adapter = Adapter::new(Borrowed(&mut disk), g).unwrap();
+        adapter.initialize_empty(&a).unwrap();
+        drop(adapter);
+        for id in 2..=120 {
+            a.create_volume(id, 16).unwrap();
+        }
+        let next = a.snapshot();
+        let encoded = crate::image::encode(&a, 2).unwrap();
+        assert_eq!(encoded.len().div_ceil(BLOCK_SIZE), 2);
+        // Retire marker/flush, data flush, two payload writes/flush,
+        // new marker/flush: eight operations, sixteen outcomes.
+        for cut in 1..=8 {
+            for persist in [false, true] {
+                let mut image = CrashImage::from_disk(disk.clone(), cut, persist);
+                let mut s = Adapter::new(FaultView(&mut image), g).unwrap().open_session().unwrap();
+                let a = Allocator::restore(g.data_start(), g.data_blocks(), &next).unwrap();
+                assert_eq!(s.apply(1, a, &[]), Err(CommitError::Io));
+                assert_eq!(s.generation(), Err(CommitError::Poisoned));
+                drop(s);
+                let s = Adapter::new(Borrowed(&mut image.durable), g).unwrap().open_session().unwrap();
+                let published = cut == 8 && persist;
+                assert_eq!(s.generation(), Ok(if published { 2 } else { 1 }));
+                assert_eq!(s.snapshot().unwrap(), if published { next.clone() } else { old.clone() });
+            }
+        }
+    }
+
+    #[test]
     fn image_remount_reuses_data_and_preserves_outside_region() {
         let g = Geometry::new(3, METADATA_BLOCKS + 8, METADATA_BLOCKS + 15).unwrap();
         let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 15);
