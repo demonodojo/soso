@@ -159,6 +159,62 @@ fn legacy_root_and_model_catalog_share_sparse_physical_pool() {
 }
 
 #[test]
+fn pressure_from_disposable_volume_cannot_consume_root_guarantee() {
+    // The pressure producer is deliberately NOT a mounted filesystem:
+    // discard is still unsafe without an upper-layer lifetime contract.
+    const SCRATCH: u64 = 3;
+    let root = Temp::new();
+    std::fs::write(root.0.join("original"), b"protected").unwrap();
+    let mut disk = MemBlockDevice::new(METADATA_BLOCKS + DATA_BLOCKS);
+    let g = Geometry::new(0, disk.block_count(), disk.block_count()).unwrap();
+    let mut session = init(&mut disk, g);
+    {
+        let mut dev = session.volume(ROOT).unwrap();
+        build_image(&root.0, &mut dev).unwrap();
+    }
+    let snapshot = session.snapshot().unwrap();
+    let mut a = Allocator::restore(g.data_start(), g.data_blocks(), &snapshot).unwrap();
+    a.create_volume(SCRATCH, DATA_BLOCKS).unwrap();
+    // Leave one shared spare block for pool-level CoW of root metadata.
+    let fill = a.shared_free_blocks() - 1;
+    // Fill each remaining free run without requiring physical contiguity.
+    for lba in 0..fill {
+        a.allocate(SCRATCH, lba, 1, 1).unwrap();
+    }
+    assert_eq!(a.shared_free_blocks(), 1);
+    let generation = session.generation().unwrap();
+    session.apply(generation, a, &[]).unwrap();
+    assert_eq!(session.space().unwrap().immediately_shared, 1);
+    session.write(SCRATCH, fill, &[1; BLOCK_SIZE]).unwrap();
+    assert_eq!(
+        session.write(SCRATCH, fill + 1, &[1; BLOCK_SIZE]),
+        Err(soso_storage_pool::commit::CommitError::Allocation(
+            soso_storage_pool::Error::ReservedSpace
+        ))
+    );
+    // Root can still allocate a new block against its guarantee.
+    // Use a candidate mapping in an unused high LBA rather than modifying
+    // a live filesystem's bitmap. It remains a disposable test image.
+    session.write(ROOT, ROOT_BLOCKS - 1, &[0x21; BLOCK_SIZE]).unwrap();
+    let mut buf = [0; BLOCK_SIZE];
+    session.read(ROOT, ROOT_BLOCKS - 1, &mut buf).unwrap();
+    assert_eq!(buf, [0x21; BLOCK_SIZE]);
+    assert_eq!(session.discard(SCRATCH, 0, fill + 1), Ok(fill + 1));
+    assert_eq!(session.space().unwrap().quarantined, fill + 1);
+    // Next transaction retires the scratch-owning generation; actual
+    // reuse is zero-initialized by the session rather than exposing bytes.
+    session.write(ROOT, ROOT_BLOCKS - 2, &[0x22; BLOCK_SIZE]).unwrap();
+    assert_eq!(session.space().unwrap().quarantined, 0);
+    {
+        let mut fs = sosofs::Sosofs::mount(session.volume(ROOT).unwrap()).unwrap();
+        let ino = fs.resolve("/original").unwrap();
+        assert_eq!(fs.read_file(ino).unwrap(), b"protected");
+        fs.create_file(ROOT_INODE, "after-pressure", b"new", 1).unwrap();
+        fs.commit().unwrap();
+    }
+}
+
+#[test]
 fn native_v12_builder_and_integrity_check_on_pool_volume() {
     let root = Temp::new();
     std::fs::write(root.0.join("file"), b"v12 fixture").unwrap();
