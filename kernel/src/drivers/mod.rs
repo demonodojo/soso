@@ -65,3 +65,6 @@ pub mod virtio_blk;
 pub mod virtio_hal;
 #[cfg(feature = "drv-virtio-net")]
 pub mod virtio_net;
+
+#[cfg(feature = "storage-pool-nvme-test")]
+pub(crate) mod pool_test;
