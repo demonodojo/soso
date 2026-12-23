@@ -1708,6 +1708,9 @@ dependencies = [
 [[package]]
 name = "soso-storage-pool"
 version = "0.1.0"
+dependencies = [
+ "block-dev",
+]
 
 [[package]]
 name = "soso-update-core"
