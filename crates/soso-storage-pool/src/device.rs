@@ -234,6 +234,109 @@ mod tests {
         assert!(tail[17..].iter().all(|&b| b == 0));
     }
 
+    // A block-addressed image with a volatile write cache. A failing write
+    // may persist a prefix; a failing flush may persist all or none.
+    #[derive(Clone)]
+    struct CrashImage {
+        working: MemBlockDevice,
+        durable: MemBlockDevice,
+        step: usize,
+        cut: usize,
+        persist: bool,
+    }
+
+    impl CrashImage {
+        fn from_disk(disk: MemBlockDevice, cut: usize, persist: bool) -> Self {
+            Self { working: disk.clone(), durable: disk, step: 0, cut, persist }
+        }
+
+        fn failure(&mut self) -> bool {
+            self.step += 1;
+            self.step == self.cut
+        }
+    }
+
+    struct FaultView<'a>(&'a mut CrashImage);
+    impl BlockDevice for FaultView<'_> {
+        fn block_count(&self) -> u64 { self.0.working.block_count() }
+        fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), BlockError> {
+            self.0.working.read_block(lba, buf)
+        }
+        fn write_block(&mut self, lba: u64, buf: &Block) -> Result<(), BlockError> {
+            if self.0.failure() {
+                if self.0.persist {
+                    let mut old = [0; BLOCK_SIZE];
+                    self.0.durable.read_block(lba, &mut old)?;
+                    // Includes a torn 32-byte marker in the first sector.
+                    old[..16].copy_from_slice(&buf[..16]);
+                    self.0.durable.write_block(lba, &old)?;
+                }
+                return Err(BlockError::Io);
+            }
+            self.0.working.write_block(lba, buf)
+        }
+        fn flush(&mut self) -> Result<(), BlockError> {
+            if self.0.failure() {
+                if self.0.persist { self.0.durable = self.0.working.clone(); }
+                return Err(BlockError::Io);
+            }
+            self.0.durable = self.0.working.clone();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn block_image_recovery_at_every_publication_boundary() {
+        let g = Geometry::new(1, METADATA_BLOCKS + 8, METADATA_BLOCKS + 10).unwrap();
+        let mut disk = MemBlockDevice::new(METADATA_BLOCKS + 10);
+        let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+        a.create_volume(1, 16).unwrap();
+        a.create_volume(2, 16).unwrap();
+        disk.write_block(0, &[0x81; BLOCK_SIZE]).unwrap();
+        disk.write_block(g.end, &[0x82; BLOCK_SIZE]).unwrap();
+        let mut adapter = Adapter::new(Borrowed(&mut disk), g).unwrap();
+        adapter.initialize_empty(&a).unwrap();
+        let mut s = adapter.open_session().unwrap();
+        a.allocate(1, 0, 2, 1).unwrap();
+        let keep = [0x47; BLOCK_SIZE];
+        s.apply(1, a, &[NewBlock { volume: 1, logical: 0, data: &keep }]).unwrap();
+        let mut a = Allocator::restore(g.data_start(), g.data_blocks(), &s.snapshot().unwrap()).unwrap();
+        a.allocate(2, 0, 2, 1).unwrap();
+        let next = a.snapshot();
+        drop(s);
+        let fresh = [0x52; BLOCK_SIZE];
+        // Nine operations: retirement marker/flush, two data blocks/flush,
+        // one payload block/flush, new marker/flush.
+        for cut in 1..=9 {
+            for persist in [false, true] {
+                let mut image = CrashImage::from_disk(disk.clone(), cut, persist);
+                let mut s = Adapter::new(FaultView(&mut image), g).unwrap().open_session().unwrap();
+                let a = Allocator::restore(g.data_start(), g.data_blocks(), &next).unwrap();
+                assert_eq!(
+                    s.apply(2, a, &[NewBlock { volume: 2, logical: 0, data: &fresh }]),
+                    Err(CommitError::Io)
+                );
+                assert_eq!(s.generation(), Err(CommitError::Poisoned));
+                drop(s);
+                let mut s = Adapter::new(Borrowed(&mut image.durable), g).unwrap().open_session().unwrap();
+                let published = cut == 9 && persist;
+                assert_eq!(s.generation(), Ok(if published { 3 } else { 2 }));
+                let mut buf = [0xff; BLOCK_SIZE];
+                s.read(1, 0, &mut buf).unwrap();
+                assert_eq!(buf, keep);
+                s.read(2, 0, &mut buf).unwrap();
+                assert_eq!(buf, if published { fresh } else { [0; BLOCK_SIZE] });
+                s.read(2, 1, &mut buf).unwrap();
+                assert_eq!(buf, [0; BLOCK_SIZE]);
+                drop(s);
+                image.durable.read_block(0, &mut buf).unwrap();
+                assert_eq!(buf, [0x81; BLOCK_SIZE]);
+                image.durable.read_block(g.end, &mut buf).unwrap();
+                assert_eq!(buf, [0x82; BLOCK_SIZE]);
+            }
+        }
+    }
+
     #[test]
     fn image_remount_reuses_data_and_preserves_outside_region() {
         let g = Geometry::new(3, METADATA_BLOCKS + 8, METADATA_BLOCKS + 15).unwrap();
