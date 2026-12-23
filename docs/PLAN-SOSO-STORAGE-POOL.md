@@ -188,6 +188,26 @@ not an implementation or a passing test.
   copy-based migration first; no in-place repartitioning by default.
 - [ ] P4.3 Integrate with stable v12 OTA contract; prove reservation,
   root/kernel trial boot, confirmation and rollback under pool pressure.
+  Blocked on a stable A2 over a plain v12 root. Nothing to change in
+  soso-update before that: no installed system boots from the pool. Then:
+  - [ ] P4.3a Space. soso-update checks SYS_FSINFO, which only knows the free
+    blocks of SosoFS. Report what the volume can really obtain (the smaller
+    of filesystem free and pool space available to it) and hold a pool
+    reservation for staging, backups and rollback before the first write.
+    Models and logs must not consume it; release it when the operation closes.
+  - [ ] P4.3b Root identity. The kernel finds the root as the second GPT
+    partition and fences A2 root writes to that LBA window. Locate it by pool
+    and volume ID instead, and replace the window with a lease that also
+    covers relocated extents and pool metadata but no other volume.
+  - [ ] P4.3c Compatibility. The release `compat` record declares `fs` only.
+    Add the supported pool format and reject an update when the new kernel or
+    the retained one cannot read the pool in use. Never change the pool
+    format while a rollback may still need the previous kernel.
+  - [ ] P4.3d Reclaim. When a superseded operation leaves the A2 history,
+    discard its blocks so the pool gets them back, only after the filesystem
+    commit is durable and never for anything the current EFI decision names.
+  - The ESP, the decision records and the kernel slots stay outside the pool,
+    so the shim should need little or no change. Confirm it in P4.1.
 - [ ] P4.4 QEMU end-to-end including legacy boot, pool boot, three
   filesystems, reboot, upgrade, rollback and power-loss recovery.
 - [ ] P4.5 Evaluate native extent API, snapshots/clones and shared block
@@ -812,6 +832,8 @@ No kernel mount, partition changes, production OTA or ROG deployment.
 
 ### Prototype M: dedicated native NVMe guest smoke matrix (2026-12-23)
 
+(Executed later the same day; see the ledger. The notes below are as authored.)
+
 Added optional kernel feature storage-pool-nvme-test (not in any normal
 profile), with kernel-local dependency and lockfile. It runs immediately
 after NVMe discovery, before other storage drivers, root mounts or
@@ -882,6 +904,8 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P1.3/P1.5 native-sector publication | Partial, untested | c143885 main sync; 55e649a adapter; 47cfe51 sector faults; e5d9a05 alignment; 359877b NVMe evidence; 85ec9bd format and old-root tests. Next focused checks, real transport/QEMU 512/4096, then reclaim and SosoLogFS. |
 
 | 2026-12-23 | P2 NVMe QEMU fixture | Partial, untested | 5c44522 optional feature; 0cf4315 lock; 4b3746f evidence; 3fd7537/4278677 fixture transport; 441bd21/9d4bf4f boot gating; 2aa89f5/1fbf2fd xtask matrix. Next compile/test, QEMU smoke then native cuts. |
+| 2026-12-23 | Prototypes A–M, first execution | Partial, smoke tested | Merged to main as 805f349f4 at the owner's request. Host: 48 pool, 29 SosoMFS, 163 SosoFS and 332 update-core tests pass, no_std and kernel feature compile. QEMU/KVM: the 512/4096 refuse, seed and verify matrix passes after d0537f035 fixed two harness errors (read-only IDE boot disk; nvme-ns shared by default). No power cuts in QEMU and no hardware. Next: native cuts, filesystem reclaim, SosoLogFS. |
+| 2026-12-23 | P4.3 OTA requirements | Open | P4.3a–d record what soso-update and the kernel need before the pool can hold the root. No code. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
