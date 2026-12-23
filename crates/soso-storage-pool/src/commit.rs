@@ -21,6 +21,9 @@ pub enum CommitError {
     RetainedExtent,
     Geometry,
     NotBlank,
+    Poisoned,
+    InvalidDataWrite,
+    Allocation(crate::Error),
     Image(ImageError),
 }
 
@@ -210,6 +213,181 @@ pub fn prepare<'a, S: SlotIo>(
     io.write_marker(slot, &[0; MARKER_BYTES])?;
     io.flush()?;
     Ok(Prepared { io, slot, generation, payload })
+}
+
+/// Data I/O for the host-only model. Physical addresses use the trusted
+/// geometry of the allocator. Data and metadata regions must be disjoint;
+/// SlotIo::flush must cover both. Calls are synchronous and exclusive.
+pub const DATA_BLOCK_BYTES: usize = 4096;
+pub type DataBlock = [u8; DATA_BLOCK_BYTES];
+
+pub trait DataIo: SlotIo {
+    fn read_data(&mut self, physical: u64, block: &mut DataBlock) -> Result<(), CommitError>;
+    fn write_data(&mut self, physical: u64, block: &DataBlock) -> Result<(), CommitError>;
+}
+
+pub struct NewBlock<'a> {
+    pub volume: VolumeId,
+    pub logical: u64,
+    pub data: &'a DataBlock,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Space {
+    /// Free according to the active allocator (includes quarantine).
+    pub logical_free: u64,
+    pub quarantined: u64,
+    /// Free without retiring another recoverable generation.
+    pub immediately_free: u64,
+    pub reserved_free: u64,
+    /// Conservative headroom after protecting all outstanding guarantees.
+    pub immediately_shared: u64,
+}
+
+fn unchanged(old: &Allocator, id: VolumeId, e: Extent) -> bool {
+    old.volumes.get(&id).and_then(|v| v.extents.get(&e.logical)) == Some(&e)
+}
+
+/// Valid only for a pair already checked by validate_transition.
+fn retired_blocks(old: &Allocator, new: &Allocator) -> u64 {
+    old.volumes.iter().map(|(&id, v)| {
+        v.extents.values().filter(|&&e| !unchanged(new, id, e)).map(|e| e.blocks).sum::<u64>()
+    }).sum()
+}
+
+fn is_new_block(old: &Allocator, new: &Allocator, id: VolumeId, logical: u64)
+    -> Result<u64, CommitError>
+{
+    let physical = new.translate(id, logical).map_err(CommitError::Allocation)?
+        .ok_or(CommitError::InvalidDataWrite)?;
+    let v = new.volumes.get(&id).ok_or(CommitError::InvalidDataWrite)?;
+    let (_, &e) = v.extents.range(..=logical).next_back().ok_or(CommitError::InvalidDataWrite)?;
+    if unchanged(old, id, e) {
+        return Err(CommitError::InvalidDataWrite);
+    }
+    Ok(physical)
+}
+
+/// Owns the sole device handle. No mutable allocator or raw device handle is
+/// exposed; only complete candidate transactions and synchronous logical
+/// reads are supported. Any uncertain I/O outcome permanently poisons this
+/// session. Reopening requires a device reset/recovery that discards or
+/// resolves volatile I/O; no real kernel/DMA integration is implied.
+pub struct DataSession<D: DataIo> {
+    io: D,
+    active: Recovered,
+    quarantined: u64,
+    poisoned: bool,
+}
+
+impl<D: DataIo> DataSession<D> {
+    pub fn open(mut io: D, start: u64, blocks: u64) -> Result<Self, CommitError> {
+        let active = recover(&mut io, start, blocks)?;
+        let quarantined = match read_slot(&mut io, 1 - active.slot, start, blocks)? {
+            Some(old) => {
+                if old.generation.checked_add(1) != Some(active.generation) {
+                    return Err(CommitError::Conflict);
+                }
+                validate_transition(&old.allocator, &active.allocator)?;
+                retired_blocks(&old.allocator, &active.allocator)
+            }
+            None => 0,
+        };
+        Ok(Self { io, active, quarantined, poisoned: false })
+    }
+
+    pub fn generation(&self) -> Result<u64, CommitError> {
+        self.check()?;
+        Ok(self.active.generation)
+    }
+
+    pub fn snapshot(&self) -> Result<crate::Snapshot, CommitError> {
+        self.check()?;
+        Ok(self.active.allocator.snapshot())
+    }
+
+    pub fn space(&self) -> Result<Space, CommitError> {
+        self.check()?;
+        let logical_free = self.active.allocator.free_blocks();
+        let immediately_free = logical_free - self.quarantined;
+        let reserved_free = self.active.allocator.reserved_free_blocks();
+        Ok(Space {
+            logical_free, quarantined: self.quarantined, immediately_free, reserved_free,
+            immediately_shared: immediately_free.saturating_sub(reserved_free),
+        })
+    }
+
+    fn check(&self) -> Result<(), CommitError> {
+        if self.poisoned { Err(CommitError::Poisoned) } else { Ok(()) }
+    }
+
+    pub fn read(&mut self, id: VolumeId, logical: u64, buf: &mut DataBlock)
+        -> Result<(), CommitError>
+    {
+        self.check()?;
+        // Never return bytes from a previous read for a hole or failed read.
+        buf.fill(0);
+        let physical = self.active.allocator.translate(id, logical)
+            .map_err(CommitError::Allocation)?;
+        if let Some(physical) = physical {
+            if let Err(e) = self.io.read_data(physical, buf) {
+                buf.fill(0);
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit metadata and initialize every new extent before publication.
+    /// Optional writes apply only to newly mapped blocks; existing mappings
+    /// are immutable in this experiment. Dropped extents are quarantined
+    /// until the old marker is durably retired by a subsequent transaction.
+    /// Candidate accounting can include space recoverable by that retirement.
+    pub fn apply(&mut self, expected: u64, candidate: Allocator, writes: &[NewBlock<'_>])
+        -> Result<u64, CommitError>
+    {
+        self.check()?;
+        if expected != self.active.generation {
+            return Err(CommitError::StaleGeneration);
+        }
+        let old = &self.active.allocator;
+        validate_transition(old, &candidate)?;
+        let next = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        let payload = image::encode(&candidate, next)?;
+        let mut write_map = BTreeMap::new();
+        for w in writes {
+            let physical = is_new_block(old, &candidate, w.volume, w.logical)?;
+            if write_map.insert(physical, w.data).is_some() {
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
+        let quarantined = retired_blocks(old, &candidate);
+        let slot = 1 - self.active.slot;
+
+        // From here on any error leaves durability uncertain. No public
+        // method can read, mutate or export the session state after failure.
+        self.poisoned = true;
+        self.io.write_marker(slot, &[0; MARKER_BYTES])?;
+        self.io.flush()?;
+        // The older generation is now durably retired, before any data
+        // blocks referenced only by it can be overwritten.
+        let zero = [0; DATA_BLOCK_BYTES];
+        for (&id, v) in &candidate.volumes {
+            for &e in v.extents.values() {
+                if unchanged(old, id, e) { continue; }
+                for p in e.physical..e.physical + e.blocks {
+                    self.io.write_data(p, write_map.get(&p).copied().unwrap_or(&zero))?;
+                }
+            }
+        }
+        self.io.flush()?;
+        Prepared { io: &mut self.io, slot, generation: next, payload }.publish()?;
+        self.active = Recovered { generation: next, slot, allocator: candidate };
+        self.quarantined = quarantined;
+        self.poisoned = false;
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
