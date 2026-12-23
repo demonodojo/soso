@@ -810,6 +810,45 @@ fault model assumes atomic native sectors and correct flush; it does
 not certify firmware, 512e power-loss behavior or physical hardware.
 No kernel mount, partition changes, production OTA or ROG deployment.
 
+### Prototype M: dedicated native NVMe guest smoke matrix (2026-12-23)
+
+Added optional kernel feature storage-pool-nvme-test (not in any normal
+profile), with kernel-local dependency and lockfile. It runs immediately
+after NVMe discovery, before other storage drivers, root mounts or
+userspace, and exits through QEMU debug-exit. No installed root, OTA
+writer or normal VFS path is activated. The dedicated test path accepts
+only an emulated NVMe with the exact fixture serial, expected PCI IDs,
+hypervisor indication, one initialized controller, namespace 1, an
+exact-size 4 MiB namespace and valid first/last-page guards. These are
+disposable-fixture selectors, not cryptographic device authentication.
+The private SectorDevice binding uses native single-sector NVMe
+read/write commands plus namespace flush. It checks Identify evidence
+via permits_ordered_region and never writes either guard page.
+Exclusivity relies on the isolated early-boot test, not a production
+lease; no DMA/recovery or runtime mount handle is exposed.
+
+New opt-in command: `cargo xtask test-storage-pool-nvme`.
+It creates fresh regular files, starts QEMU with separate nvme-ns
+logical/physical block sizes of 512 and 4096, and for each geometry
+checks refusal of an untagged controller (no bytes changed), seeds
+a pool, exercises write/discard/quarantine and two-block batch reuse,
+then reboots to read/verify generation 5 and payloads. The second
+boot must leave the entire image byte-for-byte unchanged. Logs are
+under target/test-pool-nvme-<pid>. The two positive seed/reboot pairs
+and two negative boots are functional smoke tests, NOT QEMU power-cut
+or hardware accreditation. Earlier 276 sector/transaction fault
+outcomes remain host-model tests.
+
+No test executed: cargo, rustc and qemu-system-x86_64 absent from
+PATH in authoring environment. Compile/test the host crates and this
+kernel feature, then run the matrix and address any QEMU/firmware
+property or build failures. Add real command-boundary interruption
+coverage after smoke validation. No CI dispatch, production mounts,
+partition changes, OTA activation or ROG deployment. The production
+binding still needs an independent ownership/fencing design, hardware
+evidence and failure testing. Filesystem reclaim and SosoLogFS remain
+pending; no acceptance gate closed.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -841,6 +880,8 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 source streaming | Partial, untested | 16eed6a source API; eb45b29 SosoMFS parity/admission tests; c641b4f pool source/abort integration test. Four new tests authored. Next: focused Rust checks, reclaim design and SosoLogFS. |
 
 | 2026-12-23 | P1.3/P1.5 native-sector publication | Partial, untested | c143885 main sync; 55e649a adapter; 47cfe51 sector faults; e5d9a05 alignment; 359877b NVMe evidence; 85ec9bd format and old-root tests. Next focused checks, real transport/QEMU 512/4096, then reclaim and SosoLogFS. |
+
+| 2026-12-23 | P2 NVMe QEMU fixture | Partial, untested | 5c44522 optional feature; 0cf4315 lock; 4b3746f evidence; 3fd7537/4278677 fixture transport; 441bd21/9d4bf4f boot gating; 2aa89f5/1fbf2fd xtask matrix. Next compile/test, QEMU smoke then native cuts. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
