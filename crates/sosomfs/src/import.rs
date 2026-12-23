@@ -299,6 +299,7 @@ pub struct ImportSession {
     manifest_bytes: Option<Vec<u8>>,
     index_bytes: Option<Vec<u8>>,
     scratch: Option<ScratchRegion>,
+    stream_failed: bool,
 }
 
 impl ImportSession {
@@ -329,6 +330,7 @@ impl ImportSession {
             manifest_bytes: None,
             index_bytes: None,
             scratch: None,
+            stream_failed: false,
         })
     }
 
@@ -364,6 +366,7 @@ impl ImportSession {
         rel_path: &str,
         data: &[u8],
     ) -> Result<(), ImportError> {
+        if self.stream_failed { return Err(ImportError::Io); }
         if rel_path.is_empty() || rel_path.contains("..") {
             return Err(ImportError::InvalidPath);
         }
@@ -404,6 +407,119 @@ impl ImportSession {
         }
         self.next_lba += blocks as u64;
         self.shards.push(shard);
+        Ok(())
+    }
+
+    /// Stream a payload file (not manifest/index) from an exact-read
+    /// callback. Only one 4 KiB data buffer and the extent metadata are
+    /// retained here. The callback must fill every requested byte or
+    /// return an error; no callback is invoked for alignment padding.
+    /// The caller still supplies manifest/index through put_file.
+    ///
+    /// Does not flush or publish a catalog. On any failure this import
+    /// session is fenced; abort the enclosing device transaction too.
+    /// Atomic publication requires a device with the appropriate flush
+    /// transaction contract (e.g. the experimental pool streaming view).
+    pub fn put_file_stream<D, F>(
+        &mut self,
+        dev: &mut D,
+        rel_path: &str,
+        len: usize,
+        mut read_exact: F,
+    ) -> Result<(), ImportError>
+    where
+        D: BlockDevice,
+        F: FnMut(&mut [u8]) -> Result<(), ImportError>,
+    {
+        if self.stream_failed { return Err(ImportError::Io); }
+        let result = self.put_file_stream_inner(dev, rel_path, len, &mut read_exact);
+        if result.is_err() { self.stream_failed = true; }
+        result
+    }
+
+    fn put_file_stream_inner<D, F>(
+        &mut self, dev: &mut D, rel_path: &str, len: usize, read_exact: &mut F,
+    ) -> Result<(), ImportError>
+    where
+        D: BlockDevice,
+        F: FnMut(&mut [u8]) -> Result<(), ImportError>,
+    {
+        if len == 0 || rel_path.len() > PATH_MAX || rel_path.contains("..")
+            || rel_path.contains(['\\', '\0'])
+            || !rel_path.split('/').all(|c| !c.is_empty() && c != ".")
+            || rel_path == MANIFEST_FILE || rel_path == INDEX_FILE
+            || self.lba_by_path.contains_key(rel_path)
+        {
+            return Err(ImportError::InvalidPath);
+        }
+        let cache_policy = cache_policy_for(rel_path);
+        let align_requirement = align_for(len, cache_policy);
+        let alignment = match align_requirement {
+            ALIGN_HUGE_2M => 2 * 1024 * 1024,
+            ALIGN_GPU_DMA_64K => 64 * 1024,
+            _ => BLOCK_SIZE,
+        };
+        let padded_len = len.checked_add(alignment - 1)
+            .ok_or(ImportError::NoSpace)? & !(alignment - 1);
+        let blocks = u64::try_from(padded_len / BLOCK_SIZE)
+            .map_err(|_| ImportError::NoSpace)?;
+        let end = self.next_lba.checked_add(blocks).ok_or(ImportError::NoSpace)?;
+        if end > self.scratch_floor || end > dev.block_count() {
+            return Err(ImportError::NoSpace);
+        }
+        let segments = padded_len.div_ceil(SEGMENT_SIZE);
+        // The serialized catalog has a u16 extent count and a fixed
+        // reserved area. Reject an impossible single shard before I/O.
+        if segments > u16::MAX as usize
+            || segments > CATALOG_RESERVED_BLOCKS as usize * BLOCK_SIZE / 28
+        {
+            return Err(ImportError::CatalogTooLarge);
+        }
+        let mut extents = Vec::new();
+        extents.try_reserve_exact(segments).map_err(|_| ImportError::NoSpace)?;
+        let flags = self.index_bytes.as_ref()
+            .and_then(|bytes| TensorIndex::parse(bytes).ok())
+            .map_or(0, |index| flags_for_shard(&index, rel_path));
+        let start = self.next_lba;
+        let mut shard_crc = sosomodel::Crc32cDigest::new();
+        let mut offset = 0usize;
+        let mut block = [0; BLOCK_SIZE];
+        while offset < padded_len {
+            let segment_start = offset;
+            let segment_end = offset + SEGMENT_SIZE.min(padded_len - offset);
+            let mut segment_crc = CRC32C.digest();
+            while offset < segment_end {
+                block.fill(0);
+                let n = len.saturating_sub(offset).min(BLOCK_SIZE);
+                if n != 0 { read_exact(&mut block[..n])?; }
+                segment_crc.update(&block);
+                shard_crc.update(&block);
+                dev.write_block(start + (offset / BLOCK_SIZE) as u64, &block)
+                    .map_err(|_| ImportError::Io)?;
+                offset += BLOCK_SIZE;
+            }
+            extents.push(Extent {
+                volume_id: 0,
+                start_lba: start + (segment_start / BLOCK_SIZE) as u64,
+                block_count: ((segment_end - segment_start) / BLOCK_SIZE) as u64,
+                segment_crc32c: segment_crc.finalize(),
+                stripe_width: 0,
+                stripe_index: 0,
+            });
+        }
+        self.shards.push(ShardEntry {
+            rel_path: String::from(rel_path),
+            byte_len: padded_len as u64,
+            extents,
+            prefetch_next_lba: 0,
+            prefetch_bytes: 0,
+            cache_policy,
+            align_requirement,
+            flags,
+            shard_crc32c: shard_crc.finalize(),
+        });
+        self.lba_by_path.insert(String::from(rel_path), start);
+        self.next_lba = end;
         Ok(())
     }
 
@@ -451,6 +567,7 @@ impl ImportSession {
     }
 
     pub fn commit<D: BlockDevice>(mut self, dev: &mut D) -> Result<(Superblock, Catalog), ImportError> {
+        if self.stream_failed { return Err(ImportError::Io); }
         let manifest_bytes = self
             .manifest_bytes
             .as_ref()
