@@ -338,6 +338,204 @@ mod tests {
         fn flush(&mut self) -> Result<(), BlockError> { self.0.flush() }
     }
 
+    // Native sectors are indivisible in this model. Success may reach
+    // media immediately or remain volatile until flush; a failed write
+    // may persist either its complete sector or none. This is stronger
+    // coverage of the sector contract, not certification of hardware.
+    #[derive(Clone)]
+    struct NativeImage {
+        working: alloc::vec::Vec<u8>,
+        durable: alloc::vec::Vec<u8>,
+        bytes: usize,
+        atomic: bool,
+        step: usize,
+        cut: usize,
+        persist: bool,
+        eager: bool,
+    }
+
+    impl NativeImage {
+        fn new(bytes: usize, sectors: u64) -> Self {
+            let data = vec![0; bytes * sectors as usize];
+            Self { working: data.clone(), durable: data, bytes, atomic: true,
+                step: 0, cut: usize::MAX, persist: false, eager: false }
+        }
+
+        fn range(&self, sector: u64, len: usize)
+            -> Result<core::ops::Range<usize>, BlockError>
+        {
+            if len != self.bytes || sector >= self.working.len() as u64 / self.bytes as u64 {
+                return Err(BlockError::OutOfRange);
+            }
+            let start = sector as usize * self.bytes;
+            Ok(start..start + len)
+        }
+
+        fn fails(&mut self) -> bool {
+            self.step += 1;
+            self.step == self.cut
+        }
+
+        fn crash(&mut self) {
+            self.working.clone_from(&self.durable);
+            self.step = 0;
+            self.cut = usize::MAX;
+        }
+    }
+
+    impl SectorDevice for &mut NativeImage {
+        fn sector_bytes(&self) -> usize { self.bytes }
+        fn sector_count(&self) -> u64 { (self.working.len() / self.bytes) as u64 }
+        fn atomic_sector_writes(&self) -> bool { self.atomic }
+        fn read_sector(&mut self, sector: u64, out: &mut [u8]) -> Result<(), BlockError> {
+            let range = self.range(sector, out.len())?;
+            out.copy_from_slice(&self.working[range]);
+            Ok(())
+        }
+        fn write_sector(&mut self, sector: u64, data: &[u8]) -> Result<(), BlockError> {
+            let range = self.range(sector, data.len())?;
+            if self.fails() {
+                if self.persist { self.durable[range].copy_from_slice(data); }
+                return Err(BlockError::Io);
+            }
+            self.working[range.clone()].copy_from_slice(data);
+            if self.eager { self.durable[range].copy_from_slice(data); }
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), BlockError> {
+            if self.fails() {
+                if self.persist { self.durable.clone_from(&self.working); }
+                return Err(BlockError::Io);
+            }
+            self.durable.clone_from(&self.working);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_sector_geometry_requires_atomicity_and_bounds() {
+        let pages = METADATA_BLOCKS + 4;
+        let g = Geometry::new(0, pages, pages).unwrap();
+        let mut bad = NativeImage::new(1024, pages * 4);
+        assert!(matches!(SectorAdapter::new(&mut bad, g), Err(CommitError::Geometry)));
+        let mut bad = NativeImage::new(512, pages * 8);
+        bad.atomic = false;
+        assert!(matches!(SectorAdapter::new(&mut bad, g), Err(CommitError::Geometry)));
+        let mut short = NativeImage::new(512, pages * 8 - 1);
+        assert!(matches!(SectorAdapter::new(&mut short, g), Err(CommitError::Geometry)));
+        let mut extra = NativeImage::new(512, pages * 8 + 7);
+        let mut dev = SectorAdapter::new(&mut extra, g).unwrap();
+        assert_eq!(dev.inner.dev.block_count(), pages);
+        assert_eq!(dev.write_data(g.end, &[1; BLOCK_SIZE]), Err(CommitError::Geometry));
+        assert_eq!(dev.write_marker(2, &[1; MARKER_BYTES]), Err(CommitError::Geometry));
+        drop(dev);
+        assert_eq!(extra.step, 0);
+    }
+
+    #[test]
+    fn native_marker_uses_exactly_one_sector_without_touching_reserved_tail() {
+        for bytes in [512, 4096] {
+            let pages = METADATA_BLOCKS + 4;
+            let g = Geometry::new(1, pages - 2, pages).unwrap();
+            let mut image = NativeImage::new(bytes, pages * (BLOCK_SIZE / bytes) as u64);
+            let start = g.marker_lba(0).unwrap() as usize * BLOCK_SIZE;
+            image.working[start + bytes..start + BLOCK_SIZE].fill(0xa6);
+            image.durable.clone_from(&image.working);
+            let mut dev = SectorAdapter::new(&mut image, g).unwrap();
+            dev.write_marker(0, &[0x61; MARKER_BYTES]).unwrap();
+            dev.flush().unwrap();
+            assert_eq!(dev.read_marker(0), Ok([0x61; MARKER_BYTES]));
+            drop(dev);
+            assert_eq!(image.step, 2);
+            assert!(image.durable[start + MARKER_BYTES..start + bytes].iter().all(|&b| b == 0));
+            assert!(image.durable[start + bytes..start + BLOCK_SIZE].iter().all(|&b| b == 0xa6));
+        }
+    }
+
+    #[test]
+    fn sector_cuts_recover_complete_generation_with_safe_deferred_reuse() {
+        use block_dev::BlockDevice;
+        for bytes in [512, 4096] {
+            let pages = METADATA_BLOCKS + 12;
+            let g = Geometry::new(1, pages - 2, pages).unwrap();
+            let mut image = NativeImage::new(bytes, pages * (BLOCK_SIZE / bytes) as u64);
+            image.working[..BLOCK_SIZE].fill(0x81);
+            let end = g.end as usize * BLOCK_SIZE;
+            image.working[end..].fill(0x82);
+            image.durable.clone_from(&image.working);
+            let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
+            a.create_volume(1, 16).unwrap();
+            a.create_volume(2, 16).unwrap();
+            a.create_volume(3, 16).unwrap();
+            let mut dev = SectorAdapter::new(&mut image, g).unwrap();
+            dev.initialize_empty(&a).unwrap();
+            let mut s = dev.open_session().unwrap();
+            s.write(1, 0, &[0x73; BLOCK_SIZE]).unwrap();
+            s.write(3, 0, &[0x29; BLOCK_SIZE]).unwrap();
+            // The previous generation still owns the discarded block.
+            assert_eq!(s.discard(1, 0, 1), Ok(1));
+            assert_eq!(s.space().unwrap().quarantined, 1);
+            let generation = s.generation().unwrap();
+            let old = s.snapshot().unwrap();
+            drop(s);
+            image.crash();
+
+            // Two data pages, a one-page metadata image, and one sector
+            // each for retirement and publication: 30 steps at 512 B,
+            // nine at 4096 B. Include every sector and every flush.
+            let mut baseline = image.clone();
+            let mut s = SectorAdapter::new(&mut baseline, g).unwrap().open_session().unwrap();
+            {
+                let mut dev = s.buffered_volume(2, 2).unwrap();
+                dev.write_block(0, &[0x51; BLOCK_SIZE]).unwrap();
+                dev.write_block(1, &[0x52; BLOCK_SIZE]).unwrap();
+                dev.flush().unwrap();
+            }
+            let new = s.snapshot().unwrap();
+            drop(s);
+            let steps = baseline.step;
+            assert_eq!(steps, 3 * (BLOCK_SIZE / bytes) + 6);
+            assert_eq!(new.volumes[1].extents[0].physical, g.data_start());
+            for cut in 1..=steps {
+                for eager in [false, true] {
+                    for persist in [false, true] {
+                        let mut failed = image.clone();
+                        failed.cut = cut;
+                        failed.eager = eager;
+                        failed.persist = persist;
+                        let mut s = SectorAdapter::new(&mut failed, g).unwrap().open_session().unwrap();
+                        {
+                            let mut dev = s.buffered_volume(2, 2).unwrap();
+                            dev.write_block(0, &[0x51; BLOCK_SIZE]).unwrap();
+                            dev.write_block(1, &[0x52; BLOCK_SIZE]).unwrap();
+                            assert!(dev.flush().is_err());
+                        }
+                        assert_eq!(s.generation(), Err(CommitError::Poisoned));
+                        drop(s);
+                        failed.crash();
+                        let mut s = SectorAdapter::new(&mut failed, g).unwrap().open_session().unwrap();
+                        let published = (cut == steps - 1 && persist)
+                            || (cut == steps && (eager || persist));
+                        assert_eq!(s.generation(), Ok(generation + if published { 1 } else { 0 }));
+                        assert_eq!(s.snapshot().unwrap(), if published { new.clone() } else { old.clone() });
+                        let mut buf = [0xff; BLOCK_SIZE];
+                        s.read(1, 0, &mut buf).unwrap();
+                        assert_eq!(buf, [0; BLOCK_SIZE]);
+                        for (lba, value) in [(0, 0x51), (1, 0x52)] {
+                            s.read(2, lba, &mut buf).unwrap();
+                            assert_eq!(buf, [if published { value } else { 0 }; BLOCK_SIZE]);
+                        }
+                        s.read(3, 0, &mut buf).unwrap();
+                        assert_eq!(buf, [0x29; BLOCK_SIZE]);
+                        drop(s);
+                        assert!(failed.durable[..BLOCK_SIZE].iter().all(|&b| b == 0x81));
+                        assert!(failed.durable[end..].iter().all(|&b| b == 0x82));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn geometry_and_slot_bounds() {
         assert_eq!(Geometry::new(0, METADATA_BLOCKS, METADATA_BLOCKS), Err(CommitError::Geometry));
