@@ -34,6 +34,23 @@ impl Geometry {
         Ok(Self { base, end })
     }
 
+    /// Convert a native-sector region in the original namespace into
+    /// 4 KiB page coordinates. Reject unaligned starts and lengths rather
+    /// than silently rounding a partition boundary. A partial trailing
+    /// page of the namespace itself remains inaccessible.
+    pub fn from_native_sectors(first: u64, sectors: u64, device_sectors: u64, bytes: usize)
+        -> Result<Self, CommitError>
+    {
+        if !matches!(bytes, 512 | 4096) { return Err(CommitError::Geometry); }
+        let per_page = (BLOCK_SIZE / bytes) as u64;
+        if first % per_page != 0 || sectors % per_page != 0
+            || first.checked_add(sectors).is_none_or(|end| end > device_sectors)
+        {
+            return Err(CommitError::Geometry);
+        }
+        Self::new(first / per_page, sectors / per_page, device_sectors / per_page)
+    }
+
     pub fn data_start(self) -> u64 { self.base + METADATA_BLOCKS }
     pub fn data_blocks(self) -> u64 { self.end - self.data_start() }
 
@@ -416,6 +433,16 @@ mod tests {
     fn native_sector_geometry_requires_atomicity_and_bounds() {
         let pages = METADATA_BLOCKS + 4;
         let g = Geometry::new(0, pages, pages).unwrap();
+        assert_eq!(Geometry::from_native_sectors(0, pages * 8, pages * 8 + 7, 512), Ok(g));
+        assert_eq!(Geometry::from_native_sectors(0, pages, pages, 4096), Ok(g));
+        assert_eq!(Geometry::from_native_sectors(1, pages * 8, pages * 8 + 8, 512),
+            Err(CommitError::Geometry));
+        assert_eq!(Geometry::from_native_sectors(8, pages * 8 - 1, pages * 8 + 8, 512),
+            Err(CommitError::Geometry));
+        assert_eq!(Geometry::from_native_sectors(u64::MAX - 7, 16, u64::MAX, 512),
+            Err(CommitError::Geometry));
+        assert_eq!(Geometry::from_native_sectors(0, pages, pages, 1024),
+            Err(CommitError::Geometry));
         let mut bad = NativeImage::new(1024, pages * 4);
         assert!(matches!(SectorAdapter::new(&mut bad, g), Err(CommitError::Geometry)));
         let mut bad = NativeImage::new(512, pages * 8);
