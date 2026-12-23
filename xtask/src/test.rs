@@ -7227,10 +7227,11 @@ pub fn run_storage_pool_nvme() {
             qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
             super::apply_qemu_accel(&mut qemu);
             super::apply_firmware_named(&mut qemu, &boot, &format!("OVMF_VARS-pool-{bytes}-{phase}.fd"));
-            qemu.args(["-drive", &format!("format=raw,file={},readonly=on", boot.display())])
+            // An IDE disk cannot be read-only; discard its writes instead.
+            qemu.args(["-drive", &format!("format=raw,file={},snapshot=on", boot.display())])
                 .args(["-drive", &format!("format=raw,if=none,id=pool,file={},cache=writeback", image.display())])
                 .args(["-device", &format!("nvme,id=poolctl,serial={tag}")])
-                .args(["-device", &format!("nvme-ns,bus=poolctl,drive=pool,nsid=1,logical_block_size={bytes},physical_block_size={bytes}")])
+                .args(["-device", &format!("nvme-ns,bus=poolctl,drive=pool,nsid=1,shared=off,logical_block_size={bytes},physical_block_size={bytes}")])
                 .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
                 .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
                 .stdout(Stdio::null()).stderr(Stdio::from(stderr));
