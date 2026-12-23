@@ -382,7 +382,7 @@ fn ota_measure_literal<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV
         .map(|bytes|soso_update_core::txn::journal::Contenido::de(&bytes)))
 }
 
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 fn ota_measure_active<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,max:u64)
     ->Result<Option<soso_update_core::txn::native_apply::FileImage>,()> {
     let mut m=soso_update_core::txn::journal::Medidor::default();
@@ -394,7 +394,7 @@ fn ota_measure_active<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV1
 
 /// Compare and publish under the caller's single filesystem borrow. The
 /// CoW commit happens only if the copied bytes are the announced image.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 fn ota_publish_measured<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,
     expected:Option<&soso_update_core::txn::native_apply::FileImage>,
     target:Option<(&str,&soso_update_core::txn::native_apply::FileImage)>)->Result<(),()> {
@@ -416,10 +416,30 @@ fn ota_publish_measured<D:BlockDevice>(view:&mut sosofs::permissions::Authorized
 /// Bounded literal release read for native admission, independent of legacy boot_read.
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn boot_native_release() -> Result<Option<alloc::vec::Vec<u8>>,i64> {
+    boot_managed_read("etc/soso-release",4096)
+}
+
+/// A whole managed file, literal and unaliased, of at most max bytes.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn boot_managed_read(relative:&str,max:usize) -> Result<Option<alloc::vec::Vec<u8>>,i64> {
     if !root_candidate() || super::current_pid()!=0 || failed() { return Err(-abi::EACCES); }
     let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
     fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
-        .ota_active_read("etc/soso-release",4096).map_err(errno)
+        .ota_active_read(relative,max).map_err(errno)
+}
+
+/// Move the history of the classic updater out of the native one's way.
+/// False if there was none. The rename is one durable transaction.
+#[cfg(feature="v12-ota")]
+pub(crate) fn boot_set_history_aside() -> Result<bool,i64> {
+    if !installed_root() || super::current_pid()!=0 || failed() { return Err(-abi::EACCES); }
+    let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
+    let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
+    match view.rename_directory(soso_update_core::txn::history::BASE,"/var/lib/soso-update-v11",crate::time::wall_secs()) {
+        Ok(())=>Ok(true),
+        Err(AuthorizationError::Filesystem(sosofs::FsError::NotFound))=>Ok(false),
+        Err(e)=>Err(errno(e)),
+    }
 }
 
 /// Inspect the entire native OTA history under one filesystem borrow.
@@ -451,11 +471,26 @@ pub(crate) fn boot_history(
 
 /// Hold the root filesystem still while an EFI decision is published: any
 /// other writer waits here instead of reaching the fenced namespace.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) struct QuietRoot { _volume: spin::MutexGuard<'static, Volume> }
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn quiesce_root() -> Option<QuietRoot> {
     VOLUME.get().map(|volume| QuietRoot { _volume: volume.lock() })
+}
+
+/// Whether this kernel may carry the transaction further. The evidence is in
+/// the bound decision and its inventories, checked by every caller; this is
+/// about the moment. Test builds also demand their marker on the root.
+#[cfg(feature="v12-ota")]
+pub(crate) fn ota_transaction_admitted(guid: &str, id: &soso_update_core::txn::TxnId) -> bool {
+    #[cfg(feature="v12-test-ota-guest-write")]
+    { ota_guest_fixture_matches(guid,id) }
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    {
+        let _=(guid,id);
+        installed_root() && !ota_quarantined() && !failed()
+            && crate::drivers::live_disk::native_io_pid_allowed()
+    }
 }
 
 /// Explicit, root-owned disposable test marker bound to the exact ESP
@@ -613,7 +648,7 @@ pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBo
         core::slice::from_ref(&metadata))
 }
 
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord)
     ->Result<Option<(soso_update_core::txn::native_apply::Direction,
         soso_update_core::txn::journal::Contenido)>,()> {
@@ -647,7 +682,7 @@ pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBoo
 /// Apply or resume the format-4 transaction using the real SosoFS CoW
 /// backend. The only caller is the disposable guest recovery harness.
 /// Read and certify all durable A2 staging evidence before EFI may be armed.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 ///
 /// `staged` is the operation the staged kernel pair belongs to: older closed
 /// operations may still be retained next to it.
@@ -725,7 +760,7 @@ pub(crate) fn boot_prepare_arm_a2(staged:soso_update_core::txn::TxnId,before:&[u
     plan.certify_pair(&active_release,&measured,&mut read)
 }
 
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str,retained:&soso_update_core::txn::journal::Contenido,
     direction:soso_update_core::txn::native_apply::Direction)
@@ -733,7 +768,7 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
     use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply::{self,Error}};
     if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
-        || !ota_guest_fixture_matches(guid,&record.decision().id) {
+        || !ota_transaction_admitted(guid,&record.decision().id) {
         return Err(Error::Io);
     }
     let measured=crate::ota_boot_identity::measured().ok_or(Error::Kernel)?;
@@ -885,7 +920,7 @@ pub(crate) fn boot_consume_trial_receipt(binding:soso_update_core::txn::native_t
 /// A2 format-4 decision coordinator for the disposable guest. It reads
 /// the complete immutable evidence and the active root under one SosoFS
 /// borrow; no EFI write occurs until the caller consumes the certified plan.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u64,guid:&str)
     ->Result<(soso_update_core::txn::native_publish::BoundCertifiedPublication,
         soso_update_core::txn::history::Report),
@@ -902,7 +937,7 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     };
     if !installed_root() || failed() || ota_quarantined()
         || !(super::current_pid()==0 || (super::current_pid()==1
-            && ota_guest_fixture_matches(guid,&BoundBootRecord::pick(before)
+            && ota_transaction_admitted(guid,&BoundBootRecord::pick(before)
                 .map_err(|_|PublishError::Decision)?.decision().id))) {
         return Err(PublishError::Read);
     }
@@ -973,27 +1008,27 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
     Ok((certified,report))
 }
 
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct A2TrialPermit {
     id:soso_update_core::txn::TxnId,
     boot_seq:u64,
     receipt_digest:soso_update_core::Hash256,
 }
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 static A2_TRIAL_PERMIT:spin::Mutex<Option<A2TrialPermit>>=spin::Mutex::new(None);
 
 /// Whether this boot was admitted as an A2 trial that is still unconfirmed.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn a2_trial_admitted()->bool {A2_TRIAL_PERMIT.lock().is_some()}
 
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn a2_trial_permit_active(record:&soso_update_core::txn::bootrec::BoundBootRecord)->bool {
     let Some(permit)=*A2_TRIAL_PERMIT.lock() else {return false;};
     permit.id==record.decision().id && permit.boot_seq==record.decision().seq
         && permit.receipt_digest!=[0;32]
 }
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 fn clear_a2_trial_permit(record:&soso_update_core::txn::bootrec::BoundBootRecord)->bool {
     let mut slot=A2_TRIAL_PERMIT.lock();
     if slot.is_some_and(|p|p.id==record.decision().id && p.boot_seq==record.decision().seq) {
@@ -1004,7 +1039,7 @@ fn clear_a2_trial_permit(record:&soso_update_core::txn::bootrec::BoundBootRecord
 /// Returns Some(true) for a newly consumed one-shot launch permit,
 /// Some(false) for a receipt already consumed on a previous boot, and
 /// None when this journal is not a first trial boot.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<Option<bool>,()> {
     use soso_update_core::txn::{history,native_apply,native_trial::{self,BoundBinding},
@@ -1012,7 +1047,7 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     use soso_update_core::txn::bootrec::Decision;
     if !installed_root() || super::current_pid()!=0 || failed() || ota_quarantined()
         || record.decision().decision!=Decision::Probando
-        || !ota_guest_fixture_matches(guid,&record.decision().id) {
+        || !ota_transaction_admitted(guid,&record.decision().id) {
         return Err(());
     }
     if a2_trial_permit_active(record) {return Ok(Some(true));}
@@ -1087,14 +1122,14 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
 }
 
 /// Names the refused health check; every one of them fails closed alike.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 #[cfg_attr(feature="v12-test-ota-fail-health",allow(dead_code))]
 fn a2_health_reject(line:u32) {crate::println!("V12_OTA_A2_HEALTH_REJECTED line={line}");}
 
 /// PID 1 health gate for A2. The caller reaches this only after init's
 /// shell-readiness policy succeeds. First certify the complete running pair,
 /// then durably advance the journal; EFI confirmation is a separate step.
-#[cfg(feature="v12-test-ota-guest-write")]
+#[cfg(feature="v12-ota")]
 pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::BoundBootRecord,
     guid:&str)->Result<(),()> {
     #[cfg(feature="v12-test-ota-fail-health")]
@@ -1108,7 +1143,7 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         native_trial::{self,BoundBinding},bootrec::Decision,journal::Journal,
         metadata::{NativeMetadata,FileMetadata},TxnEvent,TxnState};
     if !installed_root() || super::current_pid()!=1 || failed() || ota_quarantined()
-        || !ota_guest_fixture_matches(guid,&record.decision().id)
+        || !ota_transaction_admitted(guid,&record.decision().id)
         || record.decision().decision!=Decision::Probando {
         return Err(a2_health_reject(line!()));
     }
@@ -1189,7 +1224,7 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
 /// Prepare the prospective terminal decision under one filesystem lock.
 /// Only called by a future exclusive early-recovery coordinator that has
 /// independently accredited the ESP failure unit. This performs no writes.
-#[cfg(feature="v12-native-ota-writer-dev")]
+#[cfg(feature="v12-ota")]
 #[allow(dead_code)]
 pub(crate) fn boot_terminal_plan(
     before: &[u8], start_bytes: u64, certified_failure_unit: u64, guid: &str,

@@ -41,6 +41,8 @@ pub enum FatError {
 pub trait Sectores {
     fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError>;
     fn escribir(&mut self, lba: u64, buf: &[u8]) -> Result<(), FatError>;
+    /// Lo escrito hasta aquí tiene que sobrevivir a un corte de luz.
+    fn vaciar(&mut self) -> Result<(), FatError> { Ok(()) }
 }
 
 /// Dónde empiezan los datos de un fichero contiguo.
@@ -509,6 +511,245 @@ impl<S: Sectores> Volumen<S> {
         self.localizar(nombre, ext, tam as usize)
     }
 
+    /// `existe` bajando por subdirectorios.
+    pub fn existe_en(&mut self, dir: &[[u8; 8]], nombre: &[u8; 8], ext: &[u8; 3]) -> bool {
+        self.buscar_en(dir, nombre, ext).is_ok()
+    }
+
+    /// Bytes libres: en total y en el mayor tramo seguido.
+    pub fn espacio_libre(&mut self) -> Result<(u64, u64), FatError> {
+        let mut cache = FatCache::vacia();
+        let (mut total, mut tramo, mut mayor) = (0u64, 0u64, 0u64);
+        for c in 2..=self.p.ultimo_cluster() {
+            if self.leer_fat_cache(&mut cache, c)? == 0 {
+                total += 1;
+                tramo += 1;
+                mayor = mayor.max(tramo);
+            } else {
+                tramo = 0;
+            }
+        }
+        let b = self.p.bytes_por_cluster() as u64;
+        Ok((total * b, mayor * b))
+    }
+
+    /// Deja `NOMBRE.EXT` con exactamente `data`, de modo que un corte en
+    /// cualquier punto conserve el contenido anterior entero o el nuevo entero.
+    ///
+    /// Lo nuevo se escribe en clusters libres y se relee; sólo entonces un
+    /// único sector de directorio pasa a señalarlo. `dir` baja por
+    /// subdirectorios, donde el fichero tiene que existir ya. `alinear` es el
+    /// primer sector absoluto de la partición: pide datos alineados a 4 KiB.
+    /// Devuelve si hubo que escribir. Los clusters de antes quedan marcados y
+    /// sin dueño: nada se escribe tras publicar, y los recoge `sanear`, que
+    /// hay que llamar también antes por si un intento anterior se cortó.
+    pub fn publicar(
+        &mut self,
+        dir: &[[u8; 8]],
+        nombre: &[u8; 8],
+        ext: &[u8; 3],
+        data: &[u8],
+        alinear: Option<u64>,
+    ) -> Result<bool, FatError> {
+        let tam = u32::try_from(data.len()).map_err(|_| FatError::NoSoportado)?;
+        let n = self.p.clusters_para(tam);
+        if n == 0 {
+            return Err(FatError::NoSoportado);
+        }
+        let anterior = match self.buscar_en(dir, nombre, ext) {
+            Ok(e) => Some(e),
+            Err(FatError::NoEncontrado) if dir.is_empty() => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(e) = anterior {
+            let sitio = e.cluster >= 2 && self.contiguo(e.cluster, e.size)?
+                && alinear.is_none_or(|p| self.p.cluster_to_lba(e.cluster).is_ok_and(|l| (p + l) % 8 == 0));
+            if e.size == tam && sitio && self.iguales(e.cluster, data)? {
+                return Ok(false);
+            }
+        }
+        // El hueco de directorio, antes que los datos: puede gastar un cluster.
+        let nueva = match anterior {
+            None => Some(self.hueco_directorio()?),
+            Some(_) => None,
+        };
+        let destino = self.buscar_tramo(n, alinear)?.ok_or(FatError::SinEspacio)?;
+        self.marcar_cadena(destino, n)?;
+        let base = self.p.cluster_to_lba(destino)?;
+        let enteros = data.len() / SECTOR * SECTOR;
+        if enteros > 0 {
+            self.s.escribir(base, &data[..enteros])?;
+        }
+        if enteros < data.len() {
+            let mut sec = [0u8; SECTOR];
+            sec[..data.len() - enteros].copy_from_slice(&data[enteros..]);
+            self.s.escribir(base + (enteros / SECTOR) as u64, &sec)?;
+        }
+        self.s.vaciar()?;
+        if !self.iguales(destino, data)? {
+            return Err(FatError::Io);
+        }
+        match (anterior, nueva) {
+            (Some(e), _) => self.fijar_entrada(&e, destino, tam)?,
+            (None, Some((lba, off))) => self.crear_entrada(lba, off, nombre, ext, destino, tam)?,
+            (None, None) => return Err(FatError::NoSoportado),
+        }
+        self.s.vaciar()?;
+        Ok(true)
+    }
+
+    /// Reserva `NOMBRE.EXT` en la raíz, seguido y con el contenido sin definir.
+    /// Un corte lo deja sin crear, con clusters perdidos para `sanear`.
+    pub fn reservar(&mut self, nombre: &[u8; 8], ext: &[u8; 3], tam: u32) -> Result<Slot, FatError> {
+        match self.localizar(nombre, ext, tam as usize) {
+            Err(FatError::NoEncontrado) => {}
+            otro => return otro,
+        }
+        let (lba, off) = self.hueco_directorio()?;
+        let n = self.p.clusters_para(tam);
+        let destino = self.buscar_run(n)?.ok_or(FatError::SinEspacio)?;
+        self.marcar_cadena(destino, n)?;
+        self.s.vaciar()?;
+        self.crear_entrada(lba, off, nombre, ext, destino, tam)?;
+        self.s.vaciar()?;
+        self.localizar(nombre, ext, tam as usize)
+    }
+
+    fn iguales(&mut self, cluster: u32, data: &[u8]) -> Result<bool, FatError> {
+        let base = self.p.cluster_to_lba(cluster)?;
+        let mut sec = [0u8; SECTOR];
+        for (i, trozo) in data.chunks(SECTOR).enumerate() {
+            self.s.leer(base + i as u64, &mut sec)?;
+            if &sec[..trozo.len()] != trozo {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn buscar_tramo(&mut self, n: u32, alinear: Option<u64>) -> Result<Option<u32>, FatError> {
+        let Some(particion) = alinear else { return self.buscar_run(n) };
+        let mut cache = FatCache::vacia();
+        let (mut inicio, mut run) = (0, 0);
+        for c in 2..=self.p.ultimo_cluster() {
+            if self.leer_fat_cache(&mut cache, c)? != 0 {
+                run = 0;
+                continue;
+            }
+            if run == 0 {
+                if (particion + self.p.cluster_to_lba(c)?) % 8 != 0 { continue; }
+                inicio = c;
+            }
+            run += 1;
+            if run == n { return Ok(Some(inicio)); }
+        }
+        Ok(None)
+    }
+
+    /// Bytes de mapa que necesita `sanear` en este volumen.
+    pub fn bytes_mapa(&self) -> usize {
+        self.p.ultimo_cluster() as usize / 8 + 1
+    }
+
+    /// Repara lo que deja un corte: copias de la FAT distintas (manda la
+    /// primera, que es la que se lee) y clusters reservados a los que no llega
+    /// ningún fichero. `mapa` es memoria de trabajo. Si el árbol no se puede
+    /// recorrer entero, o dos ficheros comparten clusters, no escribe nada.
+    /// Devuelve cuántos sectores de FAT cambió.
+    pub fn sanear(&mut self, mapa: &mut [u8]) -> Result<u32, FatError> {
+        if mapa.len() < self.bytes_mapa() {
+            return Err(FatError::NoSoportado);
+        }
+        mapa.fill(0);
+        let mut dirs = [0u32; 128];
+        let (mut nd, mut i) = (1usize, 0usize);
+        if self.p.is_fat32 {
+            dirs[0] = self.p.root_cluster;
+            self.marcar_usados(self.p.root_cluster, mapa)?;
+        }
+        while i < nd {
+            let mut cluster = dirs[i];
+            'dir: loop {
+                let (lba, sectores) = if cluster == 0 {
+                    (self.p.reserved_sectors as u64 + self.p.num_fats as u64 * self.p.sectors_per_fat as u64,
+                        (self.p.root_entry_count as u64 * ENTRADA as u64).div_ceil(SECTOR as u64))
+                } else {
+                    (self.p.cluster_to_lba(cluster)?, self.p.sectors_per_cluster as u64)
+                };
+                for s in 0..sectores {
+                    let mut sec = [0u8; SECTOR];
+                    self.s.leer(lba + s, &mut sec)?;
+                    for ent in sec.chunks(ENTRADA) {
+                        if ent[0] == 0 { break 'dir; }
+                        if ent[0] == BORRADA || ent[0] == b'.' || ent[11] & 0x08 != 0 { continue; }
+                        let c = (u16::from_le_bytes([ent[20], ent[21]]) as u32) << 16
+                            | u16::from_le_bytes([ent[26], ent[27]]) as u32;
+                        let es_dir = ent[11] & 0x10 != 0;
+                        if c == 0 && !es_dir { continue; }
+                        self.marcar_usados(c, mapa)?;
+                        if es_dir {
+                            *dirs.get_mut(nd).ok_or(FatError::NoSoportado)? = c;
+                            nd += 1;
+                        }
+                    }
+                }
+                if cluster == 0 { break; }
+                // `marcar_usados` ya recorrió la cadena: acaba bien.
+                let sig = self.leer_fat(cluster)?;
+                if self.p.fin_de_cadena(sig) { break; }
+                cluster = sig;
+            }
+            i += 1;
+        }
+        let ancho = if self.p.is_fat32 { 4 } else { 2 };
+        let por_sector = (SECTOR / ancho) as u32;
+        let ultimo = self.p.ultimo_cluster();
+        let mut cambiados = 0;
+        for n in 0..=ultimo / por_sector {
+            let mut sec = [0u8; SECTOR];
+            self.s.leer(self.p.fat_pos(0, n * por_sector).0, &mut sec)?;
+            let leido = sec;
+            for c in (n * por_sector).max(2)..=((n + 1) * por_sector - 1).min(ultimo) {
+                if mapa[c as usize / 8] & (1 << (c % 8)) != 0 { continue; }
+                let off = self.p.fat_pos(0, c).1;
+                if self.p.is_fat32 {
+                    let v = u32::from_le_bytes([sec[off], sec[off + 1], sec[off + 2], sec[off + 3]]);
+                    if v & 0x0FFF_FFFF != 0x0FFF_FFF7 {
+                        sec[off..off + 4].copy_from_slice(&(v & 0xF000_0000).to_le_bytes());
+                    }
+                } else if sec[off..off + 2] != 0xFFF7u16.to_le_bytes() {
+                    sec[off..off + 2].fill(0);
+                }
+            }
+            for copia in 0..self.p.num_fats {
+                let lba = self.p.fat_pos(copia, n * por_sector).0;
+                let mut hay = leido;
+                if copia > 0 { self.s.leer(lba, &mut hay)?; }
+                if hay != sec {
+                    self.s.escribir(lba, &sec)?;
+                    cambiados += 1;
+                }
+            }
+        }
+        if cambiados > 0 { self.s.vaciar()?; }
+        Ok(cambiados)
+    }
+
+    fn marcar_usados(&mut self, inicio: u32, mapa: &mut [u8]) -> Result<(), FatError> {
+        let mut cache = FatCache::vacia();
+        let mut c = inicio;
+        loop {
+            // Fuera de rango, o ya de otro (o de un ciclo).
+            if c < 2 || c > self.p.ultimo_cluster() || mapa[c as usize / 8] & (1 << (c % 8)) != 0 {
+                return Err(FatError::CadenaRota);
+            }
+            mapa[c as usize / 8] |= 1 << (c % 8);
+            let sig = self.leer_fat_cache(&mut cache, c)?;
+            if self.p.fin_de_cadena(sig) { return Ok(()); }
+            c = sig;
+        }
+    }
+
     /// Borra `NOMBRE.EXT` de verdad: marca la entrada de directorio y libera su
     /// cadena en **todas** las copias de la FAT.
     ///
@@ -680,13 +921,41 @@ impl<S: Sectores> Volumen<S> {
         }
     }
 
+    /// Enlaza `n` clusters seguidos. De atrás hacia delante, para que un corte
+    /// deje una cadena bien terminada, y con una escritura por sector de FAT:
+    /// un hueco de 64 MiB son más de cien mil clusters.
     fn marcar_cadena(&mut self, inicio: u32, n: u32) -> Result<(), FatError> {
         if n == 0 {
             return Err(FatError::CadenaRota);
         }
-        for i in 0..n {
-            let sig = if i + 1 == n { self.p.eoc() } else { inicio + i + 1 };
-            self.escribir_fat(inicio + i, sig)?;
+        let ancho = if self.p.is_fat32 { 4 } else { 2 };
+        let por_sector = (SECTOR / ancho) as u32;
+        let ultimo = inicio + n - 1;
+        for copia in 0..self.p.num_fats {
+            let mut hasta = ultimo;
+            loop {
+                let desde = inicio.max(hasta / por_sector * por_sector);
+                let (lba, _) = self.p.fat_pos(copia, desde);
+                let mut sec = [0u8; SECTOR];
+                self.s.leer(lba, &mut sec)?;
+                for c in desde..=hasta {
+                    let off = self.p.fat_pos(copia, c).1;
+                    let sig = if c == ultimo { self.p.eoc() } else { c + 1 };
+                    if self.p.is_fat32 {
+                        // Los 4 bits altos son reservados: se conservan.
+                        let previo = u32::from_le_bytes([sec[off], sec[off + 1], sec[off + 2], sec[off + 3]]);
+                        let nuevo = (previo & 0xF000_0000) | (sig & 0x0FFF_FFFF);
+                        sec[off..off + 4].copy_from_slice(&nuevo.to_le_bytes());
+                    } else {
+                        sec[off..off + 2].copy_from_slice(&(sig as u16).to_le_bytes());
+                    }
+                }
+                self.s.escribir(lba, &sec)?;
+                if desde == inicio {
+                    break;
+                }
+                hasta = desde - 1;
+            }
         }
         Ok(())
     }
@@ -858,6 +1127,7 @@ impl<S: Sectores> Volumen<S> {
                      * entradas basura ni un enlace a un clúster libre. */
                     self.rellenar(nuevo, 0, self.p.bytes_por_cluster())?;
                     self.marcar_cadena(nuevo, 1)?;
+                    self.s.vaciar()?;
                     self.escribir_fat(cluster, nuevo)?;
                     return Ok((self.p.cluster_to_lba(nuevo)?, 0));
                 }
@@ -916,29 +1186,55 @@ impl<S: Sectores> Volumen<S> {
         })
     }
 
-    fn buscar(&mut self, nombre: &[u8; 8], ext: &[u8; 3]) -> Result<Entrada, FatError> {
-        if self.p.is_fat32 {
-            let mut cluster = self.p.root_cluster;
-            let mut vueltas = 0u32;
-            loop {
-                let lba = self.p.cluster_to_lba(cluster)?;
-                for c in 0..self.p.sectors_per_cluster as u64 {
-                    match self.escanear(lba + c, nombre, ext)? {
-                        Escaneo::Encontrada(e) => return Ok(e),
-                        Escaneo::Fin => return Err(FatError::NoEncontrado),
-                        Escaneo::Sigue => {}
-                    }
-                }
-                let siguiente = self.leer_fat(cluster)?;
-                if self.p.fin_de_cadena(siguiente) || siguiente < 2 {
-                    return Err(FatError::NoEncontrado);
-                }
-                cluster = siguiente;
-                vueltas += 1;
-                if vueltas > 1 << 16 {
-                    return Err(FatError::CadenaRota);
+    /// Busca en un directorio que ocupa clusters: un subdirectorio, o la raíz
+    /// de FAT32.
+    fn buscar_desde(&mut self, inicio: u32, nombre: &[u8; 8], ext: &[u8; 3]) -> Result<Entrada, FatError> {
+        let mut cluster = inicio;
+        let mut vueltas = 0u32;
+        loop {
+            let lba = self.p.cluster_to_lba(cluster)?;
+            for c in 0..self.p.sectors_per_cluster as u64 {
+                match self.escanear(lba + c, nombre, ext)? {
+                    Escaneo::Encontrada(e) => return Ok(e),
+                    Escaneo::Fin => return Err(FatError::NoEncontrado),
+                    Escaneo::Sigue => {}
                 }
             }
+            let siguiente = self.leer_fat(cluster)?;
+            if self.p.fin_de_cadena(siguiente) || siguiente < 2 {
+                return Err(FatError::NoEncontrado);
+            }
+            cluster = siguiente;
+            vueltas += 1;
+            if vueltas > 1 << 16 {
+                return Err(FatError::CadenaRota);
+            }
+        }
+    }
+
+    fn buscar_en(&mut self, dir: &[[u8; 8]], nombre: &[u8; 8], ext: &[u8; 3]) -> Result<Entrada, FatError> {
+        let mut cluster = None;
+        for d in dir {
+            let e = match cluster {
+                None => self.buscar(d, b"   ")?,
+                Some(c) => self.buscar_desde(c, d, b"   ")?,
+            };
+            let mut sec = [0u8; SECTOR];
+            self.s.leer(e.lba, &mut sec)?;
+            if sec[e.off + 11] & 0x10 == 0 {
+                return Err(FatError::NoEncontrado);
+            }
+            cluster = Some(e.cluster);
+        }
+        match cluster {
+            None => self.buscar(nombre, ext),
+            Some(c) => self.buscar_desde(c, nombre, ext),
+        }
+    }
+
+    fn buscar(&mut self, nombre: &[u8; 8], ext: &[u8; 3]) -> Result<Entrada, FatError> {
+        if self.p.is_fat32 {
+            self.buscar_desde(self.p.root_cluster, nombre, ext)
         } else {
             let sectores = (self.p.root_entry_count as u64 * ENTRADA as u64).div_ceil(SECTOR as u64);
             let root_lba = self.p.reserved_sectors as u64

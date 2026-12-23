@@ -61,13 +61,20 @@ pub fn attend_request(root: &LiveRootDev) {
     // Only an installed, certified root can take a conversion; anywhere else
     // the request is not even read.
     let Ok(mut disk) = conversion_root(root) else { return; };
+    #[cfg(feature = "v12-ota")]
+    let carries_shim;
     {
         let Ok(mut fs) = Sosofs::mount(Lent(&mut disk)) else { return; };
         let Ok(ino) = fs.resolve(abi::CONVERSION_PATH) else { return; };
         if fs.read_file(ino).ok().as_deref() != Some(abi::CONVERSION_REQUEST) { return; }
+        #[cfg(feature = "v12-ota")]
+        { carries_shim = fs.resolve(super::espnativa::SHIM).is_ok(); }
     }
     crate::println!("V12_CONVERSION_REQUESTED");
     let blocked = pending_update();
+    #[cfg(feature = "v12-ota")]
+    let blocked = blocked.or_else(super::espnativa::obstacle)
+        .or((!carries_shim).then_some("esta versión no trae el cargador de arranque"));
     let outcome = match &blocked {
         Some(reason) => format!("{}{reason}\n", abi::CONVERSION_REFUSED),
         None => String::from_utf8_lossy(abi::CONVERSION_STARTED).into_owned(),
@@ -128,7 +135,11 @@ pub fn describe() -> &'static [u8] {
         None => {
             let installed = super::modo::instalado_declarado()
                 && super::live_disk::nvme_root_slot().is_some()
-                && !super::live_disk::protected_root();
+                && !super::live_disk::protected_root()
+                // The same partition checks that the boot will make: accepting
+                // a request that no boot can attend would be silent.
+                && super::live_disk::root_dev()
+                    .is_some_and(|root| super::live_disk::installed_v12_root(&root).is_ok());
             if installed && crate::fs_resize::v12_installed_resize_idle() {
                 abi::UPD_CONVERSION_AVAILABLE
             } else { abi::UPD_CONVERSION_UNAVAILABLE }

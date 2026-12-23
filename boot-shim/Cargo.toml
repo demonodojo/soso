@@ -8,9 +8,6 @@ description = "Shim UEFI: escribe BOOTMARK.TXT en la ESP y chainloadea el bootlo
 # Fuera del workspace raíz: se compila para x86_64-unknown-uefi.
 [workspace]
 
-[features]
-a2-test-writer = []
-
 [dependencies]
 uefi = { version = "0.39.0", features = ["alloc", "global_allocator", "panic_handler"] }
 soso-update-core = { path = "../crates/soso-update-core" }

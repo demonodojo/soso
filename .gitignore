@@ -9,6 +9,7 @@
 /rootfs/bin/
 /rootfs/lib/rustlib/
 /rootfs/lib/sal/
+/rootfs/lib/soso/
 /rootfs/usr/share/sal/
 
 # Artefactos de `cargo xtask test-update` (release de prueba y su marcador)

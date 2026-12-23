@@ -57,6 +57,10 @@ pub fn run(args: &[String]) {
     }
 
     crate::build_user();
+    if !root.join(crate::ROOTFS_SHIM).is_file() {
+        eprintln!("release: ABORTADO — falta el shim en {}", crate::ROOTFS_SHIM);
+        exit(1);
+    }
     // Without the WM digest the kernel would refuse the desktop on a v12 root.
     if profile.kernel_features.iter().any(|f| f == "v12-a1-desktop") {
         if let Err(e) = crate::desktop_digests(&root) {
@@ -136,18 +140,10 @@ pub fn run(args: &[String]) {
     for entry in &manifest.files {
         if !soso_update_core::es_administrada(&entry.path) {continue;}
         let path=root.join("rootfs").join(&entry.path);
-        let meta=std::fs::symlink_metadata(&path).unwrap_or_else(|e|{
-            eprintln!("release: falta metadata para {}: {e}",entry.path);exit(1)
+        let metadata=native_file_metadata(&path).unwrap_or_else(|e|{
+            eprintln!("release: {}: {e}",entry.path);exit(1)
         });
-        if !meta.file_type().is_file() || meta.nlink()!=1 {
-            eprintln!("release: {} no es un fichero regular sin alias",entry.path);exit(1);
-        }
-        let mtime=u64::try_from(meta.mtime()).unwrap_or_else(|_|{
-            eprintln!("release: mtime negativo para {}",entry.path);exit(1)
-        });
-        native_files.insert(entry.path.clone(),FileMetadata{
-            uid:0,gid:0,mode:(meta.mode()&0o777) as u16,mtime,
-        });
+        native_files.insert(entry.path.clone(),metadata);
     }
     let release_identity=root.join("rootfs/etc/soso-release");
     let identity_mtime=std::fs::symlink_metadata(&release_identity).ok()
@@ -669,4 +665,21 @@ pub fn placa_kernel(args: &[String]) {
     std::fs::write(out_dir.join("manifest.txt"), &text).expect("manifest.txt");
     println!("placa-kernel: {} sobre la base {}", out_dir.display(), base.display());
     println!("  kernel-x86_64 ({} B, build {})", kernel_bytes.len(), man.build);
+}
+
+/// Metadata a released file gets on v12. The mode follows the policy that
+/// converted and freshly installed roots use: the one of the build machine
+/// depends on its umask, and would make every update rewrite the whole root.
+pub(crate) fn native_file_metadata(path:&Path)->Result<FileMetadata,String> {
+    use std::io::Read;
+    let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !meta.file_type().is_file() || meta.nlink()!=1 {
+        return Err("no es un fichero regular sin alias".into());
+    }
+    let mut head=Vec::new();
+    std::fs::File::open(path).and_then(|f|f.take(4).read_to_end(&mut head)).map_err(|e|e.to_string())?;
+    Ok(FileMetadata{
+        uid:0,gid:0,mode:if sosofs::policy::is_executable(&head) {0o755} else {0o644},
+        mtime:u64::try_from(meta.mtime()).map_err(|_|"mtime negativo")?,
+    })
 }

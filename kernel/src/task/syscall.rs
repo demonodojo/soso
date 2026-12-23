@@ -2726,7 +2726,7 @@ fn v12_native_stat(path: super::v12_io::PathRequest<'_>, follow: bool, out: u64)
     linux_copyout(out, bytes)
 }
 fn sys_ota_kernel_identity(out:u64)->Result<u64,i64> {
-    #[cfg(feature="v12-test-ota-guest-write")]
+    #[cfg(feature="v12-ota")]
     {
         if !super::v12_io::installed_root() || super::v12_io::ota_quarantined() {
             match super::v12_io::ota_quarantine_site() {
@@ -2750,7 +2750,7 @@ fn sys_ota_kernel_identity(out:u64)->Result<u64,i64> {
         // The contract (soso-update) is the copied length, like a read.
         linux_copyout(out,bytes).map(|_|bytes.len() as u64)
     }
-    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    #[cfg(not(feature="v12-ota"))]
     {
         let _=out;
         Err(-abi::ENOTSUP)
@@ -5837,9 +5837,9 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 fn sys_txn_arm_a2()->Result<u64,i64> {
     if super::current_pid()<=1 {return Err(-abi::EPERM);}
     if crate::task::v12_io::root_test() {
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         if crate::task::v12_io::installed_root()
-            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::nvme::ota_writer_admitted()
             && crate::drivers::txnlock::estado(super::current_pid())==abi::TXN_LOCK_MIA {
             return match crate::drivers::live_disk::arm_a2() {
                 Ok(())=>Ok(0),
@@ -5851,7 +5851,7 @@ fn sys_txn_arm_a2()->Result<u64,i64> {
         }
         return Err(-abi::EROFS);
     }
-    // Production native OTA is deliberately not enabled in this phase.
+    // A classic root is armed through its own boot record.
     Err(-abi::EROFS)
 }
 #[cfg(not(feature = "drv-live-disk"))]
@@ -5862,14 +5862,16 @@ fn sys_txn_confirm() -> Result<u64, i64> {
     // Only PID 1 may accredit a candidate, after its shell-readiness gate.
     if super::current_pid()!=1 {return Err(-abi::EPERM);}
     if crate::task::v12_io::root_test() {
-        #[cfg(feature = "v12-test-ota-guest-write")]
-        if crate::task::v12_io::installed_root()
-            && crate::drivers::nvme::is_ota_guest_fixture() {
-            return if crate::drivers::txnaplica::confirmar(){Ok(0)}else{Err(-abi::EIO)};
-        }
-        // A root converted from v11 is accredited by the same evidence.
+        // A root converted from v11 is accredited by the same evidence, and
+        // first: until then its ESP is not native and has no update on trial.
         #[cfg(feature = "v12-installed-root")]
         if !crate::drivers::conversion::confirm() {return Err(-abi::EIO);}
+        #[cfg(feature = "v12-ota")]
+        if crate::task::v12_io::installed_root()
+            && crate::drivers::updslot::native_layout_detected()
+            && crate::drivers::nvme::ota_writer_admitted() {
+            return if crate::drivers::txnaplica::confirmar(){Ok(0)}else{Err(-abi::EIO)};
+        }
         // Read-only V12 boots have no public confirmation writer.
         return Ok(0);
     }

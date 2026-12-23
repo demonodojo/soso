@@ -1122,7 +1122,7 @@ fn poll_fb_watchdog(procs: &mut Vec<Process>) {
         return;
     }
     let plazo = crate::drivers::fb::keepalive_ms();
-    if plazo == 0 {
+    if plazo == 0 || crate::drivers::fb::vigilante_en_pausa() {
         return;
     }
     let ahora = crate::arch::pit::uptime_ms();
@@ -4885,7 +4885,9 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
 
 /// Boot diagnostic only: authenticate the bootstrap identity internally and
 /// check permission and ELF signature without executing anything from v12.
-pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<(), &'static str> {
+/// Ok(Some(reason)) is a sound tree whose init cannot run: a broken release
+/// looks like that, and refusing its root would also refuse to roll it back.
+pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<Option<&'static str>, &'static str> {
     // Exercise the same allocation primitive without mutating live counters.
     let probe = AtomicU64::new(u64::MAX - 1);
     if allocate_identity(&probe) != Some(u64::MAX - 1)
@@ -4897,9 +4899,9 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         .map_err(|_| "invalid or oversized v12 tree")?;
     let credentials = Credentials::boot();
     let id = credentials.filesystem_identity();
-    fs.executable(id, "/bin/init").map_err(|_| "init execute permission denied")?;
-    let bytes = fs.read_prefix(id, "/bin/init", 4).map_err(|_| "init read denied")?;
-    if bytes.as_slice() != b"\x7fELF" { return Err("invalid init ELF signature"); }
+    if fs.executable(id, "/bin/init").is_err() { return Ok(Some("init execute permission denied")); }
+    let Ok(bytes) = fs.read_prefix(id, "/bin/init", 4) else { return Ok(Some("init read denied")); };
+    if bytes.as_slice() != b"\x7fELF" { return Ok(Some("invalid init ELF signature")); }
     // Diagnostic-only owner: no live task exists at this early boot point.
     // MAX is reserved by the task allocator. The table is dropped before
     // normal task initialization and cannot grant a userspace descriptor.
@@ -4936,5 +4938,5 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
     }
     fs.close_descriptor(owner, read, id).map_err(|_| "descriptor close failed")?;
     crate::println!("V12_DESCRIPTOR_INSPECTION_OK");
-    Ok(())
+    Ok(None)
 }

@@ -99,9 +99,10 @@ pub fn preset_live_usb() -> DriverProfile {
             "drv-hda".into(),
             // One kernel for both installed formats. The superblock found on
             // disk selects the path; a v11 root never enters the v12 one.
-            // No OTA writer and no test privileges.
+            // Updates on v12 are transactional; no test privileges.
             "v12-installed-root".into(),
             "v12-a1-desktop".into(),
+            "v12-ota".into(),
         ],
         lxdde_ports: vec!["nouveau".into(), "iwlwifi".into()],
         lxdde_mode: Some("nouveau,iwlwifi".into()),
@@ -542,10 +543,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 mod a1_profile_tests {
     use super::*;
     #[test]
-    fn live_profile_boots_installed_v12_without_ota_writer_or_test_features() {
+    fn live_profile_boots_and_updates_v12_without_test_features() {
         let live=preset_live_usb();
         let v12:Vec<_>=live.kernel_features.iter().filter(|f|f.starts_with("v12-")).map(String::as_str).collect();
-        assert_eq!(v12,vec!["v12-installed-root","v12-a1-desktop"]);
+        assert_eq!(v12,vec!["v12-installed-root","v12-a1-desktop","v12-ota"]);
         let a1=profile_from_arg("live-usb-a1");
         assert_eq!(a1.kernel_features,live.kernel_features);
         assert_eq!(a1.lxdde_ports,live.lxdde_ports);

@@ -500,9 +500,21 @@ fn mount_live() {
                     }
                 };
                 println!("V12_GPT_GEOMETRY_OK");
-                match crate::task::inspect_v12_boot(&mut root) {
-                    Ok(()) => {
+                let inspection = match crate::task::inspect_v12_boot(&mut root) {
+                    // Only an installed machine has something to roll back to.
+                    Ok(Some(e)) if cfg!(feature = "v12-installed-root") && !_fixture => {
+                        println!("V12_GPT_INIT_UNUSABLE: {e}");
+                        Ok(())
+                    }
+                    Ok(Some(e)) => Err(e),
+                    Ok(None) => {
                         println!("V12_GPT_BOOT_INSPECTION_OK");
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                match inspection {
+                    Ok(()) => {
                         #[cfg(feature = "v12-installed-root")]
                         if !_fixture {
                             if crate::task::v12_io::mount_installed_root(&root) { return; }
@@ -641,8 +653,8 @@ pub fn init() {
         if markers.iter().any(|m| matches!(m, FormatMarker::Permissions12 | FormatMarker::Migrating | FormatMarker::UnknownSosofs)) {
             if markers == [FormatMarker::Permissions12; 2] {
                 match crate::task::inspect_v12_boot(&mut cached) {
-                    Ok(()) => println!("V12_BOOT_INSPECTION_OK"),
-                    Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
+                    Ok(None) => println!("V12_BOOT_INSPECTION_OK"),
+                    Ok(Some(e)) | Err(e) => println!("V12_BOOT_INSPECTION_FAILED: {e}"),
                 }
             }
             #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]

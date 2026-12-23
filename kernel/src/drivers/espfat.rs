@@ -19,7 +19,7 @@ use espfat_core::{FatError, Sectores, Volumen};
 pub use espfat_core::{Slot, SECTOR};
 
 /// Acceso por sectores a la ESP del disco desde el que arrancamos.
-struct EspArranque;
+pub(crate) struct EspArranque;
 
 impl Sectores for EspArranque {
     fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
@@ -38,7 +38,7 @@ pub fn write(lba: u64, buf: &[u8]) -> Result<(), BlockError> {
     crate::drivers::live_disk::esp_write_sectors(lba, buf)
 }
 
-fn volumen() -> Option<Volumen<EspArranque>> {
+pub(crate) fn volumen() -> Option<Volumen<EspArranque>> {
     Volumen::abrir(EspArranque).ok()
 }
 

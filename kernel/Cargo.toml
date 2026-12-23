@@ -32,12 +32,12 @@ v12-root = ["drv-virtio-blk", "drv-nvme"]
 v12-installed-root = ["v12-root", "drv-live-disk"]
 # A1 installed-root interactive desktop, pinned WM, no OTA or test privileges.
 v12-a1-desktop = ["v12-installed-root"]
-# Compile the private OTA transport, not an activation switch. No boot path
-# constructs its writer without separately accredited hardware evidence.
-v12-native-ota-writer-dev = ["v12-installed-root"]
-# Test-only publication on a specifically tagged emulated NVMe and root.
-# Never include in a release or a normal installed-root build.
-v12-test-ota-guest-write = ["v12-native-ota-writer-dev"]
+# Updates (A2) on an installed v12 root: staged pair, trial, confirmation and
+# automatic rollback. Part of the live-usb profile; never entered on v11.
+v12-ota = ["v12-installed-root"]
+# The same writer, but only on a tagged emulated NVMe whose root carries a
+# marker, plus the QEMU rehearsals. Never include in a release.
+v12-test-ota-guest-write = ["v12-ota"]
 v12-test-ota-fail-health = ["v12-test-ota-guest-write"]
 # QEMU A2 pair fixture: identical runtime, distinct measured kernel ELF.
 v12-test-ota-kernel-generation-b = ["v12-test-ota-guest-write"]

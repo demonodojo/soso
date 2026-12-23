@@ -2057,8 +2057,26 @@ dice en qué punto está y `soso-update convertir --cancelar` retira la petició
 si aún no has reiniciado.
 
 No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
-se puede volver a v11**, y por ahora un disco v12 no recibe actualizaciones ni
-tiene GPU, audio o gestión de modelos.
+se puede volver a v11**, y por ahora v12 no tiene GPU, audio ni gestión de
+modelos. Hace falta además que el disco esté particionado con alineación de
+4 KiB; las instalaciones anteriores al 17 de diciembre de 2026 no lo están y la
+orden las rechaza.
+
+Después de estrenar v12, el arranque siguiente prepara la partición de arranque
+para las actualizaciones y reinicia una vez más por su cuenta. Las copias de
+versiones anteriores de v11 quedan en `/var/lib/soso-update-v11`; ya no sirven
+para volver atrás y se pueden borrar. A partir de ahí
+se actualiza como siempre, pero por SSH hay que pedir el permiso en cada orden:
+
+```
+capa SystemUpdate -- soso-update comprobar
+capa SystemUpdate -- soso-update aplicar
+reboot
+```
+
+La máquina reinicia sola un par de veces mientras instala. Si la versión nueva
+no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla;
+`soso-update revertir` todavía no existe en v12.
 
 **Mientras hay una actualización armada.** Desde que `aplicar` guarda la copia
 de vuelta atrás y hasta que reinicias, los programas y bibliotecas del sistema

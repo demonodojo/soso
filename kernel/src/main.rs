@@ -17,7 +17,7 @@ mod som_import;
 mod task;
 mod time;
 mod version;
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 mod ota_boot_identity;
 
 #[cfg(feature = "lxdde")]
@@ -50,7 +50,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
-    #[cfg(feature = "v12-native-ota-writer-dev")]
+    #[cfg(feature = "v12-ota")]
     ota_boot_identity::capture(boot_info);
 
     println!("soso {} ({})", version::version(), version::build());
@@ -216,6 +216,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // de arrancar `/bin/init`. Si una actualización se quedó a medias, nadie
     // puede consumir un `/lib` mezclado ni ejecutar un `/bin/init` que quizá
     // sea el nuevo con el resto viejo.
+    #[cfg(feature = "v12-ota")]
+    drivers::espnativa::preparar();
     #[cfg(feature = "drv-live-disk")]
     let pareja_coherente = drivers::txnaplica::recuperar();
     #[cfg(not(feature = "drv-live-disk"))]
@@ -344,7 +346,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 }
                 task::schedule();
             }
-            Err(e) => println!("V12_ROOT_TEST_INIT_FAILED {e}"),
+            Err(e) => {
+                println!("V12_ROOT_TEST_INIT_FAILED {e}");
+                // An update whose init does not even start can never be
+                // accredited. The next boot rolls it back: do not wait for
+                // somebody to switch the machine off.
+                #[cfg(feature = "v12-ota")]
+                if task::v12_io::a2_trial_admitted() {
+                    println!("V12_OTA_A2_TRIAL_HOPELESS_REBOOTING");
+                    arch::power::solicitar(true);
+                }
+            }
         }
         kshell::run();
     }

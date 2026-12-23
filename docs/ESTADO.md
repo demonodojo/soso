@@ -18,12 +18,13 @@ PR [#246](https://github.com/demonodojo/soso/pull/246): implementación
 candidata acumulada, alcance congelado y estabilización pendiente.
 No se acredita todavía el arranque instalado ni la migración física.
 Desde el 2026-12-23 el kernel normal (`live-usb`) arranca raíces v11 y v12
-instaladas según el superbloque; en v12, OTA y GPU deshabilitadas. Se sigue
+instaladas según el superbloque; en v12, GPU deshabilitada. Se sigue
 instalando v11.
 `soso-update convertir --experimental` convierte la raíz instalada al arrancar,
-con vuelta automática a v11 si no se acredita. Sólo probado en QEMU.
+con vuelta automática a v11 si no se acredita. Después la máquina prepara su
+ESP y recibe actualizaciones A2 con el kernel normal. Sólo probado en QEMU.
 Prioridad: CI completo, regresiones, copia/restauración verificadas
-y hardware desechable. A2 (OTA) y B (contenedores avanzados) se aplazan.
+y hardware desechable. B (contenedores avanzados) se aplaza.
 [Plan y criterios](PLAN-SOSOFS-V12-ROG.md).
 
 ## Ciclo B (sept 2026)

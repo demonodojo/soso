@@ -32,7 +32,7 @@ pub(crate) fn nvme_root_slot() -> Option<usize> { backend().and_then(LiveBackend
 
 /// Another NVMe disk also carries a SosoFS root. Discovery takes the first one
 /// it finds, so a new native transaction must not start until that is resolved.
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 fn another_nvme_root() -> bool {
     let Some(root) = nvme_root_slot() else { return true; };
     (0..2usize).filter(|&slot| slot != root && super::nvme::present_slot(slot)).any(|slot| {
@@ -585,9 +585,9 @@ impl BlockDevice for InstalledV12RootDev {
         // The entire aligned 4 KiB request is checked before any I/O. For
         // NVMe 4Kn this is a full native LBA, not read-modify-write.
         let LiveBackend::Nvme(nvme) = self.part.backend else { return Err(BlockError::Io); };
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         let slot = nvme as usize;
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         if native_recovery_open() {
             if absolute%8!=0 || crate::task::current_pid()!=0
                 || current_part(GPT_ROOT)!=Some(self.part) {return Err(BlockError::Io);}
@@ -598,7 +598,7 @@ impl BlockDevice for InstalledV12RootDev {
         }
         // Arming and PID-1 confirmation also hold the namespace lease, where
         // the ordinary writer is fenced: use the window, or fail if closed.
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         if absolute%8==0 {
             if let Some(result)=super::nvme::ota_root_write(slot,absolute/8,data) {
                 return result.map_err(|_|BlockError::Io);
@@ -612,14 +612,14 @@ impl BlockDevice for InstalledV12RootDev {
         if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() {
             return Err(BlockError::Io);
         }
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         if native_recovery_open() {
             if crate::task::current_pid()!=0 || current_part(GPT_ROOT)!=Some(self.part) {
                 return Err(BlockError::Io);
             }
             return super::nvme::ota_root_flush(slot).ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
-        #[cfg(feature = "v12-test-ota-guest-write")]
+        #[cfg(feature = "v12-ota")]
         if let Some(result)=super::nvme::ota_root_flush(slot) {
             return result.map_err(|_|BlockError::Io);
         }
@@ -661,6 +661,48 @@ impl BlockDevice for ConversionRootDev {
     fn flush(&mut self) -> Result<(), BlockError> {
         let slot = self.part.backend.nvme_slot().ok_or(BlockError::Io)?;
         crate::drivers::nvme::flush_slot(slot).map_err(|_| BlockError::Io)
+    }
+}
+
+/// Writer for the ESP of an accredited v12 root that is still in the layout of
+/// a classic installation. Only `espnativa` uses it, once per boot and before
+/// there is any process; on a native layout it cannot be obtained.
+#[cfg(feature = "v12-ota")]
+pub(crate) struct EspProvisioner { part: LivePart }
+
+/// None when this boot has nothing to prepare.
+#[cfg(feature = "v12-ota")]
+pub(crate) fn esp_provisioner() -> Result<Option<EspProvisioner>, &'static str> {
+    if cfg!(feature = "v12-test-ota-guest-write") || crate::task::current_pid() != 0
+        || !crate::task::v12_io::installed_root() || super::updslot::native_layout_detected()
+        || crate::task::v12_io::conversion_pending() != Some(false) {
+        return Ok(None);
+    }
+    if !super::nvme::ota_writer_admitted() { return Err("disk not admitted for updates"); }
+    let root = installed_v12_root(&root_dev().ok_or("no installed root")?)?;
+    let part = current_part(GPT_ESP).ok_or("missing installed ESP")?;
+    if part.backend != root.part.backend { return Err("ESP and root on different disks"); }
+    Ok(Some(EspProvisioner { part }))
+}
+
+#[cfg(feature = "v12-ota")]
+impl EspProvisioner {
+    pub(crate) fn first_lba(&self) -> u64 { self.part.first_lba }
+}
+
+#[cfg(feature = "v12-ota")]
+impl espfat_core::Sectores for EspProvisioner {
+    fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), espfat_core::FatError> {
+        self.part.read_sectors(lba, buf).map_err(|_| espfat_core::FatError::Io)
+    }
+    fn escribir(&mut self, lba: u64, buf: &[u8]) -> Result<(), espfat_core::FatError> {
+        let absolute = self.part.checked_lba(lba, buf.len()).map_err(|_| espfat_core::FatError::Io)?;
+        let LiveBackend::Nvme(slot) = self.part.backend else { return Err(espfat_core::FatError::Io); };
+        nvme_write_sectors(slot, absolute, buf).map_err(|_| espfat_core::FatError::Io)
+    }
+    fn vaciar(&mut self) -> Result<(), espfat_core::FatError> {
+        let slot = self.part.backend.nvme_slot().ok_or(espfat_core::FatError::Io)?;
+        crate::drivers::nvme::flush_slot(slot).map_err(|_| espfat_core::FatError::Io)
     }
 }
 
@@ -844,13 +886,13 @@ impl NativeOtaDecision {
         Ok(())
     }
 
-    #[cfg(feature="v12-test-ota-guest-write")]
+    #[cfg(feature="v12-ota")]
     pub(crate) fn mark_kernel_pair_booted(&self,bound:&soso_update_core::txn::bootrec::BoundBootRecord,
         lease:&crate::drivers::nvme::OtaNamespaceLease)->Result<(), &'static str> {
         use soso_update_core::txn::{bootrec::Decision,kernel_pair::{self,Phase}};
         if !native_recovery_open() || crate::task::current_pid()!=0
             || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
-            || !super::nvme::is_ota_guest_fixture() || current_part(GPT_ESP)!=Some(self.part)
+            || !super::nvme::ota_writer_admitted() || current_part(GPT_ESP)!=Some(self.part)
             || bound.decision().decision!=Decision::Armado {
             return Err("A2 kernel boot marker is not authorized");
         }
@@ -954,7 +996,7 @@ impl NativeOtaDecision {
 /// guest. `esp_write_sectors` stays closed for everything else. The FAT
 /// allocation is re-certified when a file is started (offset 0) and must be
 /// the extent found at boot; the byte range never leaves that extent.
-#[cfg(feature = "v12-test-ota-guest-write")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn write_native_stage(which:u64,slot:&espfat_core::Slot,offset:u64,data:&[u8])
     ->Result<(),BlockError> {
     let name:&[u8;3]=match which {
@@ -991,35 +1033,35 @@ pub(crate) fn write_native_stage(which:u64,slot:&espfat_core::Slot,offset:u64,da
 /// A one-shot, early-boot-only lease. PID 0 alone is insufficient:
 /// diagnostic shell/kernel code may also run under PID 0 after recovery.
 /// The state never returns to unopened during this boot.
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 static NATIVE_RECOVERY_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 static NATIVE_CONFIRMATION_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 static NATIVE_ARM_PHASE: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 static NATIVE_ARM_OWNER: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) struct NativeArmWindow { _private: () }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 impl Drop for NativeArmWindow {
     fn drop(&mut self) {
         NATIVE_ARM_OWNER.store(0,Ordering::Release);
         NATIVE_ARM_PHASE.store(2,Ordering::Release);
     }
 }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
     let pid=crate::task::current_pid();
     if pid<=1 || !protected_root() || !crate::task::v12_io::installed_root()
         || crate::task::v12_io::ota_quarantined() || crate::task::current_credentials().uid()!=0
-        || !super::nvme::is_ota_guest_fixture()
+        || !super::nvme::ota_writer_admitted()
         || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA
         || another_nvme_root() {
         return None;
@@ -1028,49 +1070,49 @@ pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
     NATIVE_ARM_OWNER.store(pid,Ordering::Release);
     Some(NativeArmWindow{_private:()})
 }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 fn native_arm_open(pid:u64)->bool {
     NATIVE_ARM_PHASE.load(Ordering::Acquire)==1
         && NATIVE_ARM_OWNER.load(Ordering::Acquire)==pid
 }
 
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) struct NativeConfirmationWindow { _private: () }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 impl Drop for NativeConfirmationWindow {
     fn drop(&mut self) { NATIVE_CONFIRMATION_PHASE.store(2,Ordering::Release); }
 }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn begin_native_confirmation()->Option<NativeConfirmationWindow> {
     if !protected_root() || !crate::task::v12_io::installed_root()
         || crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=1
-        || !super::nvme::is_ota_guest_fixture() {return None;}
+        || !super::nvme::ota_writer_admitted() {return None;}
     NATIVE_CONFIRMATION_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
     Some(NativeConfirmationWindow{_private:()})
 }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 fn native_confirmation_open()->bool {
     NATIVE_CONFIRMATION_PHASE.load(Ordering::Acquire)==1
 }
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn native_io_pid_allowed()->bool {
     let pid=crate::task::current_pid();
     pid==0 || (pid==1 && native_confirmation_open()) || native_arm_open(pid)
 }
-#[cfg(not(feature = "v12-native-ota-writer-dev"))]
+#[cfg(not(feature = "v12-ota"))]
 pub(crate) fn native_io_pid_allowed()->bool {crate::task::current_pid()==0}
 
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) struct NativeRecoveryWindow { _private: () }
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 impl Drop for NativeRecoveryWindow {
     fn drop(&mut self) { NATIVE_RECOVERY_PHASE.store(2, Ordering::Release); }
 }
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
     if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
         || crate::task::current_pid() != 0 { return None; }
@@ -1078,14 +1120,14 @@ pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
     Some(NativeRecoveryWindow { _private: () })
 }
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 fn native_recovery_open() -> bool { NATIVE_RECOVERY_PHASE.load(Ordering::Acquire) == 1 }
 
 /// Rehearse terminal publication under the namespace lease. Only the
 /// separate disposable-guest test feature may construct the writer, and
 /// only for a matching tagged emulated device and transaction marker.
 /// Return true if a test publication occurred; still require a reboot.
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     -> Result<bool, &'static str>
 {
@@ -1106,10 +1148,10 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     let (mailbox, meta) = slot.read_native_pair()?;
     boot_guard::idle_kernel_pair(&mailbox, &meta).map_err(|_| "kernel pair not idle")?;
     let guid = alloc::string::ToString::to_string(&slot.part.guid);
-    #[cfg(feature = "v12-test-ota-guest-write")]
-    if super::nvme::is_ota_guest_fixture() {
+    #[cfg(feature = "v12-ota")]
+    if super::nvme::ota_writer_admitted() {
         if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(before) {
-            if crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id) {
+            if crate::task::v12_io::ota_transaction_admitted(&guid,&bound.decision().id) {
                 let initial=crate::task::v12_io::boot_history_bound(&bound,&guid)
                     .map_err(|e| {
                         crate::println!("V12_OTA_A2_HISTORY_REJECTED: {e:?}");
@@ -1217,7 +1259,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 }
                 let mut writer=NativeDecisionWriter {
                     capability:fresh,lease:&lease,certified_failure_unit:4096,
-                    allowed_index:plan.slot_index(),owner_pid:0,wrote:false,fixture:true,
+                    allowed_index:plan.slot_index(),owner_pid:0,wrote:false,
                 };
                 let mut session=soso_update_core::txn::native_publish::BoundSession::default();
                 session.publish(&plan,&mut writer).map_err(|e| {
@@ -1352,7 +1394,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     {
         let mut writer=NativeDecisionWriter {
             capability:fresh, lease:&lease, certified_failure_unit:4096,
-            allowed_index:plan.slot_index(), owner_pid:0,wrote:false, fixture:true,
+            allowed_index:plan.slot_index(), owner_pid:0,wrote:false,
         };
         let mut session=soso_update_core::txn::native_publish::Session::default();
         session.publish(&plan,&mut writer).map_err(|e| {
@@ -1374,54 +1416,9 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     Ok(false)
 }
 
-/// Early boot entry point for the disposable native-A2 coordinator.
-/// A return value of false means that a durable decision was published or
-/// the evidence is ambiguous: do not start userspace before a fresh boot.
-#[cfg(feature = "v12-native-ota-writer-dev")]
-pub(crate) fn recuperar_native()->bool {
-    if !protected_root() || !crate::task::v12_io::installed_root() {
-        return true;
-    }
-    if crate::task::v12_io::ota_quarantined() || crate::task::current_pid()!=0 {
-        return false;
-    }
-    let Some(_window)=begin_native_recovery() else {
-        crate::println!("V12_OTA_RECOVERY_WINDOW_DENIED");
-        return false;
-    };
-    let slot=match NativeOtaDecision::certify() {
-        Ok(slot)=>slot,
-        Err(e)=>{
-            crate::println!("V12_OTA_RECOVERY_SLOT_REJECTED: {e}");
-            return false;
-        }
-    };
-    let before=match slot.read() {
-        Ok(bytes)=>bytes,
-        Err(e)=>{
-            crate::println!("V12_OTA_RECOVERY_DECISION_READ_FAILED: {e:?}");
-            return false;
-        }
-    };
-    match rehearse_native_terminal(&slot,&before) {
-        Ok(true)=>{
-            crate::println!("V12_OTA_RECOVERY_DECISION_PUBLISHED_REBOOT_REQUIRED");
-            false
-        }
-        Ok(false)=>true,
-        Err(e)=>{
-            crate::println!("V12_OTA_RECOVERY_QUARANTINED: {e}");
-            false
-        }
-    }
-}
-
-/// Private development backend. Only the certified decision allocation
-/// may be addressed. Only the disposable-QEMU test has a constructor;
-/// there is no production or syscall activation.
-/// A future hardware accreditation must bind the failure-unit evidence
-/// to the actual namespace before permitting construction.
-#[cfg(feature = "v12-native-ota-writer-dev")]
+/// Writer of the certified decision allocation, and of nothing else. Every
+/// operation rechecks the phase that allows it and the disk evidence.
+#[cfg(feature = "v12-ota")]
 #[allow(dead_code)]
 struct NativeDecisionWriter<'a> {
     capability: NativeOtaDecision,
@@ -1431,11 +1428,9 @@ struct NativeDecisionWriter<'a> {
     allowed_index: usize,
     owner_pid: u64,
     wrote: bool,
-    #[cfg(feature = "v12-test-ota-guest-write")]
-    fixture: bool,
 }
 
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 impl NativeDecisionWriter<'_> {
     fn check(&self) -> Result<(), ()> {
         use soso_update_core::txn::bootrec::BootLayout;
@@ -1461,10 +1456,7 @@ impl NativeDecisionWriter<'_> {
         let evidence = c.part.backend.nvme_slot()
             .and_then(crate::drivers::nvme::ota_atomic_evidence).ok_or(())?;
         if !evidence.permits_ordered_file(start) { return Err(()); }
-        // Still limited to the disposable emulated disk: this is transport
-        // support for real disks, not their activation.
-        #[cfg(feature = "v12-test-ota-guest-write")]
-        if !self.fixture || !crate::drivers::nvme::is_ota_guest_fixture() { return Err(()); }
+        if !crate::drivers::nvme::ota_writer_admitted() { return Err(()); }
         // Recheck identity, resize journal, GPT and FAT allocation before
         // every write. Cached LBAs never suffice for granting authority.
         let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
@@ -1478,11 +1470,12 @@ impl NativeDecisionWriter<'_> {
 /// Arm a fully staged native A2 transaction. Only the lock owner may call
 /// this disposable-guest entry point; all staging evidence and the old active
 /// root are re-read and certified before a single EFI slot is published.
-#[cfg(feature = "v12-test-ota-guest-write")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn arm_a2()->Result<(), &'static str> {
     use soso_update_core::txn::bootrec::BootLayout;
     let pid=crate::task::current_pid();
     let _arm=begin_native_arm().ok_or("A2 arm lease unavailable")?;
+    let _pause=crate::drivers::fb::pausar_vigilante();
     let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let slot=NativeOtaDecision::certify()?;
     if slot.layout!=BootLayout::Native {return Err("A2 requires the native 16 KiB decision file");}
@@ -1531,7 +1524,7 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     drop(root_window);
     let mut writer=NativeDecisionWriter{
         capability:fresh,lease:&lease,certified_failure_unit:4096,
-        allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,fixture:true,
+        allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
     let published=session.publish(&plan,&mut writer);
@@ -1554,17 +1547,18 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
 /// Full PID-1 A2 confirmation transaction. The root window and EFI namespace
 /// lease span the health recheck, durable journal advance and format-4 slot
 /// publication so managed files cannot change between certification steps.
-#[cfg(feature = "v12-test-ota-guest-write")]
+#[cfg(feature = "v12-ota")]
 pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
     use soso_update_core::RecordError;
     // An ordinary boot has nothing to accredit, and that is not a rejection.
     if !crate::task::v12_io::a2_trial_admitted() {return Ok(false);}
-    if crate::task::current_pid()!=1 || !super::nvme::is_ota_guest_fixture()
+    if crate::task::current_pid()!=1 || !super::nvme::ota_writer_admitted()
         || crate::drivers::txnlock::estado(crate::task::current_pid())!=soso_abi::TXN_LOCK_ARMADA {
-        return Err("A2 confirmation is PID-1 guest-only and requires the armed transaction lock");
+        return Err("A2 confirmation is PID-1 only and requires the armed transaction lock");
     }
     let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
+    let _pause=crate::drivers::fb::pausar_vigilante();
     let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let slot=NativeOtaDecision::certify()?;
     if slot.layout!=BootLayout::Native {return Ok(false);}
@@ -1583,7 +1577,7 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
         _=>return Ok(false),
     }
     let guid=alloc::string::ToString::to_string(&slot.part.guid);
-    if !crate::task::v12_io::ota_guest_fixture_matches(&guid,&bound.decision().id)
+    if !crate::task::v12_io::ota_transaction_admitted(&guid,&bound.decision().id)
         || !crate::task::v12_io::a2_trial_permit_active(&bound) {
         return Ok(false);
     }
@@ -1623,7 +1617,7 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     drop(root_window);
     let mut writer=NativeDecisionWriter{
         capability:fresh,lease:&lease,certified_failure_unit:4096,
-        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
+        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
     let published=session.publish(&plan,&mut writer);
@@ -1639,43 +1633,7 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     Ok(true)
 }
 
-/// PID-1-only format-4 confirmation publication. The certified plan must
-/// have been built after the init health gate and the durable journal
-/// transition. This remains available only in the disposable guest feature.
-#[cfg(feature = "v12-test-ota-guest-write")]
-pub(crate) fn publish_a2_confirmation(
-    plan:&soso_update_core::txn::native_publish::BoundCertifiedPublication)
-    ->Result<(), &'static str> {
-    use soso_update_core::txn::bootrec::{BoundBootRecord,Decision,BootLayout};
-    if !native_confirmation_open() || crate::task::current_pid()!=1
-        || !super::nvme::is_ota_guest_fixture()
-        || plan.current_record().decision!=Decision::Probando
-        || plan.prospective_record().decision().decision!=Decision::Confirmado
-        || plan.current_record().id!=plan.prospective_record().decision().id {
-        return Err("invalid A2 confirmation capability");
-    }
-    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
-    let fresh=NativeOtaDecision::certify()?;
-    if fresh.layout!=BootLayout::Native {return Err("A2 confirmation requires native decision layout");}
-    fresh.verify_native_idle_pair()?;
-    let before=fresh.read().map_err(|_|"A2 decision read failed")?;
-    let current=BoundBootRecord::pick(&before).map_err(|_|"A2 current decision invalid")?;
-    if current.decision().decision!=Decision::Probando
-        || current.decision().id!=plan.prospective_record().decision().id {
-        return Err("A2 decision changed before confirmation");
-    }
-    let mut writer=NativeDecisionWriter{
-        capability:fresh,lease:&lease,certified_failure_unit:4096,
-        allowed_index:plan.slot_index(),owner_pid:1,wrote:false,fixture:true,
-    };
-    let mut session=soso_update_core::txn::native_publish::BoundSession::default();
-    session.publish(plan,&mut writer).map_err(|e| {
-        crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
-        "A2 confirmation publication failed"
-    })
-}
-
-#[cfg(feature = "v12-native-ota-writer-dev")]
+#[cfg(feature = "v12-ota")]
 impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<'_> {
     fn read_image(&mut self) -> Result<alloc::vec::Vec<u8>, ()> {
         self.check()?;

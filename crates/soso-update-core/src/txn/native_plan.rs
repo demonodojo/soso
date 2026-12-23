@@ -39,6 +39,21 @@ pub fn preserve_empty_files(
     }
 }
 
+/// A release carries the mtime its files had on the build machine, which says
+/// nothing: a file that only differs in that is not rewritten.
+pub fn preserve_mtime_only(
+    before:&BTreeMap<String,FileImage>,
+    after:&mut BTreeMap<String,FileImage>,
+) {
+    for (path,image) in after.iter_mut() {
+        let Some(old)=before.get(path) else {continue;};
+        if old.content==image.content
+            && old.metadata==(FileMetadata{mtime:old.metadata.mtime,..image.metadata}) {
+            *image=old.clone();
+        }
+    }
+}
+
 /// Keep the currently running updater when a publisher deliberately omits it
 /// from the release pack. The process must remain available for the next OTA;
 /// if the release includes the path, its target image takes precedence.
@@ -355,6 +370,31 @@ mod tests {
         let changes=compare(&before,&after).unwrap();
         assert!(!changes.iter().any(|c|c.path=="etc/empty-local-state"));
         assert!(changes.iter().any(|c|c.path=="bin/old"&&c.kind==ChangeKind::Removed));
+    }
+
+    #[test]
+    fn a_different_mtime_alone_is_not_a_change() {
+        let before=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.0.0\n",0,0o644,1)),
+            ("bin/same".into(),image(b"same",0,0o755,1)),
+            ("bin/mode".into(),image(b"mode",0,0o644,1)),
+            ("bin/owner".into(),image(b"owner",7,0o755,1)),
+            ("bin/content".into(),image(b"old",0,0o755,1)),
+        ]);
+        let mut after=BTreeMap::from([
+            ("etc/soso-release".into(),image(b"version=1.1.0\n",0,0o644,9)),
+            ("bin/same".into(),image(b"same",0,0o755,9)),
+            ("bin/mode".into(),image(b"mode",0,0o755,9)),
+            ("bin/owner".into(),image(b"owner",0,0o755,9)),
+            ("bin/content".into(),image(b"new",0,0o755,9)),
+            ("bin/added".into(),image(b"added",0,0o755,9)),
+        ]);
+        preserve_mtime_only(&before,&mut after);
+        let changes=compare(&before,&after).unwrap();
+        let paths:Vec<&str>=changes.iter().map(|c|c.path.as_str()).collect();
+        assert_eq!(paths,["bin/added","bin/content","bin/mode","bin/owner","etc/soso-release"]);
+        // What does change takes the release metadata whole, mtime included.
+        assert_eq!(after["bin/mode"].metadata.mtime,9);
     }
 
     #[test]

@@ -227,23 +227,38 @@ pub(crate) fn ota_disabled() -> bool {
         || crate::task::v12_io::root_test()
 }
 
-/// Only the disposable A2 guest may write the separate kernel staging slots.
-/// The caller must own the update exclusion; production and installed hardware
-/// remain read-only even when these files are provisioned.
+/// An accredited v12 root whose ESP already has everything A2 needs.
+fn native_ota_ready() -> bool {
+    #[cfg(feature="v12-ota")]
+    {
+        native_layout_detected() && crate::task::v12_io::installed_root()
+            && !crate::task::v12_io::ota_quarantined()
+            && crate::task::v12_io::conversion_pending()==Some(false)
+            && crate::drivers::nvme::ota_writer_admitted()
+            && NATIVE_TXN.get().and_then(|s|*s).is_some()
+            && NEXT_KERNEL.get().and_then(|s|*s).is_some()
+            && NEXT_META.get().and_then(|s|*s).is_some()
+    }
+    #[cfg(not(feature="v12-ota"))]
+    { false }
+}
+
+/// The two staging slots of the next kernel, for the owner of the update
+/// exclusion on an installed v12 root. Nothing boots from them until armed.
 pub(crate) fn native_stage_write_allowed(which:u64)->bool {
     if !matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META) {
         return false;
     }
-    #[cfg(feature="v12-test-ota-guest-write")]
+    #[cfg(feature="v12-ota")]
     {
         native_layout_detected()
             && crate::task::v12_io::installed_root()
-            && crate::drivers::nvme::is_ota_guest_fixture()
+            && crate::drivers::nvme::ota_writer_admitted()
             && crate::drivers::txnlock::estado(crate::task::current_pid())==abi::TXN_LOCK_MIA
             && NEXT_KERNEL.get().and_then(|s|*s).is_some()
             && NEXT_META.get().and_then(|s|*s).is_some()
     }
-    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    #[cfg(not(feature="v12-ota"))]
     { false }
 }
 
@@ -285,7 +300,7 @@ pub fn write(which: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
     } else { None };
     let ok = crate::drivers::logbuf::run_without_capture(|| {
         // The generic ESP writer is closed on a native layout by design.
-        #[cfg(feature="v12-test-ota-guest-write")]
+        #[cfg(feature="v12-ota")]
         if staging {
             return crate::drivers::live_disk::write_native_stage(which,&slot,offset,data).is_ok()
                 && crate::drivers::live_disk::disk_flush().is_ok();
@@ -344,7 +359,8 @@ pub fn read(which: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
     if which==abi::UPD_WHICH_POLICY {
         if offset!=0 || out.len()!=abi::UPD_POLICY_SIZE {return Err(-abi::EINVAL);}
         out.fill(0);
-        let policy=if ota_disabled() {abi::UPD_POLICY_DISABLED} else {abi::UPD_POLICY_LEGACY};
+        let policy=if native_ota_ready() {abi::UPD_POLICY_NATIVE}
+            else if ota_disabled() {abi::UPD_POLICY_DISABLED} else {abi::UPD_POLICY_LEGACY};
         out[..policy.len()].copy_from_slice(policy);
         return Ok(out.len());
     }

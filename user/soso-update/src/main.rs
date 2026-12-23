@@ -66,15 +66,24 @@ fn main(args: &[String]) -> u8 {
     // Unknown older kernels keep the legacy path; a known disabled
     // policy or a malformed response never enables an update.
     match ota_policy() {
-        // Disposable A2 guest only: the kernel reports "disabled" for every
-        // native v12 root, which also fenced the native A2 branches of
-        // comprobar/aplicar. Let exactly those two through on a native
-        // layout. Detecting the layout reads SOSOTXN.BIN, so this needs
-        // SystemUpdate, granted per run by `capa SystemUpdate -- soso-update`
-        // (docs/PLAN-CAPACIDADES-SSH.md). The kernel still gates every A2
-        // write; A2 confirmation belongs to PID 1, so no saldar_acreditacion.
-        #[cfg(feature="v12-test-ota-guest-write")]
-        OtaPolicy::Disabled if matches!(cmd,"comprobar"|"aplicar") && native_layout_present() => {}
+        // Installed v12 root. Reading SOSOTXN.BIN needs SystemUpdate, which an
+        // SSH session gets per run with `capa SystemUpdate -- soso-update`
+        // (docs/PLAN-CAPACIDADES-SSH.md). The kernel gates every write and
+        // PID 1 confirms, so no saldar_acreditacion here.
+        OtaPolicy::Native => match cmd {
+            "comprobar" | "aplicar" if native_layout_present() => {}
+            "comprobar" | "aplicar" => {
+                println!("soso-update: hace falta permiso para actualizar el sistema");
+                println!("  prueba: capa SystemUpdate -- soso-update {cmd}");
+                return 1;
+            }
+            "help" | "--help" | "-h" => {}
+            "estado" => return estado_nativo(),
+            other => {
+                println!("soso-update: «{other}» todavía no existe con el disco en SosoFS v12");
+                return 1;
+            }
+        },
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
@@ -118,7 +127,7 @@ fn main(args: &[String]) -> u8 {
 /// la misma lectura y escribiendo los dos en la misma ranura, con lo que la
 /// vuelta atrás que acabábamos de prometer podía perderse—.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum OtaPolicy { Legacy, Disabled, Unreadable }
+enum OtaPolicy { Legacy, Native, Disabled, Unreadable }
 fn ota_policy() -> OtaPolicy {
     use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE};
     let mut bytes=[0;UPD_POLICY_SIZE];
@@ -126,7 +135,7 @@ fn ota_policy() -> OtaPolicy {
     parse_ota_policy(n,&bytes)
 }
 fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
-    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY};
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY,UPD_POLICY_NATIVE};
     if n==-(soso_abi::EINVAL as i64) || n==-(soso_abi::ENOTSUP as i64) {
         return OtaPolicy::Legacy; // additive selector on an older kernel
     }
@@ -134,6 +143,7 @@ fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
     let exact=|value:&[u8]|bytes.starts_with(value)&&bytes[value.len()..].iter().all(|&b|b==0);
     if exact(UPD_POLICY_DISABLED) {OtaPolicy::Disabled}
     else if exact(UPD_POLICY_LEGACY) {OtaPolicy::Legacy}
+    else if exact(UPD_POLICY_NATIVE) {OtaPolicy::Native}
     else {OtaPolicy::Unreadable}
 }
 
@@ -152,6 +162,9 @@ mod a1_policy_tests {
         bytes[..UPD_POLICY_LEGACY.len()].copy_from_slice(UPD_POLICY_LEGACY);
         assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Legacy);
         assert_eq!(parse_ota_policy(16,&bytes),OtaPolicy::Unreadable);
+        bytes.fill(0);
+        bytes[..soso_abi::UPD_POLICY_NATIVE.len()].copy_from_slice(soso_abi::UPD_POLICY_NATIVE);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Native);
         assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
         assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
     }
@@ -324,16 +337,16 @@ fn cmd_convertir(args:&[String])->u8 {
         Conversion::Hecha|Conversion::APrueba=>{println!("este disco ya está en SosoFS v12");return 0;}
         Conversion::NoDisponible=>{
             println!("soso-update: aquí no se puede convertir el disco");
-            println!("  hace falta soso instalado en un NVMe y un kernel que sepa hacerlo");
+            println!("  hace falta soso instalado en un NVMe, con el particionado alineado a 4 KiB,");
+            println!("  y un kernel que sepa hacerlo");
             return 1;
         }
     }
-    // Una raíz v12 todavía no recibe actualizaciones: sin decirlo, quien
-    // convierta se queda en esta versión sin saberlo.
+    // Sin vuelta atrás y con cosas por hacer: que nadie llegue sin saberlo.
     if !tiene("--experimental") {
         println!("soso-update: la conversión a SosoFS v12 es experimental");
-        println!("  después, esta máquina no podrá actualizarse con soso-update ni volver a v11,");
-        println!("  y todavía no tiene GPU, audio ni gestión de modelos");
+        println!("  una vez que arranque bien no se puede volver a v11,");
+        println!("  y v12 todavía no tiene GPU, audio ni gestión de modelos");
         println!("  si aun así la quieres: soso-update convertir --experimental");
         return 1;
     }
@@ -349,7 +362,7 @@ fn cmd_convertir(args:&[String])->u8 {
     if !tiene("--yes") {
         println!("El próximo arranque convertirá el disco del sistema a SosoFS v12 y reiniciará.");
         println!("Si v12 no llega a funcionar, el siguiente arranque vuelve solo a v11.");
-        println!("Una vez que arranque bien no hay vuelta a v11 ni actualizaciones.");
+        println!("Una vez que arranque bien no hay vuelta a v11.");
         print!("¿Convertir? [s/N] ");
         let resp:String=match libsoso::linea::Lector::new().siguiente() {
             Ok(Some(t))=>t.trim().into(),
@@ -384,6 +397,35 @@ mod conversion_tests {
     }
 }
 
+/// Lo que se sabe de las actualizaciones en un disco v12. La decisión sólo la
+/// lee quien puede actualizar; lo demás es público.
+fn estado_nativo()->u8 {
+    if let Some(r)=read_release() {println!("versión: soso {} ({})",r.version,fecha_humana(&r.fecha));}
+    mostrar_conversion();
+    let mut raw=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
+    if sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut raw)!=raw.len() as i64 {
+        println!("última actualización: para verla, capa SystemUpdate -- soso-update estado");
+        return 0;
+    }
+    use soso_update_core::txn::bootrec::{BoundBootRecord,Decision};
+    match BoundBootRecord::pick(&raw) {
+        Ok(bound)=>{
+            let r=bound.decision();
+            let como=match r.decision {
+                Decision::Armado=>"preparada; se instala al reiniciar",
+                Decision::Probando=>"instalada, a prueba",
+                Decision::Confirmado=>"instalada y confirmada",
+                Decision::Revertir=>"deshaciéndose",
+                Decision::Revertido=>"deshecha; sigue la versión anterior",
+                _=>"sin decisión",
+            };
+            println!("última actualización: {} → {}, {como}",r.version_anterior,r.version_nueva);
+        }
+        Err(_)=>println!("última actualización: ninguna desde que el disco es v12"),
+    }
+    0
+}
+
 fn native_layout_present()->bool {
     let mut image=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
     sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut image)==image.len() as i64
@@ -414,7 +456,6 @@ fn cmd_comprobar(args: &[String]) -> u8 {
                 metadata.len(),soso_update_core::hex_sha256(&raw)),
             Err(e)=>{println!("soso-update: {e}");return 1;},
         }
-        println!("OTA nativa A2: preflight disponible; escritura de producción aún deshabilitada.");
     }
     let release = read_release();
     match &release {
@@ -656,7 +697,7 @@ fn cmd_aplicar(args: &[String]) -> u8 {
         match native_prepare_and_arm_a2(&opts,&man,&man_bytes) {
             Ok(())=>{
                 println!("soso-update: operación A2 durable y armada.");
-                println!("  Reinicia para que el shim instale el kernel nuevo y el kernel aplique el rootfs.");
+                println!("  Reinicia con «reboot»: la máquina reinicia sola un par de veces más mientras la instala.");
                 return 0;
             }
             Err(e)=>{
@@ -1084,6 +1125,7 @@ fn native_target_inventory(
     if files.len()!=release.len() {return Err("el manifiesto y metadata.release.rec no describen el mismo inventario");}
     soso_update_core::txn::native_plan::preserve_empty_files(before,&mut files);
     soso_update_core::txn::native_plan::preserve_active_updater(before,&mut files);
+    soso_update_core::txn::native_plan::preserve_mtime_only(before,&mut files);
     Ok(files)
 }
 
@@ -1703,7 +1745,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let mut measured=soso_abi::OtaKernelIdentity::default();
     let n=sys::ota_kernel_identity(&mut measured);
     if n!=core::mem::size_of::<soso_abi::OtaKernelIdentity>() as i64 || measured.size==0 {
-        return Err("el kernel no proporciona identidad medida en este invitado A2".into());
+        return Err("el kernel no ha podido medirse a sí mismo; no actualizo".into());
     }
     let old_kernel=Contenido{size:measured.size,hash:soso_update_core::hex_of(measured.sha256)};
     // A1 release identities were generated before the kernel digest was

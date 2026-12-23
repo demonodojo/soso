@@ -74,6 +74,15 @@ fn install_release(image: &Path, dir: &Path, newer: Option<&Path>) -> Result<(),
     let tree = dir.join("conversion-release");
     let _ = std::fs::remove_dir_all(&tree);
     std::fs::create_dir_all(tree.join("etc")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(tree.join("lib/soso")).map_err(|e| e.to_string())?;
+    std::fs::copy(crate::project_root().join(crate::ROOTFS_SHIM), tree.join("lib/soso/bootx64.efi"))
+        .map_err(|e| format!("shim: {e}"))?;
+    if newer.is_some() {
+        // The disk was installed by an older tree; the updater goes with the kernel.
+        std::fs::create_dir_all(tree.join("bin")).map_err(|e| e.to_string())?;
+        std::fs::copy(crate::project_root().join("rootfs/bin/soso-update"), tree.join("bin/soso-update"))
+            .map_err(|e| format!("soso-update: {e}"))?;
+    }
     std::fs::write(tree.join("etc/soso-release"), format!("version={VERSION}\nbuild=conversion\nfecha=2026-12-23\n"))
         .and_then(|_| std::fs::write(tree.join("etc/conversion-marca.txt"), "de la actualización\n"))
         .map_err(|e| e.to_string())?;
@@ -109,6 +118,117 @@ fn install_release(image: &Path, dir: &Path, newer: Option<&Path>) -> Result<(),
     Ok(())
 }
 
+/// The ESP of the image, relative to its first sector. Fails after `writes`.
+struct Esp { file: std::fs::File, offset: u64, writes: usize }
+impl Esp {
+    fn open(image: &Path, writes: usize) -> Result<espfat_core::Volumen<Self>, String> {
+        let first = gpt_part_lba(image, 1).ok_or("sin ESP")?;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(image).map_err(|e| e.to_string())?;
+        espfat_core::Volumen::abrir(Self { file, offset: first * 512, writes }).map_err(|e| format!("ESP: {e:?}"))
+    }
+}
+impl espfat_core::Sectores for Esp {
+    fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), espfat_core::FatError> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(buf, self.offset + lba * 512).map_err(|_| espfat_core::FatError::Io)
+    }
+    fn escribir(&mut self, lba: u64, buf: &[u8]) -> Result<(), espfat_core::FatError> {
+        use std::os::unix::fs::FileExt;
+        self.writes = self.writes.checked_sub(1).ok_or(espfat_core::FatError::Io)?;
+        self.file.write_all_at(buf, self.offset + lba * 512).map_err(|_| espfat_core::FatError::Io)
+    }
+}
+
+const BOOT_DIR: [[u8; 8]; 2] = [*b"EFI     ", *b"BOOT    "];
+
+/// Leave the ESP as older installations have it: another shim and none of the
+/// slots that only v12 uses.
+fn age_esp(image: &Path) -> Result<(), String> {
+    let mut old = std::fs::read(crate::project_root().join(crate::ROOTFS_SHIM)).map_err(|e| e.to_string())?;
+    old.extend_from_slice(&[0; 1024]);
+    let mut vol = Esp::open(image, usize::MAX)?;
+    for ext in [b"BIN", b"MET"] {
+        if vol.existe(b"SOSONXT ", ext) { vol.borrar(b"SOSONXT ", ext).map_err(|e| format!("{e:?}"))?; }
+    }
+    vol.publicar(&BOOT_DIR, b"BOOTX64 ", b"EFI", &old, None).map_err(|e| format!("shim antiguo: {e:?}"))?;
+    let mut map = vec![0; vol.bytes_mapa()];
+    vol.sanear(&mut map).map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
+
+/// Power lost while the shim is being renewed: one FAT copy already reserves
+/// clusters that the other one still shows as free.
+fn cut_esp(image: &Path) -> Result<(), String> {
+    let shim = std::fs::read(crate::project_root().join(crate::ROOTFS_SHIM)).map_err(|e| e.to_string())?;
+    match Esp::open(image, 1)?.publicar(&BOOT_DIR, b"BOOTX64 ", b"EFI", &shim, None) {
+        Err(espfat_core::FatError::Io) => Ok(()),
+        other => Err(format!("la renovación del shim no se cortó: {other:?}")),
+    }
+}
+
+/// A complete release for a v12 root, as `cargo xtask release` makes it, plus
+/// `changes`, placed inside the guest.
+fn native_release(image: &Path, name: &str, version: &str, changes: &[(&str, &[u8])])
+    -> Result<(), String> {
+    use soso_update_core::{hash::hex_sha256, manifest::{FileEntry, Manifest}, pack::pack_rootfs_con, semver};
+    use soso_update_core::txn::metadata::{FileMetadata, release::ReleaseMetadata};
+    let rootfs = crate::project_root().join("rootfs");
+    let esp = gpt_part_lba(image, 1).ok_or("sin ESP")?;
+    let active = crate::fat32_write::find_root_kernel_name(image, esp)?;
+    let mut kernel = crate::fat32_write::read_root_file(image, esp, &active).map_err(|e| e.to_string())?;
+    // Same code, another identity: the loader ignores what follows the ELF.
+    kernel.extend_from_slice(version.as_bytes());
+    let (mut pack, mut files) = pack_rootfs_con(&rootfs, |p| p != "bin/soso-update").map_err(|e| e.to_string())?;
+    let mut metadata = std::collections::BTreeMap::new();
+    for f in files.iter().filter(|f| soso_update_core::es_administrada(&f.path)) {
+        let m = crate::release::native_file_metadata(&rootfs.join(&f.path)).map_err(|e| format!("{}: {e}", f.path))?;
+        metadata.insert(f.path.clone(), m);
+    }
+    for (path, data) in changes {
+        files.retain(|f| f.path != *path);
+        files.push(FileEntry { path: (*path).into(), offset: pack.len() as u64, size: data.len() as u64, hash_hex: hex_sha256(data) });
+        pack.extend_from_slice(data);
+        let mode = if path.starts_with("bin/") { 0o755 } else { 0o644 };
+        metadata.insert((*path).into(), FileMetadata { uid: 0, gid: 0, mode, mtime: 1 });
+    }
+    metadata.insert("etc/soso-release".into(), FileMetadata { uid: 0, gid: 0, mode: 0o644, mtime: 1 });
+    let manifest = Manifest {
+        version: semver::parse(version).ok_or("versión")?,
+        version_raw: version.into(),
+        build: name.into(),
+        fecha: "2026-12-23".into(),
+        kernel_hash: hex_sha256(&kernel),
+        kernel_size: kernel.len() as u64,
+        pack_hash: hex_sha256(&pack),
+        pack_size: pack.len() as u64,
+        compat: Some(soso_update_core::Compat {
+            arch: "x86_64".into(),
+            perfil: "live-usb".into(),
+            drivers: vec!["nvme".into(), "live-disk".into()],
+            abi: soso_abi::ABI_VERSION,
+            fs: soso_update_core::compat::FS_FORMATO.into(),
+            min_shim: soso_update_core::compat::SHIM_VERSION,
+            min_recuperador: soso_update_core::compat::RECUPERADOR_VERSION,
+        }),
+        files,
+    };
+    manifest.validate().map_err(|e| format!("manifiesto: {e}"))?;
+    let manifest = manifest.format();
+    let sidecar = ReleaseMetadata::new(manifest.as_bytes(), metadata).and_then(|m| m.format(manifest.as_bytes()))
+        .map_err(|e| format!("metadata.release.rec: {e:?}"))?;
+    let mut editor = sosofs::migration::OfflineV12::open(A2Root::open(image, true)?, sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut view = editor.authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o022);
+    let target = format!("/var/{name}");
+    view.create(&target, &[], 1, 0o755, true).map_err(|e| format!("{target}: {e:?}"))?;
+    for (file, data) in [("manifest.txt", manifest.as_bytes()), ("metadata.release.rec", &sidecar[..]),
+        ("kernel-x86_64", &kernel[..]), ("rootfs.pack", &pack[..])] {
+        view.replace_or_create_regular(&format!("{target}/{file}"), data, 1, 0o644)
+            .map_err(|e| format!("{file}: {e:?}"))?;
+    }
+    Ok(())
+}
+
 struct Machine<'a> { code: &'a Path, vars: PathBuf, dir: &'a Path, key: &'a Path }
 impl Machine<'_> {
     fn boot(&self, image: &Path, name: &str) -> Result<(Matar, PathBuf), String> {
@@ -140,7 +260,7 @@ impl Machine<'_> {
         esperar_en_fichero(&serial, ready, LIMIT).map_err(|e| format!("{name}: {e}; ver {}", serial.display()))?;
         // Typed text is echoed: the end mark is the shell's answer, not the input.
         let out = ssh_guion_hasta(self.key, SSH_PORT, &format!("{script}\nconvfin\n"),
-            Duration::from_secs(300), "convfin: no existe")?;
+            Duration::from_secs(1200), "convfin: no existe")?;
         for w in wanted {
             if !out.contains(w) { return Err(format!("{name}: falta «{w}» en la sesión: {out}")); }
         }
@@ -166,6 +286,7 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
     let disk = dir.join("nvme-conversion.img");
     crate::copy_sparse(installed, &disk);
     install_release(&disk, dir, newer)?;
+    age_esp(&disk)?;
 
     pc.session(&disk, "actualizar", "sosh —",
         &format!("echo conservado > {KEEP}\nsoso-update convertir\nsoso-update aplicar --local {RELEASE} --forzar"),
@@ -218,17 +339,56 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
         if !log.contains(mark) { return Err(format!("estrenar: falta «{mark}»")); }
     }
     expect(&disk, State::Native, "tras acreditarse")?;
-    let serial = pc.session(&disk, "segundo", "V12_CANDIDATE_SHELL_READY",
-        &format!("cat {KEEP}"), &["conservado"])?;
-    if std::fs::read_to_string(&serial).map_err(|e| e.to_string())?.contains("V12_CONVERSION_") {
-        return Err("un v12 acreditado no debe tocar la conversión".into());
+    step("v12 arranca, se acredita y conserva los datos");
+
+    cut_esp(&disk)?;
+    pc.until_restart(&disk, "preparar", &["V12_ESP_FAT_REPAIRED", "V12_ESP_SHIM_RENEWED",
+        "V12_ESP_CLASSIC_HISTORY_ASIDE", "V12_ESP_READY"])?;
+    let shim = std::fs::read(crate::project_root().join(crate::ROOTFS_SHIM)).map_err(|e| e.to_string())?;
+    let esp = gpt_part_lba(&disk, 1).ok_or("sin ESP")?;
+    if crate::fat32_write::read_in_dir(&disk, esp, &[*b"EFI        ", *b"BOOT       "], b"BOOTX64 EFI")? != shim {
+        return Err("la máquina no renovó su cargador".into());
     }
+    step("tras un corte a mitad, la máquina prepara sola su partición de arranque");
+
+    native_release(&disk, "actualiza-v12", "9.8.8", &[("etc/conversion-marca.txt", b"de la primera en v12\n")])?;
+    let serial = pc.session(&disk, "segundo", "V12_CANDIDATE_SHELL_READY",
+        &format!("cat {KEEP}\nsoso-update aplicar --local /var/actualiza-v12\n\
+            capa SystemUpdate -- soso-update aplicar --local /var/actualiza-v12"),
+        &["conservado", "hace falta permiso", "operación A2 durable y armada"])?;
+    let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
+    if log.contains("V12_CONVERSION_") || log.contains("V12_ESP_") {
+        return Err("un v12 ya preparado no debe tocar la conversión ni la ESP".into());
+    }
+    pc.until_restart(&disk, "v12-aplicar", &["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED"])?;
+    let serial = pc.session(&disk, "v12-prueba", "V12_OTA_A2_PAIR_CONFIRMED",
+        &format!("cat {KEEP}\ncat /etc/conversion-marca.txt\ncapa SystemUpdate -- soso-update estado"),
+        &["conservado", "de la primera en v12", "9.8.8, instalada y confirmada"])?;
+    // Certifying the pair holds the machine for longer than the desktop's own
+    // deadline: that must not cost the user their session.
+    if std::fs::read_to_string(&serial).map_err(|e| e.to_string())?.contains("no dio señales de vida") {
+        return Err("acreditar la actualización cerró el escritorio".into());
+    }
+    step("actualización en v12: instalada, reiniciada sola y confirmada");
+
+    native_release(&disk, "actualiza-rota", "9.8.9",
+        &[("etc/conversion-marca.txt", b"de la rota\n"), ("bin/init", b"esto no es un ejecutable\n")])?;
+    pc.session(&disk, "v12-rota", "V12_CANDIDATE_SHELL_READY",
+        "capa SystemUpdate -- soso-update aplicar --local /var/actualiza-rota", &["operación A2 durable y armada"])?;
+    pc.until_restart(&disk, "v12-rota-aplicar", &["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED"])?;
+    // Nobody can accredit it, and nobody has to switch it off either.
+    pc.until_restart(&disk, "v12-rota-prueba", &["V12_GPT_INIT_UNUSABLE", "V12_OTA_A2_TRIAL_BOOT_ADMITTED",
+        "V12_OTA_A2_TRIAL_HOPELESS_REBOOTING"])?;
+    pc.until_restart(&disk, "v12-rota-revertir", &["V12_OTA_A2_TRIAL_ALREADY_CONSUMED_REVERTING"])?;
+    pc.until_restart(&disk, "v12-rota-restaurar", &["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED"])?;
+    pc.session(&disk, "v12-restaurada", "V12_CANDIDATE_SHELL_READY",
+        &format!("cat {KEEP}\ncat /etc/conversion-marca.txt\ncapa SystemUpdate -- soso-update estado"),
+        &["conservado", "de la primera en v12", "9.8.9, deshecha"])?;
+    step("una versión que no arranca se deshace sola");
     let report = sosofs::migration::check_v12(Root::open(&disk, None)?, sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e| format!("fsck v12: {e:?}"))?;
     println!("      fsck v12: {} ficheros y directorios, {} bloques sin dueño", report.inodes, report.unreferenced_blocks);
     std::fs::remove_file(&disk).map_err(|e| e.to_string())?;
-    step("v12 arranca, se acredita, conserva los datos y vuelve a arrancar");
-
     for (image, name, what) in [(&cut, "corte", "corte durante la conversión: vuelve solo a v11"),
         (&trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes")] {
         pc.until_restart(image, &format!("{name}-vuelta"), &["V12_CONVERSION_UNDONE"])?;
@@ -254,6 +414,7 @@ pub(crate) fn run_only() -> Result<(), String> {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
     let (code, _) = crate::ovmf_paths().ok_or("no encuentro OVMF")?;
+    crate::build_user();
     crate::build_image_with_profile(&crate::drivers::preset_live_usb(), true);
     run(&code, &dir.join("OVMF_VARS.fd"), &dir, &dir.join("nvme-target.img"), &root.join("target/soso_test_key"),
         Some(&root.join("target/kernel/x86_64-soso/debug/kernel")))

@@ -54,6 +54,11 @@ pub struct InodeFacts {
     pub executable: bool,
 }
 
+/// Whether a regular file starting with these bytes gets mode 0755.
+pub fn is_executable(head: &[u8]) -> bool {
+    head.starts_with(b"\x7fELF") || head.starts_with(b"#!")
+}
+
 /// Walk the legacy tree read-only and record paths and executability for
 /// every reachable inode. Bounded by `limit` inodes; a directory reached
 /// twice is corruption (v11 has no directory hard links).
@@ -78,7 +83,7 @@ pub fn classify<D: BlockDevice>(dev: &mut D, limit: usize) -> Result<BTreeMap<u6
                 let mut head = [0u8; 4];
                 let n = size.min(4);
                 fs.read_file_range(child, 0, n, &mut head)?;
-                head[..n].starts_with(b"\x7fELF") || head[..n].starts_with(b"#!")
+                is_executable(&head[..n])
             };
             if st.file_type == FT_DIR { queue.push_back((child, path.clone())); }
             facts.insert(child, InodeFacts { paths: alloc::vec![path], executable });

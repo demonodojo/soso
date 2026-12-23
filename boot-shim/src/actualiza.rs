@@ -60,9 +60,8 @@ fn registro() -> Result<Option<soso_update_core::txn::bootrec::BootRecord>, Stri
 
 const KERNEL: &CStr16 = cstr16!("kernel-x86_64");
 
-/// A2 native kernel-pair coordinator. The production shim is deliberately
-/// read-only; only the explicitly selected disposable-test build can mutate
-/// the ESP or publish a rollback request.
+/// A2 native kernel-pair coordinator: backs up and installs the staged kernel,
+/// or restores the previous one, as the decision and the pair record say.
 pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
     use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
     let bound=BoundBootRecord::pick(raw).map_err(|e|format!("registro A2 inválido: {e:?}"))?;
@@ -72,7 +71,6 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
     let pair=pair.map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
     pair.validate_for(&bound).map_err(|e|format!("par kernel A2 no ligado al registro: {e:?}"))?;
 
-    #[cfg(feature="a2-test-writer")]
     {
         use kernel_pair::{Phase,ShimAction};
         let action=kernel_pair::shim_action(bound.decision().decision,pair.phase)
@@ -134,22 +132,6 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
             }
         }
         Ok(())
-    }
-    #[cfg(not(feature="a2-test-writer"))]
-    {
-        use soso_update_core::txn::bootrec::Decision;
-        match bound.decision().decision {
-            Decision::Confirmado if pair.phase==kernel_pair::Phase::Confirmed
-                || pair.phase==kernel_pair::Phase::Booted => {
-                    let _=read_active_kernel(&pair.new_kernel)?;
-                    Ok(())
-                }
-            Decision::Revertido if pair.phase==kernel_pair::Phase::Restored => {
-                let _=read_active_kernel(&pair.old_kernel)?;
-                Ok(())
-            }
-            _=>Err("OTA A2 EFI writer disabled in this build".into()),
-        }
     }
 }
 
@@ -229,13 +211,11 @@ fn restore_old_kernel(pair:&soso_update_core::txn::kernel_pair::Record)->Result<
     Ok(())
 }
 
-#[cfg(feature="a2-test-writer")]
 fn restore_old_or_verify(pair:&soso_update_core::txn::kernel_pair::Record)->Result<(),String> {
     if read_active_kernel(&pair.old_kernel).is_ok() {return Ok(());}
     restore_old_kernel(pair)
 }
 
-#[cfg(feature="a2-test-writer")]
 fn restore_native_old_and_mark(before:&[u8],pair:soso_update_core::txn::kernel_pair::Record)
     ->Result<(),String> {
     use soso_update_core::txn::kernel_pair::Phase;
@@ -255,7 +235,6 @@ fn restore_native_old_and_mark(before:&[u8],pair:soso_update_core::txn::kernel_p
     Ok(())
 }
 
-#[cfg(feature="a2-test-writer")]
 fn install_native_kernel(before:&[u8],pair:soso_update_core::txn::kernel_pair::Record)
     ->Result<(),String> {
     use soso_update_core::txn::kernel_pair::Phase;
@@ -273,7 +252,6 @@ fn install_native_kernel(before:&[u8],pair:soso_update_core::txn::kernel_pair::R
     Ok(())
 }
 
-#[cfg(feature="a2-test-writer")]
 fn publish_native_revert(raw:&[u8],bound:&soso_update_core::txn::bootrec::BoundBootRecord)
     ->Result<Vec<u8>,String> {
     use soso_update_core::txn::bootrec::{BoundBootPublication,BoundBootRecord,Decision,NATIVE_SLOT_SIZE};

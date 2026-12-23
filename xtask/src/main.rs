@@ -197,7 +197,6 @@ fn main() {
             // hardware; the production shim and OTA policy remain read-only.
             unsafe {
                 std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
-                std::env::set_var("SOSO_A2_TEST_SHIM","1");
             }
             test_install::run(true);
         }
@@ -206,7 +205,6 @@ fn main() {
             // previous full run. For iterating; the full suite is the gate.
             unsafe {
                 std::env::set_var("SOSO_V12_TEST_OTA_GUEST_WRITE","1");
-                std::env::set_var("SOSO_A2_TEST_SHIM","1");
             }
             let only = std::env::args().nth(2);
             if let Err(e) = test_install::run_a2_lifecycles_only(only.as_deref()) {
@@ -971,8 +969,7 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
         .unwrap_or_else(|| root.join("target/kernel/x86_64-soso/debug/kernel"));
     // The disposable OTA writer builds must measure the exact compact ELF
     // placed in the ESP. Strip before packaging, never after booting.
-    let kernel_elf = if feats.iter().any(|f| f == "v12-test-ota-guest-write"
-        || f == "v12-native-ota-writer-dev") {
+    let kernel_elf = if feats.iter().any(|f| f == "v12-test-ota-guest-write") {
         assert!(std::env::var_os("SOSO_KERNEL_ELF").is_none(),
             "A2 fixture requires the freshly built development ELF");
         let dir = root.join("target");
@@ -1001,9 +998,6 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // llegó a ejecutarnos. bootx64.efi se sustituye por el shim tras generar
     // la imagen (el builder no permite pisar sus ficheros internos).
     let shim = build_boot_shim(&root);
-    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(), Ok("1")) {
-        assert!(shim.is_some(), "A2 fixture requires its experimental UEFI shim");
-    }
     if let Some(ref shim) = shim {
         // Allocate the shim at its actual size. After building, exchange its
         // directory allocation with the builder's real BOOTX64.EFI.
@@ -1084,11 +1078,6 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
         "--target-dir".to_string(),
         target_dir.to_str().unwrap().to_string(),
     ];
-    // This feature is never enabled in release images by default. It exists
-    // solely for disposable QEMU A2 guest fixtures.
-    if matches!(std::env::var("SOSO_A2_TEST_SHIM").as_deref(),Ok("1")) {
-        args.extend(["--features".into(),"a2-test-writer".into()]);
-    }
     let status=cmd.args(&args).status();
     if !matches!(&status, Ok(s) if s.success()) {
         eprintln!(
@@ -1099,6 +1088,24 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
     }
     let efi = target_dir.join("x86_64-unknown-uefi/release/boot-shim.efi");
     efi.exists().then_some(efi)
+}
+
+/// The shim also travels in the rootfs: a machine that converts itself to
+/// SosoFS v12 renews its own from there (kernel/src/drivers/espnativa.rs).
+pub(crate) const ROOTFS_SHIM: &str = "rootfs/lib/soso/bootx64.efi";
+fn stage_boot_shim(root: &Path) {
+    let dest = root.join(ROOTFS_SHIM);
+    let Some(shim) = build_boot_shim(root) else {
+        // Never ship the shim of another build.
+        let _ = std::fs::remove_file(&dest);
+        return;
+    };
+    std::fs::create_dir_all(dest.parent().unwrap()).expect("crear rootfs/lib/soso");
+    if std::fs::read(&dest).ok() != std::fs::read(&shim).ok() {
+        std::fs::copy(&shim, &dest).expect("copiar el shim al rootfs");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).expect("permisos del shim");
 }
 
 /// Install the shim by exchanging the two already allocated EFI files.
@@ -1211,6 +1218,7 @@ pub(crate) fn build_user() -> bool {
     if !status.success() {
         exit(status.code().unwrap_or(1));
     }
+    stage_boot_shim(&root);
     let out = root.join("target/user/x86_64-soso-user/release");
     let bin = root.join("rootfs/bin");
     std::fs::create_dir_all(&bin).expect("no se pudo crear rootfs/bin");

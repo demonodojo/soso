@@ -1296,7 +1296,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         features.clear();
     }
     if guest_write { features.push("v12-test-ota-guest-write"); }
-    else if terminal_rehearsal { features.push("v12-native-ota-writer-dev"); }
+    else if terminal_rehearsal { features.push("v12-ota"); }
     let profile=if a1 {crate::drivers::preset_live_usb()} else {crate::drivers::profile_from_env_or_args()};
     let boot=crate::build_image_with_extra_features(&profile,false,&features);
     let launch_disk=|disk:&Path, serial:&Path, name:&str| -> Result<Matar,String> {

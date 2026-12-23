@@ -180,10 +180,10 @@ actual. La implementación ha avanzado después de aquella nota de sólo lectura
   prueba, receipt de un solo uso, confirmación PID 1 y publicación terminal están
   implementados en rutas explícitas del invitado desechable.
 
-**Restricciones que siguen vigentes:** el escritor del shim sólo se compila con
-`a2-test-writer`; las escrituras del kernel y la publicación de decisiones A2 siguen
-bajo `v12-test-ota-guest-write`. El shim normal continúa en sólo lectura. No se ha
-habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
+**Restricciones de entonces (levantadas en QEMU por R3, 2026-12-23):** el
+escritor del shim y las escrituras A2 del kernel sólo existían en compilaciones
+de prueba. Ahora van en `live-usb` con la feature `v12-ota`, antes llamada
+`v12-native-ota-writer-dev`. La ROG sigue sin tocarse.
 
 **Estado de aceptación pendiente antes de estabilizar:**
 
@@ -454,15 +454,36 @@ también lo ejercita aunque no tenga `rustc`.
   siguiente vuelve a v11. Tras acreditarla no hay vuelta.
   La ESP no se toca: pasarla a la disposición nativa corresponde a R3, después
   de la acreditación, porque un kernel sobre v11 rechaza esa disposición.
-  Hasta R3 la máquina convertida no recibe actualizaciones: la orden exige
-  `--experimental` y no debe usarse en la ROG.
+  La orden exige `--experimental` y no debe usarse en la ROG hasta cerrar R5.
   Hecha en QEMU el 2026-12-23 (`cargo xtask test-conversion`, también dentro de
   `test-install`); sin prueba en placa.
-- [ ] **R3. OTA A2 en el kernel normal**, fuera de la feature de pruebas.
+- [x] **R3. OTA A2 en el kernel normal**, fuera de la feature de pruebas.
+  `live-usb` incluye `v12-ota`: el kernel aplica, confirma y deshace, y reinicia
+  solo entre pasos. Una máquina recién convertida conserva la ESP y el shim de
+  v11, así que el arranque siguiente a la acreditación la prepara
+  (`drivers/espnativa.rs`): renueva el shim desde `/lib/soso/bootx64.efi`, que
+  ahora viaja en cada release, reserva `SOSONXT.*` y, como último paso, amplía
+  `SOSOTXN.BIN`. Cada fichero cambia con un solo sector de directorio
+  (`Volumen::publicar` en `espfat-core`) y `sanear` repara antes de certificar
+  las FAT desparejadas por un corte. Antes de convertir se comprueba que habrá
+  sitio en la ESP. Hecha en QEMU con `cargo xtask test-conversion`; sin prueba
+  en placa. El historial de actualizaciones de v11 se aparta a
+  `/var/lib/soso-update-v11` (ya no sirve para volver atrás) y el registro
+  nativo empieza en blanco. Una versión cuyo `init` no arranca se deshace sola:
+  la raíz se monta igual y el arranque de prueba reinicia sin esperar a nadie.
+  Los permisos de una release salen de la política del sistema, no del equipo
+  que compila, y una fecha distinta no cuenta como cambio. Queda fuera:
+  `revertir` a mano en v12 y renovar el shim en una máquina ya preparada.
+  Mejorable: preparar una actualización tarda unos 3 min en QEMU, y
+  acreditarla detiene la máquina unos 30 s una sola vez.
 - [ ] **R4. Uso habitual en v12:** GPU para `ask` y el compositor, importación y
   borrado de modelos, audio y apagado, con capacidades concedidas por servicio.
   Sin esto `ask` iría por CPU en la ROG.
 - [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
+  **Bloqueo conocido para la ROG:** su raíz empieza en el sector 393250, a 2
+  sectores de un múltiplo de 4 KiB, y el kernel rechaza así cualquier v12. Hay
+  que decidir entre realinear al convertir (se mueve toda la raíz, con copia
+  previa en otra partición) o admitir la desalineación en discos de 512 B.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 

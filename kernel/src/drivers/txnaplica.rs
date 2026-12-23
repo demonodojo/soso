@@ -19,10 +19,10 @@ use crate::drivers::espfat;
 pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 
 /// Recover or admit the early A2 boot transition before userspace starts.
-/// On a v12 root, production kernels keep OTA disabled and perform no write.
+/// A step of an update that ends in a new decision restarts the machine.
 pub fn recuperar() -> bool {
     if crate::task::v12_io::root_test() {
-        #[cfg(feature = "v12-native-ota-writer-dev")]
+        #[cfg(feature = "v12-ota")]
         if crate::task::v12_io::installed_root() {
             let Some(_window) = crate::drivers::live_disk::begin_native_recovery() else {
                 crate::println!("V12_OTA_BOOT_REJECTED: early recovery lease unavailable");
@@ -57,11 +57,11 @@ fn recuperar_v12_readonly() -> bool {
                 Ok(bytes) => {
                     crate::println!("V12_OTA_ESP_CERTIFIED");
                     if let Err(e) = slot.verify_native_pair(&bytes) {
-                        #[cfg(feature = "v12-native-ota-writer-dev")]
+                        #[cfg(feature = "v12-ota")]
                         if e == "decision or release floor" {
                             match crate::drivers::live_disk::rehearse_native_terminal(&slot, &bytes) {
                                 Ok(false) => {
-                                    #[cfg(feature = "v12-test-ota-guest-write")]
+                                    #[cfg(feature = "v12-ota")]
                                     if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(&bytes) {
                                         if crate::task::v12_io::a2_trial_permit_active(&bound) {
                                             crate::println!("V12_OTA_A2_TRIAL_BOOT_ADMITTED");
@@ -72,8 +72,11 @@ fn recuperar_v12_readonly() -> bool {
                                 },
                                 Ok(true) => {
                                     // Keep this boot quarantined even after
-                                    // a successful test write. Only a new
-                                    // boot can admit the durable decision.
+                                    // a successful write. Only a new boot
+                                    // can admit the durable decision.
+                                    #[cfg(not(feature = "v12-test-ota-guest-write"))]
+                                    crate::arch::power::solicitar(true);
+                                    #[cfg(feature = "v12-test-ota-guest-write")]
                                     return false;
                                 }
                                 Err(reason) => crate::println!("V12_OTA_TERMINAL_REHEARSAL_REJECTED: {reason}"),
@@ -109,7 +112,7 @@ fn recuperar_v12_readonly() -> bool {
                                 Ok(report)=>{
                                     // The shim cannot check it once a successor has
                                     // been staged over the pair record.
-                                    #[cfg(feature = "v12-native-ota-writer-dev")]
+                                    #[cfg(feature = "v12-ota")]
                                     if crate::ota_boot_identity::measured().is_some_and(|m|
                                         report.closed_kernel.as_ref()!=Some(&m)) {
                                         crate::println!("V12_OTA_BOOT_REJECTED: A2 running kernel differs from the closed operation");
@@ -293,13 +296,13 @@ pub(super) fn copias(dir: &str) -> (String, String) {
 }
 
 /// PID 1 accredits the pair it just booted. A classic root closes its own
-/// transaction; on v12 only a disposable A2 trial may be confirmed, after the
-/// kernel health checks have completed. All other v12 builds reject it.
+/// transaction; on v12 only an admitted A2 trial may be confirmed, after the
+/// kernel health checks have completed.
 pub fn confirmar() -> bool {
     if !crate::task::v12_io::root_test() {
         return super::txnclasica::confirmar();
     }
-    #[cfg(feature = "v12-test-ota-guest-write")]
+    #[cfg(feature = "v12-ota")]
     {
         match crate::drivers::live_disk::confirm_a2_trial_after_health() {
             Ok(confirmed)=>confirmed,
@@ -309,7 +312,7 @@ pub fn confirmar() -> bool {
             }
         }
     }
-    #[cfg(not(feature = "v12-test-ota-guest-write"))]
+    #[cfg(not(feature = "v12-ota"))]
     {
         false
     }

@@ -41,6 +41,8 @@ pub mod otalog;
 pub mod txnaplica;
 #[cfg(feature = "v12-installed-root")]
 pub mod conversion;
+#[cfg(feature = "v12-ota")]
+pub mod espnativa;
 #[cfg(feature = "drv-live-disk")]
 mod txnclasica;
 pub mod txnlock;
