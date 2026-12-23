@@ -32,25 +32,30 @@ struct Disco {
     fallar_copia_de: Option<String>,
     /// Devuelve basura al releer esta ruta: simula lo que no llegó a disco.
     releer_mal: Option<String>,
+    /// Existe pero no se deja leer.
+    ilegible: Option<String>,
     fallar_registro: bool,
 }
 
 impl Almacen for Disco {
-    fn leer_sistema(&mut self, ruta: &str) -> Option<Vec<u8>> {
-        self.sistema.get(ruta).cloned()
+    fn medir_sistema(&mut self, ruta: &str) -> Result<Option<Contenido>, ()> {
+        if self.ilegible.as_deref() == Some(ruta) {
+            return Err(());
+        }
+        Ok(self.sistema.get(ruta).map(|d| Contenido::de(d)))
     }
-    fn guardar_copia(&mut self, punto: TxnId, ruta: &str, datos: &[u8]) -> Result<(), ()> {
+    fn copiar(&mut self, punto: TxnId, ruta: &str) -> Result<(), ()> {
         if self.fallar_copia_de.as_deref() == Some(ruta) {
             return Err(());
         }
-        self.copias.insert((punto.to_hex(), ruta.into()), datos.to_vec());
+        self.copias.insert((punto.to_hex(), ruta.into()), self.sistema.get(ruta).cloned().ok_or(())?);
         Ok(())
     }
-    fn releer_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Vec<u8>> {
+    fn medir_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Contenido> {
         if self.releer_mal.as_deref() == Some(ruta) {
-            return Some(b"lo que de verdad quedo en disco".to_vec());
+            return Some(Contenido::de(b"lo que de verdad quedo en disco"));
         }
-        self.copias.get(&(punto.to_hex(), ruta.into())).cloned()
+        self.copias.get(&(punto.to_hex(), ruta.into())).map(|d| Contenido::de(d))
     }
     fn guardar_punto(&mut self, p: &Punto) -> Result<(), ()> {
         if self.fallar_registro {
@@ -164,11 +169,18 @@ fn una_copia_que_desaparece_impide_armar() {
     impl soso_update_core::txn::aplicador::Sistema for Ver<'_> {
         fn leer(
             &mut self,
+            _de: soso_update_core::txn::aplicador::De,
+            _ruta: &str,
+        ) -> Option<Vec<u8>> {
+            panic!("verificar mide, no carga ficheros enteros")
+        }
+        fn medir(
+            &mut self,
             de: soso_update_core::txn::aplicador::De,
             ruta: &str,
-        ) -> Option<Vec<u8>> {
+        ) -> Option<Contenido> {
             (de == soso_update_core::txn::aplicador::De::Respaldo)
-                .then(|| self.0.releer_copia(self.1, ruta))
+                .then(|| self.0.medir_copia(self.1, ruta))
                 .flatten()
         }
         fn escribir(&mut self, _r: &str, _d: &[u8]) -> Result<(), ()> {
@@ -288,4 +300,14 @@ fn una_candidata_que_ya_fallo_se_reconoce() {
     assert!(!candidata_fallida(Decision::Revertido, "0.3.0", "0.3.1"));
     assert!(!candidata_fallida(Decision::Confirmado, "0.3.0", "0.3.0"));
     assert!(!candidata_fallida(Decision::Revertido, "", ""));
+}
+
+/// Tomar un error de lectura por una ausencia haría que volver atrás borrara
+/// un fichero que estaba ahí.
+#[test]
+fn un_fichero_ilegible_no_es_un_fichero_ausente() {
+    let mut d = disco();
+    d.ilegible = Some("bin/sosh".into());
+    assert_eq!(crear(&mut d), Err(CrearError::Copia("bin/sosh".into())));
+    assert!(d.puntos.is_empty());
 }

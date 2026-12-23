@@ -31,43 +31,43 @@ pub trait Store: Reader {
     fn replace_existing(&mut self,path:&str,data:&[u8])->Result<(),()>;
     fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()>;
     fn fence_uncertain(&mut self);
-    /// Metadata-aware backends must read a regular, unaliased file and its
-    /// metadata in one consistent snapshot; None means the path is absent
+    /// Metadata-aware backends must measure a regular, unaliased file and its
+    /// metadata in one consistent snapshot, in bounded chunks; None means the path is absent
     /// with an existing valid parent, never an unreadable or aliased path.
-    fn active_image(&mut self,_path:&str,_max:usize)->Result<Option<FileImage>,()> {Err(())}
+    fn active_image(&mut self,_path:&str,_max:u64)->Result<Option<FileImage>,()> {Err(())}
     /// Atomically compare the complete old image and publish the new image
     /// or absence in one durable CoW transaction, with the same parent and
     /// no links, ACL loss, or unrelated inode changes. No partial metadata
     /// updates may become visible after a cut. Unsupported backends fail.
+    /// The new bytes come from a retained copy in the operation directory
+    /// (absolute path): the backend copies them in bounded chunks and must
+    /// abandon the transaction unless what it copied is exactly the image.
     fn publish_image(&mut self,_path:&str,_expected:Option<&FileImage>,
-        _target:Option<(&[u8],FileMetadata)>)->Result<(),()> {Err(())}
+        _target:Option<(&str,&FileImage)>)->Result<(),()> {Err(())}
 }
 
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub struct FileImage {
-    pub data:Vec<u8>,
-    pub metadata:FileMetadata,
-}
+/// Measured identity of a file, never its bytes.
+pub use super::native_plan::FileImage;
 
 fn image_matches(image:Option<&FileImage>,content:Option<&Contenido>,
     metadata:Option<&FileMetadata>)->bool {
     match (image,content,metadata) {
         (None,None,None)=>true,
-        (Some(i),Some(c),Some(m))=>i.metadata==*m && matches(&i.data,c),
+        (Some(i),Some(c),Some(m))=>i.metadata==*m && i.content==*c,
         _=>false,
     }
 }
-fn image_bound(e:&super::journal::Entrada)->Result<usize,Error> {
-    let before=e.respaldo.as_ref().map(bounded).transpose()?.unwrap_or(0);
-    let after=e.nuevo.as_ref().map(bounded).transpose()?.unwrap_or(0);
-    Ok(before.max(after))
+/// Largest size the journal allows for a path in either generation.
+fn image_bound(e:&super::journal::Entrada)->u64 {
+    e.respaldo.iter().chain(&e.nuevo).map(|c|c.size).max().unwrap_or(0)
 }
 fn matches(data:&[u8], c:&Contenido)->bool {
     data.len() as u64==c.size && crate::hex_sha256(data)==c.hash
 }
-fn bounded(c:&Contenido)->Result<usize,Error> {
-    if c.size>history::MAX_BACKUP as u64 {return Err(Error::Limit);}
-    Ok(c.size as usize)
+/// Only the content-only entry point loads whole files; the allocation is the
+/// backend's, and fails cleanly if it does not fit.
+fn in_memory(c:&Contenido)->Result<usize,Error> {
+    usize::try_from(c.size).map_err(|_|Error::Limit)
 }
 fn copies(store:&mut impl Store,base:&str)->Result<[Option<Vec<u8>>;2],Error> {
     Ok([
@@ -103,7 +103,9 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         return Err(Error::Decision);
     }
     let dirs=store.directories().map_err(|_|Error::Io)?;
-    if dirs.len()!=1 || dirs[0]!=record.dir {return Err(Error::Unsupported);}
+    // The metadata-aware path certifies the operation named by the decision
+    // and tolerates others beside it; the content-only one never did.
+    if !dirs.contains(&record.dir) || (metadata.is_none() && dirs.len()!=1) {return Err(Error::Unsupported);}
     let base=format!("{}/{}",history::BASE,record.dir);
     let j=select(&copies(store,&base)?)?;
     if j.id!=record.id || j.version_nueva!=record.version_nueva
@@ -127,7 +129,7 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         .map_err(|_|Error::Io)?.ok_or(Error::Point)?;
     Punto::parse(&p).map_err(|_|Error::Point)?.validar_inventario_nativo(&j,guid)
         .map_err(|_|Error::Point)?;
-    if j.entradas.is_empty() || j.entradas.len()>16384 || j.format().len()>history::MAX_RECORD {
+    if j.entradas.is_empty() || j.entradas.len()>history::MAX_ENTRADAS || j.format().len()>history::MAX_RECORD {
         return Err(Error::Limit);
     }
     let raw=store.read(&format!("{base}/metadata.native.rec"),history::MAX_RECORD)
@@ -145,7 +147,6 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         (Some(_),None)=>return Err(Error::Journal),
         (None,None)=>{},
     }
-    let mut total=0u64;
     let mut has_release=false;
     for e in &j.entradas {
         // Keep the content-only API restricted to replacements.
@@ -155,19 +156,18 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
         }
         let old=e.respaldo.as_ref();
         let new=e.nuevo.as_ref();
-        for c in [old,new].into_iter().flatten() {
-            total=total.checked_add(c.size).ok_or(Error::Limit)?;
-            if total>256*1024*1024 {return Err(Error::Limit);}
-            bounded(c)?;
-        }
         for (de,c,forward) in [(De::Respaldo,old,false),(De::Preparado,new,true)] {
             if let Some(c)=c {
-                let bytes=store.read(&source(&base,de,&e.path),bounded(c)?)
+                let path=source(&base,de,&e.path);
+                let copy=store.measure(&path,c.size)
                     .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
-                if !matches(&bytes,c) {return Err(Error::Evidence(e.path.clone()));}
-                if e.path=="etc/soso-release" && (bytes.len()>4096
-                    || !release_matches(record,&bytes,forward)) {
-                    return Err(Error::Evidence(e.path.clone()));
+                if copy!=*c {return Err(Error::Evidence(e.path.clone()));}
+                if e.path=="etc/soso-release" {
+                    let bytes=store.read(&path,4096)
+                        .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
+                    if !matches(&bytes,c) || !release_matches(record,&bytes,forward) {
+                        return Err(Error::Evidence(e.path.clone()));
+                    }
                 }
             }
         }
@@ -178,13 +178,13 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
             has_release=true;
         }
         let (old_ok,new_ok)=if let Some(m)=metadata {
-            let active=store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+            let active=store.active_image(&e.path,image_bound(e)).map_err(|_|Error::Io)?;
             (image_matches(active.as_ref(),old,m.before(&e.path)),
              image_matches(active.as_ref(),new,m.after(&e.path)))
         } else {
             let old=old.ok_or(Error::Journal)?;
             let new=new.ok_or(Error::Journal)?;
-            let active=store.active(&e.path,bounded(old)?.max(bounded(new)?))
+            let active=store.active(&e.path,in_memory(old)?.max(in_memory(new)?))
                 .map_err(|_|Error::Io)?.ok_or_else(||Error::Evidence(e.path.clone()))?;
             (matches(&active,old),matches(&active,new))
         };
@@ -207,7 +207,7 @@ fn preflight<S:Store>(store:&mut S,record:&BootRecord,guid:&str,
 struct Adapter<'a,S> { store:&'a mut S, base:String, durable:Journal, touched:bool,
     metadata:Option<&'a NativeMetadata> }
 impl<S:Store> Adapter<'_,S> {
-    fn mutate_image(&mut self,path:&str,data:Option<&[u8]>)->Result<(),()> {
+    fn mutate_image(&mut self,path:&str,copy:Option<(&str,&Contenido)>)->Result<(),()> {
         let m=self.metadata.ok_or(())?;
         let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
         let old=e.respaldo.as_ref();
@@ -217,18 +217,19 @@ impl<S:Store> Adapter<'_,S> {
             TxnState::Revirtiendo=>(old,m.before(path)),
             _=>return Err(()),
         };
-        let target=match (data,want,meta) {
-            (Some(d),Some(c),Some(m)) if matches(d,c)=>Some((d,*m)),
+        let target=match (copy,want,meta) {
+            (Some((from,d)),Some(c),Some(m)) if d==c=>
+                Some((from,FileImage{content:c.clone(),metadata:*m})),
             (None,None,None)=>None,
             _=>return Err(()),
         };
-        let bound=image_bound(e).map_err(|_|())?;
+        let bound=image_bound(e);
         let current=self.store.active_image(path,bound)?;
         if image_matches(current.as_ref(),want,meta) {return Ok(());}
         if !image_matches(current.as_ref(),old,m.before(path))
             && !image_matches(current.as_ref(),new,m.after(path)) {return Err(());}
         self.touched=true;
-        self.store.publish_image(path,current.as_ref(),target)?;
+        self.store.publish_image(path,current.as_ref(),target.as_ref().map(|(from,image)|(*from,image)))?;
         let actual=self.store.active_image(path,bound)?;
         if !image_matches(actual.as_ref(),want,meta) {return Err(());}
         Ok(())
@@ -238,16 +239,28 @@ impl<S:Store> Sistema for Adapter<'_,S> {
     fn leer(&mut self,de:De,path:&str)->Option<Vec<u8>> {
         let e=self.durable.entradas.iter().find(|e|e.path==path)?;
         let c=match de {De::Preparado=>e.nuevo.as_ref()?,De::Respaldo=>e.respaldo.as_ref()?};
-        self.store.read(&source(&self.base,de,path),bounded(c).ok()?).ok().flatten()
+        self.store.read(&source(&self.base,de,path),in_memory(c).ok()?).ok().flatten()
+    }
+    fn medir(&mut self,de:De,path:&str)->Option<Contenido> {
+        let e=self.durable.entradas.iter().find(|e|e.path==path)?;
+        let c=match de {De::Preparado=>e.nuevo.as_ref()?,De::Respaldo=>e.respaldo.as_ref()?};
+        self.store.measure(&source(&self.base,de,path),c.size).ok().flatten()
+    }
+    fn poner(&mut self,de:De,path:&str,c:&Contenido)->Result<(),Fallo> {
+        if self.metadata.is_none() {return aplicador::poner_en_memoria(self,de,path,c);}
+        aplicador::comprobar(self,de,path,c)?;
+        let from=source(&self.base,de,path);
+        self.mutate_image(path,Some((&from,c))).map_err(|_|Fallo::Escritura(path.into()))
     }
     fn escribir(&mut self,path:&str,data:&[u8])->Result<(),()> {
-        if self.metadata.is_some() {return self.mutate_image(path,Some(data));}
+        // Metadata-aware operations publish through poner, never raw bytes.
+        if self.metadata.is_some() {return Err(());}
         let e=self.durable.entradas.iter().find(|e|e.path==path).ok_or(())?;
         let old=e.respaldo.as_ref().ok_or(())?;
         let new=e.nuevo.as_ref().ok_or(())?;
         let want=if self.durable.estado==TxnState::Revirtiendo {old} else if self.durable.estado==TxnState::Aplicando {new} else {return Err(());};
         if !matches(data,want) {return Err(());}
-        let current=self.store.active(path,bounded(old).map_err(|_|())?.max(bounded(new).map_err(|_|())?))?.ok_or(())?;
+        let current=self.store.active(path,in_memory(old).map_err(|_|())?.max(in_memory(new).map_err(|_|())?))?.ok_or(())?;
         if matches(&current,want) {return Ok(());}
         if !matches(&current,old) && !matches(&current,new) {return Err(());}
         self.touched=true;
@@ -366,11 +379,11 @@ fn run_inner<S:Store>(store:&mut S,record:&BootRecord,guid:&str,active_kernel:&C
             let c=if forward {e.nuevo.as_ref()} else {e.respaldo.as_ref()};
             let ok=if let Some(m)=metadata {
                 let meta=if forward {m.after(&e.path)} else {m.before(&e.path)};
-                let actual=adapter.store.active_image(&e.path,image_bound(e)?).map_err(|_|Error::Io)?;
+                let actual=adapter.store.active_image(&e.path,image_bound(e)).map_err(|_|Error::Io)?;
                 image_matches(actual.as_ref(),c,meta)
             } else {
                 let c=c.ok_or(Error::Journal)?;
-                let bytes=adapter.store.active(&e.path,bounded(c)?).map_err(|_|Error::Io)?
+                let bytes=adapter.store.active(&e.path,in_memory(c)?).map_err(|_|Error::Io)?
                     .ok_or_else(||Error::Evidence(e.path.clone()))?;
                 matches(&bytes,c)
             };
@@ -413,6 +426,9 @@ mod tests {
                 b=>Ok(b.cloned()),
             }
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<Contenido>,history::HistoryError> {
+            Ok(self.read(path,max as usize)?.map(|b|content(&b)))
+        }
     }
     impl Store for Mem {
         fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
@@ -427,21 +443,23 @@ mod tests {
             self.history.insert(path.into(),data.to_vec());self.step()
         }
         fn fence_uncertain(&mut self) {self.fenced=true;}
-        fn active_image(&mut self,path:&str,max:usize)->Result<Option<FileImage>,()> {
+        fn active_image(&mut self,path:&str,max:u64)->Result<Option<FileImage>,()> {
             match (self.active.get(path),self.metadata.get(path)) {
-                (Some(data),Some(metadata)) if data.len()<=max=>
-                    Ok(Some(FileImage{data:data.clone(),metadata:*metadata})),
+                (Some(data),Some(metadata)) if data.len() as u64<=max=>
+                    Ok(Some(FileImage{content:content(data),metadata:*metadata})),
                 (None,None)=>Ok(None),
                 _=>Err(()),
             }
         }
         fn publish_image(&mut self,path:&str,expected:Option<&FileImage>,
-            target:Option<(&[u8],FileMetadata)>)->Result<(),()> {
-            if self.fenced || self.active_image(path,usize::MAX)?.as_ref()!=expected {return Err(());}
+            target:Option<(&str,&FileImage)>)->Result<(),()> {
+            if self.fenced || self.active_image(path,u64::MAX)?.as_ref()!=expected {return Err(());}
             match target {
-                Some((data,metadata))=>{
-                    self.active.insert(path.into(),data.to_vec());
-                    self.metadata.insert(path.into(),metadata);
+                Some((from,image))=>{
+                    let data=self.history.get(from).cloned().ok_or(())?;
+                    if content(&data)!=image.content {return Err(());}
+                    self.active.insert(path.into(),data);
+                    self.metadata.insert(path.into(),image.metadata);
                 }
                 None=>{self.active.remove(path);self.metadata.remove(path);}
             }

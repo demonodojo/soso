@@ -107,6 +107,14 @@ fn recuperar_v12_readonly() -> bool {
                             match crate::task::v12_io::boot_history_bound(&bound,
                                 &alloc::string::ToString::to_string(&guid)) {
                                 Ok(report)=>{
+                                    // The shim cannot check it once a successor has
+                                    // been staged over the pair record.
+                                    #[cfg(feature = "v12-native-ota-writer-dev")]
+                                    if crate::ota_boot_identity::measured().is_some_and(|m|
+                                        report.closed_kernel.as_ref()!=Some(&m)) {
+                                        crate::println!("V12_OTA_BOOT_REJECTED: A2 running kernel differs from the closed operation");
+                                        return false;
+                                    }
                                     if let Some(expected)=&report.referenced_kernel {
                                         if let Err(e)=slot.verify_retained_kernel(expected) {
                                             crate::println!("V12_OTA_BOOT_REJECTED: A2 {e}");

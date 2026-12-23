@@ -87,6 +87,29 @@ pub struct Contenido {
     pub hash: String,
 }
 
+impl Contenido {
+    pub fn de(datos: &[u8]) -> Self {
+        Self { size: datos.len() as u64, hash: crate::hex_sha256(datos) }
+    }
+}
+
+/// Mide un contenido por tramos: un fichero grande nunca entra entero en RAM.
+#[derive(Default)]
+pub struct Medidor {
+    hasher: crate::hash::Hasher,
+    size: u64,
+}
+
+impl Medidor {
+    pub fn tramo(&mut self, datos: &[u8]) {
+        self.hasher.update(datos);
+        self.size += datos.len() as u64;
+    }
+    pub fn fin(self) -> Contenido {
+        Contenido { size: self.size, hash: self.hasher.finish_hex() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entrada {
     pub accion: Accion,

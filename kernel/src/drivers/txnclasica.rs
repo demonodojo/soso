@@ -18,9 +18,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use soso_update_core::txn::aplicador::{self, De, Sistema};
+use soso_update_core::txn::aplicador::{self, De, Fallo, Sistema};
 use soso_update_core::txn::bootrec::Decision;
-use soso_update_core::txn::journal::Journal;
+use soso_update_core::txn::journal::{Contenido, Journal, Medidor};
 use soso_update_core::txn::punto::Punto;
 use soso_update_core::txn::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
 
@@ -309,6 +309,34 @@ impl Sistema for Vfs {
             .map_err(|_| ())
     }
 
+    fn medir(&mut self, de: De, rel: &str) -> Option<Contenido> {
+        let ino = crate::vfs::resolve(&self.ruta(de, rel)).ok()?;
+        por_tramos(ino, |_| Ok(())).ok()
+    }
+
+    /// Por tramos: un fichero como `bin/rustc` no tiene por qué caber en el
+    /// montón del kernel. Si se corta a medias, el diario aún no ha avanzado y
+    /// el arranque siguiente repite este mismo fichero desde el principio.
+    fn poner(&mut self, de: De, rel: &str, c: &Contenido) -> Result<(), Fallo> {
+        match self.medir(de, rel) {
+            None if de == De::Preparado => return Err(Fallo::FaltaPreparado(rel.into())),
+            None => return Err(Fallo::FaltaRespaldo(rel.into())),
+            Some(m) if m != *c => return Err(Fallo::HashDistinto(rel.into())),
+            Some(_) => {}
+        }
+        self.escribir(rel, &[]).map_err(|_| Fallo::Escritura(rel.into()))?;
+        let copiar = || {
+            let origen = crate::vfs::resolve(&self.ruta(de, rel)).map_err(|_| ())?;
+            let destino = crate::vfs::resolve(&format!("/{rel}")).map_err(|_| ())?;
+            let mtime = crate::time::wall_secs();
+            por_tramos(origen, |t| crate::vfs::append_file(destino, t, mtime).map_err(|_| ()))
+        };
+        match copiar() {
+            Ok(m) if m == *c => Ok(()),
+            _ => Err(Fallo::Escritura(rel.into())),
+        }
+    }
+
     fn borrar(&mut self, rel: &str) -> Result<(), ()> {
         let destino = format!("/{rel}");
         let Some((dir, nombre)) = split_padre(&destino) else {
@@ -325,6 +353,23 @@ impl Sistema for Vfs {
     fn guardar_diario(&mut self, j: &Journal) -> Result<(), ()> {
         escribir_diario(&self.dir, j)
     }
+}
+
+/// Recorre un fichero en tramos de 1 MiB (múltiplo de bloque) y lo mide.
+fn por_tramos(ino: u64, mut usar: impl FnMut(&[u8]) -> Result<(), ()>) -> Result<Contenido, ()> {
+    const TRAMO: usize = 1024 * 1024;
+    let total = usize::try_from(crate::vfs::stat_inode(ino).map_err(|_| ())?.size.get()).map_err(|_| ())?;
+    let mut buf = alloc::vec![0u8; total.min(TRAMO)];
+    let mut medidor = Medidor::default();
+    let mut hecho = 0;
+    while hecho < total {
+        let n = (total - hecho).min(TRAMO);
+        crate::vfs::read_file_range(ino, hecho, n, &mut buf[..n]).map_err(|_| ())?;
+        medidor.tramo(&buf[..n]);
+        usar(&buf[..n])?;
+        hecho += n;
+    }
+    Ok(medidor.fin())
 }
 
 fn parent_of(path: &str) -> &str {

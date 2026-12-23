@@ -102,7 +102,7 @@ fn native_path(path:&str)->bool {
 
 fn inventory_hash(j:&super::journal::Journal)->Result<String,MetadataError> {
     j.validate_native().map_err(|_|MetadataError::Inventory)?;
-    if j.entradas.is_empty() || j.entradas.len()>16384 {
+    if j.entradas.is_empty() || j.entradas.len()>super::history::MAX_ENTRADAS {
         return Err(MetadataError::Inventory);
     }
     // Bind immutable identity, action, paths, both content hashes and
@@ -280,7 +280,7 @@ pub mod release {
                 return Err(MetadataError::Inventory);
             }
             paths.insert("etc/soso-release");
-            if paths.len()!=self.files.len() || paths.len()>16384 {
+            if paths.len()!=self.files.len() || paths.len()>super::super::history::MAX_ENTRADAS {
                 return Err(MetadataError::Inventory);
             }
             for path in paths {

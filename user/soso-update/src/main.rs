@@ -16,7 +16,7 @@ use libsoso::{print, println, sys};
 use soso_abi::{O_RDONLY, O_WRONLY, UPD_WHICH_KERNEL, UPD_WHICH_MAILBOX, UPD_WHICH_META, UPD_WHICH_KERNEL_STAGE, UPD_WHICH_KERNEL_STAGE_META};
 use soso_update_core::canal::{self, Conf, Origen};
 use soso_update_core::descarga::{self, Etapa};
-use soso_update_core::txn::journal::Contenido;
+use soso_update_core::txn::journal::{Contenido, Medidor};
 use soso_update_core::txn::punto::{crear_punto, Almacen, Cambio, CrearError, Punto};
 use soso_update_core::txn::bootrec::{BootRecord, Decision};
 use soso_update_core::txn::journal::{Accion, Entrada, Journal, Progreso};
@@ -818,7 +818,7 @@ fn native_directory_entries(path:&str)->Result<Vec<(String,u8,u64)>, &'static st
                     return Err("nombre nativo inválido o duplicado");
                 }
                 entries.push((name.into(),entry.file_type,entry.ino));
-                if entries.len()>16384 {return Err("directorio nativo supera el límite");}
+                if entries.len()>4*soso_update_core::txn::history::MAX_ENTRADAS {return Err("directorio nativo supera el límite");}
             }
         }
         Ok(entries)
@@ -911,7 +911,7 @@ fn native_inventory()->Result<BTreeMap<String,soso_update_core::txn::native_plan
             // together with the managed rootfs.
             if !soso_update_core::es_inventario_nativo(relative) {continue;}
             visited+=1;
-            if visited>16384 {return Err("inventario nativo supera 16384 entradas");}
+            if visited>soso_update_core::txn::history::MAX_ENTRADAS {return Err("inventario nativo con demasiadas entradas");}
             let mut stat=soso_abi::StatV12::default();
             if sys::stat_v12(&path,&mut stat)<0 || stat.ino!=ino || stat.file_type!=kind {
                 return Err("la entrada cambió durante el inventario nativo");
@@ -962,8 +962,10 @@ fn native_target_inventory(
 }
 
 
-fn native_file_bytes(path:&str,expected:&soso_update_core::txn::native_plan::FileImage)
-    ->Result<Vec<u8>,String> {
+/// Copy one inventoried file to `dest` in bounded chunks, proving on the way
+/// that it is still the measured image, and verify the durable copy.
+fn native_copy_verified(path:&str,expected:&soso_update_core::txn::native_plan::FileImage,dest:&str)
+    ->Result<(),String> {
     if !soso_update_core::es_inventario_nativo(path) || path.starts_with('/') {
         return Err(format!("ruta fuera del inventario nativo: {path}"));
     }
@@ -978,42 +980,83 @@ fn native_file_bytes(path:&str,expected:&soso_update_core::txn::native_plan::Fil
     }
     let fd=sys::open(&full,O_RDONLY);
     if fd<0 {return Err(format!("no pude abrir {path} para respaldo (errno {})",-fd));}
-    let result=(||->Result<Vec<u8>,String> {
+    if let Some((parent,_))=dest.rsplit_once('/') {crear_arbol(parent);}
+    let _=sys::unlink(dest);
+    let out=sys::open(dest,O_WRONLY);
+    if out<0 {let _=sys::close(fd as u64);return Err(format!("no pude crear {dest} (errno {})",-out));}
+    let result=(||->Result<(),String> {
         let mut opened=soso_abi::Stat::default();
         if sys::fstat(fd as u64,&mut opened)<0 || !native_fd_matches(&opened,&before) {
             return Err(format!("{path} cambió al abrirlo"));
         }
-        let size=usize::try_from(before.size).map_err(|_|format!("tamaño inválido en {path}"))?;
-        if size>soso_update_core::txn::history::MAX_BACKUP {
-            return Err(format!("{path} supera el límite de respaldo"));
+        let copied=recorrer(fd as u64,before.size,|chunk|sys::write_all(out as u64,chunk))
+            .map_err(|e|format!("no pude copiar {path} a {dest} (errno {})",-e))?;
+        if copied!=expected.content {
+            return Err(format!("{path} no coincide con el inventario"));
         }
-        let mut data=alloc::vec![0u8;size];
-        let mut offset=0usize;
-        while offset<size {
-            let n=sys::read(fd as u64,&mut data[offset..]);
-            if n<=0 {return Err(format!("lectura incompleta de {path}"));}
-            offset=offset.checked_add(n as usize).ok_or_else(||format!("tamaño desbordado en {path}"))?;
-            if offset>size {return Err(format!("{path} creció durante la lectura"));}
-        }
-        let mut extra=[0u8;1];
-        if sys::read(fd as u64,&mut extra)!=0 {return Err(format!("{path} creció durante el respaldo"));}
+        if sys::fsync(out as u64)<0 {return Err(format!("no pude hacer durable {dest}"));}
         let mut after=soso_abi::Stat::default();
         if sys::fstat(fd as u64,&mut after)<0 || !native_fd_matches(&after,&before) {
             return Err(format!("{path} cambió durante el respaldo"));
         }
-        if hex_sha256(&data)!=expected.content.hash {
-            return Err(format!("hash de {path} no coincide con el inventario"));
-        }
-        Ok(data)
+        Ok(())
     })();
     let close=sys::close(fd as u64);
-    let data=result?;
-    if close<0 {return Err(format!("no pude cerrar {path}"));}
+    let close_out=sys::close(out as u64);
+    result?;
+    if close<0 || close_out<0 {return Err(format!("no pude cerrar {path} o su copia"));}
     let mut after=soso_abi::StatV12::default();
     if sys::stat_v12(&full,&mut after)<0 || !native_stat_same(&before,&after) {
         return Err(format!("la ruta {path} cambió tras el respaldo"));
     }
-    Ok(data)
+    if medir_fichero(dest).as_ref()!=Some(&expected.content) {
+        return Err(format!("la copia de {path} no se relee igual"));
+    }
+    if let Some((parent,_))=dest.rsplit_once('/') {native_fsync_dir(parent)?;}
+    Ok(())
+}
+
+/// Lee un descriptor por tramos hasta el final (o `max` bytes), pasa cada uno
+/// a `usar` y devuelve la medida de lo leído. El error es el errno negativo.
+fn recorrer(fd:u64,max:u64,mut usar:impl FnMut(&[u8])->Result<(),i64>)->Result<Contenido,i64> {
+    let mut medidor=Medidor::default();
+    let mut buffer=alloc::vec![0u8;HASH_BUF];
+    let mut left=max;
+    while left>0 {
+        let want=left.min(HASH_BUF as u64) as usize;
+        let n=sys::read(fd,&mut buffer[..want]);
+        if n<0 {return Err(n);}
+        if n==0 {break;}
+        medidor.tramo(&buffer[..n as usize]);
+        usar(&buffer[..n as usize])?;
+        left-=n as u64;
+    }
+    Ok(medidor.fin())
+}
+
+/// Tamaño y SHA-256 de un fichero, leído por tramos.
+fn medir_fichero(path:&str)->Option<Contenido> {
+    let fd=sys::open(path,O_RDONLY);
+    if fd<0 {return None;}
+    let medida=recorrer(fd as u64,u64::MAX,|_|Ok(()));
+    let _=sys::close(fd as u64);
+    medida.ok()
+}
+
+/// Copia un fichero por tramos. El destino se quita antes: sobrescribir uno
+/// más largo dejaría cola del anterior.
+fn copiar_fichero(origen:&str,destino:&str)->Result<(),()> {
+    if let Some(padre)=parent_dir(destino) {crear_arbol(padre);}
+    let _=sys::unlink(destino);
+    let fd=sys::open(origen,O_RDONLY);
+    if fd<0 {return Err(());}
+    let out=sys::open(destino,O_WRONLY);
+    if out<0 {let _=sys::close(fd as u64);return Err(());}
+    let copia=recorrer(fd as u64,u64::MAX,|t|sys::write_all(out as u64,t));
+    let _=sys::close(fd as u64);
+    let cierre=sys::close(out as u64);
+    if copia.is_err() || cierre<0 {return Err(());}
+    Ok(())
 }
 
 fn native_fsync_dir(path:&str)->Result<(),String> {
@@ -1057,49 +1100,26 @@ fn native_write_verified(path:&str,data:&[u8])->Result<(),String> {
     Ok(())
 }
 
-fn native_history_empty()->Result<(),String> {
-    let fd=sys::open(soso_update_core::txn::history::BASE,O_RDONLY);
-    if fd==-soso_abi::ENOENT {return Ok(());}
-    if fd<0 {return Err("no pude inspeccionar el historial A2 anterior".into());}
-    let mut batch=[soso_abi::Dirent::default();32];
-    let mut entries=0usize;
-    loop {
-        let n=sys::getdents(fd as u64,&mut batch);
-        if n<0 {let _=sys::close(fd as u64);return Err("no pude enumerar el historial A2".into());}
-        if n==0 {break;}
-        if n as usize%soso_abi::DIRENT_SIZE!=0 {
-            let _=sys::close(fd as u64);
-            return Err("getdents devolvió un registro parcial en el historial A2".into());
-        }
-        let count=(n as usize/soso_abi::DIRENT_SIZE).min(batch.len());
-        for entry in &batch[..count] {
-            let name=core::str::from_utf8(entry.name_bytes())
-                .map_err(|_|"nombre inválido en el historial A2")?;
-            if name!="." && name!=".." {entries+=1;}
-        }
-    }
-    let close=sys::close(fd as u64);
-    if close<0 {return Err("no pude cerrar el historial A2".into());}
-    if entries!=0 {
-        return Err("hay puntos A2/legacy retenidos; la rotación multi-release aún no está habilitada".into());
-    }
-    Ok(())
-}
-
-
-/// A pre-publication crash may leave only a temporary staging directory.
-/// It is safe to remove those directories only when the native EFI decision
-/// is probably empty/Idle and the committed history namespace is empty.
-fn native_decision_idle()->Result<(),String> {
-    use soso_update_core::txn::bootrec::{BootLayout,BootRecord,BootRecError,Decision};
+/// The EFI decision must be closed before anything is staged or collected.
+/// Returns the operation it names, which is still the evidence of the running
+/// system: it is never collected. `None` on a disk that was never updated.
+fn native_decision_closed()->Result<Option<TxnId>,String> {
+    use soso_update_core::txn::bootrec::{BootLayout,BootRecord,BootRecError,BoundBootRecord,Decision};
     let mut raw=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
     let n=sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut raw);
     if n!=raw.len() as i64 {
-        return Err("no pude certificar el registro EFI antes de recuperar staging huérfano".into());
+        return Err("no pude certificar el registro EFI antes de preparar otra operación".into());
+    }
+    if let Ok(bound)=BoundBootRecord::pick(&raw) {
+        let record=bound.decision();
+        return match record.decision {
+            Decision::Confirmado|Decision::Revertido=>Ok(Some(record.id)),
+            other=>Err(format!("hay una operación A2 sin cerrar ({other:?}); reinicia para que termine")),
+        };
     }
     match BootRecord::pick_layout(BootLayout::Native,&raw) {
-        Ok(record) if record.decision==Decision::Idle && record.punto.is_none()=>Ok(()),
-        Err(BootRecError::Registro(soso_update_core::RecordError::Vacia))=>Ok(()),
+        Ok(record) if record.decision==Decision::Idle && record.punto.is_none()=>Ok(None),
+        Err(BootRecError::Registro(soso_update_core::RecordError::Vacia))=>Ok(None),
         _=>Err("el registro EFI no está vacío/Idle; se conserva todo el staging para recuperación".into()),
     }
 }
@@ -1119,34 +1139,47 @@ fn native_read_verified(path:&str,max:usize)->Result<Vec<u8>,String> {
     Ok(bytes)
 }
 
-/// If publication of the complete history directory succeeded but the
-/// EFI decision was never armed, discard that unarmed transaction. The caller
-/// must hold TXN_LOCK_TOMAR. Any ambiguous EFI state or incomplete evidence
-/// leaves the history untouched for manual recovery.
-fn native_recover_unarmed_history()->Result<(),String> {
-    // Even an empty history is not permission to stage over an active or
-    // ambiguous EFI decision left by an interrupted transaction.
-    native_decision_idle()?;
+const NATIVE_STAGING:&str="/var/lib/soso-update-staging";
+
+/// Collect every operation the closed EFI decision does not name: finished
+/// ones, superseded by it, and one that was published but never armed. The
+/// caller must hold TXN_LOCK_TOMAR. Incomplete evidence leaves it untouched.
+fn native_retire_history(current:Option<TxnId>)->Result<(),String> {
     let mut root=soso_abi::StatV12::default();
     let stat=sys::stat_v12(soso_update_core::txn::history::BASE,&mut root);
     if stat==-soso_abi::ENOENT {return Ok(());}
     if stat<0 || root.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
-        return Err("no pude inspeccionar la raíz del historial A2 huérfano".into());
+        return Err("no pude inspeccionar la raíz del historial A2".into());
     }
-    let entries=native_directory_entries(soso_update_core::txn::history::BASE)
-        .map_err(String::from)?;
-    if entries.is_empty() {return Ok(());}
-    if entries.len()!=1 || entries[0].1!=soso_abi::FILE_TYPE_DIRECTORY {
-        return Err("el historial A2 contiene más de una operación; no se descarta ninguna".into());
+    for (name,kind,ino) in native_directory_entries(soso_update_core::txn::history::BASE).map_err(String::from)? {
+        if current.is_some_and(|id|id.dir()==name) {continue;}
+        if kind!=soso_abi::FILE_TYPE_DIRECTORY || name.len()!=16
+            || !name.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(format!("entrada ajena en el historial A2; no se retira: {name}"));
+        }
+        native_retire_operation(&name,ino)?;
     }
-    let name=&entries[0].0;
-    if name.len()!=16 || !name.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err("el directorio A2 huérfano tiene un identificador inválido".into());
+    Ok(())
+}
+
+/// Leave the history in one step. The staging namespace is outside every
+/// admission, so a cut while its files are being removed is harmless and the
+/// next run finishes the job.
+fn native_move_out_of_history(name:&str)->Result<(),String> {
+    crear_arbol(NATIVE_STAGING);
+    let from=format!("{}/{name}",soso_update_core::txn::history::BASE);
+    if sys::rename(&from,&format!("{NATIVE_STAGING}/{name}-{}",sys::getpid()))<0 {
+        return Err(format!("no pude retirar la operación A2 {name} del historial"));
     }
+    native_fsync_dir(NATIVE_STAGING)?;
+    native_fsync_dir(soso_update_core::txn::history::BASE)
+}
+
+fn native_retire_operation(name:&str,ino:u64)->Result<(),String> {
     let base=format!("{}/{name}",soso_update_core::txn::history::BASE);
     let mut dir_stat=soso_abi::StatV12::default();
     if sys::stat_v12(&base,&mut dir_stat)<0 || dir_stat.file_type!=soso_abi::FILE_TYPE_DIRECTORY
-        || dir_stat.ino!=entries[0].2 {
+        || dir_stat.ino!=ino {
         return Err("el directorio A2 cambió durante la inspección de la operación no armada".into());
     }
     let a=native_read_verified(&format!("{base}/diario.0"),soso_update_core::txn::history::MAX_RECORD)
@@ -1156,7 +1189,13 @@ fn native_recover_unarmed_history()->Result<(),String> {
     let journal=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
         .map_err(|e|format!("diarios de la operación A2 no armada inválidos: {e:?}"))?;
     journal.validate_native().map_err(|e|format!("diario A2 no armado inválido: {e:?}"))?;
-    if journal.id.dir()!=name.as_str() || journal.estado!=TxnState::Armado
+    if journal.id.dir()==name
+        && matches!(journal.estado,TxnState::Confirmado|TxnState::Revertido|TxnState::Descartado) {
+        native_move_out_of_history(name)?;
+        println!("soso-update: retirada la operación A2 {name} ({}), ya cerrada y sustituida",journal.version_nueva);
+        return Ok(());
+    }
+    if journal.id.dir()!=name || journal.estado!=TxnState::Armado
         || journal.entradas.iter().any(|e|e.progreso!=Progreso::Respaldado)
         || journal.kernel_anterior.is_none() || journal.kernel_nuevo.is_none()
     {
@@ -1247,9 +1286,6 @@ fn native_recover_unarmed_history()->Result<(),String> {
     // complete pre-arm publication from a partial/corrupt directory.
     for entry in &journal.entradas {
         if let Some(after)=&entry.nuevo {
-            if after.size>soso_update_core::txn::history::MAX_BACKUP as u64 {
-                return Err("una imagen de etapa supera el límite de recuperación".into());
-            }
             let path=format!("{base}/etapa/{}",entry.path);
             let mut stat=soso_abi::StatV12::default();
             if sys::stat_v12(&path,&mut stat)<0 {
@@ -1263,11 +1299,8 @@ fn native_recover_unarmed_history()->Result<(),String> {
         }
     }
 
-    let mut budget=16384usize;
-    native_remove_staging_entry(&base,0,&mut budget)?;
-    native_fsync_dir(soso_update_core::txn::history::BASE)?;
-    native_fsync_dir("/var/lib")?;
-    println!("soso-update: descartada la operación A2 no armada {name}; decisión EFI Idle, pareja Staged y kernel/rootfs anteriores verificados.");
+    native_move_out_of_history(name)?;
+    println!("soso-update: descartada la operación A2 no armada {name}; decisión EFI cerrada, pareja Staged y kernel/rootfs anteriores verificados.");
     Ok(())
 }
 
@@ -1302,9 +1335,9 @@ fn native_remove_staging_entry(path:&str,depth:usize,budget:&mut usize)->Result<
 }
 
 /// Remove only updater-owned `<transaction-id>-<pid>` staging directories.
-/// A committed history point or any non-idle/unknown EFI record blocks cleanup.
+/// The caller has certified that the EFI decision is closed.
 fn native_cleanup_orphan_staging()->Result<(),String> {
-    const BASE:&str="/var/lib/soso-update-staging";
+    const BASE:&str=NATIVE_STAGING;
     let mut root=soso_abi::Stat::default();
     if sys::lstat(BASE,&mut root)==-soso_abi::ENOENT {return Ok(());}
     if root.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
@@ -1312,8 +1345,6 @@ fn native_cleanup_orphan_staging()->Result<(),String> {
     }
     let names=native_directory_entries(BASE).map_err(|_|String::from("no pude enumerar staging A2"))?;
     if names.is_empty() {return Ok(());}
-    native_decision_idle()?;
-    let mut budget=65536usize;
     for (name,kind,_) in names {
         if !soso_update_core::txn::staging::valid_temp_name(&name) {
             return Err(format!("entrada ajena en staging A2; no se borra: {name}"));
@@ -1323,11 +1354,13 @@ fn native_cleanup_orphan_staging()->Result<(),String> {
         if kind!=soso_abi::FILE_TYPE_DIRECTORY || sys::lstat(&path,&mut st)<0 || st.file_type!=soso_abi::FILE_TYPE_DIRECTORY {
             return Err(format!("staging huérfano no es un directorio normal: {name}"));
         }
+        // etapa, respaldo y sus directorios
+        let mut budget=4*soso_update_core::txn::history::MAX_ENTRADAS;
         native_remove_staging_entry(&path,0,&mut budget)?;
     }
     native_fsync_dir(BASE)?;
     native_fsync_dir("/var/lib")?;
-    println!("soso-update: retirado staging temporal huérfano sin decisión EFI");
+    println!("soso-update: retirado staging temporal que no referencia ninguna decisión EFI");
     Ok(())
 }
 
@@ -1336,14 +1369,7 @@ fn native_save_backups(base:&str,before:&BTreeMap<String,soso_update_core::txn::
     for entry in &journal.entradas {
         match (&entry.respaldo,before.get(&entry.path)) {
             (Some(expected),Some(image)) if expected==&image.content=>{
-                let data=native_file_bytes(&entry.path,image)?;
-                let dest=format!("{base}/respaldo/{}",entry.path);
-                native_write_verified(&dest,&data)?;
-                let readback=read_file_bytes(&dest,data.len().saturating_add(1))
-                    .ok_or_else(||format!("no pude releer respaldo de {}",entry.path))?;
-                if readback!=data || hex_sha256(&readback)!=expected.hash {
-                    return Err(format!("respaldo no verificable: {}",entry.path));
-                }
+                native_copy_verified(&entry.path,image,&format!("{base}/respaldo/{}",entry.path))?;
             }
             (None,None)=>{},
             _=>return Err(format!("el diario y el inventario discrepan en {}",entry.path)),
@@ -1388,8 +1414,7 @@ fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
             let identity=texto_release(man,false);
             native_write_verified(&destination,identity.as_bytes())?;
         } else if let Some(old)=before.get(&change.path).filter(|old|old.content==target.content) {
-            let bytes=native_file_bytes(&change.path,old)?;
-            native_write_verified(&destination,&bytes)?;
+            native_copy_verified(&change.path,old,&destination)?;
         } else {
             let file=man.files.iter().find(|f|f.path==change.path)
                 .ok_or_else(||format!("falta el artefacto de {}",change.path))?;
@@ -1398,10 +1423,7 @@ fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
             }
             native_fsync_existing(&destination)?;
         }
-        let raw=read_file_bytes(&destination,usize::try_from(target.content.size)
-            .unwrap_or(usize::MAX).saturating_add(1))
-            .ok_or_else(||format!("no pude releer etapa/{}",change.path))?;
-        if raw.len() as u64!=target.content.size || hex_sha256(&raw)!=target.content.hash {
+        if medir_fichero(&destination).as_ref()!=Some(&target.content) {
             return Err(format!("hash/tamaño de etapa no coincide: {}",change.path));
         }
     }
@@ -1511,12 +1533,42 @@ fn native_create_point(base:&str,build_old:&str,journal:&Journal,guid:&str)
     Ok(point)
 }
 
+/// Aplicar ocurre al arrancar, sin nadie delante: si no va a caber, se dice
+/// ahora. Además del respaldo y la etapa hace falta lo que crecen los ficheros
+/// y sitio para tener a la vez la versión vieja y la nueva del mayor de ellos
+/// (cada fichero se publica en una transacción de copia en escritura).
+fn native_check_space(plan:&soso_update_core::txn::native_plan::Plan,
+    before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
+    after:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,retained:u64)->Result<(),String> {
+    const MARGEN:u64=64*1024*1024;
+    let mut info=soso_abi::FsInfo::default();
+    if sys::fsinfo(&mut info)<0 {return Err("no pude medir el espacio libre de la raíz".into());}
+    let size=|m:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,p:&str|
+        m.get(p).map_or(0,|i|i.content.size);
+    let (mut growth,mut largest)=(0u64,0u64);
+    for change in &plan.changes {
+        let (old,new)=(size(before,&change.path),size(after,&change.path));
+        growth=growth.saturating_add(new.saturating_sub(old));
+        largest=largest.max(old).max(new);
+    }
+    let need=[growth,largest,MARGEN].iter().fold(retained,|n,x|n.saturating_add(*x));
+    let free=info.free_blocks.saturating_mul(info.block_size);
+    if need>free {
+        return Err(format!("sin espacio para actualizar y poder deshacerlo: hacen falta {} y hay {}",
+            humano(need),humano(free)));
+    }
+    Ok(())
+}
+
 fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<(),String> {
     if opts.sin_kernel {return Err("--sin-kernel no está permitido en A2".into());}
-    native_recover_unarmed_history()?;
-    native_history_empty()?;
+    let current_op=native_decision_closed()?;
+    if current_op==Some(TxnId::from_manifest(man_bytes.as_bytes())) {
+        return Err("esta misma release ya es la última operación A2 de esta máquina".into());
+    }
     native_cleanup_orphan_staging()?;
-    native_history_empty()?;
+    native_retire_history(current_op)?;
+    native_cleanup_orphan_staging()?;
     let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes.as_bytes())
         .map_err(String::from)?;
     let before=native_inventory().map_err(String::from)?;
@@ -1544,16 +1596,11 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     let mut retained_total=0u64;
     for change in &plan.changes {
         for image in [before.get(&change.path),after.get(&change.path)].into_iter().flatten() {
-            if image.content.size>soso_update_core::txn::history::MAX_BACKUP as u64 {
-                return Err(format!("{} supera el límite de respaldo nativo",change.path));
-            }
             retained_total=retained_total.checked_add(image.content.size)
                 .ok_or_else(||String::from("tamaño total del respaldo desbordado"))?;
-            if retained_total>256*1024*1024 {
-                return Err("el plan supera el límite total de respaldo nativo (256 MiB)".into());
-            }
         }
     }
+    native_check_space(&plan,&before,&after,retained_total)?;
     println!("soso-update: inventario activo ({} ficheros); plan A2 +{} -{} contenido {} metadatos {}",
         before.len(),plan.added(),plan.removed(),plan.content_changed(),plan.metadata_changed());
 
@@ -1732,11 +1779,7 @@ fn ruta_etapa(etapa: &str, f: &FileEntry) -> String {
 /// ¿Está este fichero ya bajado **y verificado**? Sólo eso cuenta como hecho:
 /// un fichero truncado por un corte tiene que volver a bajarse entero.
 fn etapa_lista(etapa: &str, f: &FileEntry) -> bool {
-    let ruta = ruta_etapa(etapa, f);
-    match read_file_bytes(&ruta, f.size as usize + 1) {
-        Some(d) if d.len() as u64 == f.size && hex_sha256(&d) == f.hash_hex => true,
-        _ => false,
-    }
+    medir_fichero(&ruta_etapa(etapa, f)).is_some_and(|c| c.size == f.size && c.hash == f.hash_hex)
 }
 
 /// Baja un tramo del pack y reparte sus bytes entre los ficheros de la etapa.
@@ -1749,22 +1792,22 @@ fn bajar_span(
     pendientes: &[FileEntry],
     span: &Span,
 ) -> Result<(), &'static str> {
+    const SIN_ESCRIBIR: &str = "no pude escribir en el área de preparación";
+    /// Fichero de la etapa a medio llegar. Va al disco según se recibe, así
+    /// que su tamaño no depende de la memoria. Si se corta, lo que quede no
+    /// cuenta como bajado: `etapa_lista` exige tamaño y hash.
+    struct EnCurso {
+        fd: u64,
+        medidor: Medidor,
+    }
+    impl Drop for EnCurso {
+        fn drop(&mut self) {
+            let _ = sys::close(self.fd);
+        }
+    }
     let mut idx = 0usize;
     let mut pos = span.start;
-    let mut buf: Vec<u8> = Vec::new();
-
-    let volcar = |f: &FileEntry, buf: &mut Vec<u8>| -> Result<(), &'static str> {
-        if hex_sha256(buf) != f.hash_hex {
-            return Err("hash corrupto en fichero descargado");
-        }
-        let ruta = ruta_etapa(etapa, f);
-        if let Some(padre) = parent_dir(&ruta) {
-            crear_arbol(padre);
-        }
-        escribir(&ruta, buf).map_err(|_| "no pude escribir en el área de preparación")?;
-        buf.clear();
-        Ok(())
-    };
+    let mut actual: Option<EnCurso> = None;
 
     let mut recibir = |trozo: &[u8]| -> Result<(), &'static str> {
         let mut resto = trozo;
@@ -1781,11 +1824,38 @@ fn bajar_span(
                 continue;
             }
             let cabe = ((fin - pos) as usize).min(resto.len());
-            buf.extend_from_slice(&resto[..cabe]);
+            let en_curso = match &mut actual {
+                Some(e) => e,
+                None => {
+                    let ruta = ruta_etapa(etapa, f);
+                    if let Some(padre) = parent_dir(&ruta) {
+                        crear_arbol(padre);
+                    }
+                    let _ = sys::unlink(&ruta);
+                    let fd = sys::open(&ruta, O_WRONLY);
+                    if fd < 0 {
+                        return Err(SIN_ESCRIBIR);
+                    }
+                    actual.insert(EnCurso { fd: fd as u64, medidor: Medidor::default() })
+                }
+            };
+            en_curso.medidor.tramo(&resto[..cabe]);
+            sys::write_all(en_curso.fd, &resto[..cabe]).map_err(|_| SIN_ESCRIBIR)?;
             resto = &resto[cabe..];
             pos += cabe as u64;
             if pos == fin {
-                volcar(f, &mut buf)?;
+                if let Some(mut e) = actual.take() {
+                    let medida = core::mem::take(&mut e.medidor).fin();
+                    let cierre = sys::close(e.fd);
+                    core::mem::forget(e);
+                    if cierre < 0 {
+                        return Err(SIN_ESCRIBIR);
+                    }
+                    if medida.size != f.size || medida.hash != f.hash_hex {
+                        let _ = sys::unlink(&ruta_etapa(etapa, f));
+                        return Err("hash corrupto en fichero descargado");
+                    }
+                }
                 idx += 1;
             }
         }
@@ -1793,8 +1863,7 @@ fn bajar_span(
     };
 
     if opts.origen.es_local() {
-        let datos = fetch_pack_span(opts, span.start, span.len())?;
-        recibir(&datos)?;
+        leer_span(&opts.origen.artefacto("rootfs.pack"), span.start, span.len(), &mut recibir)?;
     } else {
         net::https_download_span_a(
             &opts.origen.artefacto("rootfs.pack"),
@@ -1872,29 +1941,21 @@ struct AlmacenSoso {
 }
 
 impl Almacen for AlmacenSoso {
-    fn leer_sistema(&mut self, ruta: &str) -> Option<Vec<u8>> {
+    fn medir_sistema(&mut self, ruta: &str) -> Result<Option<Contenido>, ()> {
         let mut st = soso_abi::Stat::default();
-        if sys::stat(&format!("/{ruta}"), &mut st) < 0 {
-            return None;
+        match sys::stat(&format!("/{ruta}"), &mut st) {
+            e if e == -soso_abi::ENOENT => Ok(None),
+            e if e < 0 => Err(()),
+            _ => medir_fichero(&format!("/{ruta}")).map(Some).ok_or(()),
         }
-        read_file_bytes(&format!("/{ruta}"), st.size as usize + 1)
     }
 
-    fn guardar_copia(&mut self, punto: TxnId, ruta: &str, datos: &[u8]) -> Result<(), ()> {
-        let destino = format!("{}/respaldo/{ruta}", dir_punto(punto));
-        if let Some(padre) = parent_dir(&destino) {
-            crear_arbol(padre);
-        }
-        escribir(&destino, datos).map_err(|_| ())
+    fn copiar(&mut self, punto: TxnId, ruta: &str) -> Result<(), ()> {
+        copiar_fichero(&format!("/{ruta}"), &format!("{}/respaldo/{ruta}", dir_punto(punto)))
     }
 
-    fn releer_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Vec<u8>> {
-        let destino = format!("{}/respaldo/{ruta}", dir_punto(punto));
-        let mut st = soso_abi::Stat::default();
-        if sys::stat(&destino, &mut st) < 0 {
-            return None;
-        }
-        read_file_bytes(&destino, st.size as usize + 1)
+    fn medir_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Contenido> {
+        medir_fichero(&format!("{}/respaldo/{ruta}", dir_punto(punto)))
     }
 
     fn guardar_punto(&mut self, p: &Punto) -> Result<(), ()> {
@@ -1927,15 +1988,19 @@ fn verificar_punto(p: &Punto, a: &mut AlmacenSoso) -> Result<(), soso_update_cor
     impl soso_update_core::txn::aplicador::Sistema for Lector<'_> {
         fn leer(
             &mut self,
+            _de: soso_update_core::txn::aplicador::De,
+            _ruta: &str,
+        ) -> Option<Vec<u8>> {
+            None // verificar sólo mide
+        }
+        fn medir(
+            &mut self,
             de: soso_update_core::txn::aplicador::De,
             ruta: &str,
-        ) -> Option<Vec<u8>> {
-            match de {
-                soso_update_core::txn::aplicador::De::Respaldo => {
-                    self.a.releer_copia(self.id, ruta)
-                }
-                soso_update_core::txn::aplicador::De::Preparado => None,
-            }
+        ) -> Option<Contenido> {
+            (de == soso_update_core::txn::aplicador::De::Respaldo)
+                .then(|| self.a.medir_copia(self.id, ruta))
+                .flatten()
         }
         fn escribir(&mut self, _r: &str, _d: &[u8]) -> Result<(), ()> {
             Ok(())
@@ -1986,7 +2051,7 @@ fn puntos_guardados() -> Vec<Punto> {
             continue;
         }
         let ruta = alloc::format!("/var/lib/soso-update/{nombre}/punto.rec");
-        if let Some(datos) = read_file_bytes(&ruta, 256 * 1024) {
+        if let Some(datos) = read_file_bytes(&ruta, soso_update_core::txn::history::MAX_RECORD) {
             if let Ok(p) = Punto::parse(&datos) {
                 out.push(p);
             }
@@ -2417,7 +2482,7 @@ fn seq_diario_existente(id: TxnId) -> u64 {
     let mut max = 0u64;
     for n in 0..2 {
         let ruta = format!("{}/diario.{n}", dir_punto(id));
-        if let Some(d) = read_file_bytes(&ruta, 256 * 1024) {
+        if let Some(d) = read_file_bytes(&ruta, soso_update_core::txn::history::MAX_RECORD) {
             if let Ok(j) = Journal::parse(&d) {
                 max = max.max(j.seq);
             }
@@ -2981,13 +3046,33 @@ struct SistemaAjeno<'a> {
 
 impl soso_update_core::txn::aplicador::Sistema for SistemaAjeno<'_> {
     fn leer(&mut self, de: soso_update_core::txn::aplicador::De, ruta: &str) -> Option<Vec<u8>> {
-        use soso_update_core::txn::aplicador::De;
-        let completa = match de {
-            De::Preparado => format!("/var/lib/soso-update/{}/etapa/{ruta}", self.dir),
-            De::Respaldo => format!("/var/lib/soso-update/{}/respaldo/{ruta}", self.dir),
-        };
-        let ino = self.fs.resolve(&completa).ok()?;
+        let ino = self.fs.resolve(&self.copia(de, ruta)).ok()?;
         self.fs.read_file(ino).ok()
+    }
+    fn medir(&mut self, de: soso_update_core::txn::aplicador::De, ruta: &str) -> Option<Contenido> {
+        self.por_tramos(de, ruta, None).ok()
+    }
+    fn poner(
+        &mut self,
+        de: soso_update_core::txn::aplicador::De,
+        ruta: &str,
+        c: &Contenido,
+    ) -> Result<(), soso_update_core::txn::aplicador::Fallo> {
+        use soso_update_core::txn::aplicador::{De, Fallo};
+        match self.medir(de, ruta) {
+            None if de == De::Preparado => return Err(Fallo::FaltaPreparado(ruta.into())),
+            None => return Err(Fallo::FaltaRespaldo(ruta.into())),
+            Some(m) if m != *c => return Err(Fallo::HashDistinto(ruta.into())),
+            Some(_) => {}
+        }
+        let copiado = self.escribir(ruta, &[]).and_then(|_| {
+            let destino = self.fs.resolve(&format!("/{}", ruta.trim_start_matches('/'))).map_err(|_| ())?;
+            self.por_tramos(de, ruta, Some(destino))
+        });
+        if copiado.as_ref() != Ok(c) {
+            return Err(Fallo::Escritura(ruta.into()));
+        }
+        Ok(())
     }
     fn escribir(&mut self, rel: &str, datos: &[u8]) -> Result<(), ()> {
         let destino = format!("/{}", rel.trim_start_matches('/'));
@@ -3034,6 +3119,38 @@ impl soso_update_core::txn::aplicador::Sistema for SistemaAjeno<'_> {
 }
 
 impl SistemaAjeno<'_> {
+    fn copia(&self, de: soso_update_core::txn::aplicador::De, ruta: &str) -> String {
+        use soso_update_core::txn::aplicador::De;
+        match de {
+            De::Preparado => format!("/var/lib/soso-update/{}/etapa/{ruta}", self.dir),
+            De::Respaldo => format!("/var/lib/soso-update/{}/respaldo/{ruta}", self.dir),
+        }
+    }
+
+    /// Recorre una copia por tramos, la mide y, si hay destino, la añade a él.
+    fn por_tramos(
+        &mut self,
+        de: soso_update_core::txn::aplicador::De,
+        ruta: &str,
+        destino: Option<u64>,
+    ) -> Result<Contenido, ()> {
+        let ino = self.fs.resolve(&self.copia(de, ruta)).map_err(|_| ())?;
+        let total = self.fs.stat_inode(ino).map_err(|_| ())?.size.get() as usize;
+        let mut buf = alloc::vec![0u8; total.min(HASH_BUF)];
+        let mut medidor = Medidor::default();
+        let mut hecho = 0;
+        while hecho < total {
+            let n = (total - hecho).min(HASH_BUF);
+            self.fs.read_file_range(ino, hecho, n, &mut buf[..n]).map_err(|_| ())?;
+            medidor.tramo(&buf[..n]);
+            if let Some(d) = destino {
+                self.fs.append_file(d, &buf[..n], self.ahora).map_err(|_| ())?;
+            }
+            hecho += n;
+        }
+        Ok(medidor.fin())
+    }
+
     /// `mkdir -p` sobre el sistema de ficheros ajeno.
     fn crear_arbol(&mut self, ruta: &str) -> Result<u64, ()> {
         let mut ino = sosofs::layout::ROOT_INODE;
@@ -3193,7 +3310,7 @@ fn cmd_revertir(args: &[String]) -> u8 {
 fn plan_kernel_vuelta(punto: &Punto) -> Result<VueltaKernel, &'static str> {
     use soso_update_core::kernel_apply::{plan_vuelta, SinCopiaKernel};
     let copias: Vec<Vec<u8>> = (0..2)
-        .filter_map(|n| read_file_bytes(&format!("{}/diario.{n}", dir_punto(punto.id)), 256 * 1024))
+        .filter_map(|n| read_file_bytes(&format!("{}/diario.{n}", dir_punto(punto.id)), soso_update_core::txn::history::MAX_RECORD))
         .collect();
     let refs: Vec<&[u8]> = copias.iter().map(|c| c.as_slice()).collect();
     let diario = Journal::pick(&refs).ok();
@@ -3262,7 +3379,7 @@ fn diagnostico_puntos() {
                 println!("  {nombre}: sin punto.rec");
                 continue;
             }
-            match read_file_bytes(&ruta, 256 * 1024) {
+            match read_file_bytes(&ruta, soso_update_core::txn::history::MAX_RECORD) {
                 None => println!("  {nombre}: punto.rec de {} B ilegible", st.size),
                 Some(d) => match Punto::parse(&d) {
                     Ok(p) => println!("  {nombre}: punto de {} (leído {} B)", p.version, d.len()),
@@ -3528,41 +3645,41 @@ fn drivers_necesarios() -> Vec<String> {
 
 /// Trae `[start, start+len)` del pack, de la copia local o por HTTP `Range`.
 
-fn fetch_pack_span(opts: &Opts, start: u64, len: u64) -> Result<Vec<u8>, &'static str> {
-    if opts.origen.es_local() {
-        return read_file_span(&opts.origen.artefacto("rootfs.pack"), start, len)
-            .ok_or("rootfs.pack local");
-    }
-    net::https_download_span(&opts.origen.artefacto("rootfs.pack"), None, start, len)
-}
-
-/// Lee un tramo de un fichero local sin cargarlo entero.
-
-fn read_file_span(path: &str, start: u64, len: u64) -> Option<Vec<u8>> {
+/// Pasa a `usar`, por tramos, un trozo de un fichero local. Que falten bytes es
+/// un error: un prefijo no vale.
+fn leer_span(
+    path: &str,
+    start: u64,
+    len: u64,
+    usar: &mut dyn FnMut(&[u8]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let fd = sys::open(path, O_RDONLY);
     if fd < 0 {
-        return None;
+        return Err("no pude abrir el fichero local");
     }
-    if sys::seek(fd as u64, start as i64, soso_abi::SEEK_SET) < 0 {
-        let _ = sys::close(fd as u64);
-        return None;
-    }
-    let mut out = Vec::new();
-    if out.try_reserve(len as usize).is_err() {
-        let _ = sys::close(fd as u64);
-        return None;
-    }
-    let mut buf = alloc::vec![0u8; HASH_BUF];
-    while (out.len() as u64) < len {
-        let falta = (len - out.len() as u64).min(HASH_BUF as u64) as usize;
-        let n = sys::read(fd as u64, &mut buf[..falta]);
-        if n <= 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n as usize]);
-    }
+    let mut fallo = "no pude leer el fichero local";
+    let leido = if sys::seek(fd as u64, start as i64, soso_abi::SEEK_SET) < 0 {
+        Err(-1)
+    } else {
+        recorrer(fd as u64, len, |t| usar(t).map_err(|e| { fallo = e; -1 }))
+    };
     let _ = sys::close(fd as u64);
-    if out.len() as u64 == len { Some(out) } else { None }
+    match leido {
+        Ok(c) if c.size == len => Ok(()),
+        _ => Err(fallo),
+    }
+}
+
+/// Lee entero un trozo de un fichero local pequeño (el manifiesto).
+fn read_file_span(path: &str, start: u64, len: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve(usize::try_from(len).ok()?).ok()?;
+    leer_span(path, start, len, &mut |t| {
+        out.extend_from_slice(t);
+        Ok(())
+    })
+    .ok()?;
+    Some(out)
 }
 
 fn apply_kernel(opts: &Opts, man: &Manifest) -> Result<(), &'static str> {

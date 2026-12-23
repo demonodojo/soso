@@ -95,7 +95,7 @@ impl Record {
     }
     pub fn format_empty()->Vec<u8> {vec![b'\n';IMAGE_SIZE]}
     fn parse_slot(raw:&[u8])->Result<Self,Error> {
-        let framed=record::parse(MAGIC,FORMAT,raw).map_err(|e|if matches!(e,RecordError::Vacia) {Error::Empty}else{Error::Corrupt})?;
+        let framed=record::parse(MAGIC,FORMAT,record::committed(raw)).map_err(|e|if matches!(e,RecordError::Vacia) {Error::Empty}else{Error::Corrupt})?;
         if framed.formato!=FORMAT {return Err(Error::Corrupt);}
         let id=TxnId::from_hex(framed.requerido("id").map_err(|_|Error::Corrupt)?).ok_or(Error::Identity)?;
         let value=Self{
@@ -205,6 +205,15 @@ impl Publication {
     }
 }
 
+/// With a closed decision, a pair that is not its own (another operation's,
+/// blank or torn) is only the staging of a successor that was never armed: the
+/// installed kernel stays, and the kernel itself checks it against the journal.
+/// Never true while a decision is pending: there the pair must match.
+pub fn superseded(bound:&BoundBootRecord,pair:&Result<Record,Error>)->bool {
+    matches!(bound.decision().decision,Decision::Confirmado|Decision::Revertido)
+        && !matches!(pair,Ok(p) if p.id==bound.decision().id)
+}
+
 pub fn shim_action(decision:Decision,phase:Phase)->Result<ShimAction,Error> {
     use Decision as D;use Phase as P;use ShimAction as A;
     Ok(match (decision,phase) {
@@ -235,6 +244,22 @@ mod tests {
             Contenido{size:3,hash:crate::hex_sha256(b"old")}).unwrap()
     }
     #[test]
+    fn a_foreign_pair_is_tolerated_only_under_a_closed_decision() {
+        use crate::txn::bootrec::BootRecord;
+        let own=fixture();
+        let mut other=own.clone();other.id=TxnId::from_manifest(b"successor");
+        for (decision,closed) in [(Decision::Armado,false),(Decision::Probando,false),
+            (Decision::Confirmado,true),(Decision::Revertir,false),(Decision::Revertido,true)] {
+            let mut record=BootRecord::nuevo(decision,own.id,"1.1.0","1.0.0",5).con_punto(own.id);
+            record.elevar_suelo("1.0.0").unwrap();
+            let bound=BoundBootRecord::new(record,[1;32],[2;32]).unwrap();
+            assert!(!superseded(&bound,&Ok(own.clone())));
+            for pair in [Ok(other.clone()),Err(Error::Empty),Err(Error::Corrupt)] {
+                assert_eq!(superseded(&bound,&pair),closed,"{decision:?}");
+            }
+        }
+    }
+    #[test]
     fn four_slot_pair_metadata_survives_torn_latest_publication() {
         let empty=Record::format_empty();
         let first=fixture();
@@ -246,6 +271,24 @@ mod tests {
         torn[p.offset]=b'X';
         assert_eq!(pick(&torn).unwrap(),first);
         assert_eq!(pick(&p.image).unwrap(),backup);
+    }
+    #[test]
+    fn ordered_pair_publication_survives_a_cut_at_any_sector() {
+        let mut image=Record::format_empty();
+        let mut before=None;
+        let mut next=fixture();
+        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted,
+            Phase::Reverting,Phase::Restored] {
+            let p=if before.is_none() {Publication::prepare_first(&image,next.clone())}
+                else {Publication::prepare(&image,next.clone())}.unwrap();
+            crate::record::cut_test::every_cut(&image,p.offset(),p.slot(),|torn,done| {
+                let got=pick(torn).ok();
+                assert!(got==before && !done || got.as_ref()==Some(&next));
+            });
+            image=p.image.clone();
+            before=Some(next.clone());
+            next=next.advance(phase).unwrap();
+        }
     }
     #[test]
     fn kernel_pair_phases_are_ordered_and_bound_to_one_transaction() {

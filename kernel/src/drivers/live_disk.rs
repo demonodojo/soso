@@ -19,6 +19,29 @@ pub enum LiveBackend {
     Nvme(u8),
 }
 
+impl LiveBackend {
+    pub(crate) fn nvme_slot(self) -> Option<usize> {
+        match self { Self::Nvme(slot) => Some(slot as usize), _ => None }
+    }
+}
+
+/// NVMe slot of the disk selected at boot (its GPT carries our root). Native OTA
+/// addresses this controller only, wherever the firmware enumerated it.
+#[allow(dead_code)]
+pub(crate) fn nvme_root_slot() -> Option<usize> { backend().and_then(LiveBackend::nvme_slot) }
+
+/// Another NVMe disk also carries a SosoFS root. Discovery takes the first one
+/// it finds, so a new native transaction must not start until that is resolved.
+#[cfg(feature = "v12-native-ota-writer-dev")]
+fn another_nvme_root() -> bool {
+    let Some(root) = nvme_root_slot() else { return true; };
+    (0..2usize).filter(|&slot| slot != root && super::nvme::present_slot(slot)).any(|slot| {
+        let backend = LiveBackend::Nvme(slot as u8);
+        read_gpt_entries(backend, false).and_then(|table| parse_entry(&table, 1, backend))
+            .is_some_and(|part| partition_sosofs_state(&part).0)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LivePart {
     backend: LiveBackend,
@@ -196,9 +219,9 @@ fn validate_v12_partition(root: &LiveRootDev, installed: bool) -> Result<(LivePa
     let fixture = gptdisk::used_count(&entries, &a) == 1
         && matches!(root.backend, LiveBackend::Virtio0 | LiveBackend::Nvme(0));
     if installed {
-        // Only NVMe slot 0 for now: the raw disk ABI already protects this
+        // NVMe only, in any slot: the raw disk ABI already protects this
         // controller for mounted v12, and its flush is a real NVMe command.
-        if root.backend != LiveBackend::Nvme(0) || fixture {
+        if root.backend.nvme_slot().is_none() || fixture {
             return Err("unsupported installed v12 backend/layout");
         }
         let esp = gptdisk::entry(&entries, &a, GPT_ESP).ok_or("missing ESP entry")?;
@@ -561,29 +584,32 @@ impl BlockDevice for InstalledV12RootDev {
         let absolute=self.part.checked_lba(relative,BLOCK_SIZE)?;
         // The entire aligned 4 KiB request is checked before any I/O. For
         // NVMe 4Kn this is a full native LBA, not read-modify-write.
-        if self.part.backend != LiveBackend::Nvme(0) { return Err(BlockError::Io); }
+        let LiveBackend::Nvme(nvme) = self.part.backend else { return Err(BlockError::Io); };
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        let slot = nvme as usize;
         #[cfg(feature = "v12-test-ota-guest-write")]
         if native_recovery_open() {
             if absolute%8!=0 || crate::task::current_pid()!=0
                 || current_part(GPT_ROOT)!=Some(self.part) {return Err(BlockError::Io);}
             // During recovery there is no fallback to the ordinary
             // namespace writer. Only a scoped root window can authorize it.
-            return super::nvme::ota_root_write(absolute/8,data)
+            return super::nvme::ota_root_write(slot,absolute/8,data)
                 .ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
         // Arming and PID-1 confirmation also hold the namespace lease, where
         // the ordinary writer is fenced: use the window, or fail if closed.
         #[cfg(feature = "v12-test-ota-guest-write")]
         if absolute%8==0 {
-            if let Some(result)=super::nvme::ota_root_write(absolute/8,data) {
+            if let Some(result)=super::nvme::ota_root_write(slot,absolute/8,data) {
                 return result.map_err(|_|BlockError::Io);
             }
         }
-        nvme_write_sectors(0,absolute,data).map_err(|_| BlockError::Io)
+        nvme_write_sectors(nvme,absolute,data).map_err(|_| BlockError::Io)
     }
 
     fn flush(&mut self) -> Result<(),BlockError> {
-        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() || self.part.backend != LiveBackend::Nvme(0) {
+        let slot = self.part.backend.nvme_slot().ok_or(BlockError::Io)?;
+        if !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined() {
             return Err(BlockError::Io);
         }
         #[cfg(feature = "v12-test-ota-guest-write")]
@@ -591,13 +617,13 @@ impl BlockDevice for InstalledV12RootDev {
             if crate::task::current_pid()!=0 || current_part(GPT_ROOT)!=Some(self.part) {
                 return Err(BlockError::Io);
             }
-            return super::nvme::ota_root_flush().ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
+            return super::nvme::ota_root_flush(slot).ok_or(BlockError::Io)?.map_err(|_|BlockError::Io);
         }
         #[cfg(feature = "v12-test-ota-guest-write")]
-        if let Some(result)=super::nvme::ota_root_flush() {
+        if let Some(result)=super::nvme::ota_root_flush(slot) {
             return result.map_err(|_|BlockError::Io);
         }
-        crate::drivers::nvme::flush_slot(0).map_err(|_| BlockError::Io)
+        crate::drivers::nvme::flush_slot(slot).map_err(|_| BlockError::Io)
     }
 }
 
@@ -815,7 +841,7 @@ impl NativeOtaDecision {
         let absolute=start.checked_add((publication.offset()/512) as u64)
             .ok_or("A2 kernel marker LBA overflow")?;
         if absolute%8!=0 {return Err("A2 kernel marker is not a native page");}
-        crate::drivers::nvme::write_ota_page_fua(lease,absolute/8,page)
+        crate::drivers::nvme::write_ota_record_fua(lease,absolute/8,page)
             .map_err(|_|"A2 kernel boot marker write failed")?;
         let mut after=alloc::vec![0;kernel_pair::IMAGE_SIZE];
         self.part.read_sectors(slot.data_lba,&mut after).map_err(|_|"A2 kernel marker readback failed")?;
@@ -874,7 +900,7 @@ impl NativeOtaDecision {
     /// No writer is exposed until the actual power-loss unit is certified.
     #[allow(dead_code)]
     fn independent_logical_slots(&self) -> bool {
-        let Some(unit) = crate::drivers::nvme::lba_size_slot(0) else { return false; };
+        let Some(unit) = self.part.backend.nvme_slot().and_then(crate::drivers::nvme::lba_size_slot) else { return false; };
         let Some(start) = self.part.first_lba.checked_add(self.slot.data_lba)
             .and_then(|lba| lba.checked_mul(SECTOR as u64)) else { return false; };
         // Native layout is always 4 KiB aligned, including on 512-byte
@@ -905,7 +931,7 @@ pub(crate) fn write_native_stage(which:u64,slot:&espfat_core::Slot,offset:u64,da
         return Err(BlockError::OutOfRange);
     }
     let part=current_part(GPT_ESP).ok_or(BlockError::Io)?;
-    if part.backend!=LiveBackend::Nvme(0) {return Err(BlockError::Io);}
+    let LiveBackend::Nvme(nvme)=part.backend else {return Err(BlockError::Io);};
     if offset==0 {
         let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(part)).map_err(|_|BlockError::Io)?;
         let certified=volume.certificar_exclusivo(b"SOSONXT ",name,slot.size as usize,part.sectors)
@@ -914,7 +940,15 @@ pub(crate) fn write_native_stage(which:u64,slot:&espfat_core::Slot,offset:u64,da
     }
     let relative=slot.data_lba.checked_add(offset/SECTOR as u64).ok_or(BlockError::OutOfRange)?;
     let absolute=part.checked_lba(relative,data.len())?;
-    nvme_write_sectors(0,absolute,data).map_err(|_|BlockError::Io)
+    // Un registro de la pareja se publica por orden, igual que la decisión.
+    if which==soso_abi::UPD_WHICH_KERNEL_STAGE_META && data.len()==4096
+        && super::nvme::lba_size_slot(nvme as usize)==Some(SECTOR) {
+        return soso_update_core::record::write_slot_ordered(data,|at,bytes| {
+            nvme_write_sectors(nvme,absolute+(at/SECTOR) as u64,bytes)?;
+            super::nvme::flush_slot(nvme as usize).map_err(|_|())
+        }).map_err(|_|BlockError::Io);
+    }
+    nvme_write_sectors(nvme,absolute,data).map_err(|_|BlockError::Io)
 }
 
 /// A one-shot, early-boot-only lease. PID 0 alone is insufficient:
@@ -949,7 +983,8 @@ pub(crate) fn begin_native_arm()->Option<NativeArmWindow> {
     if pid<=1 || !protected_root() || !crate::task::v12_io::installed_root()
         || crate::task::v12_io::ota_quarantined() || crate::task::current_credentials().uid()!=0
         || !super::nvme::is_ota_guest_fixture()
-        || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA {
+        || crate::drivers::txnlock::estado(pid)!=soso_abi::TXN_LOCK_MIA
+        || another_nvme_root() {
         return None;
     }
     NATIVE_ARM_PHASE.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).ok()?;
@@ -1018,18 +1053,17 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
     -> Result<bool, &'static str>
 {
     use soso_update_core::{boot_guard, txn::bootrec::BootLayout};
-    if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend != LiveBackend::Nvme(0) {
+    if !native_recovery_open() || slot.layout != BootLayout::Native || slot.part.backend.nvme_slot().is_none() {
         return Err("unsupported rehearsal layout");
     }
     // Exercise the same namespace-wide fence needed for real publication.
     // Acquiring the lease does not submit a write or flush.
-    let lease = crate::drivers::nvme::acquire_ota_namespace()?;
+    let lease = crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let start = slot.part.first_lba.checked_add(slot.slot.data_lba)
         .and_then(|n| n.checked_mul(512)).ok_or("rehearsal offset overflow")?;
-    // A read-only rehearsal can validate the remaining evidence even on
-    // emulated hardware without advertised 4 KiB power-fail atomicity.
-    // The writer's check still rejects these devices unconditionally.
-    let advertised = crate::drivers::nvme::ota_atomic_evidence()
+    // Informative only: records are published through one logical block, so
+    // the writer does not need advertised 4 KiB power-fail atomicity.
+    let advertised = nvme_root_slot().and_then(crate::drivers::nvme::ota_atomic_evidence)
         .is_some_and(|atomic| atomic.permits_decision_file(start));
     crate::println!("V12_OTA_REHEARSAL_ATOMIC_ADVERTISED={advertised}");
     let (mailbox, meta) = slot.read_native_pair()?;
@@ -1092,7 +1126,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
                 let part=pinned.part;
                 let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
                     || current_part(GPT_ROOT)!=Some(part) {
                     return Err("invalid A2 root window geometry");
                 }
@@ -1188,7 +1222,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                     let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
                     let part=pinned.part;
                     let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-                    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
                         || current_part(GPT_ROOT)!=Some(part) {
                         return Err("invalid guest receipt geometry");
                     }
@@ -1224,7 +1258,7 @@ pub(crate) fn rehearse_native_terminal(slot: &NativeOtaDecision, before: &[u8])
                 let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
                 let part=pinned.part;
                 let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-                if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+                if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
                     || current_part(GPT_ROOT)!=Some(part) {
                     return Err("invalid guest root window geometry");
                 }
@@ -1375,7 +1409,7 @@ impl NativeDecisionWriter<'_> {
             pid=>native_arm_open(pid),
         };
         if !phase_ok || crate::task::current_pid()!=self.owner_pid
-            || c.layout != BootLayout::Native || c.part.backend != LiveBackend::Nvme(0)
+            || c.layout != BootLayout::Native || c.part.backend.nvme_slot().is_none()
             || !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
             || current_part(GPT_ESP) != Some(c.part) || !c.independent_logical_slots() {
             return Err(());
@@ -1385,21 +1419,15 @@ impl NativeDecisionWriter<'_> {
         if !BootLayout::Native.independent_slots(start, self.certified_failure_unit) {
             return Err(());
         }
-        // Check the actual namespace's advertised atomic-write capability
-        // in addition to the separately supplied hardware accreditation.
-        let evidence = crate::drivers::nvme::ota_atomic_evidence().ok_or(())?;
-        if !evidence.permits_decision_file(start) {
-            // Deterministic emulated I/O test only. Do not equate this
-            // model assumption with actual power-loss atomicity.
-            #[cfg(feature = "v12-test-ota-guest-write")]
-            let test_override = self.fixture && crate::drivers::nvme::is_ota_guest_fixture()
-                && matches!(evidence.lba_bytes,512|4096)
-                && start.checked_add(16384).is_some_and(|end|
-                    end/evidence.lba_bytes <= evidence.namespace_lbas);
-            #[cfg(not(feature = "v12-test-ota-guest-write"))]
-            let test_override = false;
-            if !test_override {return Err(());}
-        }
+        // Records are committed through one logical block, which NVMe never
+        // tears; check that this namespace and allocation allow it.
+        let evidence = c.part.backend.nvme_slot()
+            .and_then(crate::drivers::nvme::ota_atomic_evidence).ok_or(())?;
+        if !evidence.permits_ordered_file(start) { return Err(()); }
+        // Still limited to the disposable emulated disk: this is transport
+        // support for real disks, not their activation.
+        #[cfg(feature = "v12-test-ota-guest-write")]
+        if !self.fixture || !crate::drivers::nvme::is_ota_guest_fixture() { return Err(()); }
         // Recheck identity, resize journal, GPT and FAT allocation before
         // every write. Cached LBAs never suffice for granting authority.
         let fresh = NativeOtaDecision::certify().map_err(|_| ())?;
@@ -1418,7 +1446,7 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     use soso_update_core::txn::bootrec::BootLayout;
     let pid=crate::task::current_pid();
     let _arm=begin_native_arm().ok_or("A2 arm lease unavailable")?;
-    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let slot=NativeOtaDecision::certify()?;
     if slot.layout!=BootLayout::Native {return Err("A2 requires the native 16 KiB decision file");}
     let before=slot.read().map_err(|_|"A2 decision read failed")?;
@@ -1429,19 +1457,19 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
     let part=pinned.part;
     let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
         || current_part(GPT_ROOT)!=Some(part) {
         return Err("invalid A2 root window geometry");
     }
     let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
     let root_window=lease.root_window(part.first_lba/8,end/8)?;
-    let plan=crate::task::v12_io::boot_prepare_arm_a2(&before,&guid,start,4096)
+    let pair=slot.read_kernel_pair_record()?;
+    let plan=crate::task::v12_io::boot_prepare_arm_a2(pair.id,&before,&guid,start,4096)
         .map_err(|e| {
             crate::println!("V12_OTA_A2_ARM_REJECTED: {e:?}");
             "A2 staged evidence rejected"
         })?;
     let journal=plan.journal();
-    let pair=slot.read_kernel_pair_record()?;
     pair.validate_for(plan.prospective_record()).map_err(|_|"A2 staged kernel-pair identity mismatch")?;
     if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
         || journal.kernel_nuevo.as_ref()!=Some(&pair.new_kernel)
@@ -1500,7 +1528,7 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
         return Err("A2 confirmation is PID-1 guest-only and requires the armed transaction lock");
     }
     let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
-    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let slot=NativeOtaDecision::certify()?;
     if slot.layout!=BootLayout::Native {return Ok(false);}
     let before=slot.read().map_err(|_|"A2 decision read failed")?;
@@ -1528,7 +1556,7 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
     let part=pinned.part;
     let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-    if part.first_lba%8!=0 || end%8!=0 || part.backend!=LiveBackend::Nvme(0)
+    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
         || current_part(GPT_ROOT)!=Some(part) {
         return Err("invalid A2 confirmation root geometry");
     }
@@ -1589,7 +1617,7 @@ pub(crate) fn publish_a2_confirmation(
         || plan.current_record().id!=plan.prospective_record().decision().id {
         return Err("invalid A2 confirmation capability");
     }
-    let lease=crate::drivers::nvme::acquire_ota_namespace()?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
     let fresh=NativeOtaDecision::certify()?;
     if fresh.layout!=BootLayout::Native {return Err("A2 confirmation requires native decision layout");}
     fresh.verify_native_idle_pair()?;
@@ -1628,7 +1656,7 @@ impl soso_update_core::txn::native_publish::DecisionIo for NativeDecisionWriter<
         let absolute = c.part.checked_lba(relative, bytes.len()).map_err(|_| ())?;
         if absolute % 8 != 0 { return Err(()); }
         self.wrote=true;
-        crate::drivers::nvme::write_ota_page_fua(self.lease, absolute/8, bytes).map_err(|_| ())
+        crate::drivers::nvme::write_ota_record_fua(self.lease, absolute/8, bytes).map_err(|_| ())
     }
     fn flush(&mut self) -> Result<(), ()> {
         // Only the lease holder may issue the corresponding flush.
@@ -1682,7 +1710,7 @@ impl BlockDevice for CandidateModelsDev {
         read_blocks_512(&self.part,b,out)
     }
     fn max_blocks_per_request(&self)->usize {
-        crate::drivers::nvme::max_blocks4k_slot(0).clamp(1,sosomfs::MAX_REQ_BLOCKS)
+        crate::drivers::nvme::max_blocks4k_slot(self.part.backend.nvme_slot().unwrap_or(0)).clamp(1,sosomfs::MAX_REQ_BLOCKS)
     }
     fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
     fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}

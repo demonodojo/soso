@@ -11,8 +11,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::hash::hex_sha256;
-use crate::txn::journal::{Accion, Entrada, Journal, Progreso};
+use crate::txn::journal::{Accion, Contenido, Entrada, Journal, Progreso};
 use crate::txn::{TxnEvent, TxnState};
 
 /// De dónde sale un contenido.
@@ -28,6 +27,15 @@ pub enum De {
 pub trait Sistema {
     fn leer(&mut self, de: De, ruta: &str) -> Option<Vec<u8>>;
     fn escribir(&mut self, ruta: &str, datos: &[u8]) -> Result<(), ()>;
+    /// Identidad de una copia. Quien pueda, que la calcule por tramos.
+    fn medir(&mut self, de: De, ruta: &str) -> Option<Contenido> {
+        self.leer(de, ruta).map(|d| Contenido::de(&d))
+    }
+    /// Pone en su sitio una copia, comprobando antes que es `c`. Quien pueda
+    /// copiar por tramos lo sustituye para no cargar el fichero entero.
+    fn poner(&mut self, de: De, ruta: &str, c: &Contenido) -> Result<(), Fallo> {
+        poner_en_memoria(self, de, ruta, c)
+    }
     /// Borrar algo que ya no está no es un error.
     fn borrar(&mut self, ruta: &str) -> Result<(), ()>;
     /// Hace durable el diario. Es el único punto de sincronización: hasta que
@@ -48,6 +56,35 @@ pub enum Fallo {
     Borrado(String),
     /// No se pudo hacer durable el progreso: seguir sería avanzar a ciegas.
     Diario,
+}
+
+fn falta(de: De, ruta: &str) -> Fallo {
+    match de {
+        De::Preparado => Fallo::FaltaPreparado(ruta.into()),
+        De::Respaldo => Fallo::FaltaRespaldo(ruta.into()),
+    }
+}
+
+/// Se verifica **antes** de escribir: la copia es un fichero más del disco y
+/// puede haberse estropeado desde que se guardó.
+pub(crate) fn comprobar<S: Sistema + ?Sized>(
+    s: &mut S, de: De, ruta: &str, c: &Contenido,
+) -> Result<(), Fallo> {
+    match s.medir(de, ruta) {
+        None => Err(falta(de, ruta)),
+        Some(m) if m == *c => Ok(()),
+        Some(_) => Err(Fallo::HashDistinto(ruta.into())),
+    }
+}
+
+pub(crate) fn poner_en_memoria<S: Sistema + ?Sized>(
+    s: &mut S, de: De, ruta: &str, c: &Contenido,
+) -> Result<(), Fallo> {
+    let datos = s.leer(de, ruta).ok_or_else(|| falta(de, ruta))?;
+    if Contenido::de(&datos) != *c {
+        return Err(Fallo::HashDistinto(ruta.into()));
+    }
+    s.escribir(ruta, &datos).map_err(|_| Fallo::Escritura(ruta.into()))
 }
 
 /// Reserve the full remaining journal sequence range before any write.
@@ -128,17 +165,7 @@ fn paso_aplicar<S: Sistema>(j: &mut Journal, i: usize, s: &mut S) -> Result<(), 
     match e.accion {
         Accion::Crear | Accion::Reemplazar => {
             let nuevo = e.nuevo.as_ref().ok_or_else(|| Fallo::FaltaPreparado(e.path.clone()))?;
-            let datos = s
-                .leer(De::Preparado, &e.path)
-                .ok_or_else(|| Fallo::FaltaPreparado(e.path.clone()))?;
-            // Se verifica **antes** de escribir: el área de preparación es un
-            // fichero más del disco y puede haberse estropeado desde que se
-            // descargó.
-            if datos.len() as u64 != nuevo.size || hex_sha256(&datos) != nuevo.hash {
-                return Err(Fallo::HashDistinto(e.path.clone()));
-            }
-            s.escribir(&e.path, &datos)
-                .map_err(|_| Fallo::Escritura(e.path.clone()))?;
+            s.poner(De::Preparado, &e.path, nuevo)?;
         }
         Accion::Borrar => {
             s.borrar(&e.path).map_err(|_| Fallo::Borrado(e.path.clone()))?;
@@ -208,14 +235,7 @@ fn restaurar_una<S: Sistema>(e: &Entrada, s: &mut S) -> Result<(), Fallo> {
                 .respaldo
                 .as_ref()
                 .ok_or_else(|| Fallo::FaltaRespaldo(e.path.clone()))?;
-            let datos = s
-                .leer(De::Respaldo, &e.path)
-                .ok_or_else(|| Fallo::FaltaRespaldo(e.path.clone()))?;
-            if datos.len() as u64 != resp.size || hex_sha256(&datos) != resp.hash {
-                return Err(Fallo::HashDistinto(e.path.clone()));
-            }
-            s.escribir(&e.path, &datos)
-                .map_err(|_| Fallo::Escritura(e.path.clone()))
+            s.poner(De::Respaldo, &e.path, resp)
         }
     }
 }
@@ -240,12 +260,7 @@ pub fn se_puede_deshacer<S: Sistema>(j: &Journal, s: &mut S) -> Result<(), Fallo
             .respaldo
             .as_ref()
             .ok_or_else(|| Fallo::FaltaRespaldo(e.path.clone()))?;
-        let datos = s
-            .leer(De::Respaldo, &e.path)
-            .ok_or_else(|| Fallo::FaltaRespaldo(e.path.clone()))?;
-        if datos.len() as u64 != resp.size || hex_sha256(&datos) != resp.hash {
-            return Err(Fallo::HashDistinto(e.path.clone()));
-        }
+        comprobar(s, De::Respaldo, &e.path, resp)?;
     }
     Ok(())
 }

@@ -64,7 +64,14 @@ use alloc::{vec::Vec, string::String};
 
 /// One consistent regular-file image for the narrowly scoped native OTA
 /// writer. No inode number or raw filesystem handle escapes the borrow.
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct OtaFileStat {
+    pub size: u64,
+    pub permissions: InodePermissions,
+    pub mtime: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtaFileImage {
     pub data:Vec<u8>,
     pub permissions:InodePermissions,
@@ -2238,7 +2245,6 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if st.file_type != FT_DIR { return Err(AuthorizationError::Denied); }
         self.check(ino, Access::LIST_DIRECTORY)?;
         let names = self.fs.read_dir(ino)?;
-        if names.len() > 64 { return Err(FsError::NoSpace.into()); }
         let mut out = Vec::new();
         for (name, _) in names {
             let path = alloc::format!("/var/lib/soso-update/{name}");
@@ -2252,19 +2258,17 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
 
     pub fn ota_history_read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>> {
-        if max > 64 * 1024 * 1024 { return Err(FsError::NoSpace.into()); }
         let Some((ino, st)) = self.ota_history_inode(path)? else { return Ok(None); };
         self.ota_read_literal(ino, st, max).map(Some)
     }
 
     /// Early recovery evidence only: read a literal managed-root path
-    /// without following aliases, with a hard allocation bound. No write
+    /// without following aliases, bounded by max. No write
     /// authority and no access to the transaction's own inventory.
     pub fn ota_active_read(&mut self, relative: &str, max: usize) -> Result<Option<Vec<u8>>> {
         if relative.is_empty() || relative.starts_with('/') || relative.len() > 4000
             || relative == "var/lib/soso-update" || relative.starts_with("var/lib/soso-update/")
-            || relative == "models" || relative.starts_with("models/")
-            || max > 64*1024*1024 {
+            || relative == "models" || relative.starts_with("models/") {
             return Err(AuthorizationError::Denied);
         }
         let path = alloc::format!("/{relative}");
@@ -2280,8 +2284,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if relative.is_empty() || relative.starts_with('/') || relative.len()>4000
             || relative=="var/lib/soso-update" || relative.starts_with("var/lib/soso-update/")
             || relative=="var/lib/soso-v12-ota-guest"
-            || relative=="models" || relative.starts_with("models/")
-            || data.len()>64*1024*1024 {
+            || relative=="models" || relative.starts_with("models/") {
             return Err(AuthorizationError::Denied);
         }
         let path=alloc::format!("/{relative}");
@@ -2313,9 +2316,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok((ino,String::from(name)))
     }
 
-    fn offline_ota_snapshot(&mut self,parent:u64,name:&str,max:usize)
-        ->Result<Option<(u64,OtaFileImage)>> {
-        if max>64*1024*1024 {return Err(FsError::NoSpace.into());}
+    /// One unaliased regular file with representable metadata, or absent.
+    fn ota_managed_file(&mut self,parent:u64,name:&str)->Result<Option<(u64,OtaFileStat)>> {
         let ino=match self.fs.lookup(parent,name) {
             Ok(ino)=>ino,
             Err(FsError::NotFound)=>return Ok(None),
@@ -2326,54 +2328,92 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if st.file_type!=FT_FILE || st.nlink()!=1 || permissions.mode&!0o777!=0 {
             return Err(AuthorizationError::Denied);
         }
-        let size=usize::try_from(st.size.get()).map_err(|_|FsError::NoSpace)?;
+        Ok(Some((ino,OtaFileStat{size:st.size.get(),permissions,mtime:st.mtime.get()})))
+    }
+
+    fn offline_ota_snapshot(&mut self,parent:u64,name:&str,max:usize)
+        ->Result<Option<(u64,OtaFileImage)>> {
+        let Some((ino,st))=self.ota_managed_file(parent,name)? else {return Ok(None);};
+        let size=usize::try_from(st.size).map_err(|_|FsError::NoSpace)?;
         if size>max {return Err(FsError::NoSpace.into());}
         let mut data=Vec::new();
         data.try_reserve_exact(size).map_err(|_|FsError::NoSpace)?;
         data.resize(size,0);
         self.fs.read_file_range(ino,0,size,&mut data)?;
-        Ok(Some((ino,OtaFileImage{data,permissions,mtime:st.mtime.get()})))
+        Ok(Some((ino,OtaFileImage{data,permissions:st.permissions,mtime:st.mtime})))
     }
 
-    pub fn ota_active_file_image(&mut self,relative:&str,max:usize)
-        ->Result<Option<OtaFileImage>> {
+    /// Feed a whole file to sink in bounded chunks, never holding it in RAM.
+    fn ota_stream(&mut self,ino:u64,size:u64,max:u64,sink:&mut dyn FnMut(&[u8]))->Result<()> {
+        const CHUNK:usize=1024*1024;
+        if size>max {return Err(FsError::NoSpace.into());}
+        let size=usize::try_from(size).map_err(|_|FsError::NoSpace)?;
+        let mut buf=Vec::new();
+        buf.try_reserve_exact(size.min(CHUNK)).map_err(|_|FsError::NoSpace)?;
+        buf.resize(size.min(CHUNK),0);
+        let mut offset=0;
+        while offset<size {
+            let len=(size-offset).min(CHUNK);
+            self.fs.read_file_range(ino,offset,len,&mut buf[..len])?;
+            sink(&buf[..len]);
+            offset+=len;
+        }
+        Ok(())
+    }
+
+    /// Streaming counterpart of ota_active_file_image, without its size cap.
+    pub fn ota_active_file_stream(&mut self,relative:&str,max:u64,sink:&mut dyn FnMut(&[u8]))
+        ->Result<Option<OtaFileStat>> {
         let (parent,name)=self.offline_ota_parent(relative)?;
-        Ok(self.offline_ota_snapshot(parent,&name,max)?.map(|(_,image)|image))
+        let Some((ino,st))=self.ota_managed_file(parent,&name)? else {return Ok(None);};
+        self.ota_stream(ino,st.size,max,sink)?;
+        Ok(Some(st))
     }
 
-    /// Compare the full image and publish bytes+owner+mode+mtime in one CoW
-    /// generation. No split chmod/chown/write sequence is exposed.
-    pub fn ota_publish_file_image(&mut self,relative:&str,
-        expected:Option<&OtaFileImage>,target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
+    /// Streaming counterpart of ota_history_read; false means absent.
+    pub fn ota_history_stream(&mut self,path:&str,max:u64,sink:&mut dyn FnMut(&[u8]))->Result<bool> {
+        let Some((ino,st))=self.ota_history_inode(path)? else {return Ok(false);};
+        if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+        self.check(ino,Access::READ)?;
+        self.ota_stream(ino,st.size.get(),max,sink)?;
+        Ok(true)
+    }
+
+    /// Publish a managed file from a retained copy under the operation
+    /// directory, or remove it, in one CoW generation. The caller has just
+    /// measured the active file under this same exclusive borrow; expected
+    /// is that measurement's stat. verify sees the copied chunks and then
+    /// None, and must accept for anything to be published.
+    pub fn ota_publish_file_from(&mut self,relative:&str,expected:Option<OtaFileStat>,
+        target:Option<(&str,OtaFileStat)>,verify:&mut dyn FnMut(Option<&[u8]>)->bool)->Result<()> {
         self.require_writable()?;
         let (parent,name)=self.offline_ota_parent(relative)?;
         self.check(parent,Access::CHANGE_DIRECTORY)?;
         if relative=="etc/soso-release" && (expected.is_none() || target.is_none()) {
             return Err(AuthorizationError::Denied);
         }
-        if target.is_some_and(|(data,p,_)|data.len()>64*1024*1024
-            || p.uid==u32::MAX || p.gid==u32::MAX || p.mode&!0o777!=0) {
+        let current=self.ota_managed_file(parent,&name)?;
+        if current.map(|(_,st)|st)!=expected {return Err(AuthorizationError::Denied);}
+        let Some((source,want))=target else {
+            return match current {Some(_)=>Ok(self.fs.unlink(parent,&name)?),None=>Ok(())};
+        };
+        let p=want.permissions;
+        if p.uid==u32::MAX || p.gid==u32::MAX || p.mode&!0o777!=0 {
             return Err(AuthorizationError::Denied);
         }
-        let max=expected.map_or(0,|i|i.data.len());
-        let current=self.offline_ota_snapshot(parent,&name,max)?;
-        if current.as_ref().map(|(_,image)|image)!=expected {
+        let (from,st)=self.ota_history_inode(source)?.ok_or(FsError::NotFound)?;
+        if st.file_type!=FT_FILE || st.nlink()!=1 || st.size.get()!=want.size {
             return Err(AuthorizationError::Denied);
         }
-        match (current,target) {
-            (None,None)=>Ok(()),
-            (None,Some((data,perms,mtime)))=>{
-                self.fs.create_owned(parent,&name,data,mtime,perms,false)?;
-                Ok(())
-            }
-            (Some((ino,image)),Some((data,perms,mtime)))=>{
-                if image.data==data && image.permissions==perms && image.mtime==mtime {
-                    return Ok(());
-                }
-                Ok(self.fs.replace_owned_offline(ino,data,mtime,perms)?)
-            }
-            (Some(_),None)=>Ok(self.fs.unlink(parent,&name)?),
-        }
+        self.check(from,Access::READ)?;
+        let dest=match &current {Some((ino,_))=>Ok(*ino),None=>Err((parent,name.as_str()))};
+        Ok(self.fs.publish_from_inode(from,dest,want.mtime,p,verify)?)
+    }
+
+    pub fn ota_active_file_image(&mut self,relative:&str,max:usize)
+        ->Result<Option<OtaFileImage>> {
+        let (parent,name)=self.offline_ota_parent(relative)?;
+        Ok(self.offline_ota_snapshot(parent,&name,max)?.map(|(_,image)|image))
     }
 
     #[cfg(feature = "std")]
@@ -2383,15 +2423,6 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
             crate::migration::OfflineFileImage{data:i.data,permissions:i.permissions,mtime:i.mtime}))
     }
 
-    #[cfg(feature = "std")]
-    pub(crate) fn offline_ota_publish_file_image(&mut self,relative:&str,
-        expected:Option<&crate::migration::OfflineFileImage>,
-        target:Option<(&[u8],InodePermissions,u64)>)->Result<()> {
-        let expected=expected.map(|i|OtaFileImage{data:i.data.clone(),
-            permissions:i.permissions,mtime:i.mtime});
-        self.ota_publish_file_image(relative,expected.as_ref(),target)
-    }
-
     /// Only alternating native journal files under a canonical operation
     /// directory. Every parent must already exist and be literal/root-owned.
     pub fn ota_save_journal_copy(&mut self,path:&str,data:&[u8],mtime:u64)->Result<()> {
@@ -2399,7 +2430,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         let relative=path.strip_prefix("/var/lib/soso-update/").ok_or(AuthorizationError::Denied)?;
         let (id,filename)=relative.split_once('/').ok_or(AuthorizationError::Denied)?;
         if id.len()!=16 || !id.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !matches!(filename,"diario.0"|"diario.1") || data.len()>2*1024*1024 {
+            || !matches!(filename,"diario.0"|"diario.1") {
             return Err(AuthorizationError::Denied);
         }
         let parent=alloc::format!("/var/lib/soso-update/{id}");

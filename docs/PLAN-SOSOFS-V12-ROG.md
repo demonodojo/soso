@@ -149,9 +149,8 @@ Avance A2.4 (planificador y preflight nativo):
   que la medición coincida con etc/soso-release y construye el plan completo
   con ambos kernels. No concede escritura ni habilita OTA de producción.
 - Se añaden tests de comparación pura para las cinco clases de cambio.
-- El preflight aplica ya los límites del backend temprano: 64 MiB por imagen
-  retenida y 256 MiB para la suma de before/after de las entradas cambiadas.
-  Los planes que exceden estos límites se rechazan antes de crear staging.
+- El preflight comprueba el espacio libre antes de crear staging; no hay tope
+  por imagen ni por operación (ver «Ficheros grandes»).
 
 ### Estado verificado de A2 en el HEAD `7ed9a21999b3b601402bca0d59d1859151836e46` (2026-12-20, 218 commits)
 
@@ -209,7 +208,8 @@ habilitado OTA de producción, no se ha fusionado el PR ni se ha tocado la ROG.
 5. El release pack no representa ficheros vacíos; el plan nativo conserva los ficheros
    activos de tamaño cero que no aparecen en el pack, evitando convertirlos en bajas.
    Se añade una regresión unitaria para esta regla.
-6. La rotación multi-release sigue expresamente bloqueada. El alcance actual valida
+6. (Implementado el 2026-12-23, ver «Actualizaciones sucesivas»; ensayo QEMU pendiente.)
+   La rotación multi-release sigue expresamente bloqueada. El alcance actual valida
    A→B, confirmación y rollback B→A. Actualizar de nuevo tras una operación terminal
    requiere diseñar y probar la política de retención/rotación; no borrar el punto
    anterior sin contrato.
@@ -405,14 +405,32 @@ OTA nativa, después de A2.6 (ver `PLAN-CAPACIDADES-SSH.md`).
 **Sigue abierto:** A2.6 (NVMe desechable y placa) no ha empezado. La OTA
 nativa de producción sigue deshabilitada.
 
-**Límite que bloquea la ROG (visto el 2026-12-23).** `ota_active_file_image` y
-`ota_publish_file_image` tratan cada fichero como una imagen en memoria de
-64 MiB como mucho, y las releases reales llevan ficheros mayores: la 0.5.0
-publica `bin/rustc` (232 591 680 B). A2 no puede actualizar una máquina con esa
-release. CI no lo ve porque su checkout no trae `rustc` en `rootfs/bin`; en un
-árbol de trabajo que sí lo tiene, `test-install-v12-a2` falla con
-`read active metadata bin/rustc: Filesystem(NoSpace)`. Hace falta leer, verificar,
-respaldar y publicar por tramos antes de A2.6.
+**Actualizaciones sucesivas (implementado el 2026-12-23; ensayo QEMU pendiente).**
+El kernel A2 exigía exactamente una operación en el historial, así que una máquina
+v12 sólo podía actualizarse una vez. Ahora se certifica únicamente la operación que
+nombra la decisión EFI, que es la única autoridad; las demás pueden convivir con
+ella en cualquier número. Con la decisión cerrada, el shim tolera una pareja de
+kernel de otra operación (una sucesora que no llegó a armarse) y conserva el kernel
+instalado, que el kernel contrasta con el diario. Con una decisión pendiente la
+pareja debe coincidir. El cliente retira las operaciones cerradas y sustituidas, o
+no armadas, al preparar la siguiente, y nunca la que nombra la decisión vigente.
+El ensayo es `a2_second_update` (B→C con corte antes de armar, y recogida de B).
+
+**Ficheros grandes (resuelto el 2026-12-23).** A2 trataba cada fichero como una
+imagen en memoria de 64 MiB como mucho, y las releases reales llevan
+`bin/rustc` (232 591 680 B). Ahora la identidad de un fichero es su medida
+(tamaño, SHA-256 y metadatos), calculada en tramos de 1 MiB, y el kernel publica
+copiando de `etapa/` o `respaldo/` al fichero final dentro de una sola
+transacción CoW, que sólo se confirma si lo copiado es exactamente lo anunciado.
+No queda tope de tamaño por fichero ni por operación, ni en A2 ni en el camino
+clásico: la descarga, el respaldo, la aplicación y la vuelta atrás van por tramos,
+y el manifiesto ya no rechaza ficheros grandes. Manda el espacio del volumen, y
+`soso-update` comprueba antes de preparar nada que cabe el respaldo, la etapa, el
+crecimiento y las dos versiones del fichero mayor. Siguen acotados los registros
+que se interpretan en memoria (`txn/history.rs`: 32 MiB y 65 536 entradas), como
+guarda contra datos corruptos, y el kernel, por su hueco físico de 64 MiB en la
+ESP. El ciclo A2 de QEMU sustituye un fichero de 68 MiB, así que CI
+también lo ejercita aunque no tenga `rustc`.
 
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
@@ -1785,8 +1803,8 @@ Los lectores nativos de sosofs exigen propietario root, sin
 escritura de grupo/otros, directorios reales y ficheros
 regulares sin alias de enlaces duros ni symlinks intermedios.
 La lectura comprueba tamaño antes de reservar memoria.
-Presupuestos: 64 directorios, 16.384 entradas, 2 MiB por
-registro, 64 MiB por respaldo y 256 MiB de respaldos totales.
+Presupuestos: sin tope de operaciones, 65.536 entradas por operación y
+32 MiB por registro; los respaldos se miden por tramos y sin tope.
 Superar el presupuesto, un punto sin diario legible o un
 kernel anterior no identificado impide admitir ese historial.
 

@@ -67,7 +67,9 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
     use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
     let bound=BoundBootRecord::pick(raw).map_err(|e|format!("registro A2 inválido: {e:?}"))?;
     let image=read_pair_image()?;
-    let pair=kernel_pair::pick(&image).map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
+    let pair=kernel_pair::pick(&image);
+    if kernel_pair::superseded(&bound,&pair) {return Ok(());}
+    let pair=pair.map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
     pair.validate_for(&bound).map_err(|e|format!("par kernel A2 no ligado al registro: {e:?}"))?;
 
     #[cfg(feature="a2-test-writer")]
@@ -176,9 +178,12 @@ fn write_slot_file(path:&CStr16,offset:usize,bytes:&[u8])->Result<(),&'static st
     let mut root=fs.open_volume().map_err(|_|"open_volume")?;
     let handle=root.open(path,FileMode::ReadWrite,FileAttribute::empty()).map_err(|_|"open slot")?;
     let mut file:RegularFile=handle.into_regular_file().ok_or("not regular")?;
-    file.set_position(offset as u64).map_err(|_|"set_position")?;
-    file.write(bytes).map_err(|_|"write slot")?;
-    file.flush().map_err(|_|"flush slot")
+    // Punto de confirmación de un solo sector: ver `write_slot_ordered`.
+    soso_update_core::record::write_slot_ordered(bytes,|at,part| {
+        file.set_position((offset+at) as u64).map_err(|_|"set_position")?;
+        file.write(part).map_err(|_|"write slot")?;
+        file.flush().map_err(|_|"flush slot")
+    })
 }
 
 fn read_staged_kernel(expected:&soso_update_core::txn::journal::Contenido)->Result<Vec<u8>,String> {

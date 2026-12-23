@@ -72,7 +72,6 @@ pub enum ValidateError {
     DuplicatePath { path: String },
     FileOutOfPack { path: String },
     EmptyFile { path: String },
-    FileTooLarge { path: String, size: u64 },
     PackSizeMismatch,
     OverlappingFiles,
 }
@@ -90,10 +89,6 @@ impl core::fmt::Display for ValidateError {
                 write!(f, "el fichero {path:?} queda fuera de rootfs.pack")
             }
             Self::EmptyFile { path } => write!(f, "el fichero {path:?} está vacío"),
-            Self::FileTooLarge { path, size } => write!(
-                f,
-                "el fichero {path:?} ocupa {size} B; límite del cliente: {MAX_FILE_SIZE} B"
-            ),
             Self::PackSizeMismatch => {
                 write!(f, "el tamaño de rootfs.pack no coincide con sus ficheros")
             }
@@ -101,12 +96,6 @@ impl core::fmt::Display for ValidateError {
         }
     }
 }
-
-/// Tamaño máximo de un fichero en el pack (512 MiB). `soso-update` sostiene
-/// el fichero en curso entero en su heap, que el kernel corta en `BRK_MAX`
-/// (1,5 GiB): al crecer el `Vec` conviven el viejo y el nuevo, ~768 MiB.
-/// `bin/rustc` ya pasa de 200 MiB.
-pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self, ParseError> {
@@ -277,12 +266,6 @@ impl Manifest {
             if f.size == 0 {
                 return Err(ValidateError::EmptyFile {
                     path: f.path.clone(),
-                });
-            }
-            if f.size > MAX_FILE_SIZE {
-                return Err(ValidateError::FileTooLarge {
-                    path: f.path.clone(),
-                    size: f.size,
                 });
             }
             let end = f.offset.saturating_add(f.size);

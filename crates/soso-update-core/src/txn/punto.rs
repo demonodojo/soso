@@ -275,14 +275,7 @@ impl Punto {
                 }
                 continue;
             };
-            let datos = s
-                .leer(De::Respaldo, &e.path)
-                .ok_or_else(|| Fallo::FaltaRespaldo(e.path.clone()))?;
-            if datos.len() as u64 != resp.size
-                || crate::hash::hex_sha256(&datos) != resp.hash
-            {
-                return Err(Fallo::HashDistinto(e.path.clone()));
-            }
+            crate::txn::aplicador::comprobar(s, De::Respaldo, &e.path, resp)?;
         }
         Ok(())
     }
@@ -328,13 +321,14 @@ pub fn recogible(punto: &Punto, referencias: &[TxnId]) -> bool {
 /// implementan; el banco host lo simula para poder quedarse sin espacio o
 /// dejar una copia a medias sin tener que provocarlo de verdad.
 pub trait Almacen {
-    /// Contenido actual de un fichero del sistema, o `None` si no existe.
-    fn leer_sistema(&mut self, ruta: &str) -> Option<Vec<u8>>;
-    /// Guarda una copia dentro del punto.
-    fn guardar_copia(&mut self, punto: TxnId, ruta: &str, datos: &[u8]) -> Result<(), ()>;
-    /// Relee una copia ya guardada. Tiene que ir **al medio**, no a una caché:
-    /// la verificación existe para detectar lo que no llegó a disco.
-    fn releer_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Vec<u8>>;
+    /// Medida de un fichero del sistema, o `None` si no existe. Un error de
+    /// lectura no es una ausencia: tomarlo por tal haría borrarlo al volver.
+    fn medir_sistema(&mut self, ruta: &str) -> Result<Option<Contenido>, ()>;
+    /// Copia un fichero del sistema dentro del punto, por tramos.
+    fn copiar(&mut self, punto: TxnId, ruta: &str) -> Result<(), ()>;
+    /// Relee y mide una copia ya guardada. Tiene que ir **al medio**, no a una
+    /// caché: la verificación existe para detectar lo que no llegó a disco.
+    fn medir_copia(&mut self, punto: TxnId, ruta: &str) -> Option<Contenido>;
     fn guardar_punto(&mut self, p: &Punto) -> Result<(), ()>;
     fn borrar_punto(&mut self, punto: TxnId) -> Result<(), ()>;
     fn espacio_libre(&mut self) -> u64;
@@ -378,15 +372,14 @@ pub fn crear_punto<A: Almacen>(
     a: &mut A,
 ) -> Result<Punto, CrearError> {
     let mut entradas = Vec::new();
-    let mut copias: Vec<(String, Vec<u8>)> = Vec::new();
 
     for c in cambios {
         let (ruta, retira) = match c {
             Cambio::Trae(r) => (r, false),
             Cambio::Retira(r) => (r, true),
         };
-        match a.leer_sistema(ruta) {
-            Some(datos) => {
+        match a.medir_sistema(ruta).map_err(|_| CrearError::Copia(ruta.clone()))? {
+            Some(contenido) => {
                 entradas.push(Entrada {
                     // Al volver: lo que la nueva reemplaza se restaura, y lo
                     // que retira se repone. Las dos cosas necesitan copia.
@@ -394,12 +387,8 @@ pub fn crear_punto<A: Almacen>(
                     progreso: crate::txn::journal::Progreso::Respaldado,
                     path: ruta.clone(),
                     nuevo: None,
-                    respaldo: Some(Contenido {
-                        size: datos.len() as u64,
-                        hash: crate::hash::hex_sha256(&datos),
-                    }),
+                    respaldo: Some(contenido),
                 });
-                copias.push((ruta.clone(), datos));
             }
             None => {
                 // Hoy no existe: lo añade la versión nueva, así que volver
@@ -419,16 +408,16 @@ pub fn crear_punto<A: Almacen>(
 
     // Cabe el punto **y** lo que costará restaurarlo. Comprobarlo después de
     // copiar sería tarde: ya habríamos gastado el espacio.
-    let necesita = copias.iter().map(|(_, d)| d.len() as u64).sum::<u64>()
-        + reserva_efectiva(&punto);
+    let necesita = punto.entradas.iter().filter_map(|e| e.respaldo.as_ref())
+        .fold(reserva_efectiva(&punto), |n, c| n.saturating_add(c.size));
     let libre = a.espacio_libre();
     if necesita > libre {
         return Err(CrearError::SinEspacio { necesita, libre });
     }
 
-    for (ruta, datos) in &copias {
-        a.guardar_copia(id, ruta, datos)
-            .map_err(|_| CrearError::Copia(ruta.clone()))?;
+    for e in punto.entradas.iter().filter(|e| e.respaldo.is_some()) {
+        a.copiar(id, &e.path)
+            .map_err(|_| CrearError::Copia(e.path.clone()))?;
     }
 
     // Releer **todo** antes de darlo por bueno.
@@ -436,10 +425,7 @@ pub fn crear_punto<A: Almacen>(
         let Some(resp) = e.respaldo.as_ref() else {
             continue;
         };
-        let leido = a
-            .releer_copia(id, &e.path)
-            .ok_or_else(|| CrearError::Incompleto(e.path.clone()))?;
-        if leido.len() as u64 != resp.size || crate::hash::hex_sha256(&leido) != resp.hash {
+        if a.medir_copia(id, &e.path).as_ref() != Some(resp) {
             return Err(CrearError::Incompleto(e.path.clone()));
         }
     }
