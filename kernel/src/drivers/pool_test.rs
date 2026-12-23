@@ -100,7 +100,7 @@ fn probe() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn run() -> ! {
+pub(crate) fn run() -> ! {
     match probe() {
         Ok(()) => crate::qemu::exit(crate::qemu::ExitCode::Success),
         Err(e) => {
