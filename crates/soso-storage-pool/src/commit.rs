@@ -853,6 +853,107 @@ mod tests {
     }
 
     #[test]
+    fn buffered_writes_read_own_data_and_publish_once() {
+        use block_dev::BlockDevice;
+        let mut s = data_initial();
+        let initial = s.generation().unwrap();
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        {
+            let mut dev = s.buffered_volume(1, 3).unwrap();
+            dev.write_block(0, &[0x41; DATA_BLOCK_BYTES]).unwrap();
+            dev.write_block(0, &[0x42; DATA_BLOCK_BYTES]).unwrap();
+            dev.write_block(2, &[0x43; DATA_BLOCK_BYTES]).unwrap();
+            assert_eq!(dev.pending_blocks(), 2);
+            dev.read_block(0, &mut buf).unwrap();
+            assert_eq!(buf, [0x42; DATA_BLOCK_BYTES]);
+            dev.read_block(1, &mut buf).unwrap();
+            assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+            dev.flush().unwrap();
+            assert_eq!(dev.pending_blocks(), 0);
+            dev.flush().unwrap();
+            dev.write_block(0, &[0x99; DATA_BLOCK_BYTES]).unwrap();
+            // The last unflushed write is deliberately abandoned.
+        }
+        assert_eq!(s.generation(), Ok(initial + 1));
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x42; DATA_BLOCK_BYTES]);
+        s.read(1, 2, &mut buf).unwrap();
+        assert_eq!(buf, [0x43; DATA_BLOCK_BYTES]);
+        s.read(1, 1, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+        assert_eq!(s.space().unwrap().quarantined, 1);
+    }
+
+    #[test]
+    fn buffered_limit_and_admission_fail_without_publishing_prefix() {
+        use block_dev::{BlockDevice, BlockError};
+        let mut s = data_initial();
+        let before = s.snapshot().unwrap();
+        {
+            let mut dev = s.buffered_volume(1, 1).unwrap();
+            dev.write_block(0, &[0x41; DATA_BLOCK_BYTES]).unwrap();
+            assert_eq!(dev.write_block(1, &[0x42; DATA_BLOCK_BYTES]), Err(BlockError::Io));
+            assert_eq!(dev.flush(), Err(BlockError::Io));
+        }
+        assert_eq!(s.snapshot().unwrap(), before);
+        assert!(matches!(s.buffered_volume(1, MAX_BATCH_BLOCKS + 1), Err(CommitError::BatchLimit)));
+        let mut a = candidate(&s);
+        a.set_policy(1, crate::Policy { limit: 2, guarantee: 0 }).unwrap();
+        s.apply(2, a, &[]).unwrap();
+        let before = s.snapshot().unwrap();
+        {
+            let mut dev = s.buffered_volume(1, 2).unwrap();
+            dev.write_block(0, &[0x41; DATA_BLOCK_BYTES]).unwrap();
+            dev.write_block(2, &[0x42; DATA_BLOCK_BYTES]).unwrap();
+            assert_eq!(dev.flush(), Err(BlockError::Io));
+            assert_eq!(dev.flush(), Err(BlockError::Io));
+        }
+        assert_eq!(s.generation(), Ok(3));
+        assert_eq!(s.snapshot().unwrap(), before);
+        let mut buf = [0; DATA_BLOCK_BYTES];
+        s.read(1, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x73; DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn buffered_publication_recovers_all_old_or_all_new_blocks() {
+        use block_dev::BlockDevice;
+        let s = data_initial();
+        // Two replacements and one new block: ten I/O boundaries.
+        for cut in 1..=10 {
+            for persist in [false, true] {
+                let mut io = s.io.clone();
+                io.step = 0;
+                io.cut = Some(cut);
+                io.persist_on_error = persist;
+                let mut session = DataSession::open(io, 8, 100).unwrap();
+                {
+                    let mut dev = session.buffered_volume(1, 3).unwrap();
+                    for logical in 0..3 {
+                        dev.write_block(logical, &[0x40 + logical as u8; DATA_BLOCK_BYTES]).unwrap();
+                    }
+                    assert!(dev.flush().is_err());
+                }
+                assert_eq!(session.generation(), Err(CommitError::Poisoned));
+                let mut io = session.io;
+                io.crash();
+                let mut recovered = DataSession::open(io, 8, 100).unwrap();
+                let published = cut == 10 && persist;
+                assert_eq!(recovered.generation(), Ok(if published { 3 } else { 2 }));
+                let mut buf = [0; DATA_BLOCK_BYTES];
+                for logical in 0..3 {
+                    recovered.read(1, logical, &mut buf).unwrap();
+                    let expected = if published { 0x40 + logical as u8 }
+                        else if logical < 2 { 0x73 } else { 0 };
+                    assert_eq!(buf, [expected; DATA_BLOCK_BYTES]);
+                }
+                recovered.read(3, 0, &mut buf).unwrap();
+                assert_eq!(buf, [0x29; DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
     fn virtual_block_devices_are_isolated_and_bound_checked() {
         use block_dev::{BlockDevice, BlockError};
         let mut s = data_initial();
