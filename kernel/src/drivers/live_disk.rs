@@ -1435,13 +1435,13 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     }
     let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
     let root_window=lease.root_window(part.first_lba/8,end/8)?;
-    let plan=crate::task::v12_io::boot_prepare_arm_a2(&before,&guid,start,4096)
+    let pair=slot.read_kernel_pair_record()?;
+    let plan=crate::task::v12_io::boot_prepare_arm_a2(pair.id,&before,&guid,start,4096)
         .map_err(|e| {
             crate::println!("V12_OTA_A2_ARM_REJECTED: {e:?}");
             "A2 staged evidence rejected"
         })?;
     let journal=plan.journal();
-    let pair=slot.read_kernel_pair_record()?;
     pair.validate_for(plan.prospective_record()).map_err(|_|"A2 staged kernel-pair identity mismatch")?;
     if pair.phase!=soso_update_core::txn::kernel_pair::Phase::Staged
         || journal.kernel_nuevo.as_ref()!=Some(&pair.new_kernel)

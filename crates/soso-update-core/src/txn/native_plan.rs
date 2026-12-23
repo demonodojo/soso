@@ -168,7 +168,7 @@ pub fn compare(
     before: &BTreeMap<String, FileImage>,
     after: &BTreeMap<String, FileImage>,
 ) -> Result<Vec<Change>, PlanError> {
-    if before.len() > 16384 || after.len() > 16384 {
+    if before.len() > super::history::MAX_ENTRADAS || after.len() > super::history::MAX_ENTRADAS {
         return Err(PlanError::Limit);
     }
     if !before.contains_key("etc/soso-release") || !after.contains_key("etc/soso-release") {
@@ -270,7 +270,7 @@ pub fn build(
             respaldo: old.map(|i| i.content.clone()),
         });
     }
-    if changes.len() > 16384 {
+    if changes.len() > super::history::MAX_ENTRADAS {
         return Err(PlanError::Limit);
     }
     journal.validate_native().map_err(|_| PlanError::Journal)?;

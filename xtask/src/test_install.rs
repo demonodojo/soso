@@ -2029,6 +2029,9 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                     fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,history::HistoryError> {
                         self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
                     }
+                    fn measure(&mut self,path:&str,max:u64)->Result<Option<Contenido>,history::HistoryError> {
+                        Ok(self.read(path,max as usize)?.map(|b|Contenido::de(&b)))
+                    }
                 }
                 impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
                     fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()> {
@@ -2781,9 +2784,31 @@ fn a2_verify_disk_guard(image:&Path,expected:&A2DiskGuard)->Result<(),String> {
 /// Guest path of the local A2 release, placed offline in the v12 root.
 const A2_RELEASE_DIR: &str = "/tmp/a2-release";
 
+/// Managed file replaced by the A2 release, bigger than the old 64 MiB
+/// whole-image cap: real releases ship bin/rustc (232 MB).
+const A2_BIG_PATH: &str = "bin/0-a2-ota-big";
+const A2_BIG_SIZE: usize = 68*1024*1024+123;
+
+/// Different at every block, and between the two generations.
+fn a2_big_file(new:bool)->Vec<u8> {
+    let seed=if new {0x9e37_79b9u32} else {0x85eb_ca6b};
+    (0..A2_BIG_SIZE as u32).map(|i|((i/61).wrapping_mul(seed)>>13) as u8 ^ i as u8).collect()
+}
+
+fn a2_active_stat<D:block_dev::BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str)
+    ->Result<Option<(soso_update_core::txn::journal::Contenido,soso_update_core::txn::metadata::FileMetadata)>,String> {
+    let mut m=soso_update_core::txn::journal::Medidor::default();
+    let stat=view.ota_active_file_stream(path,u64::MAX,&mut |c|m.tramo(c))
+        .map_err(|e|format!("measure active {path}: {e:?}"))?;
+    Ok(stat.map(|s|(m.fin(),soso_update_core::txn::metadata::FileMetadata{uid:s.permissions.uid,
+        gid:s.permissions.gid,mode:s.permissions.mode,mtime:s.mtime})))
+}
+
 struct A2LocalRelease {
     marker: Vec<u8>,
     release_old: Vec<u8>,
+    /// Whether this release puts the big test file in its new contents.
+    big_new: bool,
     release_old_metadata: soso_update_core::txn::metadata::FileMetadata,
     kernel_old_hash: String,
     kernel_new_hash: String,
@@ -2792,7 +2817,10 @@ struct A2LocalRelease {
     id: soso_update_core::txn::TxnId,
 }
 
-fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u8],label:&str)
+/// `previous` is the A2 release installed right now, if any: the new one then
+/// replaces its marker and big file instead of introducing them.
+fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u8],label:&str,
+    previous:&[&A2LocalRelease])
     ->Result<A2LocalRelease,String> {
     use soso_update_core::{
         compat::{Compat,FS_FORMATO,RECUPERADOR_VERSION,SHIM_VERSION},
@@ -2839,13 +2867,12 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     let marker_path="bin/0-a2-ota-e2e";
     if files.iter().any(|entry|entry.path==marker_path)
         || view.ota_active_file_image(marker_path,4096)
-            .map_err(|e|format!("inspect active A2 marker: {e:?}"))?.is_some() {
-        return Err("A2 test marker already exists in the release or active root".into());
+            .map_err(|e|format!("inspect active A2 marker: {e:?}"))?.map(|i|i.data)
+            !=previous.last().map(|p|p.marker.clone()) {
+        return Err("unexpected A2 test marker in the release or active root".into());
     }
     let model_path="bin/v12-linux-models";
-    // 64 MiB is the backend's per-image cap; asking for more is NoSpace
-    // whatever the file's real size.
-    let model=view.ota_active_file_image(model_path,64*1024*1024)
+    let model=view.ota_active_file_image(model_path,usize::MAX)
         .map_err(|e|format!("read installed Linux fixture: {e:?}"))?
         .ok_or("installed Linux fixture is missing from A2 root")?;
     if let Some(entry)=files.iter().find(|entry|entry.path==model_path) {
@@ -2868,7 +2895,21 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     let marker_hash=hex_sha256(&marker);
     pack.extend_from_slice(&marker);
     files.push(FileEntry{path:marker_path.into(),offset:marker_offset,size:marker_size,hash_hex:marker_hash});
-    if !soso_update_core::es_administrada(marker_path) {
+    if files.iter().any(|entry|entry.path==A2_BIG_PATH)
+        || a2_active_stat(&mut view,A2_BIG_PATH)?.is_some()!=!previous.is_empty() {
+        return Err("unexpected A2 big test file in the release or active root".into());
+    }
+    if previous.is_empty() {
+        view.replace_or_create_regular(&format!("/{A2_BIG_PATH}"),&a2_big_file(false),7,0o755)
+            .map_err(|e|format!("install previous A2 big file: {e:?}"))?;
+    }
+    let big_new=previous.len()%2==0;
+    let big=a2_big_file(big_new);
+    files.push(FileEntry{path:A2_BIG_PATH.into(),offset:pack.len() as u64,size:big.len() as u64,
+        hash_hex:hex_sha256(&big)});
+    pack.extend_from_slice(&big);
+    drop(big);
+    if !soso_update_core::es_administrada(marker_path) || !soso_update_core::es_administrada(A2_BIG_PATH) {
         return Err("A2 test marker path is not in the native managed inventory".into());
     }
 
@@ -2901,19 +2942,15 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     for entry in &Manifest::parse(&manifest).map_err(|e|format!("parse A2 test manifest: {e:?}"))?
         .files {
         if !soso_update_core::es_administrada(&entry.path) {continue;}
-        let metadata=if entry.path==marker_path {
+        let metadata=if entry.path==marker_path || entry.path==A2_BIG_PATH {
             FileMetadata{uid:0,gid:0,mode:0o644,mtime:0}
         } else {
-            let max=usize::try_from(entry.size).map_err(|_|"A2 file size is not representable")?
-                .checked_add(1).ok_or("A2 file size overflow")?;
-            let active=view.ota_active_file_image(&entry.path,max)
-                .map_err(|e|format!("read active metadata {}: {e:?}",entry.path))?
+            let (content,metadata)=a2_active_stat(&mut view,&entry.path)?
                 .ok_or_else(||format!("managed release path is absent from active root: {}",entry.path))?;
-            if active.data.len() as u64!=entry.size || hex_sha256(&active.data)!=entry.hash_hex {
+            if content.size!=entry.size || content.hash!=entry.hash_hex {
                 return Err(format!("host release and active root differ at {}",entry.path));
             }
-            FileMetadata{uid:active.permissions.uid,gid:active.permissions.gid,
-                mode:active.permissions.mode,mtime:active.mtime}
+            metadata
         };
         native_files.insert(entry.path.clone(),metadata);
     }
@@ -2926,7 +2963,9 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
         .map_err(|e|format!("serialize A2 release metadata: {e:?}"))?;
 
     let guid=guid_particion(image,1).ok_or("A2 disk has no ESP GUID")?;
-    let fixture=guest_fixture::marker(&guid,id);
+    // One disposable-guest marker per operation the EFI decision may name.
+    let fixture:String=previous.iter().map(|p|p.id).chain([id])
+        .map(|id|guest_fixture::marker(&guid,id)).collect();
     drop(view);
     let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
     let mut view=editor.authorized(identity,0o077);
@@ -2973,7 +3012,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     std::fs::OpenOptions::new().read(true).write(true).open(image)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
-        marker,release_old:release_raw,release_old_metadata,kernel_old_hash,kernel_new_hash,
+        marker,release_old:release_raw,big_new,release_old_metadata,kernel_old_hash,kernel_new_hash,
         version_old,version_new,id,
     })
 }
@@ -3037,6 +3076,12 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
     } else if marker.is_some() {
         return Err("A2 rollback left the new root marker installed".into());
     }
+    let want=soso_update_core::txn::journal::Contenido::de(&a2_big_file(release.big_new==expected_new));
+    let metadata=if expected_new {(0o644,0)} else {(0o755,7)};
+    if a2_active_stat(&mut view,A2_BIG_PATH)?.is_none_or(|(c,m)|c!=want
+        || (m.uid,m.gid)!=(0,0) || (m.mode,m.mtime)!=metadata) {
+        return Err("A2 big file was not published or restored exactly".into());
+    }
     let base=format!("{}/{}",history::BASE,release.id.dir());
     let a=view.ota_history_read(&format!("{base}/diario.0"),history::MAX_RECORD)
         .map_err(|e|format!("read A2 journal 0: {e:?}"))?;
@@ -3085,7 +3130,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if kernel_a.is_empty() || kernel_a==kernel_b {
         return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
     }
-    let release=build_a2_local_release(root,&image,&kernel_a,&kernel_b,label)?;
+    let release=build_a2_local_release(root,&image,&kernel_a,&kernel_b,label,&[])?;
     println!("A2 QEMU release pair {} -> {}; kernel SHA-256 {} -> {}",
         release.version_old,release.version_new,release.kernel_old_hash,release.kernel_new_hash);
     let disk_guard=a2_disk_guard(&image)?;
@@ -3140,8 +3185,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         b"",Duration::from_secs(1200))?;
     let apply=String::from_utf8_lossy(&out);
     if code!=0 || !apply.contains("operación A2 durable y armada")
-        || !(apply.contains("plan A2 +1 -0 contenido 1 metadatos 0")
-            || apply.contains("plan A2 +1 -0 contenido 1 metadatos 1")) {
+        || !(apply.contains("plan A2 +1 -0 contenido 2 metadatos 1")
+            || apply.contains("plan A2 +1 -0 contenido 2 metadatos 2")) {
         return Err(format!("real soso-update A2 apply failed or target inventory drifted ({code}): {apply}"));
     }
     let (reapply_code,reapply_out)=ssh_exec(&key,SSH_PORT,
@@ -3237,7 +3282,95 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         a2_verify_root(&image,&release,true,TxnState::Confirmado)?;
         a2_verify_disk_guard(&image,&disk_guard)?;
         println!("A2 QEMU {label}: rootfs/kernel trial, PID-1 confirmation and durable B reboot OK");
+        a2_second_update(root,&work,&image,&boot_a,&release,&kernel_a,&kernel_b)?;
     }
+    Ok(())
+}
+
+fn a2_history(image:&Path)->Result<Vec<String>,String> {
+    let mut editor=sosofs::migration::OfflineV12::open(
+        A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e|format!("open A2 history root: {e:?}"))?;
+    let mut names=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+        .ota_history_list().map_err(|e|format!("list A2 history: {e:?}"))?;
+    names.sort();
+    Ok(names)
+}
+
+/// A machine updates more than once. With release B confirmed: lose power
+/// after staging C but before arming it (B must still boot, although the
+/// staged kernel pair already belongs to C), then update B -> C for real and
+/// finally check that staging D collects B, which nothing names any more.
+/// Kernel A plays the part of C's kernel: it only has to differ from B's.
+fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2LocalRelease,
+    kernel_a:&[u8],kernel_b:&[u8])->Result<(),String> {
+    use soso_update_core::txn::{bootrec::{BoundBootRecord,Decision},TxnState};
+    let key=root.join("target/soso_test_key");
+    let sorted=|ids:&[&A2LocalRelease]| {
+        let mut names:Vec<String>=ids.iter().map(|r|r.id.dir()).collect();
+        names.sort();
+        names
+    };
+    let decision=||->Result<(soso_update_core::txn::TxnId,Decision),String> {
+        let esp=crate::package_live::partition_range(image,1).ok_or("A2 disk has no ESP")?.0;
+        let raw=crate::fat32_write::read_root_file(image,esp,b"SOSOTXN BIN")?;
+        let bound=BoundBootRecord::pick(&raw).map_err(|e|format!("A2 chained decision: {e:?}"))?;
+        Ok((bound.decision().id,bound.decision().decision))
+    };
+    let apply=|extra:&str| ssh_exec(&key,SSH_PORT,&format!(
+        "/bin/capa SystemUpdate -- /bin/soso-update aplicar --forzar --local {A2_RELEASE_DIR}{extra}"),
+        b"",Duration::from_secs(1200)).map(|(code,out)|(code,String::from_utf8_lossy(&out).into_owned()));
+    let boot=|name:&str,kernel:&str,marks:&[&str]|->Result<Matar,String> {
+        let serial=work.join(format!("boot-a2-chain-{name}.log"));
+        let guest=launch_a2_update_guest(image,boot_a,&serial,&format!("OVMF_VARS-v12-a2-chain-{name}.fd"))?;
+        esperar_en_fichero(&serial,kernel,Duration::from_secs(240))?;
+        for mark in marks {esperar_en_fichero(&serial,mark,Duration::from_secs(300))?;}
+        Ok(guest)
+    };
+    const A:&str="V12_A2_TEST_KERNEL_A";
+    const B:&str="V12_A2_TEST_KERNEL_B";
+    const SHELL:&str="V12_CANDIDATE_SHELL_READY";
+
+    let second=build_a2_local_release(root,image,kernel_b,kernel_a,"chain-c",&[first])?;
+    let guest=boot("cut",B,&[SHELL])?;
+    let (code,out)=apply(" --test-cut-after-rename")?;
+    if code==0 || !out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
+        return Err(format!("A2 chained cut was not reached ({code}): {out}"));
+    }
+    drop(guest);
+    if decision()?!=(first.id,Decision::Confirmado) || a2_history(image)?!=sorted(&[first,&second]) {
+        return Err("A2 chained cut changed the decision or lost an operation".into());
+    }
+    let guest=boot("after-cut",B,&[SHELL])?;
+    let (code,out)=apply("")?;
+    if code!=0 || !out.contains("operación A2 durable y armada")
+        || !out.contains("plan A2 +0 -0 contenido 3 metadatos 0") {
+        return Err(format!("second A2 update failed ({code}): {out}"));
+    }
+    drop(guest);
+    if decision()?!=(second.id,Decision::Armado) || a2_history(image)?!=sorted(&[first,&second]) {
+        return Err("second A2 update is not armed next to the closed first one".into());
+    }
+    println!("A2 QEMU chain: B survives a cut while staging C; C armed next to it.");
+    drop(boot("apply",A,&["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",
+        "V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED"])?);
+    drop(boot("trial",A,&["V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",SHELL,"V12_OTA_A2_PAIR_CONFIRMED"])?);
+    a2_verify_root(image,&second,true,TxnState::Confirmado)?;
+    if decision()?!=(second.id,Decision::Confirmado) {return Err("second A2 update was not confirmed".into());}
+
+    let third=build_a2_local_release(root,image,kernel_a,kernel_b,"chain-d",&[first,&second])?;
+    let guest=boot("collect",A,&[SHELL])?;
+    let (code,out)=apply(" --test-cut-after-rename")?;
+    if code==0 || !out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME")
+        || !out.contains(&format!("retirada la operación A2 {}",first.id.dir())) {
+        return Err(format!("third A2 staging did not collect the first operation ({code}): {out}"));
+    }
+    drop(guest);
+    if a2_history(image)?!=sorted(&[&second,&third]) {
+        return Err("A2 history kept a superseded operation or lost the current one".into());
+    }
+    a2_verify_root(image,&second,true,TxnState::Confirmado)?;
+    println!("A2 QEMU chain: second update confirmed and the superseded operation collected OK");
     Ok(())
 }
 
@@ -3271,10 +3404,9 @@ pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
             let name=entry.file_name().into_string().map_err(|_|"non UTF-8 name in rootfs/bin")?;
             let fresh=std::fs::read(entry.path()).map_err(|e|e.to_string())?;
             let path=format!("bin/{name}");
-            let mode=match view.ota_active_file_image(&path,64*1024*1024)
-                .map_err(|e|format!("read installed {path}: {e:?}"))? {
-                Some(old) if old.data==fresh=>continue,
-                Some(old)=>old.permissions.mode,
+            let mode=match a2_active_stat(&mut view,&path)? {
+                Some((old,_)) if old==soso_update_core::txn::journal::Contenido::de(&fresh)=>continue,
+                Some((_,metadata))=>metadata.mode,
                 None=>0o755,
             };
             view.replace_or_create_regular(&format!("/{path}"),&fresh,0,mode)

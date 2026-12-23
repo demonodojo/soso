@@ -205,6 +205,15 @@ impl Publication {
     }
 }
 
+/// With a closed decision, a pair that is not its own (another operation's,
+/// blank or torn) is only the staging of a successor that was never armed: the
+/// installed kernel stays, and the kernel itself checks it against the journal.
+/// Never true while a decision is pending: there the pair must match.
+pub fn superseded(bound:&BoundBootRecord,pair:&Result<Record,Error>)->bool {
+    matches!(bound.decision().decision,Decision::Confirmado|Decision::Revertido)
+        && !matches!(pair,Ok(p) if p.id==bound.decision().id)
+}
+
 pub fn shim_action(decision:Decision,phase:Phase)->Result<ShimAction,Error> {
     use Decision as D;use Phase as P;use ShimAction as A;
     Ok(match (decision,phase) {
@@ -233,6 +242,22 @@ mod tests {
         Record::new(TxnId::from_manifest(b"kernel pair fixture"),"1.1.0","1.0.0",
             Contenido{size:3,hash:crate::hex_sha256(b"new")},
             Contenido{size:3,hash:crate::hex_sha256(b"old")}).unwrap()
+    }
+    #[test]
+    fn a_foreign_pair_is_tolerated_only_under_a_closed_decision() {
+        use crate::txn::bootrec::BootRecord;
+        let own=fixture();
+        let mut other=own.clone();other.id=TxnId::from_manifest(b"successor");
+        for (decision,closed) in [(Decision::Armado,false),(Decision::Probando,false),
+            (Decision::Confirmado,true),(Decision::Revertir,false),(Decision::Revertido,true)] {
+            let mut record=BootRecord::nuevo(decision,own.id,"1.1.0","1.0.0",5).con_punto(own.id);
+            record.elevar_suelo("1.0.0").unwrap();
+            let bound=BoundBootRecord::new(record,[1;32],[2;32]).unwrap();
+            assert!(!superseded(&bound,&Ok(own.clone())));
+            for pair in [Ok(other.clone()),Err(Error::Empty),Err(Error::Corrupt)] {
+                assert_eq!(superseded(&bound,&pair),closed,"{decision:?}");
+            }
+        }
     }
     #[test]
     fn four_slot_pair_metadata_survives_torn_latest_publication() {

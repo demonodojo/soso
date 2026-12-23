@@ -142,19 +142,18 @@ fn rustc_cabe_en_el_limite_por_fichero() {
 }
 
 #[test]
-fn un_fichero_gigante_se_rechaza_por_tamano() {
-    let t = format!(
-        "{MANIFEST_MAGIC}\nversion=1.0.0\nbuild=b\nfecha=2026-01-01\n\
-         kernel {} 100\npack {} 1000000000000\nf {} 0 {} bin/sosh\n",
-        hash('a'),
-        hash('b'),
-        hash('c'),
-        soso_update_core::manifest::MAX_FILE_SIZE + 1
-    );
-    assert!(matches!(
-        Manifest::parse(&t).expect("parsea").validate(),
-        Err(ValidateError::FileTooLarge { .. })
-    ));
+fn un_fichero_gigante_se_acepta_si_cabe_en_el_pack() {
+    let con = |size: u64| {
+        let t = format!(
+            "{MANIFEST_MAGIC}\nversion=1.0.0\nbuild=b\nfecha=2026-01-01\n\
+             kernel {} 100\npack {} 1000000000000\nf {} 0 {size} bin/sosh\n",
+            hash('a'), hash('b'), hash('c'),
+        );
+        Manifest::parse(&t).expect("parsea").validate()
+    };
+    assert_eq!(con(900_000_000_000), Ok(()));
+    assert!(matches!(con(1_000_000_000_001), Err(ValidateError::FileOutOfPack { .. })));
+    assert!(matches!(con(u64::MAX), Err(ValidateError::FileOutOfPack { .. })));
 }
 
 #[test]
@@ -206,12 +205,3 @@ fn version_ausente_y_version_ilegible_se_distinguen() {
     assert!(e.to_string().contains("version=\"rota\""));
 }
 
-#[test]
-fn el_error_de_tamano_muestra_ruta_tamano_y_limite() {
-    let size = soso_update_core::manifest::MAX_FILE_SIZE + 1;
-    let e = valida(&[("bin/rustc", 0, size, 'c')]).unwrap_err();
-    let msg = e.to_string();
-    assert!(msg.contains("bin/rustc"));
-    assert!(msg.contains(&size.to_string()));
-    assert!(msg.contains(&soso_update_core::manifest::MAX_FILE_SIZE.to_string()));
-}

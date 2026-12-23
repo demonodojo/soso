@@ -67,7 +67,9 @@ pub(crate) fn atender_native(raw:&[u8])->Result<(),String> {
     use soso_update_core::txn::{bootrec::BoundBootRecord,kernel_pair};
     let bound=BoundBootRecord::pick(raw).map_err(|e|format!("registro A2 inválido: {e:?}"))?;
     let image=read_pair_image()?;
-    let pair=kernel_pair::pick(&image).map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
+    let pair=kernel_pair::pick(&image);
+    if kernel_pair::superseded(&bound,&pair) {return Ok(());}
+    let pair=pair.map_err(|e|format!("SOSONXT.MET inválido: {e:?}"))?;
     pair.validate_for(&bound).map_err(|e|format!("par kernel A2 no ligado al registro: {e:?}"))?;
 
     #[cfg(feature="a2-test-writer")]

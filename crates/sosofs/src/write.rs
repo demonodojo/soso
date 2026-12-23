@@ -612,17 +612,51 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
 
-    /// Offline/early-boot maintenance only: keep the inode identity and
-    /// publish new bytes, mtime and permissions in one generation. The
-    /// caller compares the complete old image under an exclusive borrow.
-    pub(crate) fn replace_owned_offline(&mut self,ino:u64,data:&[u8],
-        mtime:u64,perms:InodePermissions)->Result<(),FsError> {
-        if self.sb.magic!=MAGIC_V12 {return Err(FsError::Corrupt);}
-        let st=self.stat_inode(ino)?;
-        if st.file_type!=FT_FILE || st.nlink()!=1 {return Err(FsError::NotAFile);}
-        let r=(|| {
-            self.replace_contents_inner(ino,data,mtime)?;
-            self.set_permissions_inner(ino,perms)
+    /// Publish the bytes of `source` as the whole contents of a file, with
+    /// its permissions and mtime, in one generation. `dest` is an existing
+    /// inode (kept) or a new name. Copies in bounded chunks: the size is
+    /// limited by the volume, not by memory. `verify` sees every copied
+    /// chunk and then `None`; unless it accepts, nothing is published.
+    pub(crate) fn publish_from_inode(&mut self, source: u64,
+        dest: core::result::Result<u64, (u64, &str)>, mtime: u64, perms: InodePermissions,
+        verify: &mut dyn FnMut(Option<&[u8]>) -> bool) -> Result<(), FsError> {
+        const CHUNK: usize = 256 * BLOCK_SIZE;
+        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
+        let from = self.stat_inode(source)?;
+        if from.file_type != FT_FILE || dest == Ok(source) { return Err(FsError::NotAFile); }
+        let size = usize::try_from(from.size.get()).map_err(|_| FsError::NoSpace)?;
+        match dest {
+            Ok(ino) => {
+                let st = self.stat_inode(ino)?;
+                if st.file_type != FT_FILE || st.nlink() != 1 { return Err(FsError::NotAFile); }
+            }
+            Err((dir, name)) => match self.lookup(dir, name) {
+                Err(FsError::NotFound) => {},
+                Ok(_) => return Err(FsError::Exists),
+                Err(e) => return Err(e),
+            },
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size.min(CHUNK)).map_err(|_| FsError::NoSpace)?;
+        buf.resize(size.min(CHUNK), 0);
+        let r = (|| {
+            let ino = match dest {
+                Ok(ino) => { self.replace_contents_inner(ino, &[], mtime)?; ino }
+                Err((dir, name)) => self.create_file_inner(dir, name, &[], mtime, FT_FILE)?,
+            };
+            let mut offset = 0;
+            while offset < size {
+                let len = (size - offset).min(CHUNK);
+                self.read_file_range(source, offset, len, &mut buf[..len])?;
+                if !verify(Some(&buf[..len])) { return Err(FsError::Corrupt); }
+                self.write_extents_at(ino, offset, &buf[..len])?;
+                offset += len;
+            }
+            if !verify(None) { return Err(FsError::Corrupt); }
+            let mut st = self.stat_inode(ino)?;
+            st.size = from.size;
+            self.put_inode(ino, &st)?;
+            self.set_permissions_inner(ino, perms)
         })();
         self.finish(r)
     }

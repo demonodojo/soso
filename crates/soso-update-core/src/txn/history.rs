@@ -1,16 +1,17 @@
 //! Read-only native history admission. A terminal decision alone cannot
 //! prove that another operation directory is not pending.
 use alloc::{format, string::String, vec::Vec, collections::BTreeSet};
-use super::{TxnState, bootrec::BootRecord, journal::Journal, punto::Punto,
+use super::{TxnState, bootrec::BootRecord, journal::{Contenido, Journal}, punto::Punto,
     metadata::NativeMetadata};
 use super::reconcile::{reconcile, EstadoEsp, EstadoJournal, Recuperacion};
 
 pub const BASE: &str = "/var/lib/soso-update";
-pub const MAX_RECORD: usize = 2 * 1024 * 1024;
-pub const MAX_BACKUP: usize = 64 * 1024 * 1024;
-const MAX_TOTAL: u64 = 256 * 1024 * 1024;
-const MAX_DIRS: usize = 64;
-const MAX_ENTRIES: usize = 16384;
+/// Guarda contra registros corruptos (diario, punto, manifiesto, metadatos),
+/// que sí se interpretan en memoria. No limita los ficheros administrados: esos
+/// se miden y copian por tramos y su único tope es el espacio del volumen.
+pub const MAX_RECORD: usize = 32 * 1024 * 1024;
+/// Entradas de una operación; una release completa ronda las 6 000.
+pub const MAX_ENTRADAS: usize = 65536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point, Backup, Metadata }
@@ -20,6 +21,9 @@ pub enum HistoryError { Io, Limit, Directory, Journal, Pending, Decision, Point,
 pub trait Reader {
     fn directories(&mut self) -> Result<Vec<String>, HistoryError>;
     fn read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, HistoryError>;
+    /// Exact size and digest of a file of at most max bytes, computed in
+    /// bounded chunks. Same path rules as read.
+    fn measure(&mut self, path: &str, max: u64) -> Result<Option<Contenido>, HistoryError>;
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -29,6 +33,8 @@ pub struct Report {
     pub backup_bytes: u64,
     /// Only the point referenced by the current EFI decision owns the single kernel slot.
     pub referenced_kernel: Option<super::journal::Contenido>,
+    /// Kernel that a closed current decision says must be running.
+    pub closed_kernel: Option<super::journal::Contenido>,
 }
 
 pub fn inspect<R: Reader>(reader: &mut R, record: Option<&BootRecord>, guid: &str)
@@ -84,11 +90,14 @@ pub fn inspect_recovery_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord
 fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool,
     recovery:bool,expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
 {
-    let dirs = reader.directories()?;
-    if dirs.len() > MAX_DIRS { return Err(HistoryError::Limit); }
+    let mut dirs = reader.directories()?;
     if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
     if let Some(inventories)=expected {
-        if inventories.len()>MAX_DIRS {return Err(HistoryError::Limit);}
+        // A2: the EFI decision is the only authority. Certify exactly the
+        // operation it names; a closed predecessor or a successor that was
+        // never armed may coexist with it, in any number, and neither grants
+        // nor denies anything. This also keeps the cost of a boot constant.
+        dirs.retain(|d| record.is_some_and(|r| r.dir==*d));
         let mut ids=BTreeSet::new();
         // Full ID, not merely the abbreviated directory.
         for m in inventories {
@@ -100,7 +109,6 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
     let mut seen = BTreeSet::new();
     let mut found_point = false;
     let mut found_current = false;
-    let mut entries = 0usize;
     for dir in dirs {
         if dir.len() != 16 || !dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || !seen.insert(dir.clone()) {
@@ -121,8 +129,7 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
             && !matches!(j.estado,TxnState::Confirmado|TxnState::Revertido|TxnState::Descartado) {
             return Err(HistoryError::Pending);
         }
-        entries = entries.checked_add(j.entradas.len()).ok_or(HistoryError::Limit)?;
-        if entries > MAX_ENTRIES { return Err(HistoryError::Limit); }
+        if j.entradas.len() > MAX_ENTRADAS { return Err(HistoryError::Limit); }
         report.journals += 1;
         if let Some(r) = record.filter(|r| r.dir == dir) {
             if r.id != j.id || r.version_nueva != j.version_nueva || r.version_anterior != j.version_anterior
@@ -131,6 +138,11 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
                 return Err(HistoryError::Decision);
             }
             found_current = true;
+            report.closed_kernel = match r.decision {
+                super::bootrec::Decision::Confirmado => j.kernel_nuevo.clone(),
+                super::bootrec::Decision::Revertido => j.kernel_anterior.clone(),
+                _ => None,
+            };
         }
         let point = reader.read(&format!("{base}/punto.rec"), MAX_RECORD)?;
         let referenced = record.is_some_and(|r| r.punto == Some(j.id));
@@ -158,12 +170,10 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
             p.validar_inventario_nativo(&j, guid).map_err(|_| HistoryError::Point)?;
             for e in &p.entradas {
                 if let Some(c) = &e.respaldo {
-                    let max = usize::try_from(c.size).map_err(|_| HistoryError::Limit)?;
                     report.backup_bytes = report.backup_bytes.checked_add(c.size).ok_or(HistoryError::Limit)?;
-                    if max > MAX_BACKUP || report.backup_bytes > MAX_TOTAL { return Err(HistoryError::Limit); }
-                    let data = reader.read(&format!("{base}/respaldo/{}", e.path), max)?
+                    let copy = reader.measure(&format!("{base}/respaldo/{}", e.path), c.size)?
                         .ok_or(HistoryError::Backup)?;
-                    if data.len() != max || crate::hex_sha256(&data) != c.hash {
+                    if copy != *c {
                         return Err(HistoryError::Backup);
                     }
                 }
@@ -196,7 +206,7 @@ fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,tr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{TxnId, bootrec::Decision, journal::{Accion, Contenido, Entrada, Progreso}};
+    use super::super::{TxnId, bootrec::Decision, journal::{Accion, Entrada, Progreso}};
     use alloc::collections::BTreeMap;
     struct Memory { dirs: Vec<String>, files: BTreeMap<String, Vec<u8>> }
     impl Reader for Memory {
@@ -206,6 +216,9 @@ mod tests {
                 Some(b) if b.len() > max => Err(HistoryError::Limit),
                 b => Ok(b.cloned()),
             }
+        }
+        fn measure(&mut self, path: &str, max: u64) -> Result<Option<Contenido>, HistoryError> {
+            Ok(self.read(path, max as usize)?.map(|b| Contenido::de(&b)))
         }
     }
     fn fixture() -> (Memory, BootRecord, Journal) {
@@ -266,6 +279,24 @@ mod tests {
         assert_eq!(inspect_with_metadata(&mut m,Some(&r),"esp",expected),Err(HistoryError::Backup));
     }
 
+    /// Successive updates: the closed operation stays valid while others,
+    /// even torn or pending ones, sit next to it; none can stand in for it.
+    #[test]
+    fn only_the_operation_named_by_the_decision_is_certified() {
+        let (mut m,r,j,meta)=metadata_fixture();
+        let expected=core::slice::from_ref(&meta);
+        for n in 0..200u64 {m.dirs.push(format!("{n:016x}"));}
+        let mut pending=j.clone();
+        pending.id=TxnId::from_manifest(b"next");
+        pending.estado=TxnState::Armado;
+        m.dirs.push(pending.id.dir());
+        m.files.insert(format!("{BASE}/{}/diario.1",pending.id.dir()),pending.format());
+        let report=inspect_with_metadata(&mut m,Some(&r),"esp",expected).unwrap();
+        assert_eq!((report.journals,report.points,&report.closed_kernel),(1,1,&j.kernel_nuevo));
+        m.dirs.retain(|d|*d!=r.dir);
+        assert!(inspect_with_metadata(&mut m,Some(&r),"esp",expected).is_err());
+    }
+
     #[test]
     fn metadata_recovery_admits_only_a_consistent_pending_current_journal() {
         let (mut m,mut r,mut j,meta)=metadata_fixture();
@@ -300,7 +331,7 @@ mod tests {
     #[test]
     fn history_requires_terminal_matching_and_complete_backups() {
         let (mut m,r,mut j)=fixture();
-        assert_eq!(inspect(&mut m,Some(&r),"esp"),Ok(Report{journals:1,points:1,backup_bytes:3,referenced_kernel:j.kernel_anterior.clone()}));
+        assert_eq!(inspect(&mut m,Some(&r),"esp"),Ok(Report{journals:1,points:1,backup_bytes:3,referenced_kernel:j.kernel_anterior.clone(),closed_kernel:j.kernel_nuevo.clone()}));
         assert_eq!(inspect(&mut m,None,"esp"),Err(HistoryError::Decision));
         assert_eq!(inspect(&mut m,Some(&r),"foreign"),Err(HistoryError::Point));
         let base=format!("{BASE}/{}",j.id.dir());

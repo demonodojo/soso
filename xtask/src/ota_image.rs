@@ -304,6 +304,13 @@ fn root_history(file: &mut File, part: Part, record: Option<&BootRecord>, guid: 
         fn read(&mut self, path: &str, max: usize) -> Result<Option<Vec<u8>>, HistoryError> {
             self.0.ota_history_read(path, max).map_err(|_| HistoryError::Io)
         }
+        fn measure(&mut self, path: &str, max: u64)
+            -> Result<Option<soso_update_core::txn::journal::Contenido>, HistoryError> {
+            let mut m = soso_update_core::txn::journal::Medidor::default();
+            let found = self.0.ota_history_stream(path, max, &mut |c| m.tramo(c))
+                .map_err(|_| HistoryError::Io)?;
+            Ok(found.then(|| m.fin()))
+        }
     }
     let mut fs = sosofs::migration::OfflineV12::open(Root { file, part },
         sosofs::migration::OFFLINE_LIMIT).map_err(|e| format!("v12 history root: {e:?}"))?;
@@ -597,7 +604,8 @@ fn run_terminal_fixture(image:&Path, active_elf:&[u8],fault:FixtureFault)->Resul
     let release=view.ota_active_read("etc/soso-release",4096).map_err(|e|format!("{e:?}"))?
         .ok_or("fixture release missing")?;
     let measured=Contenido{size:active_elf.len() as u64,hash:soso_update_core::hex_sha256(active_elf)};
-    let plan=plan.certify_pair(&release,&measured,|path,max|view.ota_active_read(path,max).map_err(|_|()))
+    let plan=plan.certify_pair(&release,&measured,|path,max|view.ota_active_read(path,max as usize).map_err(|_|())
+        .map(|b|b.map(|b|soso_update_core::txn::journal::Contenido::de(&b))))
         .map_err(|e|format!("{e:?}"))?;
     drop(view);
     drop(fs);

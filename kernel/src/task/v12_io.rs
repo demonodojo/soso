@@ -342,6 +342,57 @@ pub(crate) fn boot_list(path:&str)->Result<Option<alloc::vec::Vec<(alloc::string
     {let _=path;Err(-abi::ENOSYS)}
 }
 
+/// OTA evidence is measured in bounded chunks: managed files such as
+/// bin/rustc (232 MB) must never need a buffer of their own size.
+#[cfg(feature="v12-installed-root")]
+fn ota_measure_history<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,max:u64)
+    ->Result<Option<soso_update_core::txn::journal::Contenido>,soso_update_core::txn::history::HistoryError> {
+    let mut m=soso_update_core::txn::journal::Medidor::default();
+    let found=view.ota_history_stream(path,max,&mut |chunk|m.tramo(chunk))
+        .map_err(|_|soso_update_core::txn::history::HistoryError::Io)?;
+    Ok(found.then(||m.fin()))
+}
+
+/// Content-only admission of literal root paths.
+#[cfg(feature="v12-installed-root")]
+fn ota_measure_literal<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,max:u64)
+    ->Result<Option<soso_update_core::txn::journal::Contenido>,()> {
+    let max=usize::try_from(max).map_err(|_|())?;
+    Ok(view.ota_active_read(path,max).map_err(|_|())?
+        .map(|bytes|soso_update_core::txn::journal::Contenido::de(&bytes)))
+}
+
+#[cfg(feature="v12-test-ota-guest-write")]
+fn ota_measure_active<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,max:u64)
+    ->Result<Option<soso_update_core::txn::native_apply::FileImage>,()> {
+    let mut m=soso_update_core::txn::journal::Medidor::default();
+    let stat=view.ota_active_file_stream(path,max,&mut |chunk|m.tramo(chunk)).map_err(|_|())?;
+    Ok(stat.map(|s|soso_update_core::txn::native_apply::FileImage{content:m.fin(),
+        metadata:soso_update_core::txn::metadata::FileMetadata{uid:s.permissions.uid,gid:s.permissions.gid,
+            mode:s.permissions.mode,mtime:s.mtime}}))
+}
+
+/// Compare and publish under the caller's single filesystem borrow. The
+/// CoW commit happens only if the copied bytes are the announced image.
+#[cfg(feature="v12-test-ota-guest-write")]
+fn ota_publish_measured<D:BlockDevice>(view:&mut sosofs::permissions::AuthorizedV12<'_,'_,D>,path:&str,
+    expected:Option<&soso_update_core::txn::native_apply::FileImage>,
+    target:Option<(&str,&soso_update_core::txn::native_apply::FileImage)>)->Result<(),()> {
+    use sosofs::permissions::{InodePermissions,OtaFileStat};
+    if ota_measure_active(view,path,u64::MAX)?.as_ref()!=expected {
+        return Err(());
+    }
+    let stat=|i:&soso_update_core::txn::native_apply::FileImage|OtaFileStat{size:i.content.size,
+        permissions:InodePermissions{uid:i.metadata.uid,gid:i.metadata.gid,mode:i.metadata.mode},
+        mtime:i.metadata.mtime};
+    let mut m=Some(soso_update_core::txn::journal::Medidor::default());
+    view.ota_publish_file_from(path,expected.map(stat),target.map(|(from,i)|(from,stat(i))),
+        &mut |chunk|match chunk {
+            Some(chunk)=>m.as_mut().is_some_and(|m|{m.tramo(chunk);true}),
+            None=>m.take().map(|m|m.fin()).as_ref()==target.map(|(_,i)|&i.content),
+        }).map_err(|_|())
+}
+
 /// Bounded literal release read for native admission, independent of legacy boot_read.
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn boot_native_release() -> Result<Option<alloc::vec::Vec<u8>>,i64> {
@@ -368,6 +419,9 @@ pub(crate) fn boot_history(
         }
         fn read(&mut self, path: &str, max: usize) -> Result<Option<alloc::vec::Vec<u8>>, HistoryError> {
             self.0.ota_history_read(path, max).map_err(|_| HistoryError::Io)
+        }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
         }
     }
     let mut fs = VOLUME.get().ok_or(HistoryError::Io)?.lock();
@@ -399,8 +453,9 @@ pub(crate) fn ota_guest_fixture_matches(guid: &str, id: &soso_update_core::txn::
     let mut view=fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077);
     use soso_update_core::txn::native_publish::guest_fixture;
     let expected=guest_fixture::marker(guid,*id);
-    matches!(view.ota_active_read(guest_fixture::ROOT_MARKER,256),
-        Ok(Some(bytes)) if bytes==expected.as_bytes())
+    // One marker per rehearsed transaction, all of the same length.
+    matches!(view.ota_active_read(guest_fixture::ROOT_MARKER,4096),
+        Ok(Some(bytes)) if bytes.chunks(expected.len()).any(|m|m==expected.as_bytes()))
 }
 
 /// Select only root work for an explicit pending decision. A terminal
@@ -463,6 +518,9 @@ pub(crate) fn boot_apply_root(record:&soso_update_core::BootRecord,guid:&str,
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.view,path,max)
+        }
     }
     impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
         fn active(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
@@ -508,12 +566,15 @@ pub(crate) fn boot_history_bound(record:&soso_update_core::txn::bootrec::BoundBo
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or(HistoryError::Io)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
     let dirs=reader.directories()?;
-    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(HistoryError::Directory);}
+    if !dirs.contains(&record.decision().dir) {return Err(HistoryError::Directory);}
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)?;
     let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|HistoryError::Journal)?;
@@ -567,7 +628,10 @@ pub(crate) fn boot_root_work_a2(record:&soso_update_core::txn::bootrec::BoundBoo
 /// backend. The only caller is the disposable guest recovery harness.
 /// Read and certify all durable A2 staging evidence before EFI may be armed.
 #[cfg(feature="v12-test-ota-guest-write")]
-pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure_unit:u64)
+///
+/// `staged` is the operation the staged kernel pair belongs to: older closed
+/// operations may still be retained next to it.
+pub(crate) fn boot_prepare_arm_a2(staged:soso_update_core::txn::TxnId,before:&[u8],guid:&str,start_bytes:u64,failure_unit:u64)
     ->Result<soso_update_core::txn::native_publish::BoundCertifiedPublication,
         soso_update_core::txn::native_publish::PublishError> {
     use soso_update_core::txn::{history,native_apply,native_publish::BoundPublication,
@@ -586,12 +650,15 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or(soso_update_core::txn::native_publish::PublishError::Read)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
     let dirs=reader.directories().map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
-    if dirs.len()!=1 {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
-    let base=alloc::format!("{}/{}",history::BASE,dirs[0]);
+    if !dirs.contains(&staged.dir()) {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
+    let base=alloc::format!("{}/{}",history::BASE,staged.dir());
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
@@ -599,7 +666,7 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
     let copies=[a.as_deref(),b.as_deref()];
     let journal=Journal::pick_native(copies)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?;
-    if journal.id.dir()!=dirs[0] {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
+    if journal.id!=staged {return Err(soso_update_core::txn::native_publish::PublishError::Journal);}
     let manifest=reader.read(&alloc::format!("{base}/{}",native_apply::NATIVE_MANIFEST_NAME),history::MAX_RECORD)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::Journal)?
         .ok_or(soso_update_core::txn::native_publish::PublishError::Journal)?;
@@ -632,10 +699,8 @@ pub(crate) fn boot_prepare_arm_a2(before:&[u8],guid:&str,start_bytes:u64,failure
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|soso_update_core::txn::native_publish::PublishError::ActiveRoot)?
         .ok_or(soso_update_core::txn::native_publish::PublishError::ActiveRoot)?;
-    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
-        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
-            native_apply::FileImage{data:i.data,metadata:soso_update_core::txn::metadata::FileMetadata{
-                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    let mut read=|path:&str,max:u64|->Result<Option<native_apply::FileImage>,()> {
+        ota_measure_active(&mut reader.0,path,max)
     };
     plan.certify_pair(&active_release,&measured,&mut read)
 }
@@ -647,7 +712,6 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
     ->Result<soso_update_core::txn::journal::Journal,soso_update_core::txn::native_apply::Error> {
     use soso_update_core::txn::history::Reader as _;
     use soso_update_core::txn::{history,native_apply::{self,Error}};
-    use sosofs::permissions::{InodePermissions,OtaFileImage};
     if !installed_root() || ota_quarantined() || super::current_pid()!=0 || failed()
         || !ota_guest_fixture_matches(guid,&record.decision().id) {
         return Err(Error::Io);
@@ -664,6 +728,9 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.view.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.view,path,max)
+        }
     }
     impl<D:BlockDevice> native_apply::Store for RootStore<'_,'_,D> {
         fn active(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
@@ -674,19 +741,13 @@ pub(crate) fn boot_apply_root_a2(record:&soso_update_core::txn::bootrec::BoundBo
             if self.fenced {return Err(());}
             self.view.ota_save_journal_copy(path,data,0).map_err(|_|())
         }
-        fn active_image(&mut self,path:&str,max:usize)->Result<Option<native_apply::FileImage>,()> {
-            self.view.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
-                native_apply::FileImage{data:i.data,metadata:soso_update_core::txn::metadata::FileMetadata{
-                    uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+        fn active_image(&mut self,path:&str,max:u64)->Result<Option<native_apply::FileImage>,()> {
+            ota_measure_active(&mut self.view,path,max)
         }
         fn publish_image(&mut self,path:&str,expected:Option<&native_apply::FileImage>,
-            target:Option<(&[u8],soso_update_core::txn::metadata::FileMetadata)>)->Result<(),()> {
+            target:Option<(&str,&native_apply::FileImage)>)->Result<(),()> {
             if self.fenced {return Err(());}
-            let expected=expected.map(|i|OtaFileImage{data:i.data.clone(),
-                permissions:InodePermissions{uid:i.metadata.uid,gid:i.metadata.gid,mode:i.metadata.mode},
-                mtime:i.metadata.mtime});
-            let target=target.map(|(data,m)|(data,InodePermissions{uid:m.uid,gid:m.gid,mode:m.mode},m.mtime));
-            self.view.ota_publish_file_image(path,expected.as_ref(),target).map_err(|_|())
+            ota_publish_measured(&mut self.view,path,expected,target)
         }
         fn fence_uncertain(&mut self) {self.fenced=true;quarantine_ota_root();}
     }
@@ -724,6 +785,9 @@ pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
@@ -737,7 +801,7 @@ pub(crate) fn boot_observe_trial(record:&soso_update_core::BootRecord,guid:&str)
     let measured=crate::ota_boot_identity::measured().ok_or(PublishError::ActiveKernel)?;
     let release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
-    observe_trial(record,&j,&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    observe_trial(record,&j,&release,&measured,|path,max|ota_measure_literal(&mut reader.0,path,max))?;
     let report=history::inspect_trial(&mut reader,record,guid).map_err(|_|PublishError::Journal)?;
     let binding=native_trial::Binding::new(record,&j,guid).map_err(|_|PublishError::Journal)?;
     Ok(Some((report,binding)))
@@ -835,12 +899,15 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
     let dirs=reader.directories().map_err(|_|PublishError::Journal)?;
-    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(PublishError::Journal);}
+    if !dirs.contains(&record.decision().dir) {return Err(PublishError::Journal);}
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
         .map_err(|_|PublishError::Journal)?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
@@ -863,10 +930,8 @@ pub(crate) fn boot_terminal_plan_a2(before:&[u8],start_bytes:u64,failure_unit:u6
         core::slice::from_ref(&metadata)).map_err(|_|PublishError::Journal)?;
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
-    let mut read=|path:&str,max:usize|->Result<Option<FileImage>,()> {
-        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
-            FileImage{data:i.data,metadata:FileMetadata{uid:i.permissions.uid,gid:i.permissions.gid,
-                mode:i.permissions.mode,mtime:i.mtime}}))
+    let mut read=|path:&str,max:u64|->Result<Option<FileImage>,()> {
+        ota_measure_active(&mut reader.0,path,max)
     };
     let plan=match (record.decision().decision,journal.estado) {
         (Decision::Armado,TxnState::Probando)=>BoundPublication::prepare_trial(before,copies,
@@ -945,6 +1010,9 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     impl<D:BlockDevice> native_trial::Store for TrialStore<'_,'_,D> {
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,()> {
@@ -960,7 +1028,7 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     let mut store=TrialStore(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077),false);
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
     let dirs=history::Reader::directories(&mut store).map_err(|_|())?;
-    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(());}
+    if !dirs.contains(&record.decision().dir) {return Err(());}
     let a=store.read_file(&alloc::format!("{base}/diario.0"),history::MAX_RECORD).map_err(|_|())?;
     let b=store.read_file(&alloc::format!("{base}/diario.1"),history::MAX_RECORD).map_err(|_|())?;
     let journal=Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|())?;
@@ -979,10 +1047,8 @@ pub(crate) fn boot_consume_trial_a2(record:&soso_update_core::txn::bootrec::Boun
     history::inspect_recovery_with_metadata(&mut store,record.decision(),guid,
         core::slice::from_ref(&metadata)).map_err(|_|())?;
     let active_release=store.0.ota_active_read("etc/soso-release",4096).map_err(|_|())?.ok_or(())?;
-    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
-        store.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
-            native_apply::FileImage{data:i.data,metadata:FileMetadata{
-                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    let mut read=|path:&str,max:u64|->Result<Option<native_apply::FileImage>,()> {
+        ota_measure_active(&mut store.0,path,max)
     };
     observe_bound_trial(record,&journal,&manifest,&release,&transaction,&active_release,
         &measured,&mut read).map_err(|_|())?;
@@ -1035,12 +1101,15 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,history::HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|history::HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or_else(||a2_health_reject(line!()))?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
     let base=alloc::format!("{}/{}",history::BASE,record.decision().dir);
     let dirs=reader.directories().map_err(|_|a2_health_reject(line!()))?;
-    if dirs.len()!=1 || dirs[0]!=record.decision().dir {return Err(a2_health_reject(line!()));}
+    if !dirs.contains(&record.decision().dir) {return Err(a2_health_reject(line!()));}
     let a=reader.read(&alloc::format!("{base}/diario.0"),history::MAX_RECORD)
         .map_err(|_|a2_health_reject(line!()))?;
     let b=reader.read(&alloc::format!("{base}/diario.1"),history::MAX_RECORD)
@@ -1074,10 +1143,8 @@ pub(crate) fn boot_confirm_trial_a2(record:&soso_update_core::txn::bootrec::Boun
         core::slice::from_ref(&metadata)).map_err(|_|a2_health_reject(line!()))?;
     let active_release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|a2_health_reject(line!()))?.ok_or_else(||a2_health_reject(line!()))?;
-    let mut read=|path:&str,max:usize|->Result<Option<native_apply::FileImage>,()> {
-        reader.0.ota_active_file_image(path,max).map_err(|_|()).map(|image|image.map(|i|
-            native_apply::FileImage{data:i.data,metadata:FileMetadata{
-                uid:i.permissions.uid,gid:i.permissions.gid,mode:i.permissions.mode,mtime:i.mtime}}))
+    let mut read=|path:&str,max:u64|->Result<Option<native_apply::FileImage>,()> {
+        ota_measure_active(&mut reader.0,path,max)
     };
     observe_bound_trial(record,&journal,&manifest,&release,&transaction,&active_release,
         &measured,&mut read).map_err(|_|a2_health_reject(line!()))?;
@@ -1128,6 +1195,9 @@ pub(crate) fn boot_terminal_plan(
         fn read(&mut self,path:&str,max:usize)->Result<Option<alloc::vec::Vec<u8>>,HistoryError> {
             self.0.ota_history_read(path,max).map_err(|_|HistoryError::Io)
         }
+        fn measure(&mut self,path:&str,max:u64)->Result<Option<soso_update_core::txn::journal::Contenido>,history::HistoryError> {
+            ota_measure_history(&mut self.0,path,max)
+        }
     }
     let mut fs=VOLUME.get().ok_or(PublishError::Read)?.lock();
     let mut reader=Reader(fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077));
@@ -1152,7 +1222,7 @@ pub(crate) fn boot_terminal_plan(
         .map_err(|_|PublishError::Journal)?;
     let release=reader.0.ota_active_read("etc/soso-release",4096)
         .map_err(|_|PublishError::ActiveRoot)?.ok_or(PublishError::ActiveRoot)?;
-    let plan=plan.certify_pair(&release,&measured,|path,max|reader.0.ota_active_read(path,max).map_err(|_|()))?;
+    let plan=plan.certify_pair(&release,&measured,|path,max|ota_measure_literal(&mut reader.0,path,max))?;
     // The coordinator must still check the actual retained EFI kernel,
     // idle kernel metadata, hardware accreditation and exclusive writer
     // ownership before consuming this plan in Session::publish.
