@@ -116,7 +116,9 @@ impl Signer {
     pub fn sign(&self, body: &[u8], name: &str, capabilities: u64, version: Version) -> Result<Vec<u8>, String> {
         let body = soso_firma::body(body);
         let claim = Claim::new(name, capabilities, version).ok_or("nombre de programa inválido")?;
-        let message = std::env::temp_dir().join(format!("soso-firma-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let message = std::env::temp_dir().join(format!("soso-firma-{}-{n}", std::process::id()));
         // Public bytes, but nobody may swap them between writing and signing.
         let _ = std::fs::remove_file(&message);
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&message)
@@ -176,6 +178,14 @@ pub fn kernel_env(root: &Path, cmd: &mut Command) {
     assert!(soso_update_core::parse_semver(floor.trim()).is_some(), "config/firma/version-minima inválida");
     cmd.env("SOSO_FIRMA_CLAVES", keys).env("SOSO_FIRMA_MINIMA", floor.trim());
 }
+
+#[cfg(test)]
+pub(crate) fn test_signer(dir: &Path) -> Signer {
+    let key = soso_firma::parse_keys(&create_with(dir, "principal", "una frase larga").unwrap()).unwrap().remove(0);
+    Signer { dir: dir.into(), name: "principal".into(), passphrase: "una frase larga".into(), key }
+}
+#[cfg(test)]
+impl Signer { pub(crate) fn key(&self) -> &[u8] { &self.key } }
 
 #[cfg(test)]
 mod tests {

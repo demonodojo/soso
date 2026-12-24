@@ -317,6 +317,13 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             release::run(&args);
         }
+        "release-firmar" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if let Err(e) = release::firmar_borrador(&args) {
+                eprintln!("xtask release-firmar: {e}");
+                exit(1);
+            }
+        }
         "placa-kernel" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             release::placa_kernel(&args);

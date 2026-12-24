@@ -438,7 +438,6 @@ fn mismo_paquete(nombre: &str, publicado: (&[u8], &[u8]), generado: (&[u8], &[u8
 /// Versiones que dejó el build y que HEAD no publica, o publica sin una firma
 /// que acepten las claves del repositorio.
 pub fn pendientes(root: &Path) -> Result<Vec<String>, String> {
-    let claves = soso_firma::parse_keys(&crate::firma::public_keys(root)?).unwrap_or_default();
     let en_head = |ruta: &str| git_fichero(root, "HEAD", &format!("rootfs/share/paquetes/{ruta}"));
     let mut faltan = Vec::new();
     for (nombre, version, dir) in generadas(root)? {
@@ -449,6 +448,15 @@ pub fn pendientes(root: &Path) -> Result<Vec<String>, String> {
             faltan.push(format!("{nombre} {version}"));
         }
     }
+    faltan.extend(sin_firma_valida(root)?.into_iter().map(|n| format!("{n} (sin firma válida)")));
+    Ok(faltan)
+}
+
+/// Programas firmables cuya última versión del catálogo no lo está con las
+/// claves del repositorio.
+pub fn sin_firma_valida(root: &Path) -> Result<Vec<&'static str>, String> {
+    let claves = soso_firma::parse_keys(&crate::firma::public_keys(root)?).unwrap_or_default();
+    let mut faltan = Vec::new();
     for (nombre, _) in FIRMADOS {
         let ultima = fs::read_dir(catalogo_repo(root).join(nombre)).into_iter().flatten().flatten()
             .filter_map(|e| semver(e.file_name().to_str()?).map(|v| (v, e.path()))).max();
@@ -456,7 +464,7 @@ pub fn pendientes(root: &Path) -> Result<Vec<String>, String> {
             soso_firma::verify(&p, &claves).is_some_and(|c| c.is_named(nombre)
                 && c.version == (v.0 as u32, v.1 as u32, v.2 as u32))
         }));
-        if !firmado { faltan.push(format!("{nombre} (sin firma válida)")); }
+        if !firmado { faltan.push(nombre); }
     }
     Ok(faltan)
 }
