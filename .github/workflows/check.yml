@@ -225,4 +225,5 @@ jobs:
           path: |
             target/test-*-serial.log
             target/*.log
+            target/test-install/**/*.log
           if-no-files-found: warn
