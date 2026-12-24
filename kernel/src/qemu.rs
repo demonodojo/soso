@@ -19,10 +19,15 @@ pub enum ExitCode {
     Failed = 0x11,  // exit code 35
 }
 
-pub fn exit(code: ExitCode) -> ! {
+/// Pide a QEMU que termine. Vuelve si no tiene el dispositivo.
+pub fn pedir_salida(code: ExitCode) {
     unsafe {
         Port::new(0xf4).write(code as u32);
     }
+}
+
+pub fn exit(code: ExitCode) -> ! {
+    pedir_salida(code);
     // Si el dispositivo no existe (hardware real), detenerse.
     loop {
         x86_64::instructions::hlt();

@@ -67,10 +67,11 @@ pub fn run(args: &[String]) {
             eprintln!("release: ABORTADO — sin escritorio verificable para la raíz v12: {e}");
             exit(1);
         }
-        // Without theirs, `ask` and the desktop would silently lose the GPU.
-        for bin in ["soso-llm", "soso-comp"] {
+        // Without theirs, `ask` and the desktop would silently lose the GPU,
+        // and nobody could switch the machine off.
+        for bin in ["soso-llm", "soso-comp", "soso-voz", "soso-hf", "halt", "reboot"] {
             if !root.join("rootfs/bin").join(bin).is_file() {
-                eprintln!("release: ABORTADO — falta rootfs/bin/{bin}: el kernel no podría darle la GPU en v12");
+                eprintln!("release: ABORTADO — falta rootfs/bin/{bin}: el kernel no podría darle sus permisos en v12");
                 exit(1);
             }
         }

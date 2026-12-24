@@ -500,7 +500,16 @@ también lo ejercita aunque no tenga `rustc`.
     el escritorio de v12 arranca ya con compositor. Ni init, ni sosh, ni las
     sesiones SSH ni `soso-wm` ven la GPU. QEMU no tiene una NVIDIA: se prueba con
     el dispositivo software, que pasa por las mismas llamadas. Falta la placa.
-  - [ ] Modelos, audio y apagado.
+  - [x] **Modelos, audio y apagado** (código y QEMU). Mismo mecanismo:
+    `soso-hf` (`ModelStore`), `soso-voz` (`Audio`, `Gpu`), `halt` y `reboot`
+    (`Shutdown`). El kernel escribe en la partición de modelos sólo durante un
+    import o un borrado, tras certificarla contra la GPT. El catálogo nuevo se
+    escribe en otro sitio y se publica con el superbloque alterno: un corte deja
+    el viejo o el nuevo. Borrar (`soso-hf rm`) es nuevo y sólo existe en v12; se
+    niega si el modelo está abierto o mapeado. Falta la placa.
+    El permiso del micrófono funciona, pero `kernel/src/drivers/hda.rs` no llega
+    a grabar (0 muestras en QEMU): programa el flujo en registros que no son y no
+    configura el códec. No depende de v12 y queda aparte.
 - [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
   La raíz desalineada de la ROG (sector 393250) ya no bloquea: ver R2b.
 

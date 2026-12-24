@@ -228,6 +228,16 @@ impl<V: VolumeSet> Sosomfs<V> {
         Ok(())
     }
 
+    /// Adopta lo que acaba de publicar `ImportSession::commit_atomic` o
+    /// `remove_model`, y olvida lo leído: esos bloques pueden cambiar de dueño.
+    pub fn adopt(&mut self, sb: Superblock, catalog: Catalog) {
+        self.catalog_blocks = sb.catalog_blocks;
+        self.sb = sb;
+        self.catalog = catalog;
+        self.segmentos_ok.clear();
+        self.cache.clear();
+    }
+
     fn parse_models_path(path: &str) -> Result<(&str, &str), FsError> {
         let path = path.trim_start_matches('/');
         let rest = path
@@ -604,6 +614,12 @@ fn validate_single_geometry(sb:&Superblock,capacity:u64)->Result<(),FsError>{
         return Err(FsError::Corrupt);
     }
     Ok(())
+}
+
+/// Lo que exige `mount_checked_single`, antes de escribirlo.
+pub(crate) fn validate_single(sb:&Superblock,catalog:&Catalog,capacity:u64)->Result<(),FsError>{
+    validate_single_geometry(sb,capacity)?;
+    validate_single_catalog(sb,catalog)
 }
 
 fn validate_single_catalog(sb:&Superblock,catalog:&Catalog)->Result<(),FsError>{

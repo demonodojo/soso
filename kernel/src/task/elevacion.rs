@@ -53,7 +53,35 @@ const POLITICA: &[Entrada] = &[
         sha256: option_env!("SOSO_CAPA_SOSO_COMP_SHA256"),
         capacidades: 1 << Capability::Gpu as u8 | 1 << Capability::DisplayInput as u8,
     },
+    // Dictado: micrófono, y la GPU para transcribir.
+    Entrada {
+        nombre: "soso-voz",
+        sha256: option_env!("SOSO_CAPA_SOSO_VOZ_SHA256"),
+        capacidades: 1 << Capability::Audio as u8 | 1 << Capability::Gpu as u8,
+    },
+    // Importar y borrar modelos.
+    Entrada {
+        nombre: "soso-hf",
+        sha256: option_env!("SOSO_CAPA_SOSO_HF_SHA256"),
+        capacidades: 1 << Capability::ModelStore as u8,
+    },
+    Entrada {
+        nombre: "halt",
+        sha256: option_env!("SOSO_CAPA_HALT_SHA256"),
+        capacidades: 1 << Capability::Shutdown as u8,
+    },
+    Entrada {
+        nombre: "reboot",
+        sha256: option_env!("SOSO_CAPA_REBOOT_SHA256"),
+        capacidades: 1 << Capability::Shutdown as u8,
+    },
 ];
+
+/// Lo que sólo puede pedir root, aunque el programa esté admitido: cambia la
+/// máquina para todos sus usuarios.
+const SOLO_ROOT: u64 = 1 << Capability::SystemUpdate as u8
+    | 1 << Capability::Shutdown as u8
+    | 1 << Capability::ModelStore as u8;
 
 const SECURITY_ADMIN: u64 = 1 << Capability::SecurityAdmin as u8;
 
@@ -89,11 +117,12 @@ fn permitidas(digest: &str) -> (u64, &'static str) {
     (0, "")
 }
 
-/// Decide la concesión para el ELF `data`. `Ok(nombre)` si toda la máscara
-/// está permitida para ese binario exacto.
-pub(super) fn decidir(data: &[u8], mascara: u64) -> Result<&'static str, i64> {
+/// Decide la concesión para el ELF `data`, pedida por el usuario `uid`.
+/// `Ok(nombre)` si toda la máscara está permitida para ese binario exacto.
+pub(super) fn decidir(data: &[u8], mascara: u64, uid: u32) -> Result<&'static str, i64> {
     use soso_abi as abi;
     if mascara == 0 || mascara & SECURITY_ADMIN != 0 { return Err(-abi::EINVAL); }
+    if uid != 0 && mascara & SOLO_ROOT != 0 { return Err(-abi::EPERM); }
     // Mismo criterio que la admisión de soso-wm: sin intérprete ni ELF Linux,
     // porque el digest sólo cubre este fichero, no lo que cargaría después.
     if super::elf::linux::marked(data) || super::elf::has_interp(data) {

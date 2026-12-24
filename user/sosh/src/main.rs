@@ -1162,6 +1162,12 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         let env = entorno_para(&cmd.env);
         let env: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
         let stdio = [stdin_fd, stdout_fd, stderr_fd, log_fd];
+        // En SosoFS v12 la sesión no puede apagar la máquina: se pide para
+        // estos dos programas, y el kernel lo concede sólo a los de esta
+        // versión de soso. Un kernel que no conoce la petición la ignora.
+        if matches!(path.as_str(), "/bin/halt" | "/bin/reboot") {
+            let _ = sys::cap_request(abi::CAP_SHUTDOWN);
+        }
         let pid = sys::spawn_io_full(&path, &argv, &env, stdio);
         if pid < 0 {
             let msg = format!("{}: {}", cmd.prog, errno_str(pid));
@@ -2198,13 +2204,20 @@ fn hook_ptt() -> Option<String> {
 }
 
 fn spawn_vozd() -> Result<u64, i64> {
-    let rc = sys::spawn_io(
+    // Como con `ask`: el micrófono y la GPU se piden para este lanzamiento.
+    let _ = sys::cap_request(abi::CAP_AUDIO | abi::CAP_GPU);
+    let lanzar = || sys::spawn_io(
         VOZD,
         "vozd",
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
     );
+    let mut rc = lanzar();
+    if rc == -(abi::EACCES as i64) {
+        // No es el de esta versión de soso: sin micrófono, pero transcribe WAV.
+        rc = lanzar();
+    }
     if rc < 0 { Err(rc) } else { Ok(rc as u64) }
 }
 

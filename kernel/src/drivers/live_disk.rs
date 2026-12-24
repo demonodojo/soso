@@ -1805,6 +1805,45 @@ impl BlockDevice for CandidateModelsDev {
     fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
 }
 
+/// Escritor de la partición de modelos, para importar y borrar. Pinned to the
+/// partition that `candidate_models_dev` certifies against the GPT when each
+/// operation starts, on the disk that holds the root; nothing else is reachable.
+#[cfg(feature="v12-installed-root")]
+pub(crate) struct CandidateModelsWriter { dev:CandidateModelsDev }
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_models_writer()->Result<CandidateModelsWriter,&'static str>{
+    candidate_models_dev().map(|dev|CandidateModelsWriter{dev})
+}
+
+#[cfg(feature="v12-installed-root")]
+impl CandidateModelsWriter {
+    fn slot(&self)->Result<u8,BlockError>{
+        if crate::task::v12_io::ota_quarantined() || current_part(GPT_MODELS)!=Some(self.dev.part) {
+            return Err(BlockError::Io);
+        }
+        let LiveBackend::Nvme(slot)=self.dev.part.backend else {return Err(BlockError::Io);};
+        Ok(slot)
+    }
+}
+
+#[cfg(feature="v12-installed-root")]
+impl BlockDevice for CandidateModelsWriter {
+    fn block_count(&self)->u64{self.dev.block_count()}
+    fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.dev.read_block(b,out)}
+    fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{
+        let slot=self.slot()?;
+        let relative=b.checked_mul((BLOCK_SIZE/SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+        // The whole block is checked before its first sector is written. An
+        // OTA in progress holds the namespace and makes this fail.
+        let absolute=self.dev.part.checked_lba(relative,BLOCK_SIZE)?;
+        nvme_write_sectors(slot,absolute,data).map_err(|_|BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),BlockError>{
+        crate::drivers::nvme::flush_slot(self.slot()? as usize).map_err(|_|BlockError::Io)
+    }
+}
+
 pub struct LiveModelsDev {
     backend: LiveBackend,
 }

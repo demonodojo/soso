@@ -29,7 +29,8 @@ fn apagar_hw() -> ! {
     // El bit de hypervisor está puesto con `-cpu max`. Si apagáramos por ACPI
     // antes, QEMU saldría con código 0 y el test de halt dejaría de ver 33.
     if crate::qemu::bajo_hypervisor() {
-        crate::qemu::exit(crate::qemu::ExitCode::Success);
+        // Una máquina virtual sin ese dispositivo se apaga como una placa.
+        crate::qemu::pedir_salida(crate::qemu::ExitCode::Success);
     }
     if let Some(e) = acpi::energia() {
         if let (Some(pm1a), Some(typa)) = (e.pm1a, e.slp_typa) {

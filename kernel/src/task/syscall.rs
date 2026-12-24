@@ -367,7 +367,7 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
         abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 => Some(HostDevice::Firmware),
         abi::SYS_HALT => Some(HostDevice::Shutdown),
-        abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE => Some(HostDevice::ModelStore),
+        abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE | abi::SYS_SOM_REMOVE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
         abi::SYS_FATLOG_FLUSH => Some(HostDevice::KernelLog),
         abi::SYS_LOG_READ => Some(HostDevice::KernelLogRead),
@@ -621,6 +621,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_SOM_PUT => crate::som_import::put(a1, a2, a3, a4).map(|_| 0),
         abi::SYS_SOM_COMMIT => crate::som_import::commit().map(|_| 0),
         abi::SYS_SOM_ABORT => crate::som_import::abort().map(|_| 0),
+        abi::SYS_SOM_REMOVE => crate::som_import::remove(a1, a2).map(|_| 0),
         abi::SYS_SOM_SCRATCH_ALLOC => crate::som_import::scratch_alloc(a1),
         abi::SYS_SOM_SCRATCH_WRITE => {
             crate::som_import::scratch_write(a1, a2, a3, a4).map(|_| 0)
@@ -5046,7 +5047,16 @@ fn sys_audio_open(fmt_ptr: u64) -> Result<u64, i64> {
     let fmt = user_slice(fmt_ptr, core::mem::size_of::<abi::AudioFormat>() as u64)?;
     // The byte buffer need not satisfy AudioFormat's alignment.
     let fmt = unsafe { core::ptr::read_unaligned(fmt.as_ptr().cast::<abi::AudioFormat>()) };
+    // Quien murió grabando no llegó a cerrar: sin esto, el micrófono quedaría
+    // ocupado hasta reiniciar.
+    static DUENO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let yo = super::current_space_id().ok_or(-abi::EINVAL)?;
+    let dueno = DUENO.load(core::sync::atomic::Ordering::Acquire);
+    if dueno != 0 && !super::space_alive(dueno) {
+        crate::drivers::hda::close()?;
+    }
     crate::drivers::hda::open(fmt.sample_rate, fmt.channels, fmt.bits_per_sample)?;
+    DUENO.store(yo, core::sync::atomic::Ordering::Release);
     Ok(0)
 }
 

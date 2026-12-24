@@ -1052,6 +1052,11 @@ su SHA-256, figura en la política que lleva compilada:
 | `soso-update` | `SystemUpdate` | tú, con `capa` |
 | `soso-llm` | `Gpu`, `Telemetry` | `ask`, solo; el resto de órdenes, con `capa` |
 | `soso-comp` | `Gpu`, `DisplayInput` | el escritorio, solo |
+| `soso-voz` | `Audio`, `Gpu` | `voz` y `soso-voz dictar`, solos; `soso-voz probar`, con `capa` |
+| `soso-hf` | `ModelStore` | tú, con `capa`, para importar o borrar modelos |
+| `halt`, `reboot` | `Shutdown` | la shell, sola |
+
+`SystemUpdate`, `ModelStore` y `Shutdown` sólo se conceden a root.
 
 En un disco con SosoFS v12, `soso-llm` lanzado a mano sin `capa` no ve la GPU
 y calcula en la CPU. Para usarla:
@@ -1105,7 +1110,10 @@ incluye **tiny** (denso), **tiny-moe** (MoE estilo Mixtral), **tiny-mla** (MLA s
 voz              # una toma de micrófono → texto en la línea; Enter para ejecutar
 voz ask          # prefija «ask » al dictado
 soso-voz dictar --wav /etc/voz-prueba.wav   # transcribe un WAV (PCM16 mono 16 kHz)
+soso-voz probar  # graba un segundo y dice si llega sonido, sin transcribir
 ```
+
+En un disco con SosoFS v12, `probar` se lanza con `capa Audio -- soso-voz probar`.
 
 El reconocimiento corre en **`soso-voz vozd`** (`127.0.0.1:7421`), igual que `askd`
 en `:7420`. Si no está en marcha, el cliente lo arranca **una vez** y espera
@@ -2182,10 +2190,23 @@ Ver también [Instalar soso en un disco](#instalar-soso-en-un-disco-dual-boot-ue
 soso-hf search tinyllama
 soso-hf list org/repo
 soso-hf pull org/repo --file modelo.Q4_K_M.gguf --name mi-modelo
+soso-hf import /var/modelo.gguf --name mi-modelo   # un GGUF que ya está en soso
+soso-hf rm mi-modelo                               # sólo con SosoFS v12
 ```
 
-Descarga el GGUF por HTTPS, lo convierte al formato `.som` e importa el modelo
-en `/models/` sin reiniciar. Requiere red y espacio en el disco de modelos.
+`pull` descarga el GGUF por HTTPS, lo convierte al formato `.som` e importa el
+modelo en `/models/` sin reiniciar. Requiere red y espacio en el disco de modelos.
+
+`rm` borra el modelo para siempre y deja su espacio libre para el siguiente. Si
+algún programa lo está usando, no lo borra: `ask` mantiene cargado el último
+modelo que usó, así que cambia antes a otro con `ask :modelo`.
+
+En un disco con SosoFS v12, `pull`, `import` y `rm` necesitan permiso:
+
+```sh
+capa ModelStore -- soso-hf pull org/repo --file modelo.Q4_K_M.gguf
+```
+
 Detalle en [Descargar desde Hugging Face (guest)](#descargar-desde-hugging-face-guest).
 
 ---

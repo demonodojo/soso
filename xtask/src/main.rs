@@ -178,7 +178,10 @@ fn main() {
         }
         "test-conversion" => {
             // For iterating on the last installed disk; test-install runs it too.
-            if let Err(e) = test_install::conversion::run_only() {
+            // `servicios`: only microphone, models and power, a quarter of the time.
+            // `resto`: from the disks left by a run that failed in its last steps.
+            let part = std::env::args().nth(2);
+            if let Err(e) = test_install::conversion::run_only(part.as_deref()) {
                 eprintln!("test-conversion: {e}");
                 exit(1);
             }
@@ -949,7 +952,9 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // Sin binario no hay entrada y la elevación falla cerrada. El kernel se
     // recompila solo si el digest cambia (cargo sigue `option_env!`).
     for (bin, var) in [("soso-update", "SOSO_CAPA_SOSO_UPDATE_SHA256"),
-        ("soso-llm", "SOSO_CAPA_SOSO_LLM_SHA256"), ("soso-comp", "SOSO_CAPA_SOSO_COMP_SHA256")] {
+        ("soso-llm", "SOSO_CAPA_SOSO_LLM_SHA256"), ("soso-comp", "SOSO_CAPA_SOSO_COMP_SHA256"),
+        ("soso-voz", "SOSO_CAPA_SOSO_VOZ_SHA256"), ("soso-hf", "SOSO_CAPA_SOSO_HF_SHA256"),
+        ("halt", "SOSO_CAPA_HALT_SHA256"), ("reboot", "SOSO_CAPA_REBOOT_SHA256")] {
         match std::fs::read(root.join("rootfs/bin").join(bin)) {
             Ok(bytes) => { cmd.env(var, soso_update_core::hex_sha256(&bytes)); }
             Err(_) => { cmd.env_remove(var); }

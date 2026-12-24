@@ -795,6 +795,10 @@ enum Discos<'a> {
     SoloDestino {
         target: &'a Path,
     },
+    /// Lo mismo, con una tarjeta de sonido que graba silencio.
+    DestinoConAudio {
+        target: &'a Path,
+    },
 }
 
 /// QEMU idéntico en las tres fases salvo por los discos: el orden de los
@@ -815,6 +819,7 @@ fn lanzar(code: &Path, vars: &Path, serial: &Path, discos: Discos) -> Result<Chi
     ]);
     qemu.args(["-device", "qemu-xhci,id=xhci"]);
 
+    let audio = matches!(discos, Discos::DestinoConAudio { .. });
     match discos {
         Discos::LiveYDestino {
             live,
@@ -847,12 +852,16 @@ fn lanzar(code: &Path, vars: &Path, serial: &Path, discos: Discos) -> Result<Chi
                 qemu.args(["-device", "nvme,serial=fake-linux,drive=nvme1"]);
             }
         }
-        Discos::SoloDestino { target } => {
+        Discos::SoloDestino { target } | Discos::DestinoConAudio { target } => {
             qemu.args([
                 "-drive",
                 &format!("file={},format=raw,if=none,id=nvme0", target.display()),
             ]);
             qemu.args(["-device", "nvme,serial=soso-target,drive=nvme0"]);
+            if audio {
+                qemu.args(["-audiodev", "none,id=snd0", "-device", "intel-hda",
+                    "-device", "hda-duplex,audiodev=snd0"]);
+            }
         }
     }
 

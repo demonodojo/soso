@@ -22,8 +22,9 @@ const LIMIT: Duration = Duration::from_secs(240);
 /// The root partition of the image. Fails on purpose after `writes` writes.
 struct Root { file: std::fs::File, offset: u64, blocks: u64, writes: Option<usize> }
 impl Root {
-    fn open(image: &Path, writes: Option<usize>) -> Result<Self, String> {
-        let (first, last) = crate::package_live::partition_range(image, 2).ok_or("sin raíz")?;
+    fn open(image: &Path, writes: Option<usize>) -> Result<Self, String> { Self::partition(image, 2, writes) }
+    fn partition(image: &Path, number: u32, writes: Option<usize>) -> Result<Self, String> {
+        let (first, last) = crate::package_live::partition_range(image, number).ok_or("falta la partición")?;
         let file = std::fs::OpenOptions::new().read(true).write(true).open(image)
             .map_err(|e| e.to_string())?;
         Ok(Self { file, offset: first * 512, blocks: (last - first + 1) / 8, writes })
@@ -192,11 +193,15 @@ fn install_release(image: &Path, dir: &Path, newer: Option<&Path>) -> Result<(),
     if newer.is_some() {
         // The disk was installed by an older tree; the updater goes with the kernel.
         std::fs::create_dir_all(tree.join("bin")).map_err(|e| e.to_string())?;
-        std::fs::copy(crate::project_root().join("rootfs/bin/soso-update"), tree.join("bin/soso-update"))
-            .map_err(|e| format!("soso-update: {e}"))?;
+        // So do the programs the kernel recognises by their exact contents.
+        for bin in ["soso-update", "sosh", "halt", "reboot", "soso-voz", "soso-hf", "soso-llm"] {
+            std::fs::copy(crate::project_root().join("rootfs/bin").join(bin), tree.join("bin").join(bin))
+                .map_err(|e| format!("{bin}: {e}"))?;
+        }
     }
     std::fs::write(tree.join("etc/soso-release"), format!("version={VERSION}\nbuild=conversion\nfecha=2026-12-23\n"))
         .and_then(|_| std::fs::write(tree.join("etc/conversion-marca.txt"), "de la actualización\n"))
+        .and_then(|_| std::fs::write(tree.join("etc/mini.gguf"), include_bytes!("mini.gguf")))
         .map_err(|e| e.to_string())?;
     let (pack, files) = pack_rootfs_con(&tree, |_| true).map_err(|e| e.to_string())?;
     std::fs::remove_dir_all(&tree).map_err(|e| e.to_string())?;
@@ -369,13 +374,71 @@ fn check_gpu_grants(serial: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Names in the models partition, as the kernel would mount it. The small ones,
+/// which are those the test touches, are read whole against their checksums.
+fn models(image: &Path) -> Result<Vec<String>, String> {
+    let mut fs = sosomfs::Sosomfs::mount_checked_single(sosomfs::SingleDev::new(Root::partition(image, 3, Some(0))?), 64)
+        .map_err(|e| format!("modelos: {e:?}"))?;
+    let catalog = fs.catalog_ref().clone();
+    for (model, shard) in catalog.models.iter()
+        .filter(|m| m.shards.iter().map(|s| s.byte_len).sum::<u64>() < 64 << 20)
+        .flat_map(|m| m.shards.iter().map(move |s| (m, s))) {
+        let mut data = vec![0; shard.byte_len as usize];
+        fs.read_range_checked(shard, 0, &mut data).map_err(|e| format!("{}/{}: {e:?}", model.name, shard.rel_path))?;
+    }
+    Ok(catalog.models.iter().map(|m| m.name.clone()).collect())
+}
+
+/// Microphone, models and power on an installed v12: what a session gets, what
+/// it is refused, and what is left on the disk.
+fn check_services(pc: &Machine, disk: &Path) -> Result<(), String> {
+    // In /var: a complete release takes out of /etc what it does not bring.
+    sosofs::migration::OfflineV12::open(A2Root::open(disk, true)?, sosofs::migration::OFFLINE_LIMIT)
+        .map_err(|e| format!("{e:?}"))?
+        .authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o022)
+        .replace_or_create_regular("/var/mini.gguf", include_bytes!("mini.gguf"), 1, 0o644)
+        .map_err(|e| format!("mini.gguf: {e:?}"))?;
+    let before = models(disk)?;
+    let serial = pc.session_until(disk, "servicios-1", "V12_CANDIDATE_SHELL_READY",
+        "soso-voz probar\ncapa Audio -- soso-voz probar\nsoso-voz dictar --wav /etc/no-existe.wav\n\
+         capa Shutdown -- /bin/soso-hf rm tiny\n\
+         ask :modelo tiny\nask :max 1\nask hola\n\
+         soso-hf import /var/mini.gguf --name mini\nsoso-hf rm tiny\n\
+         capa ModelStore -- soso-hf import /var/mini.gguf --name mini\n\
+         capa ModelStore -- soso-hf import /var/mini.gguf --name mini\n\
+         soso-llm run mini --prompt @bos --max 1\n\
+         capa ModelStore -- soso-hf rm tiny\ncapa ModelStore -- soso-hf rm nada",
+        &["prueba: capa Audio -- soso-voz probar", "micrófono abierto", "permiso denegado: /bin/soso-hf",
+            "prueba: capa ModelStore -- soso-hf import", "prueba: capa ModelStore -- soso-hf rm",
+            "listo en /models/mini", "ya hay un modelo «mini»", "soso-llm: generado",
+            "«tiny» está en uso", "no hay ningún modelo «nada»"],
+        "reboot", "reboot: reiniciando soso")?;
+    let voice = format!("(soso-voz) recibe {:#x}", soso_abi::CAP_AUDIO | soso_abi::CAP_GPU);
+    for mark in [voice.as_str(), "(reboot) recibe 0x100"] { exigir(&serial, mark)?; }
+    let mut wanted = before;
+    wanted.push("mini".into());
+    if models(disk)? != wanted { return Err(format!("modelos tras importar: {:?}", models(disk)?)); }
+
+    let serial = pc.session(disk, "servicios-2", "V12_CANDIDATE_SHELL_READY",
+        "soso-llm run mini --prompt @bos --max 1\ncapa ModelStore -- soso-hf rm mini\n\
+         capa ModelStore -- soso-hf rm tiny\nsoso-llm run tiny --prompt hola --max 1\n\
+         capa ModelStore -- soso-hf import /var/mini.gguf --name otro\n\
+         soso-llm run otro --prompt @bos --max 1",
+        &["soso-llm: generado", "«mini» borrado", "«tiny» borrado", "listo en /models/otro"])?;
+    exigir(&serial, "(halt) recibe 0x100")?;
+    wanted.retain(|m| m != "mini" && m != "tiny");
+    wanted.push("otro".into());
+    if models(disk)? != wanted { return Err(format!("modelos tras borrar: {:?}", models(disk)?)); }
+    Ok(())
+}
+
 struct Machine<'a> { code: &'a Path, vars: PathBuf, dir: &'a Path, key: &'a Path }
 impl Machine<'_> {
     fn boot(&self, image: &Path, name: &str) -> Result<(Matar, PathBuf), String> {
         let serial = self.dir.join(format!("boot-conversion-{name}.log"));
         let _ = std::fs::remove_file(&serial);
         println!("test-conversion: arranque «{name}»");
-        Ok((Matar(lanzar(self.code, &self.vars, &serial, Discos::SoloDestino { target: image })?), serial))
+        Ok((Matar(lanzar(self.code, &self.vars, &serial, Discos::DestinoConAudio { target: image })?), serial))
     }
 
     /// Run the guest until it restarts by itself (QEMU exits: `-no-reboot`).
@@ -396,8 +459,14 @@ impl Machine<'_> {
         Ok(())
     }
 
-    /// Boot to a shell, run a script and stop the machine cleanly.
+    /// Boot to a shell, run a script and switch the machine off with `halt`.
     fn session(&self, image: &Path, name: &str, ready: &str, script: &str, wanted: &[&str]) -> Result<PathBuf, String> {
+        self.session_until(image, name, ready, script, wanted, "halt", "halt: apagando soso")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_until(&self, image: &Path, name: &str, ready: &str, script: &str, wanted: &[&str],
+        end: &str, mark: &str) -> Result<PathBuf, String> {
         let (mut guest, serial) = self.boot(image, name)?;
         esperar_en_fichero(&serial, ready, LIMIT).map_err(|e| format!("{name}: {e}; ver {}", serial.display()))?;
         // Typed text is echoed: the end mark is the shell's answer, not the input.
@@ -406,12 +475,19 @@ impl Machine<'_> {
         for w in wanted {
             if !out.contains(w) { return Err(format!("{name}: falta «{w}» en la sesión: {out}")); }
         }
-        let _ = ssh_guion_hasta(self.key, SSH_PORT, "halt\n", Duration::from_secs(20), "apagando");
+        // The connection dies with the machine; what counts is that it went by itself.
+        let _ = ssh_guion_hasta(self.key, SSH_PORT, &format!("{end}\n"), Duration::from_secs(20), "ndo…");
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(20) {
-            if guest.0.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+        while guest.0.try_wait().map_err(|e| e.to_string())?.is_none() {
+            // The first boot may be of an older kernel, which does not switch
+            // off a virtual machine without QEMU's debug exit.
+            if name == "actualizar" && start.elapsed() > Duration::from_secs(20) { break; }
+            if start.elapsed() > Duration::from_secs(60) {
+                return Err(format!("{name}: «{end}» no detuvo la máquina; ver {}", serial.display()));
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
+        exigir(&serial, mark)?;
         Ok(serial)
     }
 }
@@ -436,8 +512,10 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
     // Asked while the update is still on trial would be refused; once it is
     // accredited the request is accepted.
     let serial = pc.session(&disk, "pedir", "txn: pareja confirmada",
-        "soso-update convertir\nsoso-update convertir --experimental --yes\nsoso-update estado",
-        &["la conversión a SosoFS v12 es experimental", "conversión pedida", "pedida; se hará en el próximo arranque"])?;
+        "soso-hf import /etc/mini.gguf --name viejo\nsoso-llm run viejo --prompt @bos --max 1\nsoso-hf rm viejo\n\
+         soso-update convertir\nsoso-update convertir --experimental --yes\nsoso-update estado",
+        &["listo en /models/viejo", "soso-llm: generado", "borrar modelos sólo se puede en un disco con SosoFS v12",
+            "la conversión a SosoFS v12 es experimental", "conversión pedida", "pedida; se hará en el próximo arranque"])?;
     exigir(&serial, VERSION)?;
     expect(&disk, State::Legacy, "tras pedirla")?;
     step("máquina con una actualización clásica acreditada; conversión pedida");
@@ -565,12 +643,19 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
         &format!("cat {KEEP}\ncat /etc/conversion-marca.txt\ncapa SystemUpdate -- soso-update estado"),
         &["conservado", "de la primera en v12", "9.8.9, deshecha"])?;
     step("una versión que no arranca se deshace sola");
-    let report = sosofs::migration::check_v12(Root::open(&disk, None)?, sosofs::migration::OFFLINE_LIMIT)
+    finish(&pc, &disk, &cut, &trial, &step)
+}
+
+/// What is left once the machine runs v12 and has undone a broken version.
+fn finish(pc: &Machine, disk: &Path, cut: &Path, trial: &Path, step: &dyn Fn(&str)) -> Result<(), String> {
+    check_services(pc, disk)?;
+    step("micrófono, modelos y apagado en v12: con permiso, y sólo a quien toca");
+    let report = sosofs::migration::check_v12(Root::open(disk, None)?, sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e| format!("fsck v12: {e:?}"))?;
     println!("      fsck v12: {} ficheros y directorios, {} bloques sin dueño", report.inodes, report.unreferenced_blocks);
-    std::fs::remove_file(&disk).map_err(|e| e.to_string())?;
-    for (image, name, what) in [(&cut, "corte", "corte durante la conversión: vuelve solo a v11"),
-        (&trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes")] {
+    std::fs::remove_file(disk).map_err(|e| e.to_string())?;
+    for (image, name, what) in [(cut, "corte", "corte durante la conversión: vuelve solo a v11"),
+        (trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes")] {
         pc.until_restart(image, &format!("{name}-vuelta"), &["V12_CONVERSION_UNDONE"])?;
         expect(image, State::Legacy, name)?;
         pc.session(image, &format!("{name}-v11"), "sosh —",
@@ -588,14 +673,48 @@ fn exigir(serial: &Path, text: &str) -> Result<(), String> {
     if log.contains(text) { Ok(()) } else { Err(format!("falta «{text}» en {}", serial.display())) }
 }
 
+/// The short way to a converted machine of the current tree, to try only what
+/// a session may do on it. Everything else is in `run`.
+fn run_services(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Path, newer: &Path) -> Result<(), String> {
+    let own = dir.join("OVMF_VARS-conversion.fd");
+    std::fs::copy(vars, &own).map_err(|e| e.to_string())?;
+    let pc = Machine { code, vars: own, dir, key };
+    let disk = dir.join("nvme-servicios.img");
+    crate::copy_sparse(installed, &disk);
+    install_release(&disk, dir, Some(newer))?;
+    pc.session(&disk, "actualizar", "sosh —",
+        &format!("soso-update aplicar --local {RELEASE} --forzar"), &["soso-update: listo"])?;
+    pc.session(&disk, "pedir", "txn: pareja confirmada", "soso-update convertir --experimental --yes", &["conversión pedida"])?;
+    pc.until_restart(&disk, "convertir", &["V12_CONVERSION_DONE"])?;
+    pc.session(&disk, "estrenar", "V12_CONVERSION_CONFIRMED", "soso-update estado", &["disco: SosoFS v12"])?;
+    if pc.until_restart(&disk, "preparar", &["V12_ESP_READY"]).is_err() {
+        println!("      la partición de arranque ya estaba preparada");
+    }
+    check_services(&pc, &disk)?;
+    println!("test-conversion: [OK] micrófono, modelos y apagado en v12");
+    std::fs::remove_file(&disk).map_err(|e| e.to_string())
+}
+
 /// Only this scenario, on the disk left by the last `test-install`. The update
 /// it takes first brings the kernel of the current tree.
-pub(crate) fn run_only() -> Result<(), String> {
+pub(crate) fn run_only(part: Option<&str>) -> Result<(), String> {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
     let (code, _) = crate::ovmf_paths().ok_or("no encuentro OVMF")?;
+    if part == Some("resto") {
+        let start = Instant::now();
+        let key = root.join("target/soso_test_key");
+        let pc = Machine { code: &code, vars: dir.join("OVMF_VARS-conversion.fd"), dir: &dir, key: &key };
+        return finish(&pc, &dir.join("nvme-conversion.img"), &dir.join("nvme-conversion-corte.img"),
+            &dir.join("nvme-conversion-prueba.img"),
+            &|what| println!("test-conversion: [OK] {what} ({} s)", start.elapsed().as_secs()));
+    }
     crate::build_user();
     crate::build_image_with_profile(&crate::drivers::preset_live_usb(), true);
+    if part == Some("servicios") {
+        return run_services(&code, &dir.join("OVMF_VARS.fd"), &dir, &dir.join("nvme-target.img"),
+            &root.join("target/soso_test_key"), &root.join("target/kernel/x86_64-soso/debug/kernel"));
+    }
     run(&code, &dir.join("OVMF_VARS.fd"), &dir, &dir.join("nvme-target.img"), &root.join("target/soso_test_key"),
         Some(&root.join("target/kernel/x86_64-soso/debug/kernel")))
 }

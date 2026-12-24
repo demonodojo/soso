@@ -46,6 +46,7 @@ pub enum ImportError {
     MissingManifest,
     MissingIndex,
     InvalidManifest,
+    NotFound,
 }
 
 impl ImportError {
@@ -53,6 +54,7 @@ impl ImportError {
         match self {
             ImportError::Io => -5, // EIO
             ImportError::Exists => -17, // EEXIST
+            ImportError::NotFound => -2, // ENOENT
             ImportError::InProgress => -16, // EBUSY
             ImportError::NoSession => -22, // EINVAL
             ImportError::NoSpace => -28, // ENOSPC
@@ -76,7 +78,91 @@ pub fn next_free_lba(sb: &Superblock, catalog: &Catalog) -> u64 {
             }
         }
     }
-    free
+    // `publish_catalog` puede dejar el catálogo entre los datos.
+    free.max(sb.catalog_bucket_root.saturating_add(sb.catalog_blocks))
+}
+
+/// Mayor hueco `[inicio, fin)` que no usan los modelos de `catalogs` ni el
+/// catálogo vivo. Tras borrar un modelo puede no estar al final.
+fn largest_gap(sb: &Superblock, catalogs: &[&Catalog]) -> (u64, u64) {
+    let mut used: Vec<(u64, u64)> = catalogs
+        .iter()
+        .flat_map(|c| &c.models)
+        .flat_map(|m| &m.shards)
+        .flat_map(|s| &s.extents)
+        .map(|e| (e.start_lba, e.start_lba.saturating_add(e.block_count)))
+        .collect();
+    used.push((sb.catalog_bucket_root, sb.catalog_bucket_root.saturating_add(sb.catalog_blocks)));
+    used.push((sb.total_blocks, sb.total_blocks));
+    used.sort_unstable();
+    let mut best = (sb.total_blocks, sb.total_blocks);
+    let mut free = sb.data_start;
+    for (start, end) in used {
+        if start > free && start - free > best.1 - best.0 {
+            best = (free, start);
+        }
+        free = free.max(end);
+    }
+    best
+}
+
+/// Dónde escribir un catálogo de `blocks` bloques sin pisar el vivo ni los
+/// datos de ningún modelo, tampoco los del que se está borrando.
+fn catalog_place(sb: &Superblock, old: &Catalog, new: &Catalog, blocks: u64) -> Option<u64> {
+    let live = (sb.catalog_bucket_root, sb.catalog_bucket_root.checked_add(sb.catalog_blocks)?);
+    for start in [SUPERBLOCK_SLOTS, live.1] {
+        let end = start.checked_add(blocks)?;
+        if end <= sb.data_start && (end <= live.0 || start >= live.1) {
+            return Some(start);
+        }
+    }
+    let (start, end) = largest_gap(sb, &[old, new]);
+    (end - start >= blocks).then(|| end - blocks)
+}
+
+/// Publica `new` en lugar de `old` sin tocar nada de lo que hace falta para
+/// seguir leyendo `old`: catálogo en otro sitio, `flush`, y sólo entonces el
+/// superbloque alterno. Un corte en cualquier punto deja uno de los dos.
+///
+/// Con `ImportError::Io` no se sabe cuál quedó: no se debe volver a escribir
+/// hasta montar de nuevo.
+fn publish_catalog<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    old: &Catalog,
+    new: &Catalog,
+) -> Result<Superblock, ImportError> {
+    let bytes = new.serialize();
+    let blocks = (bytes.len() as u64).div_ceil(BLOCK_SIZE as u64).max(1);
+    let mut next = *sb;
+    next.generation = sb.generation.checked_add(1).ok_or(ImportError::CatalogTooLarge)?;
+    next.catalog_bucket_root = catalog_place(sb, old, new, blocks).ok_or(ImportError::NoSpace)?;
+    next.catalog_blocks = blocks;
+    // Lo que el montaje estricto rechazaría dejaría la máquina sin modelos.
+    crate::fs::validate_single(&next, new, dev.block_count())
+        .map_err(|_| ImportError::InvalidManifest)?;
+    let io = |_| ImportError::Io;
+    crate::catalog::write_catalog_blocks(dev, next.catalog_bucket_root, &bytes).map_err(io)?;
+    dev.flush().map_err(io)?;
+    write_super_raw(dev, next.generation % SUPERBLOCK_SLOTS, &next).map_err(io)?;
+    dev.flush().map_err(io)?;
+    Ok(next)
+}
+
+/// Borra un modelo del catálogo; su espacio queda para el siguiente import.
+pub fn remove_model<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    catalog: &Catalog,
+    name: &str,
+) -> Result<(Superblock, Catalog), ImportError> {
+    let mut new = catalog.clone();
+    new.models.retain(|m| m.name != name);
+    if new.models.len() == catalog.models.len() {
+        return Err(ImportError::NotFound);
+    }
+    let next = publish_catalog(dev, sb, catalog, &new)?;
+    Ok((next, new))
 }
 
 /// Reduce `total_blocks` si no hay datos más allá del nuevo tope.
@@ -317,8 +403,7 @@ impl ImportSession {
         if catalog.find_model(name).is_some() {
             return Err(ImportError::Exists);
         }
-        let next_lba = next_free_lba(&sb, &catalog);
-        let scratch_floor = sb.total_blocks;
+        let (next_lba, scratch_floor) = largest_gap(&sb, &[&catalog]);
         Ok(Self {
             model_name: String::from(name),
             sb,
@@ -566,7 +651,13 @@ impl ImportSession {
         }
     }
 
-    pub fn commit<D: BlockDevice>(mut self, dev: &mut D) -> Result<(Superblock, Catalog), ImportError> {
+    /// Nombre del modelo y rutas de sus ficheros, en el orden del catálogo.
+    pub fn pending(&self) -> (&str, impl Iterator<Item = &str>) {
+        (&self.model_name, self.shards.iter().map(|s| s.rel_path.as_str()))
+    }
+
+    /// Comprueba que el modelo está completo y devuelve su entrada.
+    fn finish(&mut self) -> Result<ModelEntry, ImportError> {
         if self.stream_failed { return Err(ImportError::Io); }
         let manifest_bytes = self
             .manifest_bytes
@@ -601,14 +692,29 @@ impl ImportSession {
             .map(|s| s.extents.iter().map(|e| e.block_count).sum())
             .unwrap_or(0);
 
-        self.catalog.models.push(ModelEntry {
+        Ok(ModelEntry {
             name: self.model_name.clone(),
             manifest_lba,
             manifest_blocks,
             index_lba,
             index_blocks,
             shards: core::mem::take(&mut self.shards),
-        });
+        })
+    }
+
+    /// Como `commit`, pero un corte no puede dejar el volumen sin catálogo, y
+    /// el catálogo no está limitado a la zona reservada (ver `publish_catalog`).
+    pub fn commit_atomic<D: BlockDevice>(mut self, dev: &mut D) -> Result<(Superblock, Catalog), ImportError> {
+        let entry = self.finish()?;
+        let mut new = self.catalog.clone();
+        new.models.push(entry);
+        let sb = publish_catalog(dev, &self.sb, &self.catalog, &new)?;
+        Ok((sb, new))
+    }
+
+    pub fn commit<D: BlockDevice>(mut self, dev: &mut D) -> Result<(Superblock, Catalog), ImportError> {
+        let entry = self.finish()?;
+        self.catalog.models.push(entry);
 
         let cat_bytes = self.catalog.serialize();
         let cat_blocks = (cat_bytes.len() + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -653,6 +759,125 @@ pub fn reload_mounted<V: crate::volume_set::VolumeSet>(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use crate::fs::Sosomfs;
+    use crate::volume_set::SingleDev;
+    use block_dev::{Block, MemBlockDevice};
+
+    /// Falla a partir de la escritura número `writes`, como un corte.
+    struct Cut<'a> { disk: &'a mut MemBlockDevice, writes: usize }
+    impl BlockDevice for Cut<'_> {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> { self.disk.read_block(b, out) }
+        fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
+            self.writes = self.writes.checked_sub(1).ok_or(BlockError::Io)?;
+            self.disk.write_block(b, data)
+        }
+        fn flush(&mut self) -> Result<(), BlockError> { self.disk.flush() }
+    }
+
+    fn entry(name: &str, start: u64, blocks: u64) -> ModelEntry {
+        ModelEntry { name: name.into(), manifest_lba: 0, manifest_blocks: 0, index_lba: 0, index_blocks: 0,
+            shards: vec![ShardEntry { rel_path: "shards/x".into(), byte_len: blocks * BLOCK_SIZE as u64,
+                extents: vec![Extent { volume_id: 0, start_lba: start, block_count: blocks,
+                    segment_crc32c: crc32c(&vec![name.as_bytes()[0]; blocks as usize * BLOCK_SIZE]),
+                    stripe_width: 0, stripe_index: 0 }],
+                prefetch_next_lba: 0, prefetch_bytes: 0, cache_policy: CACHE_NORMAL,
+                align_requirement: ALIGN_PAGE_4K, flags: 0, shard_crc32c: 0 }] }
+    }
+
+    /// `reserved` bloques para catálogo; modelos a, b y c seguidos.
+    fn volume(reserved: u64) -> (MemBlockDevice, Superblock, Catalog) {
+        let (blocks, data) = (256, 2 + reserved);
+        let mut disk = MemBlockDevice::new(blocks);
+        let catalog = Catalog { models: vec![entry("a", data, 4), entry("b", data + 4, 200), entry("c", data + 204, 4)] };
+        for m in &catalog.models {
+            let e = m.shards[0].extents[0];
+            for b in 0..e.block_count {
+                disk.write_block(e.start_lba + b, &[m.name.as_bytes()[0]; BLOCK_SIZE]).unwrap();
+            }
+        }
+        let sb = Superblock { generation: 1, block_size: BLOCK_SIZE as u32, total_blocks: blocks,
+            catalog_bucket_count: 1, catalog_bucket_root: 2, data_start: data, volume_count: 1,
+            catalog_blocks: 1, volumes: [VolumeDesc { volume_id: 0, device_slot: 0, start_lba: 0, block_count: blocks }; 16] };
+        write_image(&mut disk, &catalog, &sb).unwrap();
+        (disk, sb, catalog)
+    }
+
+    fn copy(disk: &mut MemBlockDevice) -> MemBlockDevice {
+        let mut out = MemBlockDevice::new(disk.block_count());
+        let mut b = [0; BLOCK_SIZE];
+        for i in 0..disk.block_count() { disk.read_block(i, &mut b).unwrap(); out.write_block(i, &b).unwrap(); }
+        out
+    }
+
+    /// Monta como el kernel y lee entero cada modelo; devuelve sus nombres.
+    fn names(disk: &mut MemBlockDevice) -> String {
+        let mut fs = Sosomfs::mount_checked_single(SingleDev::new(copy(disk)), 16).unwrap();
+        let catalog = fs.catalog_ref().clone();
+        for m in &catalog.models {
+            for s in &m.shards {
+                let mut data = vec![0; s.byte_len as usize];
+                fs.read_range_checked(s, 0, &mut data).unwrap();
+            }
+        }
+        catalog.models.iter().map(|m| m.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_cut_leaves_the_old_catalog_or_the_new_one() {
+        // Con sitio en la zona reservada, y sin él: entre los datos.
+        for reserved in [8, 1] {
+            let (mut disk, sb, catalog) = volume(reserved);
+            for writes in 0.. {
+                let mut trial = copy(&mut disk);
+                let done = remove_model(&mut Cut { disk: &mut trial, writes }, &sb, &catalog, "b").is_ok();
+                assert_eq!(names(&mut trial), if done { "ac" } else { "abc" }, "{writes} escrituras");
+                if done { assert!(writes >= 2); break; }
+            }
+        }
+    }
+
+    #[test]
+    fn removed_space_is_reused_and_nothing_else_is_touched() {
+        for reserved in [8, 1] {
+            let (mut disk, mut sb, mut catalog) = volume(reserved);
+            for round in 0..5u8 {
+                (sb, catalog) = remove_model(&mut disk, &sb, &catalog, "b").unwrap();
+                assert_eq!(names(&mut disk), "ac");
+                let session = ImportSession::begin(sb, catalog.clone(), "b").unwrap();
+                assert!(session.scratch_floor - session.next_lba >= 198, "vuelta {round}");
+                let start = session.next_lba;
+                for b in 0..198 { disk.write_block(start + b, &[b'b'; BLOCK_SIZE]).unwrap(); }
+                let mut new = catalog.clone();
+                new.models.push(entry("b", start, 198));
+                sb = publish_catalog(&mut disk, &sb, &catalog, &new).unwrap();
+                catalog = new;
+                assert_eq!(names(&mut disk), "acb");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_models_and_what_would_not_mount() {
+        let (mut disk, sb, catalog) = volume(8);
+        assert!(matches!(remove_model(&mut disk, &sb, &catalog, "z"), Err(ImportError::NotFound)));
+        for bad in [entry("a", 230, 4), entry("..", 230, 4), entry("d", 60, 4), entry("d", 254, 4)] {
+            let mut new = catalog.clone();
+            new.models.push(bad);
+            assert!(matches!(publish_catalog(&mut disk, &sb, &catalog, &new), Err(ImportError::InvalidManifest)));
+        }
+        assert_eq!(names(&mut disk), "abc");
+        // Se puede borrar hasta el último.
+        let (mut sb, mut catalog) = (sb, catalog);
+        for name in ["a", "b", "c"] { (sb, catalog) = remove_model(&mut disk, &sb, &catalog, name).unwrap(); }
+        assert_eq!(names(&mut disk), "");
+        assert_eq!(largest_gap(&sb, &[&catalog]), (sb.data_start, sb.total_blocks));
+    }
+}
 
 #[cfg(test)]
 mod stream_tests {

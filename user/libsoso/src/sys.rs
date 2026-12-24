@@ -810,6 +810,11 @@ pub fn som_abort() -> i64 {
     syscall4(abi::SYS_SOM_ABORT, 0, 0, 0, 0)
 }
 
+/// Borra un modelo de `/models` (sólo en SosoFS v12).
+pub fn som_remove(name: &str) -> i64 {
+    syscall4(abi::SYS_SOM_REMOVE, name.as_ptr() as u64, name.len() as u64, 0, 0)
+}
+
 pub fn som_scratch_alloc(size: u64) -> i64 {
     syscall4(abi::SYS_SOM_SCRATCH_ALLOC, size, 0, 0, 0)
 }

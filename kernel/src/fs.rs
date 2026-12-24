@@ -310,17 +310,26 @@ pub static MODELS: Once<Mutex<ModelsFs>> = Once::new();
 #[cfg(feature="v12-installed-root")]
 type CandidateModelsFs=Sosomfs<sosomfs::SingleDev<crate::drivers::live_disk::CandidateModelsDev>>;
 #[cfg(feature="v12-installed-root")]
+#[derive(Clone)]
 struct CandidateModelNode {
     path:alloc::string::String,
     parent:usize,
     children:alloc::vec::Vec<usize>,
     shard:Option<(usize,usize)>,
+    /// Deleted. Its number is not used again until the next boot, so whoever
+    /// still holds it gets ENOENT and never another model's data.
+    gone:bool,
+}
+#[cfg(feature="v12-installed-root")]
+#[derive(Clone)]
+struct CandidateModelTree {
+    nodes:alloc::vec::Vec<CandidateModelNode>,
+    paths:alloc::collections::BTreeMap<alloc::string::String,usize>,
 }
 #[cfg(feature="v12-installed-root")]
 struct CandidateModels {
     fs:CandidateModelsFs,
-    nodes:alloc::vec::Vec<CandidateModelNode>,
-    paths:alloc::collections::BTreeMap<alloc::string::String,usize>,
+    tree:CandidateModelTree,
 }
 #[cfg(feature="v12-installed-root")]
 static CANDIDATE_MODELS:Once<Mutex<CandidateModels>>=Once::new();
@@ -328,47 +337,72 @@ static CANDIDATE_MODELS:Once<Mutex<CandidateModels>>=Once::new();
 pub(crate) const MODEL_INODE_BASE:u64=1<<63;
 
 #[cfg(feature="v12-installed-root")]
+impl CandidateModelTree {
+    fn new()->Self{
+        let root=alloc::string::String::from("/models");
+        let mut paths=alloc::collections::BTreeMap::new();
+        paths.insert(root.clone(),0);
+        Self{nodes:alloc::vec![CandidateModelNode{path:root,parent:0,
+            children:alloc::vec::Vec::new(),shard:None,gone:false}],paths}
+    }
+    fn insert(&mut self,parent:usize,name:&str,shard:Option<(usize,usize)>)->Result<usize,&'static str>{
+        if name.len()>sosofs::layout::NAME_MAX || self.nodes[parent].shard.is_some(){
+            return Err("invalid model tree component");
+        }
+        let path=alloc::format!("{}/{}",self.nodes[parent].path,name);
+        if let Some(&id)=self.paths.get(&path){
+            if shard.is_some() || self.nodes[id].shard.is_some(){return Err("model tree collision");}
+            return Ok(id);
+        }
+        if self.nodes.len()>=65536{return Err("model tree node limit");}
+        let id=self.nodes.len();
+        self.nodes.push(CandidateModelNode{path:path.clone(),parent,children:alloc::vec::Vec::new(),shard,gone:false});
+        self.paths.insert(path,id);
+        self.nodes[parent].children.push(id);
+        Ok(id)
+    }
+    /// Add the model with index `mi` in the catalog and its files, in order.
+    fn add<'a>(&mut self,mi:usize,name:&str,files:impl Iterator<Item=&'a str>)->Result<(),&'static str>{
+        let model=self.insert(0,name,None)?;
+        for (si,file) in files.enumerate(){
+            let mut parent=model;
+            let mut parts=file.split('/').peekable();
+            while let Some(part)=parts.next(){
+                parent=self.insert(parent,part,if parts.peek().is_none(){Some((mi,si))}else{None})?;
+            }
+        }
+        Ok(())
+    }
+    /// Remove the model with index `mi`; the ones after it move down one place.
+    fn remove(&mut self,mi:usize,name:&str){
+        let root=alloc::format!("/models/{name}");
+        let below=alloc::format!("{root}/");
+        let (nodes,paths)=(&mut self.nodes,&mut self.paths);
+        paths.retain(|path,&mut id|{
+            let gone=*path==root || path.starts_with(&below);
+            if gone{nodes[id].gone=true;}
+            !gone
+        });
+        let mut children=core::mem::take(&mut nodes[0].children);
+        children.retain(|&id|!nodes[id].gone);
+        nodes[0].children=children;
+        for (m,_) in nodes.iter_mut().filter(|n|!n.gone).filter_map(|n|n.shard.as_mut()){
+            if *m>mi{*m-=1;}
+        }
+    }
+}
+#[cfg(feature="v12-installed-root")]
 impl CandidateModels {
     fn new(fs:CandidateModelsFs)->Result<Self,&'static str>{
-        use alloc::string::String;
-        let mut nodes=alloc::vec![CandidateModelNode{path:String::from("/models"),parent:0,
-            children:alloc::vec::Vec::new(),shard:None}];
-        let mut paths=alloc::collections::BTreeMap::new();
-        paths.insert(String::from("/models"),0);
-        fn insert(nodes:&mut alloc::vec::Vec<CandidateModelNode>,
-            paths:&mut alloc::collections::BTreeMap<String,usize>,
-            parent:usize,name:&str,shard:Option<(usize,usize)>)->Result<usize,&'static str>{
-            if name.len()>sosofs::layout::NAME_MAX || nodes[parent].shard.is_some(){
-                return Err("invalid model tree component");
-            }
-            let path=alloc::format!("{}/{}",nodes[parent].path,name);
-            if let Some(&id)=paths.get(&path){
-                if shard.is_some() || nodes[id].shard.is_some(){return Err("model tree collision");}
-                return Ok(id);
-            }
-            if nodes.len()>=65536{return Err("model tree node limit");}
-            let id=nodes.len();
-            nodes.push(CandidateModelNode{path:path.clone(),parent,children:alloc::vec::Vec::new(),shard});
-            paths.insert(path,id);
-            nodes[parent].children.push(id);
-            Ok(id)
-        }
+        let mut tree=CandidateModelTree::new();
         for (mi,model) in fs.catalog_ref().models.iter().enumerate(){
-            let model_id=insert(&mut nodes,&mut paths,0,&model.name,None)?;
-            for (si,shard) in model.shards.iter().enumerate(){
-                let mut parent=model_id;
-                let mut parts=shard.rel_path.split('/').peekable();
-                while let Some(part)=parts.next(){
-                    parent=insert(&mut nodes,&mut paths,parent,part,
-                        if parts.peek().is_none(){Some((mi,si))}else{None})?;
-                }
-            }
+            tree.add(mi,&model.name,model.shards.iter().map(|s|s.rel_path.as_str()))?;
         }
-        Ok(Self{fs,nodes,paths})
+        Ok(Self{fs,tree})
     }
     fn node(&self,ino:u64)->Result<&CandidateModelNode,i64>{
         let index=ino.checked_sub(MODEL_INODE_BASE).and_then(|n|usize::try_from(n).ok()).ok_or(-soso_abi::ENOENT)?;
-        self.nodes.get(index).ok_or(-soso_abi::ENOENT)
+        self.tree.nodes.get(index).filter(|n|!n.gone).ok_or(-soso_abi::ENOENT)
     }
     fn metadata(&self,ino:u64)->Result<(u64,sosofs::layout::InodeItem,sosofs::layout::InodePermissions),i64>{
         let node=self.node(ino)?;
@@ -384,7 +418,7 @@ impl CandidateModels {
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn candidate_model_lookup(path:&str)->Result<u64,i64>{
     let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
-    models.paths.get(path).map(|&n|MODEL_INODE_BASE+n as u64).ok_or(-soso_abi::ENOENT)
+    models.tree.paths.get(path).map(|&n|MODEL_INODE_BASE+n as u64).ok_or(-soso_abi::ENOENT)
 }
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn candidate_model_metadata(ino:u64)->Result<(u64,sosofs::layout::InodeItem,sosofs::layout::InodePermissions),i64>{
@@ -412,7 +446,7 @@ pub(crate) fn candidate_model_page(ino:u64,skip:usize,max:usize,posix:bool)
         }
         let Some(&child)=node.children.get(i-if posix{2}else{0}) else{break;};
         let child_ino=MODEL_INODE_BASE+child as u64;
-        let entry=&models.nodes[child];
+        let entry=&models.tree.nodes[child];
         let name=entry.path.rsplit('/').next().ok_or(-soso_abi::EIO)?;
         out.push((alloc::string::String::from(name),child_ino,
             if entry.shard.is_some(){sosofs::layout::FT_FILE}else{sosofs::layout::FT_DIR}));
@@ -430,6 +464,71 @@ pub(crate) fn candidate_model_read(ino:u64,offset:usize,out:&mut [u8])->Result<u
     Ok(n)
 }
 
+
+/// A failed publication may or may not have reached the disk. Reading what is
+/// mounted stays safe; writing again would not be, until the next boot.
+#[cfg(feature="v12-installed-root")]
+static CANDIDATE_MODELS_FENCED:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+
+/// What an import or a removal starts from, and the device it may write to.
+/// The caller holds the import lock: there is one writer at a time.
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_models_writer()->Result<(crate::drivers::live_disk::CandidateModelsWriter,
+    sosomfs::Superblock,sosomfs::Catalog),i64>{
+    if CANDIDATE_MODELS_FENCED.load(core::sync::atomic::Ordering::Acquire){return Err(-soso_abi::EIO);}
+    let dev=crate::drivers::live_disk::candidate_models_writer().map_err(|e|{
+        println!("V12_MODELS_WRITE_REJECTED: {e}");
+        -soso_abi::EIO
+    })?;
+    let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    Ok((dev,*models.fs.superblock(),models.fs.catalog_ref().clone()))
+}
+
+/// Nothing here writes with the volume locked: a page fault of any process
+/// waits for that lock with the process table taken.
+#[cfg(feature="v12-installed-root")]
+fn adopt_candidate_models(tree:CandidateModelTree,
+    published:Result<(sosomfs::Superblock,sosomfs::Catalog),sosomfs::ImportError>)->Result<(),i64>{
+    let (sb,catalog)=published.map_err(|e|{
+        if e==sosomfs::ImportError::Io{
+            CANDIDATE_MODELS_FENCED.store(true,core::sync::atomic::Ordering::Release);
+            println!("V12_MODELS_FENCED: write failed; read-only until the next boot");
+        }
+        e.to_errno()
+    })?;
+    let mut models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+    println!("V12_MODELS_PUBLISHED generation={} models={}",sb.generation,catalog.models.len());
+    models.fs.adopt(sb,catalog);
+    models.tree=tree;
+    Ok(())
+}
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_commit(session:sosomfs::ImportSession,
+    dev:&mut crate::drivers::live_disk::CandidateModelsWriter)->Result<(),i64>{
+    let (mut tree,count)={
+        let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
+        (models.tree.clone(),models.fs.catalog_ref().models.len())
+    };
+    // Anything the next boot could not show is refused before it is written.
+    let (name,files)=session.pending();
+    tree.add(count,name,files).map_err(|_|-soso_abi::EINVAL)?;
+    adopt_candidate_models(tree,session.commit_atomic(dev))
+}
+
+#[cfg(feature="v12-installed-root")]
+pub(crate) fn candidate_model_remove(name:&str)->Result<(),i64>{
+    let (mut dev,sb,catalog)=candidate_models_writer()?;
+    let mi=catalog.models.iter().position(|m|m.name==name).ok_or(-soso_abi::ENOENT)?;
+    let mut tree=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock().tree.clone();
+    tree.remove(mi,name);
+    // Someone may still open it from here on: they will get ENOENT.
+    if crate::task::model_in_use(|ino|ino.checked_sub(MODEL_INODE_BASE)
+        .and_then(|n|tree.nodes.get(n as usize)).is_some_and(|n|n.gone)) {
+        return Err(-soso_abi::EBUSY);
+    }
+    adopt_candidate_models(tree,sosomfs::import::remove_model(&mut dev,&sb,&catalog,name))
+}
 
 #[cfg(feature="v12-installed-root")]
 pub(crate) fn mount_candidate_models() {

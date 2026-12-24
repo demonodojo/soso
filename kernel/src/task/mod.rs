@@ -525,6 +525,24 @@ pub fn current_space_id() -> Option<u64> {
     with_current(|p| p.space.as_ref().map(|s| s.id()))
 }
 
+/// ¿Queda algún proceso con este espacio de direcciones?
+pub fn space_alive(id: u64) -> bool {
+    PROCS.lock().iter().any(|p| p.space.as_ref().is_some_and(|s| s.id() == id))
+}
+
+/// ¿Algún proceso tiene abierto o mapeado un nodo de `/models` que cumpla
+/// `es`? Toma `PROCS`: no llamar con el volumen de modelos cogido, que una
+/// falta de página los pide en el orden contrario.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn model_in_use(es: impl Fn(u64) -> bool) -> bool {
+    PROCS.lock().iter().any(|p| {
+        p.fds.iter().flatten().any(|fd| matches!(fd, Fd::V12Read { lease, .. }
+            if lease.model_id().is_some_and(&es)))
+            || p.space.as_ref().is_some_and(|s| s.with_mmap_mut(|book| book.regions.iter()
+                .any(|r| r.v12_snapshot && r.inode >= crate::fs::MODEL_INODE_BASE && es(r.inode))))
+    })
+}
+
 /// Copia barata (`Arc`) del espacio del proceso actual.
 ///
 /// Existe para poder copiar a memoria de usuario **sin** retener `PROCS`: las
@@ -2908,7 +2926,7 @@ pub fn spawn_console_io_cwd(
         let decision = if candidate_wm || contenedor != 0 || contenedor_padre != 0 {
             Err(-abi::EPERM)
         } else if let Some(data) = v12_data.as_ref() {
-            elevacion::decidir(data, pedidas)
+            elevacion::decidir(data, pedidas, credentials_padre.uid())
         } else {
             // Only the v12 loader keeps the verified snapshot to hash.
             Err(-abi::EACCES)

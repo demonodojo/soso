@@ -12,7 +12,7 @@ mod net;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use guest_io::{ScratchFile, ScratchSink, SomImportOut};
+use guest_io::{LocalFile, ScratchFile, ScratchSink, SomImportOut};
 use gguf2som::convert;
 use libsoso::{println, sys};
 use soso_abi::O_RDONLY;
@@ -28,6 +28,8 @@ fn main(args: &[alloc::string::String]) -> u8 {
         "pull" => cmd_pull(&args[1..]),
         "search" => cmd_search(&args[1..]),
         "list" => cmd_list(&args[1..]),
+        "import" => cmd_import(&args[1..]),
+        "rm" => cmd_rm(&args[1..]),
         other => {
             println!("soso-hf: subcomando desconocido {other}");
             print_usage();
@@ -41,6 +43,89 @@ fn print_usage() {
     println!("  soso-hf search <consulta> [--limit N] [--all]");
     println!("  soso-hf list <org/repo>");
     println!("  soso-hf pull <org/repo> [--file NAME.gguf] [--name NOMBRE]");
+    println!("  soso-hf import <fichero.gguf> [--name NOMBRE]");
+    println!("  soso-hf rm <modelo>");
+}
+
+/// Explica por qué el kernel no deja cambiar `/models`.
+fn explicar(orden: &str, modelo: &str, r: i64) {
+    match -r {
+        soso_abi::EPERM => {
+            println!("soso-hf: hace falta permiso para cambiar los modelos");
+            println!("  prueba: capa ModelStore -- soso-hf {orden}");
+        }
+        soso_abi::EEXIST => println!("soso-hf: ya hay un modelo «{modelo}»"),
+        soso_abi::ENOENT => println!("soso-hf: no hay ningún modelo «{modelo}» en /models"),
+        soso_abi::EBUSY if orden == "rm" => {
+            println!("soso-hf: «{modelo}» está en uso, o hay una importación en curso");
+        }
+        soso_abi::EBUSY => println!("soso-hf: ya hay una importación en curso"),
+        soso_abi::ENOSPC => println!("soso-hf: no queda sitio en el disco de modelos"),
+        soso_abi::ENOSYS if orden == "rm" => {
+            println!("soso-hf: borrar modelos sólo se puede en un disco con SosoFS v12");
+        }
+        e => println!("soso-hf: el kernel rechazó la operación (errno {e})"),
+    }
+}
+
+fn cmd_rm(args: &[String]) -> u8 {
+    let [modelo] = args else {
+        println!("uso: soso-hf rm <modelo>");
+        return 2;
+    };
+    let r = sys::som_remove(modelo);
+    if r < 0 {
+        explicar("rm", modelo, r);
+        return 1;
+    }
+    println!("soso-hf: «{modelo}» borrado");
+    0
+}
+
+fn cmd_import(args: &[String]) -> u8 {
+    let (ruta, name) = match args {
+        [ruta] => (ruta, None),
+        [ruta, opcion, name] if opcion == "--name" => (ruta, Some(name.as_str())),
+        _ => {
+            println!("uso: soso-hf import <fichero.gguf> [--name NOMBRE]");
+            return 2;
+        }
+    };
+    let model_name = name
+        .map(String::from)
+        .unwrap_or_else(|| hf::default_name(ruta.rsplit('/').next().unwrap_or(ruta)));
+    let mut src = match LocalFile::open(ruta) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("soso-hf: {e}");
+            return 1;
+        }
+    };
+    let r = sys::som_begin(&model_name);
+    if r < 0 {
+        explicar("import", &model_name, r);
+        return 1;
+    }
+    println!("soso-hf: convirtiendo a .som en /models/{model_name}…");
+    if let Err(e) = convert(&mut src, &mut SomImportOut, Some(model_name.as_str())) {
+        println!("soso-hf: conversión falló: {e}");
+        abort_import();
+        return 1;
+    }
+    publicar("import", &model_name)
+}
+
+/// Da de alta en `/models` lo que se acaba de escribir.
+fn publicar(orden: &str, model_name: &str) -> u8 {
+    let _ = sys::som_scratch_free();
+    let r = sys::som_commit();
+    if r < 0 {
+        explicar(orden, model_name, r);
+        abort_import();
+        return 1;
+    }
+    println!("soso-hf: listo en /models/{model_name} — soso-llm run {model_name} --prompt hola");
+    0
 }
 
 fn cmd_search(args: &[String]) -> u8 {
@@ -188,8 +273,9 @@ fn pull(repo: &str, file: Option<&str>, name: Option<&str>) -> Result<(), u8> {
         .map(String::from)
         .unwrap_or_else(|| hf::default_name(chosen.rsplit('/').next().unwrap_or(&chosen)));
 
-    if sys::som_begin(&model_name) < 0 {
-        println!("soso-hf: som_begin falló (¿modelo duplicado o import en curso?)");
+    let r = sys::som_begin(&model_name);
+    if r < 0 {
+        explicar("pull", &model_name, r);
         return Err(1);
     }
 
@@ -207,14 +293,7 @@ fn pull(repo: &str, file: Option<&str>, name: Option<&str>) -> Result<(), u8> {
 
     // Camino preferido: HTTP Range (sin materializar GGUF completo en scratch).
     if hf_range::convert_from_url(&url, token.as_deref(), &model_name, gguf_size).is_ok() {
-        let _ = sys::som_scratch_free();
-        if sys::som_commit() < 0 {
-            println!("soso-hf: som_commit falló");
-            abort_import();
-            return Err(1);
-        }
-        println!("soso-hf: listo en /models/{model_name} — soso-llm run {model_name} --prompt hola");
-        return Ok(());
+        return match publicar("pull", &model_name) { 0 => Ok(()), code => Err(code) };
     }
 
     println!("soso-hf: descargando {url}…");
@@ -234,14 +313,7 @@ fn pull(repo: &str, file: Option<&str>, name: Option<&str>) -> Result<(), u8> {
         return Err(1);
     }
 
-    let _ = sys::som_scratch_free();
-    if sys::som_commit() < 0 {
-        println!("soso-hf: som_commit falló");
-        abort_import();
-        return Err(1);
-    }
-    println!("soso-hf: listo en /models/{model_name} — soso-llm run {model_name} --prompt hola");
-    Ok(())
+    match publicar("pull", &model_name) { 0 => Ok(()), code => Err(code) }
 }
 
 fn read_hf_token() -> Option<String> {

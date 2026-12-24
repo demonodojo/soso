@@ -18,6 +18,7 @@ gptdisk = { path = "../crates/gptdisk" }
 usbfat = { path = "../crates/usbfat" }
 # Para inyectar averías dentro del sosofs de una imagen en las pruebas.
 sosofs = { path = "../crates/sosofs", features = ["std"] }
+sosomfs = { path = "../crates/sosomfs", features = ["std"] }
 block-dev = { path = "../crates/block-dev" }
 soso-resize-core = { path = "../crates/soso-resize-core" }
 sha2 = "0.10"

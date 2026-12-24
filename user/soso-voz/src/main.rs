@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use libsoso::println;
-use vozd::{conectar_vozd, dialogar, preguntar_via_vozd, run_vozd, spawn_vozd};
+use vozd::{conectar_vozd, dialogar, preguntar_via_vozd, probar_microfono, run_vozd, spawn_vozd};
 
 libsoso::entry!(main);
 
@@ -24,8 +24,11 @@ fn main(args: &[String]) -> u8 {
     if cmd == "dictar" {
         return dictar(&args[1..]);
     }
+    if cmd == "probar" {
+        return probar_microfono();
+    }
     if args.is_empty() {
-        println!("uso: soso-voz vozd | dictar [--wav fichero] [--max-tokens N]");
+        println!("uso: soso-voz vozd | dictar [--wav fichero] [--max-tokens N] | probar");
         return 1;
     }
     println!("comando desconocido");

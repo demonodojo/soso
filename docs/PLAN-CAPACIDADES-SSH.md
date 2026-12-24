@@ -107,6 +107,10 @@ lo contrario.
   hijo hereda de todos modos (raíz v11) no es una elevación y no se consulta la
   política. La petición se gasta en el spawn siguiente aunque falle; antes, si el
   binario no existía, se la quedaba la orden posterior.
+- **Modelos, audio y apagado (2026-12-24):** entradas para `soso-hf`
+  (`ModelStore`), `soso-voz` (`Audio`, `Gpu`), `halt` y `reboot` (`Shutdown`).
+  La shell pide `Shutdown` sólo al lanzar esos dos. `SystemUpdate`,
+  `ModelStore` y `Shutdown` se deniegan si quien pide no es uid 0.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle

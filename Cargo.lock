@@ -2235,6 +2235,7 @@ dependencies = [
  "soso-resize-core",
  "soso-update-core",
  "sosofs",
+ "sosomfs",
  "sosomodel",
  "usbfat",
 ]

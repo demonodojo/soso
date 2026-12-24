@@ -433,6 +433,10 @@ const _: () = assert!(SYS_TXN_ARM_A2 != SYS_FLOCK);
 /// incluye `CAP_SECURITY_ADMIN` (`EINVAL`). En un contenedor, `EPERM`. Una
 /// petición nueva sustituye a la pendiente. Ver docs/PLAN-CAPACIDADES-SSH.md.
 pub const SYS_CAP_REQUEST: u64 = 141;
+/// Borra un modelo de `/models`: `(nombre, len) → 0`. `EBUSY` si algún proceso
+/// lo tiene abierto o mapeado, o si hay una importación en curso. Sólo en
+/// raíces v12 (`ENOSYS` en las demás).
+pub const SYS_SOM_REMOVE: u64 = 142;
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura

@@ -318,6 +318,43 @@ fn asegurar_sesion(
     }
 }
 
+/// Graba un segundo y dice qué ha llegado, sin modelo: separa «no hay
+/// micrófono» o «no hay permiso» de un fallo al transcribir.
+pub fn probar_microfono() -> u8 {
+    let fmt = AudioFormat { sample_rate: SAMPLE_RATE, channels: 1, bits_per_sample: 16, _pad: 0 };
+    let r = sys::audio_open(&fmt);
+    if r == -(libsoso::abi::EPERM as i64) {
+        println!("soso-voz: hace falta permiso para usar el micrófono");
+        println!("  prueba: capa Audio -- soso-voz probar");
+        return 1;
+    }
+    if r < 0 {
+        println!("soso-voz: no se pudo abrir el micrófono (errno {})", -r);
+        return 1;
+    }
+    let (mut muestras, mut maximo) = (0usize, 0u16);
+    let (mut buf, mut ov) = ([0u8; 2048], 0u32);
+    let fin = sys::uptime_ms() + 1000;
+    while sys::uptime_ms() < fin {
+        let n = sys::audio_read(&mut buf, &mut ov);
+        if n <= 0 {
+            let _ = sys::sleep_ms(10);
+            continue;
+        }
+        for b in buf[..n as usize].chunks_exact(2) {
+            maximo = maximo.max(i16::from_le_bytes([b[0], b[1]]).unsigned_abs());
+            muestras += 1;
+        }
+    }
+    let _ = sys::audio_close();
+    println!("soso-voz: micrófono abierto — {muestras} muestras, nivel máximo {maximo}");
+    if muestras == 0 {
+        println!("soso-voz: no llega sonido: el driver de audio no graba en esta máquina");
+        return 1;
+    }
+    0
+}
+
 fn capturar_vad(conf: &Conf, max_ms: u32) -> Result<Vec<i16>, u8> {
     let fmt = AudioFormat {
         sample_rate: SAMPLE_RATE,
@@ -517,12 +554,20 @@ pub fn preguntar_via_vozd(cmd: &str) -> Option<String> {
 }
 
 pub fn spawn_vozd() -> Result<u64, i64> {
-    let rc = sys::spawn_io(
+    // En SosoFS v12 hay que pedir el micrófono y la GPU para el demonio. Un
+    // kernel que no conoce la petición la ignora.
+    let _ = sys::cap_request(libsoso::abi::CAP_AUDIO | libsoso::abi::CAP_GPU);
+    let lanzar = || sys::spawn_io(
         "/bin/soso-voz",
         "vozd",
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
         abi::FD_SERIAL_TTY,
     );
+    let mut rc = lanzar();
+    if rc == -(abi::EACCES as i64) {
+        // No es el de esta versión de soso: sin micrófono, pero transcribe WAV.
+        rc = lanzar();
+    }
     if rc < 0 { Err(rc) } else { Ok(rc as u64) }
 }

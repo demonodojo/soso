@@ -77,6 +77,54 @@ impl Seek for ScratchFile {
     }
 }
 
+/// GGUF que ya está en el disco de soso.
+pub struct LocalFile {
+    fd: u64,
+    pos: u64,
+}
+
+impl LocalFile {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let fd = sys::open(path, soso_abi::O_RDONLY);
+        if fd < 0 {
+            return Err(format!("no pude abrir {path} (errno {})", -fd));
+        }
+        Ok(Self { fd: fd as u64, pos: 0 })
+    }
+}
+
+impl Drop for LocalFile {
+    fn drop(&mut self) {
+        let _ = sys::close(self.fd);
+    }
+}
+
+impl Read for LocalFile {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        let n = sys::read(self.fd, buf);
+        if n < 0 {
+            return Err(format!("lectura errno {}", -n));
+        }
+        self.pos += n as u64;
+        Ok(n as usize)
+    }
+}
+
+impl Seek for LocalFile {
+    fn seek_start(&mut self, pos: u64) -> Result<(), String> {
+        let r = sys::seek(self.fd, pos as i64, soso_abi::SEEK_SET);
+        if r < 0 {
+            return Err(format!("seek errno {}", -r));
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    fn stream_position(&mut self) -> Result<u64, String> {
+        Ok(self.pos)
+    }
+}
+
 /// Destino `.som` vía importador del kernel → `/models/<nombre>/`.
 pub struct SomImportOut;
 

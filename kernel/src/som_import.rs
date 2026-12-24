@@ -8,6 +8,24 @@ use crate::fs::MODELS;
 struct ActiveImport {
     session: ImportSession,
     owner_as: u64,
+    /// En una raíz v12, el único camino de escritura a la partición de modelos.
+    /// `None` en v11, que escribe por el volumen montado.
+    #[cfg(feature = "v12-installed-root")]
+    disco: Option<crate::drivers::live_disk::CandidateModelsWriter>,
+}
+
+/// Evalúa `$body` con el dispositivo de modelos que toque en `$dev`.
+macro_rules! con_disco {
+    ($active:expr, |$dev:ident| $body:expr) => {{
+        #[cfg(feature = "v12-installed-root")]
+        if let Some($dev) = $active.disco.as_mut() {
+            return $body;
+        }
+        let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
+        let mut guard = mfs.lock();
+        let $dev = guard.cache.volume_mut().inner_mut();
+        $body
+    }};
 }
 
 fn require_import_owner(active: &ActiveImport) -> Result<(), i64> {
@@ -31,8 +49,18 @@ fn import_err(e: ImportError) -> i64 {
 
 pub fn begin(name_ptr: u64, name_len: u64) -> Result<(), i64> {
     let name = crate::task::syscall::user_str(name_ptr, name_len)?;
-    if IMPORT.lock().is_some() {
+    let owner_as = crate::task::current_space_id().ok_or(-soso_abi::EINVAL)?;
+    let mut imp = IMPORT.lock();
+    liberar_abandonada(&mut imp);
+    if imp.is_some() {
         return Err(-soso_abi::EBUSY);
+    }
+    #[cfg(feature = "v12-installed-root")]
+    if crate::task::v12_io::root_candidate() {
+        let (disco, sb, catalogo) = crate::fs::candidate_models_writer()?;
+        let session = ImportSession::begin(sb, catalogo, &name).map_err(import_err)?;
+        *imp = Some(ActiveImport { session, owner_as, disco: Some(disco) });
+        return Ok(());
     }
     let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
     let guard = mfs.lock();
@@ -42,9 +70,39 @@ pub fn begin(name_ptr: u64, name_len: u64) -> Result<(), i64> {
         &name,
     )
     .map_err(import_err)?;
-    let owner_as = crate::task::current_space_id().ok_or(-soso_abi::EINVAL)?;
-    *IMPORT.lock() = Some(ActiveImport { session, owner_as });
+    *imp = Some(ActiveImport {
+        session,
+        owner_as,
+        #[cfg(feature = "v12-installed-root")]
+        disco: None,
+    });
     Ok(())
+}
+
+/// Quien murió a media importación no la canceló: lo escrito no figura en el
+/// catálogo, así que basta con olvidarla.
+fn liberar_abandonada(imp: &mut Option<ActiveImport>) {
+    if imp.as_ref().is_some_and(|a| !crate::task::space_alive(a.owner_as)) {
+        *imp = None;
+    }
+}
+
+/// Borra un modelo de `/models` en una raíz v12.
+pub fn remove(name_ptr: u64, name_len: u64) -> Result<(), i64> {
+    let name = crate::task::syscall::user_str(name_ptr, name_len)?;
+    // El candado se mantiene hasta el final: un import que empezara a la vez
+    // partiría del catálogo de antes.
+    let mut imp = IMPORT.lock();
+    liberar_abandonada(&mut imp);
+    if imp.is_some() {
+        return Err(-soso_abi::EBUSY);
+    }
+    #[cfg(feature = "v12-installed-root")]
+    if crate::task::v12_io::root_candidate() {
+        return crate::fs::candidate_model_remove(&name);
+    }
+    let _ = name;
+    Err(-soso_abi::ENOSYS)
 }
 
 pub fn put(rel_ptr: u64, rel_len: u64, buf_ptr: u64, buf_len: u64) -> Result<(), i64> {
@@ -53,17 +111,17 @@ pub fn put(rel_ptr: u64, rel_len: u64, buf_ptr: u64, buf_len: u64) -> Result<(),
     let mut imp = IMPORT.lock();
     let active = imp.as_mut().ok_or(-soso_abi::EINVAL)?;
     require_import_owner(active)?;
-    let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
-    let mut guard = mfs.lock();
-    active
-        .session
-        .put_file(guard.cache.volume_mut().inner_mut(), &rel, &data)
-        .map_err(import_err)
+    con_disco!(active, |dev| active.session.put_file(dev, &rel, &data).map_err(import_err))
 }
 
 pub fn commit() -> Result<(), i64> {
-    let active = IMPORT.lock().take().ok_or(-soso_abi::EINVAL)?;
-    require_import_owner(&active)?;
+    let mut imp = IMPORT.lock();
+    require_import_owner(imp.as_ref().ok_or(-soso_abi::EINVAL)?)?;
+    let active = imp.take().ok_or(-soso_abi::EINVAL)?;
+    #[cfg(feature = "v12-installed-root")]
+    if let Some(mut disco) = active.disco {
+        return crate::fs::candidate_model_commit(active.session, &mut disco);
+    }
     let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
     let mut guard = mfs.lock();
     let (_sb, _cat) = active
@@ -75,9 +133,10 @@ pub fn commit() -> Result<(), i64> {
 }
 
 pub fn abort() -> Result<(), i64> {
-    if let Some(active) = IMPORT.lock().take() {
-        let _ = require_import_owner(&active);
-        active.session.abort();
+    let mut imp = IMPORT.lock();
+    if let Some(active) = imp.as_ref() {
+        require_import_owner(active)?;
+        *imp = None;
     }
     Ok(())
 }
@@ -99,15 +158,8 @@ pub fn scratch_write(start_lba: u64, offset: u64, buf_ptr: u64, buf_len: u64) ->
     if region.start_lba != start_lba {
         return Err(-soso_abi::EINVAL);
     }
-    let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
-    let mut guard = mfs.lock();
-    sosomfs::import::scratch_write(
-        guard.cache.volume_mut().inner_mut(),
-        region,
-        offset,
-        &data,
-    )
-    .map_err(import_err)
+    con_disco!(active, |dev| sosomfs::import::scratch_write(dev, region, offset, &data)
+        .map_err(import_err))
 }
 
 pub fn scratch_read(start_lba: u64, offset: u64, buf_ptr: u64, buf_len: u64) -> Result<(), i64> {
@@ -121,18 +173,19 @@ pub fn scratch_read(start_lba: u64, offset: u64, buf_ptr: u64, buf_len: u64) -> 
     if region.start_lba != start_lba {
         return Err(-soso_abi::EINVAL);
     }
-    let mfs = MODELS.get().ok_or(-soso_abi::ENOSYS)?;
-    let mut guard = mfs.lock();
-    let mut tmp = alloc::vec::Vec::with_capacity(buf_len as usize);
-    tmp.resize(buf_len as usize, 0);
-    sosomfs::import::scratch_read(
-        guard.cache.volume_mut().inner_mut(),
-        region,
-        offset,
-        &mut tmp,
-    )
-    .map_err(import_err)?;
+    let mut tmp = alloc::vec![0; buf_len as usize];
+    leer_scratch(active, region, offset, &mut tmp)?;
     crate::task::uaccess::copy_to_user(buf_ptr, &tmp)
+}
+
+fn leer_scratch(
+    active: &mut ActiveImport,
+    region: sosomfs::ScratchRegion,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<(), i64> {
+    con_disco!(active, |dev| sosomfs::import::scratch_read(dev, region, offset, out)
+        .map_err(import_err))
 }
 
 pub fn scratch_free() -> Result<(), i64> {

@@ -1416,6 +1416,9 @@ impl ReadLease {
         Ok(Some((ino,st.size.get())))
     }
 
+    /// Nodo de `/models` que mantiene abierto, si es uno.
+    pub(crate) fn model_id(&self)->Option<u64>{self.model.then_some(self.id)}
+
     fn check_model(&self,owner:DescriptorOwner,credentials:Credentials)->Result<(),i64>{
         if !self.model || owner!=self.owner || owner.namespace!=0 || credentials!=self.credentials
             || !root_candidate() || failed(){return Err(-abi::EACCES);}
