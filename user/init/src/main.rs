@@ -1238,20 +1238,37 @@ fn cliente_ota_util() -> bool {
     false
 }
 
+/// En v12 PID 1 no puede reiniciar: lo hace `reboot`, que el kernel admite.
+fn reiniciar_v12() {
+    let permiso = abi::cap_mascara("Shutdown").unwrap_or(0);
+    if sys::cap_request(permiso) < 0
+        || sys::spawn_io_full("/bin/reboot", &["reboot"], &[],
+            [abi::FD_CLOSED, abi::FD_SERIAL_TTY, abi::FD_SERIAL_TTY, abi::FD_KERNEL_LOG]) < 0 {
+        println!("init: no pude reiniciar; hazlo con «reboot» para volver a la versión anterior");
+    }
+}
+
 /// Candidate readiness is not release/OTA accreditation.
 fn shell_ready_action(candidate:bool)->bool {
     if candidate {
         // Candidate boots remain read-only by default. The syscall is a
         // no-op unless the kernel has admitted a matching A2 trial; keep this
         // path silent because a no-op is not a confirmation.
-        if sys::txn_lock(abi::TXN_LOCK_ESTADO, 0) == abi::TXN_LOCK_ARMADA as i64 && !cliente_ota_util() {
+        let estado = sys::txn_lock(abi::TXN_LOCK_ESTADO, 0);
+        if estado == abi::TXN_LOCK_ARMADA as i64 && !cliente_ota_util() {
             println!("init: con esta versión no se podría volver a actualizar; no la confirmo");
             println!("V12_TRIAL_UPDATER_UNUSABLE");
             let _ = sys::sleep_ms(200);
-            let _ = sys::reboot();
+            reiniciar_v12();
             return true;
         }
-        let _=sys::txn_confirm();
+        // Not knowing is not a reason to accredit: an unconfirmed trial is
+        // undone at the next boot, and without one there is nothing to confirm.
+        if estado < 0 {
+            println!("init: no sé si hay una versión a prueba (errno {}); no confirmo nada", -estado);
+        } else {
+            let _=sys::txn_confirm();
+        }
         println!("V12_CANDIDATE_SHELL_READY");
         return true;
     }

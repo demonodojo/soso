@@ -187,11 +187,20 @@ mod a1_policy_tests {
 /// nuevo le concede el permiso. No mira la red, que puede faltar sin culpa de
 /// nadie, ni escribe nada.
 fn autocomprobar() -> u8 {
-    let fallo = if !native_layout_present() { "no puedo leer el registro de arranque" }
-        else if read_release().is_none() { "no puedo leer la versión instalada" }
-        else if native_inventory().is_err() { "no puedo leer los ficheros del sistema" }
-        else { return 0 };
-    println!("soso-update: {fallo}");
+    // Failing undoes the update, and the inventory also fails when somebody
+    // writes in /etc while it is being read: one bad reading is not enough.
+    for intento in 0..3 {
+        if intento > 0 { let _ = sys::sleep_ms(2000); }
+        let fallo = if !native_layout_present() { "no puedo leer el registro de arranque" }
+            else if read_release().is_none() { "no puedo leer la versión instalada" }
+            else {
+                match native_inventory() {
+                    Ok(_) => return 0,
+                    Err(e) => e,
+                }
+            };
+        println!("soso-update: {fallo}");
+    }
     1
 }
 

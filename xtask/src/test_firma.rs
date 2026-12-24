@@ -141,7 +141,7 @@ pub(super) fn broken_updater(root: &Path, work: &Path, image: &Path, boot_a: &Pa
         for mark in marks { esperar_en_fichero(&serial, mark, A2_APPLY_LIMIT)?; }
         Ok(guest)
     };
-    drop(boot("prueba", &["V12_OTA_A2_TRIAL_LAUNCH_PERMITTED", "V12_TRIAL_UPDATER_UNUSABLE"])?);
+    drop(boot("prueba", &["V12_OTA_A2_TRIAL_LAUNCH_PERMITTED", "V12_TRIAL_UPDATER_UNUSABLE", "reboot: reiniciando soso"])?);
     drop(boot("decision", &["V12_OTA_A2_TRIAL_ALREADY_CONSUMED_REVERTING", "V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED"])?);
     drop(boot("vuelta", &["V12_A2_TEST_KERNEL_B", "V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",
         "V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED"])?);

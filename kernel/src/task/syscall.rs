@@ -456,10 +456,12 @@ fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
 /// trial it just booted. Admit that single argument-less call instead of
 /// granting init SystemUpdate, which would also let it write the ESP and arm.
 /// The handler still requires an admitted trial: a converted root, or an
-/// update on the disposable fixture.
-fn pid1_trial_confirmation(contenedor: u64, nr: u64) -> bool {
+/// update on the disposable fixture. It may also ask, and only ask, whether
+/// there is a trial: it decides whether to accredit it.
+fn pid1_trial_confirmation(contenedor: u64, nr: u64, a1: u64) -> bool {
     cfg!(feature = "v12-installed-root")
-        && contenedor == 0 && nr == abi::SYS_TXN_CONFIRM && super::current_pid() == 1
+        && contenedor == 0 && super::current_pid() == 1
+        && (nr == abi::SYS_TXN_CONFIRM || nr == abi::SYS_TXN_LOCK && a1 == abi::TXN_LOCK_ESTADO)
 }
 
 extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
@@ -506,7 +508,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         // The updater must know whether an update and its undo fit.
         && !(contenedor==0 && f.nr==abi::SYS_FSINFO
             && credentials.allows(contenedor, super::Capability::SystemUpdate))
-        && !pid1_trial_confirmation(contenedor, f.nr))
+        && !pid1_trial_confirmation(contenedor, f.nr, a1))
         || (contenedor != 0 && !container_native_syscall_allowed(f.nr))
         || (f.nr == abi::SYS_SECURITY_AUDIT_READ && !credentials.allows(contenedor, super::Capability::SecurityAdmin)) {
         audit_denial(super::current_pid(), contenedor, credentials.uid(), false, f.nr, -abi::EPERM);
