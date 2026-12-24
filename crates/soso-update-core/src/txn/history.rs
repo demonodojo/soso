@@ -87,11 +87,32 @@ pub fn inspect_recovery_with_metadata<R:Reader>(reader:&mut R,record:&BootRecord
     inspect_inner(reader,Some(record),guid,false,true,Some(expected))
 }
 
+/// A complete native operation that has not touched the system. Applying makes
+/// `Aplicando` durable before the first change, so a journal still saying this
+/// proves it even if the decision that armed it was lost.
+fn never_armed<R:Reader>(reader:&mut R,dir:&str)->Result<bool,HistoryError> {
+    let base=format!("{BASE}/{dir}");
+    let a=reader.read(&format!("{base}/diario.0"),MAX_RECORD)?;
+    let b=reader.read(&format!("{base}/diario.1"),MAX_RECORD)?;
+    let Ok(j)=Journal::pick_native([a.as_deref(),b.as_deref()]) else {return Ok(false)};
+    let Some(metadata)=reader.read(&format!("{base}/metadata.native.rec"),MAX_RECORD)? else {return Ok(false)};
+    Ok(j.id.dir()==dir && j.estado==TxnState::Armado
+        && j.entradas.iter().all(|e|e.progreso==super::journal::Progreso::Respaldado)
+        && NativeMetadata::parse(&metadata,&j).is_ok())
+}
+
 fn inspect_inner<R:Reader>(reader:&mut R,record:Option<&BootRecord>,guid:&str,trial:bool,
     recovery:bool,expected:Option<&[NativeMetadata]>)->Result<Report,HistoryError>
 {
     let mut dirs = reader.directories()?;
-    if record.is_none() && !dirs.is_empty() { return Err(HistoryError::Decision); }
+    if record.is_none() {
+        // Blank until the first native update is armed. The machine may stop
+        // between publishing that operation and arming it, and must still boot.
+        for dir in &dirs {
+            if !never_armed(reader,dir)? { return Err(HistoryError::Decision); }
+        }
+        dirs.clear();
+    }
     if let Some(inventories)=expected {
         // A2: the EFI decision is the only authority. Certify exactly the
         // operation it names; a closed predecessor or a successor that was
@@ -326,6 +347,29 @@ mod tests {
         assert_eq!(inspect_trial(&mut m,&r,"esp"),Err(HistoryError::Metadata));
         m.files.remove(&format!("{base}/punto.rec"));
         assert!(inspect_trial_with_metadata(&mut m,&r,"esp",expected).is_err());
+    }
+
+    #[test]
+    fn without_a_decision_only_an_untouched_operation_is_admitted() {
+        let (mut m,r,mut j,_)=metadata_fixture();
+        let base=format!("{BASE}/{}",r.dir);
+        let mut boot=|j:&Journal| {
+            m.files.insert(format!("{base}/diario.1"),j.format());
+            inspect(&mut m,None,"esp")
+        };
+        assert_eq!(boot(&j),Err(HistoryError::Decision));
+        j.estado=TxnState::Armado;
+        assert_eq!(boot(&j),Err(HistoryError::Decision)); // an entry was applied
+        j.entradas[0].progreso=Progreso::Respaldado;
+        assert_eq!(boot(&j),Ok(Report::default()));
+        for estado in [TxnState::Aplicando,TxnState::Probando,TxnState::Revirtiendo] {
+            j.estado=estado;
+            assert_eq!(boot(&j),Err(HistoryError::Decision),"{estado:?}");
+        }
+        j.estado=TxnState::Armado;
+        assert_eq!(boot(&j),Ok(Report::default()));
+        m.files.remove(&format!("{base}/metadata.native.rec")); // not a native operation
+        assert_eq!(inspect(&mut m,None,"esp"),Err(HistoryError::Decision));
     }
 
     #[test]
