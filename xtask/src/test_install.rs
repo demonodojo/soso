@@ -262,7 +262,7 @@ pub fn run(test_v12: bool) {
 
     // --- 6. la propia máquina pasa su disco a v12 --------------------------
     if fallos == 0 {
-        match conversion::run(&ovmf_code, &vars, &dir, &target, &key, None) {
+        match conversion::run(&ovmf_code, &vars, &dir, &target, &key, None, None) {
             Ok(()) => marca("conversión a v12 pedida desde soso, con vuelta a v11", true),
             Err(e) => {
                 marca(&format!("conversión a v12 pedida desde soso — {e}"), false);
@@ -796,8 +796,10 @@ enum Discos<'a> {
         target: &'a Path,
     },
     /// Lo mismo, con una tarjeta de sonido que graba silencio.
+    /// `ajeno`: otro sistema en el primer NVMe, como en la ROG.
     DestinoConAudio {
         target: &'a Path,
+        ajeno: Option<&'a Path>,
     },
 }
 
@@ -852,12 +854,18 @@ fn lanzar(code: &Path, vars: &Path, serial: &Path, discos: Discos) -> Result<Chi
                 qemu.args(["-device", "nvme,serial=fake-linux,drive=nvme1"]);
             }
         }
-        Discos::SoloDestino { target } | Discos::DestinoConAudio { target } => {
+        Discos::SoloDestino { target } | Discos::DestinoConAudio { target, .. } => {
+            let mut nvme = String::from("nvme,serial=soso-target,drive=nvme0");
+            if let Discos::DestinoConAudio { ajeno: Some(ajeno), .. } = discos {
+                qemu.args(["-drive", &format!("file={},format=raw,if=none,id=ajeno", ajeno.display())])
+                    .args(["-device", "nvme,serial=otro-sistema,drive=ajeno"]);
+                nvme.push_str(",bootindex=0");
+            }
             qemu.args([
                 "-drive",
                 &format!("file={},format=raw,if=none,id=nvme0", target.display()),
             ]);
-            qemu.args(["-device", "nvme,serial=soso-target,drive=nvme0"]);
+            qemu.args(["-device", &nvme]);
             if audio {
                 qemu.args(["-audiodev", "none,id=snd0", "-device", "intel-hda",
                     "-device", "hda-duplex,audiodev=snd0"]);

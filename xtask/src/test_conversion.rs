@@ -14,6 +14,9 @@ use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::convert::{self, State};
 use std::time::Instant;
 
+#[path = "test_rehearsal.rs"]
+mod rehearsal;
+
 const VERSION: &str = "9.8.7";
 const RELEASE: &str = "/var/actualiza-conversion";
 const KEEP: &str = "/var/antes-de-convertir";
@@ -432,13 +435,17 @@ fn check_services(pc: &Machine, disk: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct Machine<'a> { code: &'a Path, vars: PathBuf, dir: &'a Path, key: &'a Path }
+struct Machine<'a> {
+    code: &'a Path, vars: PathBuf, dir: &'a Path, key: &'a Path,
+    /// Another system's disk, which the machine finds before ours.
+    other: Option<PathBuf>,
+}
 impl Machine<'_> {
     fn boot(&self, image: &Path, name: &str) -> Result<(Matar, PathBuf), String> {
         let serial = self.dir.join(format!("boot-conversion-{name}.log"));
         let _ = std::fs::remove_file(&serial);
         println!("test-conversion: arranque «{name}»");
-        Ok((Matar(lanzar(self.code, &self.vars, &serial, Discos::DestinoConAudio { target: image })?), serial))
+        Ok((Matar(lanzar(self.code, &self.vars, &serial, Discos::DestinoConAudio { target: image, ajeno: self.other.as_deref() })?), serial))
     }
 
     /// Run the guest until it restarts by itself (QEMU exits: `-no-reboot`).
@@ -475,6 +482,11 @@ impl Machine<'_> {
         for w in wanted {
             if !out.contains(w) { return Err(format!("{name}: falta «{w}» en la sesión: {out}")); }
         }
+        self.switch_off(&mut guest, &serial, name, end, mark)?;
+        Ok(serial)
+    }
+
+    fn switch_off(&self, guest: &mut Matar, serial: &Path, name: &str, end: &str, mark: &str) -> Result<(), String> {
         // The connection dies with the machine; what counts is that it went by itself.
         let _ = ssh_guion_hasta(self.key, SSH_PORT, &format!("{end}\n"), Duration::from_secs(20), "ndo…");
         let start = Instant::now();
@@ -487,37 +499,42 @@ impl Machine<'_> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        exigir(&serial, mark)?;
-        Ok(serial)
+        exigir(serial, mark)
     }
 }
 
+/// A machine like the installed ones, that took a classic update and asks for
+/// the conversion once that update is accredited.
+fn ask_for_conversion(pc: &Machine, installed: &Path, disk: &Path, newer: Option<&Path>) -> Result<(), String> {
+    misaligned_copy(installed, disk)?;
+    install_release(disk, pc.dir, newer)?;
+    age_esp(disk)?;
+
+    pc.session(disk, "actualizar", "sosh —",
+        &format!("echo conservado > {KEEP}\nsoso-update aplicar --local {RELEASE} --forzar"),
+        &["soso-update: listo"])?;
+    // Asked while the update is still on trial would be refused; once it is
+    // accredited the request is accepted.
+    let serial = pc.session(disk, "pedir", "txn: pareja confirmada",
+        "soso-hf import /etc/mini.gguf --name viejo\nsoso-llm run viejo --prompt @bos --max 1\nsoso-hf rm viejo\n\
+         soso-update convertir\nsoso-update convertir --experimental --yes\nsoso-update estado",
+        &["listo en /models/viejo", "soso-llm: generado", "borrar modelos sólo se puede en un disco con SosoFS v12",
+            "la conversión a SosoFS v12 es experimental", "conversión pedida", "pedida; se hará en el próximo arranque"])?;
+    exigir(&serial, VERSION)?;
+    expect(disk, State::Legacy, "tras pedirla")
+}
+
 pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Path,
-    newer: Option<&Path>) -> Result<(), String> {
+    newer: Option<&Path>, other: Option<PathBuf>) -> Result<(), String> {
     let start = Instant::now();
     let step = |what: &str| println!("test-conversion: [OK] {what} ({} s)", start.elapsed().as_secs());
     // Its own NVRAM: the entries of the installed disk, without touching those
     // of the scenarios that follow.
     let own = dir.join("OVMF_VARS-conversion.fd");
     std::fs::copy(vars, &own).map_err(|e| e.to_string())?;
-    let pc = Machine { code, vars: own, dir, key };
+    let pc = Machine { code, vars: own, dir, key, other };
     let disk = dir.join("nvme-conversion.img");
-    misaligned_copy(installed, &disk)?;
-    install_release(&disk, dir, newer)?;
-    age_esp(&disk)?;
-
-    pc.session(&disk, "actualizar", "sosh —",
-        &format!("echo conservado > {KEEP}\nsoso-update aplicar --local {RELEASE} --forzar"),
-        &["soso-update: listo"])?;
-    // Asked while the update is still on trial would be refused; once it is
-    // accredited the request is accepted.
-    let serial = pc.session(&disk, "pedir", "txn: pareja confirmada",
-        "soso-hf import /etc/mini.gguf --name viejo\nsoso-llm run viejo --prompt @bos --max 1\nsoso-hf rm viejo\n\
-         soso-update convertir\nsoso-update convertir --experimental --yes\nsoso-update estado",
-        &["listo en /models/viejo", "soso-llm: generado", "borrar modelos sólo se puede en un disco con SosoFS v12",
-            "la conversión a SosoFS v12 es experimental", "conversión pedida", "pedida; se hará en el próximo arranque"])?;
-    exigir(&serial, VERSION)?;
-    expect(&disk, State::Legacy, "tras pedirla")?;
+    ask_for_conversion(&pc, installed, &disk, newer)?;
     step("máquina con una actualización clásica acreditada; conversión pedida");
 
     let copying = dir.join("nvme-conversion-alinear-corte.img");
@@ -649,6 +666,7 @@ pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &
 /// What is left once the machine runs v12 and has undone a broken version.
 fn finish(pc: &Machine, disk: &Path, cut: &Path, trial: &Path, step: &dyn Fn(&str)) -> Result<(), String> {
     check_services(pc, disk)?;
+    pc.other_untouched()?;
     step("micrófono, modelos y apagado en v12: con permiso, y sólo a quien toca");
     let report = sosofs::migration::check_v12(Root::open(disk, None)?, sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e| format!("fsck v12: {e:?}"))?;
@@ -665,7 +683,7 @@ fn finish(pc: &Machine, disk: &Path, cut: &Path, trial: &Path, step: &dyn Fn(&st
         std::fs::remove_file(image).map_err(|e| e.to_string())?;
         step(what);
     }
-    Ok(())
+    pc.other_untouched()
 }
 
 fn exigir(serial: &Path, text: &str) -> Result<(), String> {
@@ -678,7 +696,7 @@ fn exigir(serial: &Path, text: &str) -> Result<(), String> {
 fn run_services(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Path, newer: &Path) -> Result<(), String> {
     let own = dir.join("OVMF_VARS-conversion.fd");
     std::fs::copy(vars, &own).map_err(|e| e.to_string())?;
-    let pc = Machine { code, vars: own, dir, key };
+    let pc = Machine { code, vars: own, dir, key, other: None };
     let disk = dir.join("nvme-servicios.img");
     crate::copy_sparse(installed, &disk);
     install_release(&disk, dir, Some(newer))?;
@@ -704,7 +722,7 @@ pub(crate) fn run_only(part: Option<&str>) -> Result<(), String> {
     if part == Some("resto") {
         let start = Instant::now();
         let key = root.join("target/soso_test_key");
-        let pc = Machine { code: &code, vars: dir.join("OVMF_VARS-conversion.fd"), dir: &dir, key: &key };
+        let pc = Machine { code: &code, vars: dir.join("OVMF_VARS-conversion.fd"), dir: &dir, key: &key, other: None };
         return finish(&pc, &dir.join("nvme-conversion.img"), &dir.join("nvme-conversion-corte.img"),
             &dir.join("nvme-conversion-prueba.img"),
             &|what| println!("test-conversion: [OK] {what} ({} s)", start.elapsed().as_secs()));
@@ -715,6 +733,16 @@ pub(crate) fn run_only(part: Option<&str>) -> Result<(), String> {
         return run_services(&code, &dir.join("OVMF_VARS.fd"), &dir, &dir.join("nvme-target.img"),
             &root.join("target/soso_test_key"), &root.join("target/kernel/x86_64-soso/debug/kernel"));
     }
-    run(&code, &dir.join("OVMF_VARS.fd"), &dir, &dir.join("nvme-target.img"), &root.join("target/soso_test_key"),
-        Some(&root.join("target/kernel/x86_64-soso/debug/kernel")))
+    let (installed, key) = (dir.join("nvme-target.img"), root.join("target/soso_test_key"));
+    let newer = root.join("target/kernel/x86_64-soso/debug/kernel");
+    // `ensayo`: the way of the ROG with real power cuts. From the disk that a
+    // failed run left: `ensayo-v12`, once in v12; `ensayo-prueba`, with the
+    // update applied and not tried yet.
+    if let Some(part @ ("ensayo" | "ensayo-v12" | "ensayo-prueba")) = part {
+        let vars = dir.join("OVMF_VARS-conversion.fd");
+        std::fs::copy(dir.join("OVMF_VARS.fd"), &vars).map_err(|e| e.to_string())?;
+        let pc = Machine { code: &code, vars, dir: &dir, key: &key, other: Some(rehearsal::other_disk(&dir)?) };
+        return rehearsal::run(&pc, &installed, Some(&newer), part);
+    }
+    run(&code, &dir.join("OVMF_VARS.fd"), &dir, &installed, &key, Some(&newer), Some(rehearsal::other_disk(&dir)?))
 }

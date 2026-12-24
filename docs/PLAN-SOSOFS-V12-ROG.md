@@ -510,8 +510,25 @@ también lo ejercita aunque no tenga `rustc`.
     El permiso del micrófono funciona, pero `kernel/src/drivers/hda.rs` no llega
     a grabar (0 muestras en QEMU): programa el flujo en registros que no son y no
     configura el códec. No depende de v12 y queda aparte.
-- [ ] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
+- [x] **R5. Ensayo completo en QEMU** con 512 B, soso en el segundo NVMe y cortes.
   La raíz desalineada de la ROG (sector 393250) ya no bloquea: ver R2b.
+  `cargo xtask test-conversion ensayo` recorre el camino de la ROG con otro
+  sistema en el primer disco, que debe acabar idéntico byte a byte. Mide cada
+  etapa sin cortes y la repite matando la máquina en varios puntos; después de
+  cada corte pasa el fsck y comprueba los modelos y un fichero del usuario.
+  - Al alinear y al convertir: sigue en v11 o acaba en v12, y se puede repetir.
+  - Primer arranque en v12: vuelve a v11 o queda acreditado. La preparación de
+    la ESP siempre se termina.
+  - Al aplicar una actualización: si el kernel nuevo no había anotado que
+    arrancó (`Phase::Booted`), el cargador la deshace, porque no distingue un
+    corte de un kernel colgado; después de esa nota, siempre la termina.
+  - Al probarla: si el diario ya decía «confirmado», queda confirmada; si no,
+    vuelve entera a la anterior. Al deshacerla, siempre termina.
+
+  Se hizo en tres tramos (2026-12-24), reanudando desde el disco guardado:
+  los dos primeros pararon porque la prueba exigía un solo resultado en esos
+  dos últimos casos. No se ha repetido de una vez. Matar QEMU no reproduce la
+  pérdida de lo que un disco real tenga en su propia caché. Falta la placa.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 
