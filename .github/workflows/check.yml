@@ -184,7 +184,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [test-usb, test-install, test-update]
+        # Un runner por escenario USB: cada uno copia sus imágenes y los cinco
+        # juntos llenaban el disco y mataban al propio runner, sin logs.
+        # La lista es la de `run_usb` (xtask/src/test.rs).
+        suite:
+          - test-usb qemu
+          - test-usb nec
+          - test-usb kbd
+          - test-usb hub
+          - test-usb hotplug
+          - test-install
+          - test-update
     steps:
       - uses: actions/checkout@v4
       - name: Instalar toolchain
@@ -194,8 +204,6 @@ jobs:
       - name: Dependencias (OVMF + sgdisk)
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk
       - name: Liberar espacio en el runner
-        # Los escenarios USB copian varias imágenes y el runner se quedaba sin
-        # disco («No space left on device») a mitad de test-usb.
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
@@ -206,6 +214,9 @@ jobs:
           # de 5 s (falló el escenario nec-usb-xhci); igual que en los shards.
           SOSO_TEST_JOBS: "1"
         run: cargo xtask ${{ matrix.suite }}
+      - name: Disco restante
+        if: always()
+        run: df -h /
       - name: Conservar logs
         if: always()
         uses: actions/upload-artifact@v4
