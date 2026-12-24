@@ -2081,8 +2081,9 @@ dice en qué punto está y `soso-update convertir --cancelar` retira la petició
 si aún no has reiniciado.
 
 No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
-se puede volver a v11**, y por ahora v12 no tiene GPU, audio ni gestión de
-modelos. Hace falta además soso instalado en un NVMe. En las instalaciones
+se puede volver a v11**, y por ahora sólo se ha probado en QEMU, sin una GPU
+NVIDIA real. Con v12, algunas órdenes piden permiso con `capa` (GPU, modelos,
+audio y actualizaciones); cada apartado lo indica. Hace falta además soso instalado en un NVMe. En las instalaciones
 antiguas la partición del sistema no está alineada a 4 KiB: la máquina la alinea
 primero y reinicia una vez más. Para eso necesita tanto espacio libre como datos
 haya en el sistema (los modelos no cuentan); si no lo hay, lo dice en

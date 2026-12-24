@@ -2823,6 +2823,8 @@ const A2_RELEASE_DIR: &str = "/tmp/a2-release";
 /// whole-image cap: real releases ship bin/rustc (232 MB).
 const A2_BIG_PATH: &str = "bin/0-a2-ota-big";
 const A2_BIG_SIZE: usize = 68*1024*1024+123;
+/// Publishing that file takes about a minute with KVM; CI emulates the CPU.
+const A2_APPLY_LIMIT: Duration = Duration::from_secs(900);
 
 /// Different at every block, and between the two generations.
 fn a2_big_file(new:bool)->Vec<u8> {
@@ -3271,7 +3273,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_b,
         &format!("OVMF_VARS-v12-a2-{label}-root-apply.fd"))?;
     esperar_en_fichero(&serial_b,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
-    esperar_en_fichero(&serial_b,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_b,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",A2_APPLY_LIMIT)?;
     esperar_en_fichero(&serial_b,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
     drop(guest);
     let journal_state=TxnState::Probando;
@@ -3301,7 +3303,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_restore,
             &format!("OVMF_VARS-v12-a2-{label}-restore.fd"))?;
         esperar_en_fichero(&serial_restore,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
-        esperar_en_fichero(&serial_restore,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial_restore,"V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",A2_APPLY_LIMIT)?;
         esperar_en_fichero(&serial_restore,"V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED",Duration::from_secs(240))?;
         drop(guest);
         verify_a2_kernel_pair_fixture(&image,esp_lba,&kernel_a,&kernel_a,&kernel_b,&kernel_a,

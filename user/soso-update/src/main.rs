@@ -347,7 +347,7 @@ fn cmd_convertir(args:&[String])->u8 {
     if !tiene("--experimental") {
         println!("soso-update: la conversión a SosoFS v12 es experimental");
         println!("  una vez que arranque bien no se puede volver a v11,");
-        println!("  y v12 todavía no tiene GPU, audio ni gestión de modelos");
+        println!("  y todavía no se ha probado en ninguna máquina real");
         println!("  si aun así la quieres: soso-update convertir --experimental");
         return 1;
     }
