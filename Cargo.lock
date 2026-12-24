@@ -2233,6 +2233,7 @@ dependencies = [
  "soso-llm-api",
  "soso-pkg-core",
  "soso-resize-core",
+ "soso-storage-pool",
  "soso-update-core",
  "sosofs",
  "sosomfs",

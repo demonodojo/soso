@@ -20,6 +20,7 @@ usbfat = { path = "../crates/usbfat" }
 sosofs = { path = "../crates/sosofs", features = ["std"] }
 sosomfs = { path = "../crates/sosomfs", features = ["std"] }
 block-dev = { path = "../crates/block-dev" }
+soso-storage-pool = { path = "../crates/soso-storage-pool" }
 soso-resize-core = { path = "../crates/soso-resize-core" }
 sha2 = "0.10"
 soso-llm-api = { path = "../crates/soso-llm-api", features = ["std"] }

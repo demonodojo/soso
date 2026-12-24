@@ -7198,6 +7198,9 @@ impl Drop for QemuVivo {
     }
 }
 
+#[path = "test_pool.rs"]
+mod pool;
+
 /// Real NVMe command-path smoke test of the experimental pool, using
 /// exclusively fresh regular-file images. No installed root, OTA or
 /// caller-supplied disk path. A second boot must be byte-for-byte read-only.
@@ -7259,6 +7262,7 @@ pub fn run_storage_pool_nvme() {
         assert_eq!(std::fs::read(&image).unwrap(), committed);
     }
     println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
+    pool::filesystems(&boot, &dir);
 }
 
 /// Smoke test lx-e1000e (`SOSO_LXDDE_TEST=1` tras `cargo xtask test`).
