@@ -49,6 +49,12 @@ pub enum ImportError {
     NotFound,
 }
 
+impl From<BlockError> for ImportError {
+    fn from(e: BlockError) -> Self {
+        if e == BlockError::NoSpace { Self::NoSpace } else { Self::Io }
+    }
+}
+
 impl ImportError {
     pub fn to_errno(self) -> i64 {
         match self {
@@ -141,7 +147,7 @@ pub(crate) fn publish_catalog<D: BlockDevice>(
     // Lo que el montaje estricto rechazaría dejaría la máquina sin modelos.
     crate::fs::validate_single(&next, new, dev.block_count())
         .map_err(|_| ImportError::InvalidManifest)?;
-    let io = |_| ImportError::Io;
+    let io = ImportError::from;
     crate::catalog::write_catalog_blocks(dev, next.catalog_bucket_root, &bytes).map_err(io)?;
     dev.flush().map_err(io)?;
     write_super_raw(dev, next.generation % SUPERBLOCK_SLOTS, &next).map_err(io)?;
@@ -348,7 +354,7 @@ pub fn scratch_write<D: BlockDevice>(
     if skip != 0 {
         return Err(ImportError::InvalidPath);
     }
-    write_payload(dev, start, data).map_err(|_| ImportError::Io)
+    write_payload(dev, start, data).map_err(ImportError::from)
 }
 
 pub fn scratch_read<D: BlockDevice>(
@@ -483,7 +489,7 @@ impl ImportSession {
             prefetch_bytes,
             start_lba,
         )
-        .map_err(|_| ImportError::Io)?;
+        .map_err(ImportError::from)?;
         self.lba_by_path.insert(String::from(rel_path), start_lba);
         if rel_path == MANIFEST_FILE {
             self.manifest_bytes = Some(data.to_vec());
@@ -580,7 +586,7 @@ impl ImportSession {
                 segment_crc.update(&block);
                 shard_crc.update(&block);
                 dev.write_block(start + (offset / BLOCK_SIZE) as u64, &block)
-                    .map_err(|_| ImportError::Io)?;
+                    .map_err(ImportError::from)?;
                 offset += BLOCK_SIZE;
             }
             extents.push(Extent {

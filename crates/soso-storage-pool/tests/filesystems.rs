@@ -151,6 +151,37 @@ fn create<D: BlockDevice>(p: &mut Pool<D>, name: &str, blocks: usize) -> bool {
     fs.authorized(ID, 0o022).create(name, &vec![3; blocks * BLOCK_SIZE], 1, 0o644, false).is_ok()
 }
 
+/// A full pool is not a broken disk: the filesystem says so, loses nothing and
+/// goes on without being mounted again, even to delete.
+#[test]
+fn a_full_pool_is_reported_as_no_space() {
+    let mut p = Pool::open(prepared(true, &[("old", 100)])).unwrap();
+    import(&mut p, "big", BIG).unwrap();
+    {
+        let mut fs = sosofs::migration::RestrictedV12::open(p.volume(ROOT).unwrap(), 256).unwrap();
+        let mut view = fs.authorized(ID, 0o022);
+        let mut full = None;
+        for i in 0..200 {
+            if let Err(e) = view.create(&format!("/f{i}"), &vec![3; 20 * BLOCK_SIZE], 1, 0o644, false) { full = Some((i, e)); break; }
+        }
+        let (count, e) = full.expect("the pool never filled up");
+        assert!(count > 0);
+        assert!(format!("{e:?}").contains("NoSpace"), "{e:?}");
+        for i in 0..count { view.unlink_file(&format!("/f{i}")).unwrap(); }
+        view.unlink_file("/old").unwrap();
+        for i in 0..count { view.create(&format!("/g{i}"), &vec![4; 20 * BLOCK_SIZE], 1, 0o644, false).unwrap(); }
+    }
+    p.flush().unwrap();
+    let mut p = Pool::open(p.into_device()).unwrap();
+    p.check().unwrap();
+    check_root(&mut p, true);
+    assert_eq!(models(&mut p), ["small", "big"]);
+    // An import that does not fit says the same.
+    remove(&mut p, "big").unwrap();
+    assert_eq!(import(&mut p, "huge", 1000).unwrap_err(), "NoSpace");
+    assert_eq!(models(&mut p), ["small"]);
+}
+
 #[test]
 fn space_of_a_removed_model_goes_to_the_root() {
     let mut p = Pool::open(prepared(true, &[])).unwrap();
@@ -244,4 +275,53 @@ fn space_of_a_removed_file_goes_back_to_the_pool() {
         check_root(&mut p, v12);
         assert_eq!(models(&mut p), ["small"]);
     }
+}
+
+#[derive(Clone)]
+struct Shared(std::sync::Arc<std::sync::Mutex<Pool<MemBlockDevice>>>);
+impl soso_storage_pool::PoolLock for Shared {
+    type Device = MemBlockDevice;
+    fn with<R>(&self, run: impl FnOnce(&mut Pool<MemBlockDevice>) -> R) -> R { run(&mut self.0.lock().unwrap()) }
+}
+
+/// Root and models mounted at once, each busy with its own work.
+#[test]
+fn two_filesystems_at_once() {
+    use soso_storage_pool::SharedVolume;
+    let shared = Shared(std::sync::Arc::new(std::sync::Mutex::new(Pool::open(prepared(true, &[])).unwrap())));
+    let root = SharedVolume::new(shared.clone(), ROOT).unwrap();
+    let open_models = || SharedVolume::new(shared.clone(), MODELS).unwrap();
+    assert!(SharedVolume::new(shared.clone(), 9).is_err());
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut fs = sosofs::migration::RestrictedV12::open(root, 256).unwrap();
+            let mut view = fs.authorized(ID, 0o022);
+            start.wait();
+            for i in 0..60 {
+                view.create(&format!("/f{i}"), &vec![i as u8; 9 * BLOCK_SIZE], 1, 0o644, false).unwrap();
+                if i >= 5 { view.unlink_file(&format!("/f{}", i - 5)).unwrap(); }
+            }
+        });
+        s.spawn(|| {
+            let mut dev = open_models();
+            start.wait();
+            for i in 0..12 {
+                let name = format!("m{i}");
+                let fs = Sosomfs::mount_checked_single(SingleDev::new(open_models()), 8).unwrap();
+                let (sb, list) = (*fs.superblock(), fs.catalog_ref().clone());
+                let mut session = ImportSession::begin(sb, list, &name).unwrap();
+                for (path, data) in model(&name, 20) { session.put_file(&mut dev, path, &data).unwrap(); }
+                let (sb, list) = session.commit_atomic(&mut dev).unwrap();
+                if i < 11 { sosomfs::import::remove_model(&mut dev, &sb, &list, &name).unwrap(); }
+            }
+        });
+    });
+    let mut p = Pool::open(shared.0.lock().unwrap_or_else(|e| e.into_inner()).device().clone()).unwrap();
+    p.check().unwrap();
+    check_root(&mut p, true);
+    assert_eq!(models(&mut p), ["small", "m11"]);
+    let mut fs = sosofs::migration::RestrictedV12::open(p.volume(ROOT).unwrap(), 256).unwrap();
+    let mut view = fs.authorized(ID, 0o022);
+    for i in 0..60 { assert_eq!(view.unlink_file(&format!("/f{i}")).is_ok(), i >= 55, "/f{i}"); }
 }

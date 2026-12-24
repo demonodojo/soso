@@ -146,6 +146,7 @@ impl<D: BlockDevice> Pool<D> {
     }
 
     pub fn into_device(self) -> D { self.dev }
+    pub fn device(&self) -> &D { &self.dev }
     pub fn generation(&self) -> u64 { self.sb.generation }
 
     /// Whatever fails in the middle of a change leaves it half done in memory;
@@ -162,7 +163,7 @@ impl<D: BlockDevice> Pool<D> {
 
     /// Kept for the tree, which must be able to grow even when full: it is
     /// what giving space back needs.
-    fn reserve(&self) -> u64 {
+    fn kept_back(&self) -> u64 {
         let most = 16 + self.sb.units / if cfg!(test) { 16 } else { 256 };
         most.saturating_sub(self.sb.meta).max(8)
     }
@@ -171,7 +172,7 @@ impl<D: BlockDevice> Pool<D> {
         let held: u64 = self.held.values().sum();
         let free = self.sb.free + held;
         Space { total: self.sb.units * UNIT_BLOCKS, free: free * UNIT_BLOCKS, metadata: self.sb.meta * UNIT_BLOCKS,
-            available: free.saturating_sub(self.sb.promised + self.reserve()) * UNIT_BLOCKS }
+            available: free.saturating_sub(self.sb.promised + self.kept_back()) * UNIT_BLOCKS }
     }
 
     /// Before each change: enough free nodes for the longest it could need.
@@ -304,7 +305,7 @@ impl<D: BlockDevice> Pool<D> {
             let v = p.volume_at(id)?;
             let new = Volume { limit: policy.limit / UNIT_BLOCKS, guarantee: policy.guarantee.div_ceil(UNIT_BLOCKS), ..v };
             if new.limit < v.used || new.guarantee > new.limit { return Err(Error::Quota); }
-            if p.sb.promised - v.promised() + new.promised() + p.reserve() > p.sb.free { return Err(Error::NoSpace); }
+            if p.sb.promised - v.promised() + new.promised() + p.kept_back() > p.sb.free { return Err(Error::NoSpace); }
             p.set_volume(id, new);
             Ok(())
         })
@@ -339,7 +340,7 @@ impl<D: BlockDevice> Pool<D> {
         let v = self.volume_at(id)?;
         if v.used >= v.limit { return Err(Error::Quota); }
         let spoken_for = if v.promised() > 0 { 0 } else { self.sb.promised };
-        if self.sb.free <= spoken_for + self.reserve() { return Err(Error::NoSpace); }
+        if self.sb.free <= spoken_for + self.kept_back() { return Err(Error::NoSpace); }
         self.prepare()?;
         let before = self.tree.prev(&mut self.dev, Key(MAP, id, unit))?
             .filter(|&(k, [_, n])| k.0 == MAP && k.1 == id && k.2 + n == unit);
@@ -358,6 +359,42 @@ impl<D: BlockDevice> Pool<D> {
         self.fresh.insert(physical, 0);
         self.last = Some((id, first, start, count));
         Ok(physical)
+    }
+
+    /// See `BlockDevice::reserve`. Takes all the range needs or nothing.
+    pub fn reserve(&mut self, id: VolumeId, block: u64, blocks: u64) -> Result<u64> {
+        self.guarded(|p| {
+            let v = p.volume_at(id)?;
+            let end = block.checked_add(blocks).filter(|&end| end <= v.capacity).ok_or(Error::OutOfRange)?;
+            let units = block / UNIT_BLOCKS..end.div_ceil(UNIT_BLOCKS);
+            let mut missing = Vec::new();
+            let mut unit = units.start;
+            while unit < units.end {
+                match p.find(id, unit)? { Some((_, n)) => unit += n, None => { missing.push(unit); unit += 1; } }
+            }
+            let Some(&first) = missing.first() else { return Ok(block); };
+            let free = p.sb.free + p.held.values().sum::<u64>();
+            let room = (v.promised() + free.saturating_sub(p.sb.promised + p.kept_back())).min(v.limit - v.used);
+            if missing.len() as u64 > room {
+                // The next place the volume already has.
+                return match p.tree.next(&mut p.dev, Key(MAP, id, first))? {
+                    Some((Key(MAP, v, unit), _)) if v == id => Ok(unit * UNIT_BLOCKS),
+                    _ => Err(Error::NoSpace),
+                };
+            }
+            for unit in missing { p.map_new(id, unit)?; }
+            Ok(block)
+        })
+    }
+
+    /// Room for a write to a unit that the volume does not have yet.
+    fn map_new(&mut self, id: VolumeId, unit: u64) -> Result<u64> {
+        if self.tree.dirty.len() > PENDING || self.fresh.len() > PENDING { self.commit()?; }
+        match self.map(id, unit) {
+            // What was given up can be used after a commit.
+            Err(Error::NoSpace) if !self.held.is_empty() => { self.commit()?; self.map(id, unit) }
+            other => other,
+        }
     }
 
     fn unmap(&mut self, id: VolumeId, from: u64, to: u64) -> Result<u64> {
@@ -433,14 +470,7 @@ impl<D: BlockDevice> Pool<D> {
             let (unit, within) = (block / UNIT_BLOCKS, block % UNIT_BLOCKS);
             let physical = match p.find(id, unit)? {
                 Some((physical, _)) => physical,
-                None => {
-                    if p.tree.dirty.len() > PENDING || p.fresh.len() > PENDING { p.commit()?; }
-                    match p.map(id, unit) {
-                        // What was given up can be used after a commit.
-                        Err(Error::NoSpace) if !p.held.is_empty() => { p.commit()?; p.map(id, unit)? }
-                        other => other?,
-                    }
-                }
+                None => p.map_new(id, unit)?,
             };
             p.dev.write_block(physical * UNIT_BLOCKS + within, data).map_err(io)?;
             if let Some(mask) = p.fresh.get_mut(&physical) { *mask |= 1 << within; }
@@ -578,11 +608,17 @@ impl<D: BlockDevice> BlockDevice for Region<D> {
 
 pub struct VolumeDevice<'a, D: BlockDevice> { pool: &'a mut Pool<D>, id: VolumeId, capacity: u64 }
 
-/// `BlockError` cannot tell a full pool from a broken disk.
-fn block_error(e: Error) -> BlockError { if e == Error::OutOfRange { BlockError::OutOfRange } else { BlockError::Io } }
+fn block_error(e: Error) -> BlockError {
+    match e {
+        Error::OutOfRange => BlockError::OutOfRange,
+        Error::NoSpace | Error::Quota => BlockError::NoSpace,
+        _ => BlockError::Io,
+    }
+}
 
 impl<D: BlockDevice> BlockDevice for VolumeDevice<'_, D> {
     fn block_count(&self) -> u64 { self.capacity }
+    fn reserve(&mut self, b: u64, n: u64) -> core::result::Result<u64, BlockError> { self.pool.reserve(self.id, b, n).map_err(block_error) }
     fn read_block(&mut self, b: u64, out: &mut Block) -> core::result::Result<(), BlockError> { self.pool.read(self.id, b, out).map_err(block_error) }
     fn write_block(&mut self, b: u64, data: &Block) -> core::result::Result<(), BlockError> { self.pool.write(self.id, b, data).map_err(block_error) }
     fn flush(&mut self) -> core::result::Result<(), BlockError> { self.pool.flush().map_err(block_error) }

@@ -12,6 +12,9 @@ pub type Block = [u8; BLOCK_SIZE];
 pub enum BlockError {
     Io,
     OutOfRange,
+    /// The device hands out its space as it is written, and has none left.
+    /// Nothing was written.
+    NoSpace,
 }
 
 pub trait BlockDevice {
@@ -19,6 +22,14 @@ pub trait BlockDevice {
     fn read_block(&mut self, block: u64, buf: &mut Block) -> Result<(), BlockError>;
     fn write_block(&mut self, block: u64, buf: &Block) -> Result<(), BlockError>;
     fn flush(&mut self) -> Result<(), BlockError>;
+
+    /// Make sure that the range can be written without `NoSpace`. Returns
+    /// `start` if so; if not, the first later block worth trying instead, and
+    /// `NoSpace` if there is none. A plain disk has all its space already.
+    fn reserve(&mut self, start: u64, blocks: u64) -> Result<u64, BlockError> {
+        let _ = blocks;
+        Ok(start)
+    }
 
     /// `true` si la **última** `read_block` se sirvió de una caché en RAM en
     /// vez de ir al dispositivo.

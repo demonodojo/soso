@@ -68,6 +68,14 @@ impl<D: BlockDevice> Sosofs<D> {
                         continue 'candidato;
                     }
                 }
+                // A device that shares its space may have none for this range,
+                // and still have it where it was written before.
+                match self.dev.reserve(b, n) {
+                    Ok(at) if at == b => {}
+                    Ok(later) if later > b => { b = later; continue 'candidato; }
+                    Err(block_dev::BlockError::NoSpace) => break 'candidato,
+                    _ => return Err(FsError::Io),
+                }
                 for i in 0..n {
                     Self::set_bit(&mut self.bitmap, b + i, true);
                 }

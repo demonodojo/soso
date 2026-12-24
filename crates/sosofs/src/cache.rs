@@ -76,6 +76,8 @@ impl<D: BlockDevice> CachedBlockDevice<D> {
 }
 
 impl<D: BlockDevice> BlockDevice for CachedBlockDevice<D> {
+    fn reserve(&mut self, start: u64, blocks: u64) -> Result<u64, BlockError> { self.inner.reserve(start, blocks) }
+
     fn block_count(&self) -> u64 {
         self.inner.block_count()
     }

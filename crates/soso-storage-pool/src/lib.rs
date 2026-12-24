@@ -16,11 +16,13 @@ extern crate alloc;
 
 mod check;
 mod pool;
+mod shared;
 mod tree;
 #[cfg(test)]
 mod tests;
 
 pub use check::Report;
+pub use shared::{PoolLock, SharedVolume};
 pub use pool::{Pool, Region, Space, Usage, VolumeDevice};
 
 /// Blocks of 4 KiB in a unit.

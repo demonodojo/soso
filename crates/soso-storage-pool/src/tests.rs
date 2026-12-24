@@ -100,7 +100,24 @@ fn act(pool: &mut Pool<Disk>, random: &mut Random, expected: &mut Expected, next
                 }
             }
         }
-        60..80 => {
+        60..65 => {
+            // Asking for room changes nothing that can be read.
+            let count = 1 + random.below(64).min(CAPACITY - block - 1);
+            match pool.reserve(id, block, count) {
+                Ok(at) => assert!(at == block || at > block && at % UNIT_BLOCKS == 0),
+                Err(Error::NoSpace) => {}
+                Err(e) => return Err(e),
+            }
+            if pool.reserve(id, block, count) == Ok(block) {
+                for b in block..block + count {
+                    *next += 1;
+                    expected.entry((id, b)).or_insert_with(|| vec![0]).push(*next);
+                    // Promised: it cannot fail for lack of space.
+                    pool.write(id, b, &stamp(*next))?;
+                }
+            }
+        }
+        65..80 => {
             let count = random.below(600).min(CAPACITY - block);
             // A freed block may be zero already, or keep what it had if the
             // power goes before that is committed.
