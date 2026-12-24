@@ -156,18 +156,22 @@ jobs:
           sudo apt-get clean
           df -h /
       - name: Build tools required by A1/A2 EFI fixtures
-        if: matrix.suite == 'test-install-v12-a1' || matrix.suite == 'test-install-v12-a2'
+        if: startsWith(matrix.suite, 'test-install')
         run: |
           sudo apt-get install -y clang zstd binutils mtools dosfstools
           command -v mcopy
           command -v fsck.fat
           command -v mkfs.vfat
-      - name: Build required A1 desktop applications
+      - name: Check the A1 offline FAT writer
         if: matrix.suite == 'test-install-v12-a1'
+        run: cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
+      - name: Build the desktop applications
+        # Every installation suite converts to v12 and checks the desktop there.
+        if: startsWith(matrix.suite, 'test-install')
         run: |
-          cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
+          test -s rootfs/bin/soso-comp
       - name: Record exact A2 fixture revision
         if: matrix.suite == 'test-install-v12-a2'
         run: |

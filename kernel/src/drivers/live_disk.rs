@@ -1598,16 +1598,62 @@ impl NativeDecisionWriter<'_> {
     }
 }
 
+/// The NVMe lease with the root window already open.
+///
+/// While the lease is held and the window is closed, an ordinary write to the
+/// root fails, and one failed write fences the whole filesystem until the next
+/// boot. So the root is borrowed whenever the two states change apart: a
+/// concurrent writer waits for a moment instead of losing the volume.
+#[cfg(feature = "v12-ota")]
+fn with_root_lease<T>(body: impl for<'l> FnOnce(&'l crate::drivers::nvme::OtaNamespaceLease,
+    &mut Option<crate::drivers::nvme::OtaRootWindow<'l>>, &mut Option<crate::task::v12_io::QuietRoot>)
+    -> Result<T, &'static str>) -> Result<T, &'static str> {
+    let part=installed_v12_root(&root_dev().ok_or("missing guest root")?)?.part;
+    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
+    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none() {
+        return Err("invalid A2 root window geometry");
+    }
+    let nvme=nvme_root_slot().ok_or("root is not on NVMe")?;
+    let entering=crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?;
+    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme)?;
+    let mut window=Some(lease.root_window(part.first_lba/8,end/8)?);
+    drop(entering);
+    let mut quiet=None;
+    let result=if current_part(GPT_ROOT)==Some(part) {
+        body(&lease,&mut window,&mut quiet)
+    } else {
+        Err("invalid A2 root window geometry")
+    };
+    if quiet.is_none() {quiet=crate::task::v12_io::quiesce_root();}
+    drop(window);
+    drop(lease);
+    drop(quiet);
+    result
+}
+
 /// Arm a fully staged native A2 transaction. Only the lock owner may call
 /// this disposable-guest entry point; all staging evidence and the old active
 /// root are re-read and certified before a single EFI slot is published.
 #[cfg(feature = "v12-ota")]
 pub(crate) fn arm_a2()->Result<(), &'static str> {
-    use soso_update_core::txn::bootrec::BootLayout;
     let pid=crate::task::current_pid();
     let _arm=begin_native_arm().ok_or("A2 arm lease unavailable")?;
     let _pause=crate::drivers::fb::pausar_vigilante();
-    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
+    let seq=with_root_lease(|lease,root_window,quiet| arm_a2_leased(pid,lease,root_window,quiet))?;
+    if crate::drivers::txnlock::armado(pid).is_err() {
+        crate::drivers::txnlock::tomar_por_el_kernel();
+        crate::task::v12_io::quarantine_ota_root();
+        return Err("A2 decision published but transaction lock could not be armed");
+    }
+    crate::println!("V12_OTA_A2_ARMED seq={}",seq);
+    Ok(())
+}
+
+#[cfg(feature = "v12-ota")]
+fn arm_a2_leased<'l>(pid:u64,lease:&'l crate::drivers::nvme::OtaNamespaceLease,
+    root_window:&mut Option<crate::drivers::nvme::OtaRootWindow<'l>>,
+    quiet:&mut Option<crate::task::v12_io::QuietRoot>)->Result<u64,&'static str> {
+    use soso_update_core::txn::bootrec::BootLayout;
     let slot=NativeOtaDecision::certify()?;
     if slot.layout!=BootLayout::Native {return Err("A2 requires the native 16 KiB decision file");}
     let before=slot.read().map_err(|_|"A2 decision read failed")?;
@@ -1615,15 +1661,7 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&kernel_meta)
         .map_err(|_|"kernel mailbox and metadata must be idle before arming")?;
     let guid=alloc::string::ToString::to_string(&slot.part.guid);
-    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
-    let part=pinned.part;
-    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
-        || current_part(GPT_ROOT)!=Some(part) {
-        return Err("invalid A2 root window geometry");
-    }
     let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
-    let root_window=lease.root_window(part.first_lba/8,end/8)?;
     let pair=slot.read_kernel_pair_record()?;
     let plan=crate::task::v12_io::boot_prepare_arm_a2(pair.id,&before,&guid,start,4096)
         .map_err(|e| {
@@ -1652,28 +1690,20 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
     // The EFI writer refuses to run while the root window is open. Close it,
     // but keep the root borrowed so that a concurrent writer waits for the
     // lease to end instead of hitting the fence and failing the filesystem.
-    let quiet=crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?;
-    drop(root_window);
+    *quiet=Some(crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?);
+    drop(root_window.take());
     let mut writer=NativeDecisionWriter{
-        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        capability:fresh,lease,certified_failure_unit:4096,
         allowed_index:plan.slot_index(),owner_pid:pid,wrote:false,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
     let published=session.publish(&plan,&mut writer);
     drop(writer);
-    drop(lease);
-    drop(quiet);
     published.map_err(|e| {
         crate::println!("V12_OTA_A2_ARM_PUBLISH_FAILED: {e:?}");
         "A2 arm publication failed"
     })?;
-    if crate::drivers::txnlock::armado(pid).is_err() {
-        crate::drivers::txnlock::tomar_por_el_kernel();
-        crate::task::v12_io::quarantine_ota_root();
-        return Err("A2 decision published but transaction lock could not be armed");
-    }
-    crate::println!("V12_OTA_A2_ARMED seq={}",plan.prospective_record().decision().seq);
-    Ok(())
+    Ok(plan.prospective_record().decision().seq)
 }
 
 /// Full PID-1 A2 confirmation transaction. The root window and EFI namespace
@@ -1681,8 +1711,6 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
 /// publication so managed files cannot change between certification steps.
 #[cfg(feature = "v12-ota")]
 pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
-    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
-    use soso_update_core::RecordError;
     // An ordinary boot has nothing to accredit, and that is not a rejection.
     if !crate::task::v12_io::a2_trial_admitted() {return Ok(false);}
     if crate::task::current_pid()!=1 || !super::nvme::ota_writer_admitted()
@@ -1691,40 +1719,46 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     }
     let _confirmation=begin_native_confirmation().ok_or("A2 confirmation lease unavailable")?;
     let _pause=crate::drivers::fb::pausar_vigilante();
-    let lease=crate::drivers::nvme::acquire_ota_namespace(nvme_root_slot().ok_or("root is not on NVMe")?)?;
+    let (accredited,published)=with_root_lease(confirm_a2_leased)?;
+    if published {
+        crate::drivers::txnlock::liberar_del_kernel();
+        crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
+    }
+    Ok(accredited)
+}
+
+/// Whether the pair is accredited, and whether this call is what did it.
+#[cfg(feature = "v12-ota")]
+fn confirm_a2_leased<'l>(lease:&'l crate::drivers::nvme::OtaNamespaceLease,
+    root_window:&mut Option<crate::drivers::nvme::OtaRootWindow<'l>>,
+    quiet:&mut Option<crate::task::v12_io::QuietRoot>)->Result<(bool,bool),&'static str> {
+    use soso_update_core::txn::bootrec::{BoundBootRecord,BootRecord,BootLayout,Decision,BootRecError};
+    use soso_update_core::RecordError;
     let slot=NativeOtaDecision::certify()?;
-    if slot.layout!=BootLayout::Native {return Ok(false);}
+    if slot.layout!=BootLayout::Native {return Ok((false,false));}
     let before=slot.read().map_err(|_|"A2 decision read failed")?;
     let bound=match BoundBootRecord::pick(&before) {
         Ok(bound)=>bound,
         Err(_)=>match BootRecord::pick_layout(BootLayout::Native,&before) {
-            Err(BootRecError::Registro(RecordError::Vacia))=>return Ok(true),
-            Ok(old)=>return Ok(matches!(old.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido)),
-            _=>return Ok(false),
+            Err(BootRecError::Registro(RecordError::Vacia))=>return Ok((true,false)),
+            Ok(old)=>return Ok((matches!(old.decision,Decision::Idle|Decision::Confirmado|Decision::Revertido),false)),
+            _=>return Ok((false,false)),
         },
     };
     match bound.decision().decision {
-        Decision::Confirmado|Decision::Revertido=>return Ok(true),
+        Decision::Confirmado|Decision::Revertido=>return Ok((true,false)),
         Decision::Probando=>{},
-        _=>return Ok(false),
+        _=>return Ok((false,false)),
     }
     let guid=alloc::string::ToString::to_string(&slot.part.guid);
     if !crate::task::v12_io::ota_transaction_admitted(&guid,&bound.decision().id)
         || !crate::task::v12_io::a2_trial_permit_active(&bound) {
-        return Ok(false);
+        return Ok((false,false));
     }
     let (mailbox,metadata)=slot.read_native_pair()?;
     soso_update_core::boot_guard::idle_kernel_pair(&mailbox,&metadata)
         .map_err(|_|"A2 confirmation requires idle kernel mailbox and metadata")?;
-    let pinned=installed_v12_root(&root_dev().ok_or("missing guest root")?)?;
-    let part=pinned.part;
-    let end=part.first_lba.checked_add(part.sectors).ok_or("root window overflow")?;
-    if part.first_lba%8!=0 || end%8!=0 || part.backend.nvme_slot().is_none()
-        || current_part(GPT_ROOT)!=Some(part) {
-        return Err("invalid A2 confirmation root geometry");
-    }
     let start=slot.decision_start_bytes().ok_or("A2 decision offset overflow")?;
-    let root_window=lease.root_window(part.first_lba/8,end/8)?;
     crate::task::v12_io::boot_confirm_trial_a2(&bound,&guid)
         .map_err(|_|"A2 trial health evidence rejected")?;
     let (plan,report)=crate::task::v12_io::boot_terminal_plan_a2(&before,start,4096,&guid)
@@ -1745,24 +1779,20 @@ pub(crate) fn confirm_a2_trial_after_health()->Result<bool,&'static str> {
     // The EFI writer refuses to run while the root window is open. Close it,
     // but keep the root borrowed so that a concurrent writer waits for the
     // lease to end instead of hitting the fence and failing the filesystem.
-    let quiet=crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?;
-    drop(root_window);
+    *quiet=Some(crate::task::v12_io::quiesce_root().ok_or("A2 root is not mounted")?);
+    drop(root_window.take());
     let mut writer=NativeDecisionWriter{
-        capability:fresh,lease:&lease,certified_failure_unit:4096,
+        capability:fresh,lease,certified_failure_unit:4096,
         allowed_index:plan.slot_index(),owner_pid:1,wrote:false,
     };
     let mut session=soso_update_core::txn::native_publish::BoundSession::default();
     let published=session.publish(&plan,&mut writer);
     drop(writer);
-    drop(lease);
-    drop(quiet);
     published.map_err(|e| {
         crate::println!("V12_OTA_A2_CONFIRM_PUBLISH_FAILED: {e:?}");
         "A2 confirmation publication failed"
     })?;
-    crate::drivers::txnlock::liberar_del_kernel();
-    crate::println!("V12_OTA_A2_PAIR_CONFIRMED");
-    Ok(true)
+    Ok((true,true))
 }
 
 #[cfg(feature = "v12-ota")]
