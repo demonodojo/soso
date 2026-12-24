@@ -1058,6 +1058,11 @@ su SHA-256, figura en la política que lleva compilada:
 
 `SystemUpdate`, `ModelStore` y `Shutdown` sólo se conceden a root.
 
+`soso-update` se admite además si lleva la firma de soso, aunque el kernel no
+conozca ese binario: así se puede arreglar por el catálogo sin cambiar de
+kernel. Si `capa` lo deniega, `soso-pkg actualizar soso-update` instala uno
+firmado.
+
 En un disco con SosoFS v12, `soso-llm` lanzado a mano sin `capa` no ve la GPU
 y calcula en la CPU. Para usarla:
 
@@ -1974,6 +1979,12 @@ una instalación existente puedes incorporarlo al gestor con
 `soso-pkg actualizar soso-update`. Esto actualiza el cliente; las releases del
 sistema siguen aplicando kernel y rootfs mediante la transacción OTA recuperable.
 
+`comprobar` y `aplicar` miran antes si el catálogo tiene un `soso-update` más
+nuevo y te preguntan si quieres instalarlo; si aceptas, sigue la versión nueva
+con la misma orden. Sin nadie que conteste (un guion, o una orden suelta por
+SSH) sólo avisan; `--cliente-nuevo` lo acepta sin preguntar. Con `--local` no se
+mira, salvo que indiques un catálogo con `--catalogo DIR`.
+
 Sin `--forzar`, `aplicar` sólo instala una versión mayor, la misma release
 cuando algo instalado no coincide con ella (la repone) o la misma versión
 republicada con una fecha posterior a la tuya. Si la release es más antigua, o
@@ -2105,6 +2116,10 @@ reboot
 La máquina reinicia sola un par de veces mientras instala. Si la versión nueva
 no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla;
 `soso-update revertir` todavía no existe en v12.
+
+En v12 sólo se instala un kernel firmado por soso. Y antes de dar por buena una
+versión nueva, el arranque de prueba comprueba que con ella se podría volver a
+actualizar; si no, se deshace.
 
 **Mientras hay una actualización armada.** Desde que `aplicar` guarda la copia
 de vuelta atrás y hasta que reinicias, los programas y bibliotecas del sistema

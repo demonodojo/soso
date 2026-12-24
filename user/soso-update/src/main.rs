@@ -1867,7 +1867,8 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
         return Err("corte de prueba A2 tras publicar el historial y antes del armado EFI".into());
     }
     let armed=sys::txn_arm_a2();
-    if armed<0 {return Err(format!("el kernel rechazó el armado A2 (errno {})",-armed));}
+    // The kernel allows one attempt to arm per boot, whatever its outcome.
+    if armed<0 {return Err(format!("el kernel no la aceptó (errno {}). Sigues con la versión que tenías; para volver a intentarlo, reinicia antes",-armed));}
     let lock=sys::txn_lock(soso_abi::TXN_LOCK_ARMADO,0);
     if lock<0 {
         println!("soso-update: el registro A2 ya está publicado; la exclusión se transferirá en el próximo arranque");

@@ -27,6 +27,12 @@ fn main() {
     as_user::restore_invoking_env();
     apartar_temporales();
     let cmd = std::env::args().nth(1).unwrap_or_else(|| "run".into());
+    if cmd.starts_with("test-install") || cmd == "test-conversion" {
+        if let Err(e) = firma::use_test_signer(&project_root()) {
+            eprintln!("xtask: clave de pruebas: {e}");
+            exit(1);
+        }
+    }
     match cmd.as_str() {
         "sal-build" => sal::build(&std::env::args().skip(2).collect::<Vec<_>>()),
         "sal-paquete" => sal::paquete(&std::env::args().skip(2).collect::<Vec<_>>()),

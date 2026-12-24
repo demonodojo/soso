@@ -501,6 +501,13 @@ fn empaquetar_bin_sistema(
     Ok((man.format(), pack, man))
 }
 
+/// Catálogo de pruebas en `dir` con ese único `soso-update`.
+pub fn catalogo_de_prueba(dir: &Path, version: &str, elf: Vec<u8>) -> Result<(), String> {
+    let (man, pack, _) = empaquetar_bin_sistema("soso-update", version, &[("bin/soso-update".into(), elf)])?;
+    escribir_paquete(&dir.join("soso-update").join(version), &man, &pack)?;
+    generar_indice_en(dir, |_| true)
+}
+
 /// Con `--out` explícito: la versión mínima, sin mirar el catálogo.
 fn materializar_bin_sistema(root: &Path, nombre: &str, version: &str, out: &Path) -> Result<(), String> {
     let data = leer_bin_sistema(root, nombre)?;

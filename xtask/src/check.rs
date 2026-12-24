@@ -210,6 +210,11 @@ pub(crate) fn host_test_batches() -> &'static [HostTestBatch] {
             std: true,
         },
         HostTestBatch {
+            label: "soso-firma",
+            pkgs: &["soso-firma"],
+            std: false,
+        },
+        HostTestBatch {
             label: "soso-pkg-core",
             pkgs: &["soso-pkg-core"],
             std: true,

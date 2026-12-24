@@ -145,6 +145,30 @@ impl Signer {
     }
 }
 
+static TEST: std::sync::OnceLock<Signer> = std::sync::OnceLock::new();
+
+/// Signer for the QEMU suites, whose kernels also trust it: the real keys need
+/// a person at the terminal. It lives in `target/` and protects nothing.
+pub fn use_test_signer(root: &Path) -> Result<(), String> {
+    const PASSPHRASE: &str = "solo para pruebas en QEMU";
+    let dir = root.join("target/firma-prueba");
+    let file = dir.join("prueba.pub");
+    if !file.is_file() {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for (_, suffix, _) in ALGORITHMS { let _ = std::fs::remove_file(private(&dir, "prueba", suffix)); }
+        std::fs::write(&file, create_with(&dir, "prueba", PASSPHRASE)?).map_err(|e| e.to_string())?;
+    }
+    let hex = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let key = soso_firma::parse_keys(hex.trim()).and_then(|mut k| k.pop()).ok_or("clave de pruebas ilegible")?;
+    unsafe { std::env::set_var(TEST_KEY_ENV, hex.trim()); }
+    let _ = TEST.set(Signer { dir, name: "prueba".into(), passphrase: PASSPHRASE.into(), key });
+    Ok(())
+}
+
+pub fn test_signer() -> Result<&'static Signer, String> {
+    TEST.get().ok_or_else(|| "esta orden no preparó la clave de pruebas".into())
+}
+
 /// Public keys of the repository, in the form the kernel is built with.
 pub fn public_keys(root: &Path) -> Result<String, String> {
     let mut all = Vec::new();
@@ -180,7 +204,7 @@ pub fn kernel_env(root: &Path, cmd: &mut Command) {
 }
 
 #[cfg(test)]
-pub(crate) fn test_signer(dir: &Path) -> Signer {
+pub(crate) fn signer_in(dir: &Path) -> Signer {
     let key = soso_firma::parse_keys(&create_with(dir, "principal", "una frase larga").unwrap()).unwrap().remove(0);
     Signer { dir: dir.into(), name: "principal".into(), passphrase: "una frase larga".into(), key }
 }

@@ -24,6 +24,8 @@ use crate::test::{esperar_en_fichero, ssh_exec, ssh_guion, ssh_guion_hasta};
 
 #[path = "test_conversion.rs"]
 pub(crate) mod conversion;
+#[path = "test_firma.rs"]
+mod firma;
 
 const SSH_PORT: u16 = 2242;
 const MAC: &str = "52:54:00:12:34:42";
@@ -3187,13 +3189,16 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     if kernel_a.is_empty() || kernel_a==kernel_b {
         return Err("A2 QEMU must use distinct non-empty kernel A and B images".into());
     }
+    let unsigned_b=kernel_b;
+    let kernel_b=firma::kernel(root,&unsigned_b,1)?;
     let release=build_a2_local_release(root,&image,&kernel_a,&kernel_b,label,&[])?;
+    if !fail_health {firma::prepare(root,&image,&unsigned_b)?;}
     println!("A2 QEMU release pair {} -> {}; kernel SHA-256 {} -> {}",
         release.version_old,release.version_new,release.kernel_old_hash,release.kernel_new_hash);
     let disk_guard=a2_disk_guard(&image)?;
     let key=root.join("target/soso_test_key");
     let serial=work.join("boot-a2-update.log");
-    let guest=launch_a2_update_guest(&image,&boot_a,&serial,&format!("OVMF_VARS-v12-a2-{label}-update.fd"))?;
+    let mut guest=launch_a2_update_guest(&image,&boot_a,&serial,&format!("OVMF_VARS-v12-a2-{label}-update.fd"))?;
     esperar_en_fichero(&serial,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
 
@@ -3202,7 +3207,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     // itself has no capabilities; only `capa` with a binary in the kernel's
     // compiled policy is elevated, never SecurityAdmin, never another binary.
     for (command,expect) in [
-        ("/bin/soso-update comprobar --local /tmp/a2-release","OTA deshabilitada"),
+        ("/bin/soso-update comprobar --local /tmp/a2-release","hace falta permiso"),
         ("/bin/capa SystemUpdate -- /bin/ls /","permiso denegado"),
         ("/bin/capa SecurityAdmin -- /bin/soso-update estado","el kernel rechazó la petición"),
     ] {
@@ -3218,6 +3223,15 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let preflight=String::from_utf8_lossy(&out);
     if code!=0 || !preflight.contains("Hay una versión nueva.") {
         return Err(format!("A2 local release preflight failed ({code}): {preflight}"));
+    }
+    if !fail_health {
+        firma::refused(&key,&serial)?;
+        // One attempt to arm per boot: the good release needs another one.
+        drop(guest);
+        let serial=work.join("boot-a2-update-after-refusal.log");
+        guest=launch_a2_update_guest(&image,&boot_a,&serial,&format!("OVMF_VARS-v12-a2-{label}-after-refusal.fd"))?;
+        esperar_en_fichero(&serial,"V12_A2_TEST_KERNEL_A",Duration::from_secs(240))?;
+        esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
     }
     println!("A2 QEMU {label}: real soso-update preflight accepted release {} before any rootfs/ESP mutation",
         release.version_new);
@@ -3288,7 +3302,8 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
         &format!("OVMF_VARS-v12-a2-{label}-trial.fd"))?;
     esperar_en_fichero(&serial_trial,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
     esperar_en_fichero(&serial_trial,"V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",Duration::from_secs(240))?;
-    esperar_en_fichero(&serial_trial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;
+    // Before this, PID 1 has the updater read the whole system.
+    esperar_en_fichero(&serial_trial,"V12_CANDIDATE_SHELL_READY",A2_APPLY_LIMIT)?;
     if fail_health {
         esperar_en_fichero(&serial_trial,"V12_OTA_A2_TEST_HEALTH_REJECTED",Duration::from_secs(120))?;
         drop(guest);
@@ -3381,14 +3396,16 @@ fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2Loca
         let serial=work.join(format!("boot-a2-chain-{name}.log"));
         let guest=launch_a2_update_guest(image,boot_a,&serial,&format!("OVMF_VARS-v12-a2-chain-{name}.fd"))?;
         esperar_en_fichero(&serial,kernel,Duration::from_secs(240))?;
-        for mark in marks {esperar_en_fichero(&serial,mark,Duration::from_secs(300))?;}
+        for mark in marks {esperar_en_fichero(&serial,mark,A2_APPLY_LIMIT)?;}
         Ok(guest)
     };
     const A:&str="V12_A2_TEST_KERNEL_A";
     const B:&str="V12_A2_TEST_KERNEL_B";
     const SHELL:&str="V12_CANDIDATE_SHELL_READY";
 
-    let second=build_a2_local_release(root,image,kernel_b,kernel_a,"chain-c",&[first])?;
+    firma::replace_updater(root,image)?;
+    let kernel_c=&firma::kernel(root,kernel_a,2)?;
+    let second=build_a2_local_release(root,image,kernel_b,kernel_c,"chain-c",&[first])?;
     let guest=boot("cut",B,&[SHELL])?;
     let (code,out)=apply(" --test-cut-after-rename")?;
     if code==0 || !out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME") {
@@ -3411,11 +3428,12 @@ fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2Loca
     println!("A2 QEMU chain: B survives a cut while staging C; C armed next to it.");
     drop(boot("apply",A,&["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",
         "V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED"])?);
+    firma::broken_updater(root,work,image,boot_a,&second)?;
     drop(boot("trial",A,&["V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",SHELL,"V12_OTA_A2_PAIR_CONFIRMED"])?);
     a2_verify_root(image,&second,true,TxnState::Confirmado)?;
     if decision()?!=(second.id,Decision::Confirmado) {return Err("second A2 update was not confirmed".into());}
 
-    let third=build_a2_local_release(root,image,kernel_a,kernel_b,"chain-d",&[first,&second])?;
+    let third=build_a2_local_release(root,image,kernel_c,kernel_b,"chain-d",&[first,&second])?;
     let guest=boot("collect",A,&[SHELL])?;
     let (code,out)=apply(" --test-cut-after-rename")?;
     if code==0 || !out.contains("V12_OTA_A2_TEST_CUT_AFTER_RENAME")
@@ -3448,6 +3466,9 @@ pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
         return Err("no candidate disk: run test-install-v12-a2 first".into());
     }
     crate::build_user();
+    let features=["v12-installed-root","v12-test-ota-guest-write"];
+    let boot=crate::build_image_with_extra_features(
+        &crate::drivers::profile_from_env_or_args(),false,&features);
     // The rebuilt userland must be the one installed: the kernel pins the
     // updater by digest and the release must match the active root.
     let base=dir.join("nvme-v12-a2-ciclo-base.img");
@@ -3458,12 +3479,14 @@ pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
             A2Root::open(&base,true)?,sosofs::migration::OFFLINE_LIMIT)
             .map_err(|e|format!("open A2 cycle root: {e:?}"))?;
         let mut view=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o022);
+        let mut paths=vec![crate::ROOTFS_SHIM.trim_start_matches("rootfs/").to_string()];
         for entry in std::fs::read_dir(root.join("rootfs/bin")).map_err(|e|e.to_string())? {
             let entry=entry.map_err(|e|e.to_string())?;
             if !entry.file_type().map_err(|e|e.to_string())?.is_file() {continue;}
-            let name=entry.file_name().into_string().map_err(|_|"non UTF-8 name in rootfs/bin")?;
-            let fresh=std::fs::read(entry.path()).map_err(|e|e.to_string())?;
-            let path=format!("bin/{name}");
+            paths.push(format!("bin/{}",entry.file_name().into_string().map_err(|_|"non UTF-8 name in rootfs/bin")?));
+        }
+        for path in paths {
+            let fresh=std::fs::read(root.join("rootfs").join(&path)).map_err(|e|e.to_string())?;
             let mode=match a2_active_stat(&mut view,&path)? {
                 Some((old,_)) if old==soso_update_core::txn::journal::Contenido::de(&fresh)=>continue,
                 Some((_,metadata))=>metadata.mode,
@@ -3474,9 +3497,6 @@ pub(crate) fn run_a2_lifecycles_only(only:Option<&str>)->Result<(),String> {
             println!("A2 cycle: refreshed {path}");
         }
     }
-    let features=["v12-installed-root","v12-test-ota-guest-write"];
-    let boot=crate::build_image_with_extra_features(
-        &crate::drivers::profile_from_env_or_args(),false,&features);
     let boot_a=dir.join("soso-uefi-a2-kernel-a.img");
     let _=std::fs::remove_file(&boot_a);
     crate::copy_sparse(&boot,&boot_a);

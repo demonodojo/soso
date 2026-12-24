@@ -1225,7 +1225,7 @@ fn cliente_ota_util() -> bool {
         return false;
     }
     // Lee todo el sistema: segundos con KVM, minutos en una CPU emulada.
-    for _ in 0..1200 {
+    for _ in 0..3600 {
         match sys::waitpid(pid, abi::WNOHANG) {
             Ok(Some((_, tipo, codigo))) if tipo == abi::WAIT_EXIT => return codigo == 0,
             Ok(Some(_)) => return false,

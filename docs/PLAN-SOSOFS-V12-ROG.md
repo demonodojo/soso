@@ -534,7 +534,16 @@ también lo ejercita aunque no tenga `rustc`.
   y 12344 MiB de modelos. Hay sitio para alinear y convertir.
   1. Suites previas a la release en verde sobre el mismo código: `test-update`,
      `test-install`, `test-install-v12-a2` y `test-install-v12-a1`.
-  2. Publicar la release: la 0.5.1 instalada no sabe convertir.
+  2. Publicar la release: la 0.5.1 instalada no sabe convertir. Antes, firma de
+     `soso-update` y del kernel (ver `PLAN-CAPACIDADES-SSH.md`): un kernel sin
+     claves no la exige, y convertir la ROG con uno así la dejaría sin ella.
+     CI ya no publica: deja un borrador que se firma con `release-firmar`.
+     Al probar la firma salió un fallo grave que ya estaba: recién convertida, sin
+     ninguna actualización nativa armada todavía, parar la máquina entre publicar
+     la primera operación y armarla (corte, o kernel rechazado) bloqueaba el
+     arranque siguiente. El ensayo de R5 cortaba a los 15 y 60 s, fuera de esa
+     ventana. `history.rs` admite ahora esa operación si su diario prueba que no
+     se aplicó nada; el ciclo A2 reinicia en ese punto.
   3. Actualizar la ROG en v11 y comprobar escritorio, `ask` por GPU y red.
   4. Copiar fuera lo que haya que conservar y convertir. Hasta que PID 1 la
      acredite se vuelve solo a v11; después no hay vuelta.

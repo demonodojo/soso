@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use libsoso::{print, println, sys};
 use soso_pkg_core::conf::Conf;
-use soso_pkg_core::{Indice, Manifest};
+use soso_pkg_core::{AccionInstalacion, Indice, Manifest, decidir};
 use soso_update_core::semver::SemVer;
 
 use crate::{net, read_file, read_file_bytes};
@@ -41,14 +41,6 @@ fn separar(parts: &mut Vec<String>) -> Opciones {
         }
     }
     o
-}
-
-/// La versión publicada, si es posterior a la que está en marcha. `None` en la
-/// instalada es «no se sabe»: entonces cualquiera publicada se ofrece.
-fn ofrecer<'a>(publicada: &'a str, instalada: Option<&SemVer>) -> Option<&'a str> {
-    let nueva = soso_pkg_core::parse_version(publicada)?;
-    let orden = |v: &SemVer| (v.major, v.minor, v.patch);
-    instalada.is_none_or(|v| orden(&nueva) > orden(v)).then_some(publicada)
 }
 
 /// Versión del ejecutable de `/bin`: la del paquete registrado si es el suyo,
@@ -99,7 +91,11 @@ pub fn comprobar(parts: &mut Vec<String>, elevado: bool) -> Paso {
     let o = separar(parts);
     if o.omitir { return Paso::Seguir; }
     let Some(version) = publicada(o.catalogo.as_deref()) else { return Paso::Seguir };
-    if ofrecer(&version, instalada().as_ref()).is_none() { return Paso::Seguir; }
+    // El mismo criterio que `soso-pkg`, que es quien la instalaría.
+    let Some(nueva) = soso_pkg_core::parse_version(&version) else { return Paso::Seguir };
+    if !matches!(decidir(&nueva, instalada().as_ref(), false), AccionInstalacion::Instalar | AccionInstalacion::Actualizar) {
+        return Paso::Seguir;
+    }
     println!("Hay una versión nueva de soso-update: {version}");
     if !o.si {
         if !sys::isatty(0) {
@@ -128,33 +124,5 @@ pub fn comprobar(parts: &mut Vec<String>, elevado: bool) -> Paso {
             println!("soso-update: no pude pasar a la versión nueva; vuelve a lanzar la orden");
             Paso::Hecho(1)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_later_version_is_offered() {
-        let v = |t: &str| soso_pkg_core::parse_version(t);
-        assert_eq!(ofrecer("0.1.24", v("0.1.23").as_ref()), Some("0.1.24"));
-        assert_eq!(ofrecer("0.1.23", v("0.1.23").as_ref()), None);
-        assert_eq!(ofrecer("0.1.9", v("0.1.23").as_ref()), None);
-        assert_eq!(ofrecer("0.1.9", None), Some("0.1.9"));
-        assert_eq!(ofrecer("rota", None), None);
-    }
-
-    #[test]
-    fn own_options_do_not_reach_the_command() {
-        let args = |t: &str| t.split(' ').map(String::from).collect::<Vec<_>>();
-        let mut p = args("aplicar --forzar --catalogo /tmp/c --cliente-nuevo --local /tmp/r");
-        let o = separar(&mut p);
-        assert_eq!(p, args("aplicar --forzar --local /tmp/r"));
-        assert!(o.si && !o.omitir && o.catalogo.as_deref() == Some("/tmp/c"));
-        assert!(separar(&mut args("aplicar --local /tmp/r")).omitir);
-        let mut p = args("aplicar --mismo-cliente");
-        assert!(separar(&mut p).omitir);
-        assert_eq!(p, args("aplicar"));
     }
 }

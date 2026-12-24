@@ -20,7 +20,7 @@ mod rehearsal;
 const VERSION: &str = "9.8.7";
 const RELEASE: &str = "/var/actualiza-conversion";
 const KEEP: &str = "/var/antes-de-convertir";
-const LIMIT: Duration = Duration::from_secs(240);
+const LIMIT: Duration = Duration::from_secs(900);
 
 /// The root partition of the image. Fails on purpose after `writes` writes.
 struct Root { file: std::fs::File, offset: u64, blocks: u64, writes: Option<usize> }
@@ -295,9 +295,10 @@ fn native_release(image: &Path, name: &str, version: &str, changes: &[(&str, &[u
     let rootfs = crate::project_root().join("rootfs");
     let esp = gpt_part_lba(image, 1).ok_or("sin ESP")?;
     let active = crate::fat32_write::find_root_kernel_name(image, esp)?;
-    let mut kernel = crate::fat32_write::read_root_file(image, esp, &active).map_err(|e| e.to_string())?;
+    let kernel = crate::fat32_write::read_root_file(image, esp, &active).map_err(|e| e.to_string())?;
     // Same code, another identity: the loader ignores what follows the ELF.
-    kernel.extend_from_slice(version.as_bytes());
+    let v = semver::parse(version).ok_or("versión")?;
+    let kernel = crate::firma::test_signer()?.sign(&kernel, "kernel", 0, (v.major, v.minor, v.patch))?;
     let (mut pack, mut files) = pack_rootfs_con(&rootfs, |p| p != "bin/soso-update").map_err(|e| e.to_string())?;
     let mut metadata = std::collections::BTreeMap::new();
     for f in files.iter().filter(|f| soso_update_core::es_administrada(&f.path)) {

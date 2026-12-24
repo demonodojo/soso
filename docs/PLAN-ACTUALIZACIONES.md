@@ -842,7 +842,8 @@ tiramos», que desde el mensaje de error se ven igual.
 
 **Antes de empezar.** La release candidata se construye con `cargo xtask
 release` (deja `target/release-soso/v<versión>/` con `kernel-x86_64`,
-`rootfs.pack` y `manifest.txt`); con `--publish` sube a GitHub. Sin publicar,
+`rootfs.pack` y `manifest.txt`); con `--publish` la firma y la sube a GitHub, y
+con `release-firmar` se firma y publica el borrador de CI. Sin publicar,
 las pruebas se hacen con `--local <dir>` desde un USB de datos.
 
 1. **Punto de partida.** En el ROG, `soso-update estado`. Anota versión, kernel

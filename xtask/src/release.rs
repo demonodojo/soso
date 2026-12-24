@@ -683,7 +683,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("raiz/etc")).unwrap();
         std::fs::write(dir.join("raiz/etc/motd"), "hola\n").unwrap();
-        let firmante = crate::firma::test_signer(&dir);
+        let firmante = crate::firma::signer_in(&dir);
         let (pack, files) = pack_rootfs_con(&dir.join("raiz"), |_| true).unwrap();
         let (perfil, nombre) = live_profile();
         let kernel = b"\x7fELF kernel".to_vec();
