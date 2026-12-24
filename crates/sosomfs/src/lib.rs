@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod fs;
 pub mod import;
 pub mod layout;
+pub mod reclaim;
 pub mod volume_set;
 
 #[cfg(feature = "std")]

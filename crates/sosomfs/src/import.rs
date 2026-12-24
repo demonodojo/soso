@@ -126,7 +126,7 @@ fn catalog_place(sb: &Superblock, old: &Catalog, new: &Catalog, blocks: u64) -> 
 ///
 /// Con `ImportError::Io` no se sabe cuál quedó: no se debe volver a escribir
 /// hasta montar de nuevo.
-fn publish_catalog<D: BlockDevice>(
+pub(crate) fn publish_catalog<D: BlockDevice>(
     dev: &mut D,
     sb: &Superblock,
     old: &Catalog,
@@ -763,7 +763,7 @@ pub fn reload_mounted<V: crate::volume_set::VolumeSet>(
 #[cfg(test)]
 mod publish_tests {
     use super::*;
-    use crate::fs::Sosomfs;
+    use crate::fs::{FsError, Sosomfs};
     use crate::volume_set::SingleDev;
     use block_dev::{Block, MemBlockDevice};
 
@@ -859,6 +859,47 @@ mod publish_tests {
                 assert_eq!(names(&mut disk), "acb");
             }
         }
+    }
+
+    #[test]
+    fn live_ranges_drop_a_removed_model_once_settled() {
+        use crate::reclaim::{live_ranges, settle};
+        for reserved in [8, 1] {
+            let (mut disk, sb, catalog) = volume(reserved);
+            let data = sb.data_start;
+            assert_eq!(live_ranges(&mut disk).unwrap().last(), Some(&(data, 208)).filter(|_| reserved == 8)
+                .or(Some(&(0, data + 208))));
+            let (sb, catalog) = remove_model(&mut disk, &sb, &catalog, "b").unwrap();
+            let holds = |disk: &mut MemBlockDevice, b: u64| live_ranges(disk).unwrap().iter()
+                .any(|&(s, n)| (s..s + n).contains(&b));
+            // The older superblock can still lead to it.
+            assert!(holds(&mut disk, data + 100));
+            settle(&mut disk, &sb, &catalog).unwrap();
+            assert!(!holds(&mut disk, data + 100));
+            // What is not listed can be lost without anyone noticing.
+            let live = live_ranges(&mut disk).unwrap();
+            for b in (0..disk.block_count()).filter(|b| !live.iter().any(|&(s, n)| (s..s + n).contains(b))) {
+                disk.write_block(b, &[0; BLOCK_SIZE]).unwrap();
+            }
+            assert_eq!(names(&mut disk), "ac");
+            // Nor by whoever has to start from the older superblock.
+            let newest = (sb.generation + 1) % SUPERBLOCK_SLOTS;
+            disk.write_block(newest, &[0; BLOCK_SIZE]).unwrap();
+            assert_eq!(names(&mut disk), "ac");
+        }
+    }
+
+    #[test]
+    fn live_ranges_need_a_sound_current_catalog() {
+        use crate::reclaim::live_ranges;
+        assert_eq!(live_ranges(&mut MemBlockDevice::new(16)), Err(FsError::SinSuperbloque));
+        let (mut disk, sb, catalog) = volume(8);
+        let (sb, _) = remove_model(&mut disk, &sb, &catalog, "b").unwrap();
+        // A lost older catalog does not matter; the current one does.
+        disk.write_block(2, &[0xff; BLOCK_SIZE]).unwrap();
+        assert!(live_ranges(&mut disk).is_ok());
+        disk.write_block(sb.catalog_bucket_root, &[0xff; BLOCK_SIZE]).unwrap();
+        assert_eq!(live_ranges(&mut disk), Err(FsError::Corrupt));
     }
 
     #[test]

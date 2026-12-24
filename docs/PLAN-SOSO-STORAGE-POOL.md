@@ -871,6 +871,32 @@ binding still needs an independent ownership/fencing design, hardware
 evidence and failure testing. Filesystem reclaim and SosoLogFS remain
 pending; no acceptance gate closed.
 
+### Prototype N: giving space back (2026-12-24)
+
+Deleting a model or a file now returns its blocks to the pool, on the host.
+Three pieces, none of them used by an installed system:
+
+- `sosomfs::reclaim::live_ranges` and `sosofs::live::live_ranges` (v11 and v12)
+  list the blocks that *either* superblock can still lead to. The current
+  generation must be sound; an older one that no longer parses is ignored.
+- `sosomfs::reclaim::settle` publishes the same catalog once more, so that the
+  older superblock stops listing a removed model. SosoFS needs no equivalent:
+  the next ordinary commit does it.
+- `DataSession::retain_only` takes back everything of a volume outside those
+  ranges in one pool generation. As with `discard`, blocks are quarantined
+  until the following transaction and read as zero when reused.
+
+Tests: a 40-block model is removed and the root then writes where it did not
+fit, with a cut at every write and flush, both outcomes; a removed file on
+v11 and v12 roots. After each cut both volumes are whole, a model that is
+still listed reads back entirely, and repeating the operation completes it.
+
+Conditions for a kernel user, not enforced here: no import or commit under
+construction, and no reader holding a removed model. The kernel already
+refuses to remove a model that is open or mapped. A root that can still go
+back to v11 is refused (`ReadOnly`). Growing a volume beyond its logical
+capacity and mapping granularity for large models remain open.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -906,6 +932,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 NVMe QEMU fixture | Partial, untested | 5c44522 optional feature; 0cf4315 lock; 4b3746f evidence; 3fd7537/4278677 fixture transport; 441bd21/9d4bf4f boot gating; 2aa89f5/1fbf2fd xtask matrix. Next compile/test, QEMU smoke then native cuts. |
 | 2026-12-23 | Prototypes A–M, first execution | Partial, smoke tested | Merged to main as 805f349f4 at the owner's request. Host: 48 pool, 29 SosoMFS, 163 SosoFS and 332 update-core tests pass, no_std and kernel feature compile. QEMU/KVM: the 512/4096 refuse, seed and verify matrix passes after d0537f035 fixed two harness errors (read-only IDE boot disk; nvme-ns shared by default). No power cuts in QEMU and no hardware. Next: native cuts, filesystem reclaim, SosoLogFS. |
 | 2026-12-23 | P4.3 OTA requirements | Open | P4.3a–d record what soso-update and the kernel need before the pool can hold the root. No code. |
+| 2026-12-24 | P1.4 / P2.2 / P2.3 reclaim | Partial, host only | Prototype N. Pool, SosoFS and SosoMFS host tests pass. Next: P2.1 kernel volume device behind the experimental feature, then P2.4 in QEMU. |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;

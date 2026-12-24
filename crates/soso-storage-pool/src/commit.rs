@@ -482,6 +482,30 @@ impl<D: DataIo> DataSession<D> {
         Ok(count)
     }
 
+    /// Take back, in one generation, every block of the volume outside
+    /// `keep`: sorted, disjoint `(logical, blocks)` ranges. Returns how many.
+    /// The same conditions as `discard`: the owning filesystem has durably
+    /// stopped referring to them, from any of its superblocks.
+    pub fn retain_only(&mut self, id: VolumeId, keep: &[(u64, u64)]) -> Result<u64, CommitError> {
+        self.check()?;
+        let invalid = CommitError::Allocation(crate::Error::InvalidRange);
+        let old = &self.active.allocator;
+        let capacity = old.usage(id).map_err(CommitError::Allocation)?.capacity;
+        let mut candidate = Allocator::restore(old.start, old.total, &old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        let (mut from, mut count) = (0, 0);
+        for &(logical, blocks) in keep.iter().chain(&[(capacity, 0)]) {
+            let end = logical.checked_add(blocks).filter(|&end| end <= capacity).ok_or(invalid)?;
+            if logical < from { return Err(invalid); }
+            if logical > from {
+                count += candidate.release_range(id, from, logical - from).map_err(CommitError::Allocation)?;
+            }
+            from = end;
+        }
+        if count != 0 { self.apply(self.active.generation, candidate, &[])?; }
+        Ok(count)
+    }
+
     /// Commit metadata and initialize every new extent before publication.
     /// Optional writes apply only to newly mapped physical blocks; retained
     /// mappings are immutable. Dropped blocks are quarantined
