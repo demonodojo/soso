@@ -77,6 +77,38 @@ const POLITICA: &[Entrada] = &[
     },
 ];
 
+/// Programas que además se admiten **firmados**, para poder arreglarlos por el
+/// catálogo sin cambiar de kernel. `soso-update` es el único: un cliente roto
+/// atado por digest a su kernel dejaría la máquina sin actualizaciones.
+const FIRMADOS: &[(&str, u64)] = &[("soso-update", 1 << Capability::SystemUpdate as u8)];
+
+/// Claves públicas que aceptan firmas, fijadas al compilar (`config/firma/`).
+/// Si la lista no se puede leer entera no vale ninguna.
+pub(crate) fn claves_de_firma() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    soso_firma::parse_keys(option_env!("SOSO_FIRMA_CLAVES").unwrap_or("")).unwrap_or_default()
+}
+
+/// Versión firmada más antigua que se admite. Se sube a mano, y sólo cuando se
+/// publica el arreglo de un fallo de seguridad del cliente: subirla con cada
+/// kernel volvería a atar el uno al otro.
+fn version_minima() -> soso_firma::Version {
+    let mut n = option_env!("SOSO_FIRMA_MINIMA").unwrap_or("0.0.0").split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(u32::MAX));
+    let mut siguiente = || n.next().unwrap_or(u32::MAX);
+    (siguiente(), siguiente(), siguiente())
+}
+
+fn permitidas_por_firma(data: &[u8]) -> (u64, &'static str) {
+    let Some(claim) = soso_firma::verify(data, &claves_de_firma()) else { return (0, "") };
+    if claim.version < version_minima() {
+        crate::klogln!("capa: firma válida de una versión retirada {:?}", claim.version);
+        return (0, "");
+    }
+    // Lo firmado nunca amplía lo que este kernel está dispuesto a conceder.
+    FIRMADOS.iter().find(|(nombre, _)| claim.is_named(nombre))
+        .map_or((0, ""), |(nombre, tope)| (claim.capabilities & tope, *nombre))
+}
+
 /// Lo que sólo puede pedir root, aunque el programa esté admitido: cambia la
 /// máquina para todos sus usuarios.
 const SOLO_ROOT: u64 = 1 << Capability::SystemUpdate as u8
@@ -129,7 +161,10 @@ pub(super) fn decidir(data: &[u8], mascara: u64, uid: u32) -> Result<&'static st
         return Err(-abi::EACCES);
     }
     let digest = soso_update_core::hex_sha256(data);
-    let (permitidas, nombre) = permitidas(&digest);
+    let (permitidas, nombre) = match permitidas(&digest) {
+        (0, _) => permitidas_por_firma(data),
+        exacta => exacta,
+    };
     if permitidas == 0 || mascara & !permitidas != 0 {
         crate::klogln!("capa: denegada máscara {:#x} a sha256={}", mascara, digest);
         return Err(-abi::EACCES);
@@ -143,6 +178,9 @@ mod tests {
     fn la_politica_nunca_concede_security_admin() {
         for e in super::POLITICA {
             assert_eq!(e.capacidades & super::SECURITY_ADMIN, 0, "{}", e.nombre);
+        }
+        for (nombre, tope) in super::FIRMADOS {
+            assert_eq!(tope & super::SECURITY_ADMIN, 0, "{nombre}");
         }
     }
 }

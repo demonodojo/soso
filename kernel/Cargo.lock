@@ -525,6 +525,7 @@ dependencies = [
  "smoltcp",
  "soso-abi",
  "soso-bateria",
+ "soso-firma",
  "soso-hw",
  "soso-log-core",
  "soso-red-core",
@@ -879,6 +880,16 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "log",
+]
+
+[[package]]
+name = "soso-firma"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ml-dsa",
+ "sha2",
+ "signature 3.0.0",
 ]
 
 [[package]]

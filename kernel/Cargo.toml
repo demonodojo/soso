@@ -102,6 +102,7 @@ gptdisk = { path = "../crates/gptdisk" }
 soso-resize-core = { path = "../crates/soso-resize-core" }
 soso-log-core = { path = "../crates/soso-log-core" }
 espfat-core = { path = "../crates/espfat-core" }
+soso-firma = { path = "../crates/soso-firma" }
 soso-update-core = { path = "../crates/soso-update-core", default-features = false, features = ["txn"] }
 # Sólo `identity` + `record`. El resto del crate (manifest, pack, transacción)
 # no hace falta aquí y el tamaño del kernel no es gratis: ver U2 en

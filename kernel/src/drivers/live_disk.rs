@@ -979,6 +979,44 @@ impl NativeOtaDecision {
         Ok(())
     }
 
+    /// The kernel that will boot next must be signed by a key this one trusts:
+    /// whoever could install any kernel could bring any key with it. A kernel
+    /// built without keys (development) has nobody to trust and asks nothing.
+    #[cfg(feature="v12-ota")]
+    fn verify_staged_signature(&self,expected:&soso_update_core::txn::journal::Contenido,version:&str)
+        ->Result<(), &'static str> {
+        let keys=crate::task::elevacion::claves_de_firma();
+        if keys.is_empty() {
+            crate::println!("V12_OTA_A2_KERNEL_SIGNATURE_NOT_REQUIRED");
+            return Ok(());
+        }
+        if expected.size==0 || expected.size>soso_update_core::UPD_KERNEL_SLOT_SIZE as u64 {
+            return Err("A2 staged-kernel size invalid");
+        }
+        let mut volume=espfat_core::Volumen::abrir(PinnedEspRead(self.part))
+            .map_err(|_|"native ESP unreadable")?;
+        let staged=volume.certificar_exclusivo(b"SOSONXT ",b"BIN",
+            soso_update_core::UPD_KERNEL_SLOT_SIZE,self.part.sectors)
+            .map_err(|_|"A2 staged-kernel certificate")?;
+        let size=expected.size as usize;
+        let mut image=alloc::vec::Vec::new();
+        image.try_reserve_exact(size.next_multiple_of(512)).map_err(|_|"no memory for the staged kernel")?;
+        image.resize(size.next_multiple_of(512),0);
+        for (i,chunk) in image.chunks_mut(64*1024).enumerate() {
+            self.part.read_sectors(staged.data_lba+(i*128) as u64,chunk).map_err(|_|"A2 staged-kernel read")?;
+        }
+        image.truncate(size);
+        // Bind the bytes just read to the journal, not to an earlier reading.
+        if soso_update_core::hex_sha256(&image)!=expected.hash {return Err("A2 staged-kernel hash mismatch");}
+        let claim=soso_firma::verify(&image,&keys).ok_or("the new kernel is not signed by a trusted key")?;
+        let (a,b,c)=claim.version;
+        if !claim.is_named("kernel") || alloc::format!("{a}.{b}.{c}")!=version {
+            return Err("the kernel signature is for something else");
+        }
+        crate::println!("V12_OTA_A2_KERNEL_SIGNATURE_OK");
+        Ok(())
+    }
+
     #[cfg(feature="v12-ota")]
     pub(crate) fn mark_kernel_pair_booted(&self,bound:&soso_update_core::txn::bootrec::BoundBootRecord,
         lease:&crate::drivers::nvme::OtaNamespaceLease)->Result<(), &'static str> {
@@ -1601,6 +1639,7 @@ pub(crate) fn arm_a2()->Result<(), &'static str> {
         return Err("A2 staged kernel-pair differs from the durable journal");
     }
     slot.verify_staged_kernel(&pair.new_kernel)?;
+    slot.verify_staged_signature(&pair.new_kernel,&pair.version_new)?;
     let fresh=NativeOtaDecision::certify()?;
     if fresh.part!=slot.part || fresh.slot!=slot.slot || fresh.layout!=slot.layout
         || fresh.read().map_err(|_|"A2 decision reread failed")?.as_slice()!=before

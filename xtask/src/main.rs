@@ -270,6 +270,14 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             pkg_pack::run(&args);
         }
+        // `firma-crear principal|reserva`: pide la contraseña en la terminal.
+        "firma-crear" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if let Err(e) = firma::create(&project_root(), &args) {
+                eprintln!("xtask firma-crear: {e}");
+                exit(1);
+            }
+        }
         // `pkg-publicar`: copia al catálogo del repositorio (rootfs/share/paquetes)
         // las versiones nuevas que el build dejó en target/capas/paquetes.
         "pkg-publicar" => match pkg_pack::publicar(&project_root()) {
@@ -347,6 +355,7 @@ mod memcheck;
 mod drivers;
 mod fat32_write;
 mod fetch_hf;
+mod firma;
 mod fetch_whisper;
 mod flash_usb_live;
 mod g1_check;
@@ -947,6 +956,7 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     }
     cmd.env("SOSO_VERSION", version::read_version(&root));
     cmd.env("SOSO_BUILD", version::git_build(&root));
+    firma::kernel_env(&root, &mut cmd);
     // «sudo de capacidades» (docs/PLAN-CAPACIDADES-SSH.md): la política va
     // compilada en el kernel con el digest del binario que viaja en la imagen.
     // Sin binario no hay entrada y la elevación falla cerrada. El kernel se
@@ -1293,9 +1303,10 @@ pub(crate) fn build_user() -> bool {
     ] {
         let src = out.join(prog);
         let dst = bin.join(prog);
-        let igual = std::fs::read(&src).ok() == std::fs::read(&dst).ok();
-        if !igual {
+        let nuevo = std::fs::read(&src).ok().map(|elf| pkg_pack::firmado_si_publicado(&root, prog, elf));
+        if nuevo.is_none() || nuevo != std::fs::read(&dst).ok() {
             std::fs::copy(&src, &dst).expect("no se pudo copiar el binario");
+            std::fs::write(&dst, nuevo.unwrap_or_default()).expect("no se pudo copiar el binario");
             cambiado = true;
         }
     }

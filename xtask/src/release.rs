@@ -40,6 +40,15 @@ pub fn run(args: &[String]) {
         exit(2);
     }
     let root = crate::project_root();
+    // Antes de tocar nada: sin claves o sin contraseña no hay release.
+    let firmante = publish.then(|| {
+        crate::firma::require_release_keys(&root)
+            .and_then(|()| crate::firma::Signer::open(&root))
+            .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) })
+    });
+    // Con el último build, para no dejar un commit de versión sin release; se
+    // repite después de compilar, que puede generar versiones nuevas.
+    if publish { exigir_paquetes_publicados(&root); }
     if let Some(kind) = bump {
         aplicar_bump(&root, kind);
     }
@@ -87,6 +96,14 @@ pub fn run(args: &[String]) {
     let kernel_dst = out_dir.join("kernel-x86_64");
     std::fs::copy(&kernel_src, &kernel_dst).expect("copiar kernel");
     strip_kernel(&kernel_dst);
+    if let Some(firmante) = &firmante {
+        exigir_paquetes_publicados(&root);
+        let v = parse_semver(&ver).unwrap();
+        let sin_firma = std::fs::read(&kernel_dst).expect("leer kernel");
+        let firmado = firmante.sign(&sin_firma, "kernel", 0, (v.major as u32, v.minor as u32, v.patch as u32))
+            .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) });
+        std::fs::write(&kernel_dst, firmado).expect("escribir kernel firmado");
+    }
 
     // El cliente OTA se distribuye por soso-pkg: no actualizar el ejecutable
     // mientras se está usando para armar/aplicar la pareja kernel+rootfs.
@@ -225,6 +242,18 @@ pub fn run(args: &[String]) {
         exit(status.code().unwrap_or(1));
     }
     println!("release: publicado {tag} ({destino})");
+}
+
+/// `soso-update` y `soso-pkg` llegan sólo por el catálogo: una release con
+/// paquetes sin publicar deja a las máquinas con los clientes viejos.
+fn exigir_paquetes_publicados(root: &Path) {
+    let faltan = crate::pkg_pack::pendientes(root)
+        .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) });
+    if faltan.is_empty() { return; }
+    eprintln!("release: ABORTADO — hay paquetes sin publicar en el catálogo:");
+    for f in &faltan { eprintln!("  {f}"); }
+    eprintln!("  ejecuta «cargo xtask pkg-publicar» y commitea rootfs/share/paquetes");
+    exit(1);
 }
 
 /// Argumentos de `gh release create`. `--target` es el commit empujado:
