@@ -7206,7 +7206,7 @@ mod pool;
 /// caller-supplied disk path. A second boot must be byte-for-byte read-only.
 pub fn run_storage_pool_nvme() {
     const PAGE: usize = 4096;
-    const PAGES: usize = 1024;
+    const PAGES: usize = 2048;
     fn guard(tag: &[u8]) -> [u8; PAGE] {
         let mut page = [0; PAGE];
         page[..tag.len()].copy_from_slice(tag);
@@ -7220,8 +7220,8 @@ pub fn run_storage_pool_nvme() {
     for bytes in [512, 4096] {
         let image = dir.join(format!("pool-{bytes}.img"));
         let mut raw = vec![0; PAGES * PAGE];
-        raw[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SEED-v1"));
-        raw[(PAGES - 1) * PAGE..].copy_from_slice(&guard(b"SOSO-POOL-QEMU-END-v1"));
+        raw[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SEED-v2"));
+        raw[(PAGES - 1) * PAGE..].copy_from_slice(&guard(b"SOSO-POOL-QEMU-END-v2"));
         std::fs::write(&image, &raw).unwrap();
         let launch = |phase: &str, tag: &str, expected: i32, marker: &str| {
             let serial = dir.join(format!("pool-{bytes}-{phase}.log"));
@@ -7256,7 +7256,7 @@ pub fn run_storage_pool_nvme() {
         assert_ne!(committed, raw);
         // Only the host changes the phase guard; the second guest must not
         // change even a single byte in the committed pool region.
-        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v2"));
         std::fs::write(&image, &committed).unwrap();
         launch("verify", "soso-pool-test-only", 33, &format!("POOL_NVME_VERIFY_OK sector={bytes}"));
         assert_eq!(std::fs::read(&image).unwrap(), committed);

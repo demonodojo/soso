@@ -2,12 +2,10 @@
 //! driver, with the virtual machine killed in the middle of the work.
 use super::*;
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
-use soso_storage_pool::commit::DataSession;
-use soso_storage_pool::device::{Adapter, Geometry};
-use soso_storage_pool::{Allocator, Policy};
+use soso_storage_pool::{Policy, Pool, Region, UNIT_BLOCKS};
 use sosomfs::{SingleDev, Sosomfs};
 
-const PAGES: u64 = 1024;
+const PAGES: u64 = 2048;
 const ROOT: u64 = 1;
 const MODELS: u64 = 2;
 
@@ -30,15 +28,11 @@ impl Image {
     /// What the guest has to do, and at which of its writes it must stop.
     fn order(&mut self, cut: u32) {
         self.0[..BLOCK_SIZE].fill(0);
-        self.0[..20].copy_from_slice(b"SOSO-POOL-QEMU-FS-v1");
+        self.0[..20].copy_from_slice(b"SOSO-POOL-QEMU-FS-v2");
         self.0[64..68].copy_from_slice(&cut.to_le_bytes());
     }
-    fn session(&mut self) -> DataSession<Adapter<&mut Image>> {
-        Adapter::new(self, geometry()).unwrap().open_session().expect("pool after the guest")
-    }
+    fn region(&mut self) -> Region<&mut Image> { Region::new(self, UNIT_BLOCKS, PAGES - 2 * UNIT_BLOCKS).unwrap() }
 }
-
-fn geometry() -> Geometry { Geometry::new(1, PAGES - 2, PAGES).unwrap() }
 
 /// A v12 root and two models, the big one taking most of the pool.
 fn seeded(dir: &Path) -> Image {
@@ -47,7 +41,7 @@ fn seeded(dir: &Path) -> Image {
         std::fs::write(path, data).unwrap();
     };
     write(dir.join("root/original"), b"root fixture");
-    for (name, blocks) in [("small", 2), ("big", 300)] {
+    for (name, blocks) in [("small", 2), ("big", 1000)] {
         let mut manifest = sosomodel::manifest::Manifest::tiny(name);
         manifest.prefetch.clear();
         let model = dir.join(name);
@@ -57,25 +51,24 @@ fn seeded(dir: &Path) -> Image {
     }
     let mut image = Image(vec![0; PAGES as usize * BLOCK_SIZE]);
     let end = (PAGES as usize - 1) * BLOCK_SIZE;
-    image.0[end..end + 21].copy_from_slice(b"SOSO-POOL-QEMU-END-v1");
-    let g = geometry();
-    let mut a = Allocator::new(g.data_start(), g.data_blocks()).unwrap();
-    for id in [ROOT, MODELS] { a.create_volume(id, 480).unwrap(); }
-    a.set_policy(ROOT, Policy { limit: 480, guarantee: 32 }).unwrap();
-    Adapter::new(&mut image, g).unwrap().initialize_empty(&a).unwrap();
-    let mut s = image.session();
+    image.0[end..end + 21].copy_from_slice(b"SOSO-POOL-QEMU-END-v2");
+    let mut s = Pool::format(image.region()).unwrap();
+    for id in [ROOT, MODELS] { s.create_volume(id, PAGES).unwrap(); }
+    s.set_policy(ROOT, Policy { limit: PAGES, guarantee: 64 }).unwrap();
     sosofs::builder::build_v12_image_with_layers(&dir.join("root"), &[], &mut s.volume(ROOT).unwrap(),
         &sosofs::policy::ProductionPolicy::default()).expect("v12 root");
     sosomfs::build_from_dirs(&mut s.volume(MODELS).unwrap(), &[&dir.join("small"), &dir.join("big")], 1).expect("models");
-    let free = s.space().unwrap().logical_free;
-    assert!(free < 200, "the file of the test would fit from the start: {free} free");
+    s.flush().unwrap();
+    let free = s.space().free;
+    assert!(free < 800, "the file of the test would fit from the start: {free} free");
     drop(s);
     image
 }
 
 /// The same checks as the guest, with the code of the host.
 fn check(image: &mut Image) {
-    let mut s = image.session();
+    let mut s = Pool::open(image.region()).expect("pool after the guest");
+    s.check().expect("pool after the guest");
     sosofs::migration::check_v12(s.volume(ROOT).unwrap(), 4096).expect("root after the guest");
     let fs = Sosomfs::mount_checked_single(SingleDev::new(s.volume(MODELS).unwrap()), 16).expect("models after the guest");
     let names: Vec<_> = fs.catalog_ref().models.iter().map(|m| m.name.as_str()).collect();

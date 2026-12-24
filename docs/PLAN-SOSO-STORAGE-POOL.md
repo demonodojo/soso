@@ -920,13 +920,42 @@ format allows 32768 for all volumes and rewrites them all at every commit, so
 a root in daily use would run out. These numbers do not count the extents that
 the pool adds by relocating every overwritten block.
 
-Proposal, not decided: allocate in units of 64 KiB or more and write in place
-inside a unit that is already mapped and committed. SosoFS and SosoMFS are
-themselves copy-on-write and only ask for ordered flushes and an atomic
-superblock sector, so the pool would commit only when it maps or unmaps. That
-gives up the atomic multi-block flush of the current sessions, which no
-filesystem relies on, and needs the zeroing of new units to be durable before
-the mapping is published.
+Decided by the owner on 2026-12-24: no limits other than those of the disk.
+Prototype P does it.
+
+### Prototype P: format 2, bounded only by the disk (2026-12-24)
+
+Replaces the code and the on-disk format of prototypes A to M; no disk used
+them. `crates/soso-storage-pool`:
+
+- **Units of 64 KiB**, given to a volume when it first writes to them. Blocks of
+  a new unit that were not written are zeroed before the commit that maps it.
+- **One copy-on-write tree inside the pool** (`tree.rs`) with volumes, extents,
+  free runs and which blocks hold nodes. It is read as needed (at most 1024
+  clean nodes stay in memory), so there is no maximum of extents or volumes.
+  A few units are kept back so that giving space back works in a full pool.
+- **Writes in place** to units that a volume already has. The pool commits only
+  when a mapping changes: nodes, flush, the older superblock, flush. Each
+  superblock has a second copy. Every node carries its CRC, its own address and
+  the commit that wrote it.
+- A volume behaves like a disk: `flush` makes what precedes it durable, and a
+  power cut may lose or keep any later write. What a commit gives up is not
+  written to until that commit is durable.
+- `Pool::check` verifies that every unit has exactly one owner and that every
+  counter agrees. `Region` puts a pool in part of a disk.
+
+Host tests: 720 lives of random work on a disk with a volatile cache, whose
+unflushed writes survive a cut in any combination, some torn, checking the tree
+and every block after each; every write and flush of one mixed change; a full
+pool; stale data; 3000 volumes with 42000 extents. That one found a node used
+twice when a commit had to look for free nodes while recording the used ones.
+Over the pool: import and removal of a model, cut at their writes and flushes,
+and removal of a file in v11 and v12 roots. The QEMU matrix and its kernel side
+were ported and compile; not run yet.
+
+Open: `BlockError` cannot say that the pool is full, so SosoFS sees a write
+error and fences itself until mounted again, instead of reporting ENOSPC; two
+filesystems mounted at once need a shared handle; no measurements of speed.
 
 ## Working rules and progress ledger
 
@@ -963,7 +992,8 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 NVMe QEMU fixture | Partial, untested | 5c44522 optional feature; 0cf4315 lock; 4b3746f evidence; 3fd7537/4278677 fixture transport; 441bd21/9d4bf4f boot gating; 2aa89f5/1fbf2fd xtask matrix. Next compile/test, QEMU smoke then native cuts. |
 | 2026-12-23 | Prototypes A–M, first execution | Partial, smoke tested | Merged to main as 805f349f4 at the owner's request. Host: 48 pool, 29 SosoMFS, 163 SosoFS and 332 update-core tests pass, no_std and kernel feature compile. QEMU/KVM: the 512/4096 refuse, seed and verify matrix passes after d0537f035 fixed two harness errors (read-only IDE boot disk; nvme-ns shared by default). No power cuts in QEMU and no hardware. Next: native cuts, filesystem reclaim, SosoLogFS. |
 | 2026-12-23 | P4.3 OTA requirements | Open | P4.3a–d record what soso-update and the kernel need before the pool can hold the root. No code. |
-| 2026-12-24 | P1.4 / P2.2 / P2.3 reclaim | Partial, host only | Prototype N. Pool, SosoFS and SosoMFS host tests pass. Next: run Prototype O in QEMU; decide the mapping unit before any kernel mount (P2.1). |
+| 2026-12-24 | P1.4 / P2.2 / P2.3 reclaim | Partial, host only | Prototype N. Pool, SosoFS and SosoMFS host tests pass. Superseded by format 2, below. |
+| 2026-12-24 | P0.4 / P1 / P2.2 / P2.3 format 2 | Partial, host only | Prototype P. 6 unit and 4 filesystem tests pass; kernel feature and xtask compile. Next: `cargo xtask test-storage-pool-nvme`, ENOSPC through SosoFS, shared handle for the kernel (P2.1). |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
