@@ -1481,6 +1481,7 @@ dependencies = [
  "libsoso",
  "soso-abi",
  "soso-http",
+ "soso-pkg-core",
  "soso-update-core",
  "sosofs",
 ]

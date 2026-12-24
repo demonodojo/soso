@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod cliente;
 mod net;
 
 use alloc::format;
@@ -79,6 +80,7 @@ fn main(args: &[String]) -> u8 {
             }
             "help" | "--help" | "-h" => {}
             "estado" => return estado_nativo(),
+            "autocomprobar" => return autocomprobar(),
             other => {
                 println!("soso-update: «{other}» todavía no existe con el disco en SosoFS v12");
                 return 1;
@@ -96,6 +98,16 @@ fn main(args: &[String]) -> u8 {
         }
         OtaPolicy::Legacy => saldar_acreditacion(),
     }
+    let mut parts = parts.clone();
+    if parts.is_empty() { parts.push("aplicar".into()); }
+    if matches!(cmd, "comprobar" | "aplicar") || cmd.starts_with('-') {
+        match cliente::comprobar(&mut parts, ota_policy() == OtaPolicy::Native) {
+            cliente::Paso::Seguir => {}
+            cliente::Paso::Hecho(codigo) => return codigo,
+        }
+    }
+    let cmd = parts.first().map(|s| s.as_str()).unwrap_or("aplicar");
+    let rest: &[String] = parts.get(1..).unwrap_or(&[]);
     match cmd {
         "estado" => cmd_estado(),
         "comprobar" => cmd_comprobar(rest),
@@ -168,6 +180,19 @@ mod a1_policy_tests {
         assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
         assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
     }
+}
+
+/// La lanza PID 1 en el arranque de prueba de una actualización: ¿podría este
+/// programa instalar la siguiente? Que haya arrancado ya prueba que el kernel
+/// nuevo le concede el permiso. No mira la red, que puede faltar sin culpa de
+/// nadie, ni escribe nada.
+fn autocomprobar() -> u8 {
+    let fallo = if !native_layout_present() { "no puedo leer el registro de arranque" }
+        else if read_release().is_none() { "no puedo leer la versión instalada" }
+        else if native_inventory().is_err() { "no puedo leer los ficheros del sistema" }
+        else { return 0 };
+    println!("soso-update: {fallo}");
+    1
 }
 
 fn saldar_acreditacion() {
