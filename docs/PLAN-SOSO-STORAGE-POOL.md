@@ -949,7 +949,8 @@ unflushed writes survive a cut in any combination, some torn, checking the tree
 and every block after each; every write and flush of one mixed change; a full
 pool; stale data; 3000 volumes with 42000 extents. That one found a node used
 twice when a commit had to look for free nodes while recording the used ones.
-Over the pool: import and removal of a model, cut at their writes and flushes,
+Over the pool: import and removal of a model, cut at their first and last writes
+and flushes and at a sample of those in between (the data of the model),
 and removal of a file in v11 and v12 roots. The QEMU matrix and its kernel side
 were ported and compile; not run yet.
 
