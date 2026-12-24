@@ -897,6 +897,37 @@ refuses to remove a model that is open or mapped. A root that can still go
 back to v11 is refused (`ReadOnly`). Growing a volume beyond its logical
 capacity and mapping granularity for large models remain open.
 
+### Prototype O: filesystems in the kernel, and mapping size (2026-12-24)
+
+`cargo xtask test-storage-pool-nvme` also boots a pool with a v12 root and two
+models made by the host. The kernel, through its own NVMe driver, sees that a
+file does not fit, removes the big model, reclaims both volumes and writes the
+file. The host kills the virtual machine at 12 sector writes spread over the
+work, for 512 and 4096 byte sectors, boots again and checks both volumes.
+Compiled; not run in QEMU yet.
+
+Mapping size, measured with `cargo run -p soso-storage-pool --example extents`
+on the 6 GiB root of the installation tests (read only):
+
+| Unit | Just installed | After a conversion and updates |
+| --- | --- | --- |
+| 4 KiB | 15 extents, 830 MiB | 1272 extents, 857 MiB |
+| 64 KiB | 8 extents, 830 MiB | 40 extents, 865 MiB |
+| 1 MiB | 1 extent, 832 MiB | 10 extents, 887 MiB |
+
+With 4 KiB units a few operations multiplied the extents by 80. The image
+format allows 32768 for all volumes and rewrites them all at every commit, so
+a root in daily use would run out. These numbers do not count the extents that
+the pool adds by relocating every overwritten block.
+
+Proposal, not decided: allocate in units of 64 KiB or more and write in place
+inside a unit that is already mapped and committed. SosoFS and SosoMFS are
+themselves copy-on-write and only ask for ordered flushes and an atomic
+superblock sector, so the pool would commit only when it maps or unmaps. That
+gives up the atomic multi-block flush of the current sessions, which no
+filesystem relies on, and needs the zeroing of new units to be durable before
+the mapping is published.
+
 ## Working rules and progress ledger
 
 Use incremental commits with [skip ci] during early design/development;
@@ -932,7 +963,7 @@ and ledger updated together; unresolved decisions remain marked open.
 | 2026-12-23 | P2 NVMe QEMU fixture | Partial, untested | 5c44522 optional feature; 0cf4315 lock; 4b3746f evidence; 3fd7537/4278677 fixture transport; 441bd21/9d4bf4f boot gating; 2aa89f5/1fbf2fd xtask matrix. Next compile/test, QEMU smoke then native cuts. |
 | 2026-12-23 | Prototypes A–M, first execution | Partial, smoke tested | Merged to main as 805f349f4 at the owner's request. Host: 48 pool, 29 SosoMFS, 163 SosoFS and 332 update-core tests pass, no_std and kernel feature compile. QEMU/KVM: the 512/4096 refuse, seed and verify matrix passes after d0537f035 fixed two harness errors (read-only IDE boot disk; nvme-ns shared by default). No power cuts in QEMU and no hardware. Next: native cuts, filesystem reclaim, SosoLogFS. |
 | 2026-12-23 | P4.3 OTA requirements | Open | P4.3a–d record what soso-update and the kernel need before the pool can hold the root. No code. |
-| 2026-12-24 | P1.4 / P2.2 / P2.3 reclaim | Partial, host only | Prototype N. Pool, SosoFS and SosoMFS host tests pass. Next: P2.1 kernel volume device behind the experimental feature, then P2.4 in QEMU. |
+| 2026-12-24 | P1.4 / P2.2 / P2.3 reclaim | Partial, host only | Prototype N. Pool, SosoFS and SosoMFS host tests pass. Next: run Prototype O in QEMU; decide the mapping unit before any kernel mount (P2.1). |
 
 Open decisions: physical pool format; mapping granularity; production reserve and
 quota policy; legacy discard interface; minimum logical capacities;
