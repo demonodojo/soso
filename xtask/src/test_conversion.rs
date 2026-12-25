@@ -526,6 +526,13 @@ fn ask_for_conversion(pc: &Machine, installed: &Path, disk: &Path, newer: Option
 
 pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Path,
     newer: Option<&Path>, other: Option<PathBuf>) -> Result<(), String> {
+    // check_gpu_grants requires the actual compositor to start and present
+    // a frame after the v12 trial. Do not spend the conversion matrix on an
+    // incomplete rootfs or silently skip the desktop evidence.
+    let wm = crate::project_root().join("rootfs/bin/soso-wm");
+    if !std::fs::metadata(&wm).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err("conversion acceptance requires rootfs/bin/soso-wm (cargo xtask sal-build before packaging)".into());
+    }
     let start = Instant::now();
     let step = |what: &str| println!("test-conversion: [OK] {what} ({} s)", start.elapsed().as_secs());
     // Its own NVRAM: the entries of the installed disk, without touching those

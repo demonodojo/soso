@@ -155,17 +155,19 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h /
-      - name: Build tools required by A1/A2 EFI fixtures
-        if: matrix.suite == 'test-install-v12-a1' || matrix.suite == 'test-install-v12-a2'
+      - name: Build tools required by installation and desktop fixtures
+        if: matrix.suite == 'test-install' || matrix.suite == 'test-install-v12-a1' || matrix.suite == 'test-install-v12-a2'
         run: |
           sudo apt-get install -y clang zstd binutils mtools dosfstools
           command -v mcopy
           command -v fsck.fat
           command -v mkfs.vfat
-      - name: Build required A1 desktop applications
+      - name: Check A1 offline FAT metadata
         if: matrix.suite == 'test-install-v12-a1'
+        run: cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
+      - name: Build required desktop applications for conversion acceptance
+        if: matrix.suite == 'test-install' || matrix.suite == 'test-install-v12-a1' || matrix.suite == 'test-install-v12-a2'
         run: |
-          cargo test -p xtask fat32_write::tests::a1_offline_fat_metadata -- --exact
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
       - name: Record exact A2 fixture revision
