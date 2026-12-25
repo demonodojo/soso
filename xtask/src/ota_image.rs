@@ -257,6 +257,23 @@ impl Sectores for Esp<'_> {
     }
 }
 
+/// Finish offline what the machine does at its next boot after a change to
+/// its ESP: release the clusters of a replaced file and match both FATs. A
+/// guest that boots afterwards has no excuse to write a single ESP byte.
+pub(crate) fn tidy_fixture_esp(image: &Path) -> Result<(), String> {
+    let mut file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() { return Err("expected regular image".into()); }
+    let (esp, _) = geometry(&mut file)?;
+    let mut vol = Volumen::abrir(Esp { file: &mut file, part: esp }).map_err(|e| format!("{e:?}"))?;
+    let mut map = vec![0; vol.bytes_mapa()];
+    vol.sanear(&mut map).map_err(|e| format!("tidy ESP: {e:?}"))?;
+    if vol.sanear(&mut map).map_err(|e| format!("tidy ESP: {e:?}"))? != 0 {
+        return Err("ESP repair does not converge".into());
+    }
+    drop(vol);
+    file.sync_all().map_err(|e| e.to_string())
+}
+
 struct Root<'a> { file: &'a mut File, part: Part }
 impl BlockDevice for Root<'_> {
     fn block_count(&self) -> u64 { self.part.sectors / 8 }

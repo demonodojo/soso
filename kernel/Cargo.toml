@@ -187,6 +187,30 @@ opt-level = 3
 [profile.dev.package.smoltcp]
 opt-level = 3
 
+# Comprobar la firma de un programa o de un kernel: SHA-512 y SHAKE de megas,
+# ML-DSA-65 y Ed25519. Sin optimizar tarda unas cincuenta veces más, y un
+# `soso-update` de 2 MB paraba segundos una CPU emulada.
+[profile.dev.package.soso-firma]
+opt-level = 3
+[profile.dev.package.soso-update-core]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.sponge-cursor]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [profile.release]
 panic = "abort"
 
