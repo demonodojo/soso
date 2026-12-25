@@ -128,6 +128,17 @@ fn main() {
                 exit(1);
             }
         }
+        "test-legacy-hybrid-probe" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [probes, output] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hybrid-probe PROBE_DIR OUTPUT");
+                exit(2);
+            };
+            if let Err(e) = legacy_hybrid::test_probe(Path::new(probes), Path::new(output)) {
+                eprintln!("test-legacy-hybrid-probe: {e}");
+                exit(1);
+            }
+        }
         "test-legacy-boot" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [output] = args.as_slice() else {

@@ -383,6 +383,132 @@ fn check_candidate(file: &mut File) -> Result<()> {
     Ok(())
 }
 
+
+/// Construct a four-partition disposable source from the standalone UEFI
+/// diagnostic's ESP. p2-p4 contain only known sentinels, not filesystems.
+/// This tests the real hybrid assembly with small images before involving
+/// the live root, firmware bundles, models or any disk driver.
+fn probe_source(uefi: &Path, output: &Path) -> Result<()> {
+    let mut source = File::open(uefi).map_err(err)?;
+    let source_size = sectors(&source)?;
+    let t = read_table(&mut source, source_size)?;
+    let e = gpt::entry(&t.entries, &t.header, 0).ok_or("missing source ESP")?;
+    if gpt::used_count(&t.entries, &t.header) != 1
+        || gpt::entry_type(e) != Guid::parse(ESP).unwrap() {
+        return Err("expected standalone UEFI diagnostic with one ESP".into());
+    }
+    let old_first = gpt::entry_first_lba(e);
+    let count = gpt::entry_last_lba(e).checked_sub(old_first)
+        .and_then(|v| v.checked_add(1)).ok_or("invalid ESP span")?;
+    let esp = Extent { first: ALIGN, count };
+    let p2 = Extent { first: aligned(esp.end()?)?, count: ALIGN };
+    let p3 = Extent { first: p2.end()?, count: ALIGN };
+    let p4 = Extent { first: p3.end()?, count: ALIGN };
+    let backup_lba = p4.end()?;
+    let n = backup_lba.checked_add(33).ok_or("fixture size overflow")?;
+    if n > MBR_LIMIT { return Err("fixture too large".into()); }
+    let header = Header {
+        revision: 0x0001_0000, header_size: 92,
+        my_lba: 1, alternate_lba: n - 1, first_usable: 34,
+        last_usable: backup_lba - 1, disk_guid: new_guid()?,
+        entries_lba: 2, num_entries: 128, entry_size: 128,
+    };
+    let backup = Header { my_lba: n - 1, alternate_lba: 1,
+        entries_lba: backup_lba, ..header };
+    let mut table = Table { header, entries: vec![0; header.entries_bytes()], backup };
+    for (i, kind, name, span) in [(0, ESP, "SOSOESP", esp), (1, LINUX, "SOSOROOT", p2),
+        (2, LINUX, "SOSOMFS", p3), (3, DATA, "SOSOINSTALL", p4)] {
+        add_partition(&mut table, i, kind, name, span)?;
+    }
+    let mut dst = OpenOptions::new().read(true).write(true).create_new(true).open(output).map_err(err)?;
+    dst.set_len(n * SECTOR).map_err(err)?;
+    let mut pmbr = [0; 512];
+    pmbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    put_mbr_entry(&mut pmbr, 0, false, 0xee, Extent { first: 1, count: n - 1 })?;
+    write_at(&mut dst, 0, &pmbr)?;
+    write_at(&mut dst, 1, &table.header.render(&table.entries))?;
+    write_at(&mut dst, 2, &table.entries)?;
+    write_at(&mut dst, backup_lba, &table.entries)?;
+    write_at(&mut dst, n - 1, &table.backup.render(&table.entries))?;
+    copy_extent(&mut source, &mut dst, old_first, esp.first, esp.count)?;
+    for (span, value) in [(p2, 0x52), (p3, 0x4d), (p4, 0x49)] {
+        write_at(&mut dst, span.first, &[value; 512])?;
+        write_at(&mut dst, span.last()?, &[value ^ 0xff; 512])?;
+    }
+    dst.sync_all().map_err(err)?;
+    read_table(&mut dst, n)?;
+    Ok(())
+}
+
+fn digest_range(file: &mut File, first: u64, count: u64) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let size = count.checked_mul(SECTOR).ok_or("hash size overflow")?;
+    file.seek(SeekFrom::Start(first.checked_mul(SECTOR).ok_or("hash offset overflow")?)).map_err(err)?;
+    let mut h = Sha256::new();
+    let mut remaining = size;
+    let mut buf = vec![0; 1024 * 1024];
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(err)?;
+        h.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(h.finalize().into())
+}
+
+fn partition_digests(path: &Path) -> Result<[[u8; 32]; 4]> {
+    let mut file = File::open(path).map_err(err)?;
+    let n = sectors(&file)?;
+    let table = read_table(&mut file, n)?;
+    let mut out = [[0; 32]; 4];
+    for (i, digest) in out.iter_mut().enumerate() {
+        let e = gpt::entry(&table.entries, &table.header, i).ok_or("missing p1-p4")?;
+        if !gpt::entry_used(e) { return Err("unused p1-p4".into()); }
+        let first = gpt::entry_first_lba(e);
+        let count = gpt::entry_last_lba(e).checked_sub(first)
+            .and_then(|n| n.checked_add(1)).ok_or("partition size overflow")?;
+        *digest = digest_range(&mut file, first, count)?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn test_probe(probes: &Path, output: &Path) -> Result<()> {
+    let bios = probes.join("probe-bios.img").canonicalize().map_err(err)?;
+    let uefi = probes.join("probe-uefi.img").canonicalize().map_err(err)?;
+    std::fs::create_dir(output).map_err(err)?;
+    let output = output.canonicalize().map_err(err)?;
+    let live = output.join("synthetic-live.img");
+    let hybrid = output.join("hybrid-probe.img");
+    probe_source(&uefi, &live)?;
+    let expected = partition_digests(&live)?;
+    prepare(&bios, &live, &hybrid)?;
+    check_candidate(&mut File::open(&hybrid).map_err(err)?)?;
+    if partition_digests(&hybrid)? != expected { return Err("hybrid changed p1-p4 contents".into()); }
+    let mut f = File::open(&hybrid).map_err(err)?;
+    let n = sectors(&f)?;
+    let before = digest_range(&mut f, 0, n)?;
+    let (code, vars) = super::ovmf_paths().ok_or("OVMF code/vars not found")?;
+    let mut failures = Vec::new();
+    for fw in ["bios", "uefi"] {
+        for usb in [false, true] {
+            let name = format!("Nehalem-{fw}-{}", if usb { "usb" } else { "virtio" });
+            match super::legacy_fpu_probe::run_one(&output.join(&name), "Nehalem", fw,
+                &hybrid, &code, &vars, true, "q35", usb) {
+                Ok(()) => println!("PASS {name}"),
+                Err(e) => { eprintln!("FAIL {name}: {e}"); failures.push(format!("{name}: {e}")); }
+            }
+        }
+    }
+    let after = digest_range(&mut f, 0, n)?;
+    if before != after || partition_digests(&hybrid)? != expected {
+        failures.push("QEMU altered original hybrid image".into());
+    }
+    std::fs::write(output.join("result.txt"), format!(
+        "cases=4\nsource_unchanged={}\n{}\n", before == after,
+        if failures.is_empty() { "PASS".into() } else { failures.join("\n") })).map_err(err)?;
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+}
+
 fn qemu_path(path: &Path) -> Result<String> {
     let s = path.to_str().ok_or("QEMU path is not UTF-8")?;
     // Escape the comma separator used by QEMU -drive.

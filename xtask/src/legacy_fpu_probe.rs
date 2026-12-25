@@ -87,7 +87,7 @@ fn run_probe(output: &Path, hardware: bool) -> Result<()> {
             count += 1;
             let name = format!("{cpu}-{firmware}");
             let dir = output.join(&name);
-            let result = run_one(&dir, cpu, firmware, image, &ovmf_code, &ovmf_vars, hardware, "q35");
+            let result = run_one(&dir, cpu, firmware, image, &ovmf_code, &ovmf_vars, hardware, "q35", false);
             match result {
                 Ok(()) => println!("PASS {name}"),
                 Err(e) => {
@@ -100,7 +100,7 @@ fn run_probe(output: &Path, hardware: bool) -> Result<()> {
     if hardware {
         count += 1;
         let name = "Nehalem-pc-bios";
-        if let Err(e) = run_one(&output.join(name), "Nehalem", "bios", &bios, &ovmf_code, &ovmf_vars, true, "pc") {
+        if let Err(e) = run_one(&output.join(name), "Nehalem", "bios", &bios, &ovmf_code, &ovmf_vars, true, "pc", false) {
             failures.push(format!("{name}: {e}"));
         } else {
             println!("PASS {name}");
@@ -111,8 +111,8 @@ fn run_probe(output: &Path, hardware: bool) -> Result<()> {
     if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
 }
 
-fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
-    ovmf_code: &Path, ovmf_vars: &Path, hardware: bool, machine: &str) -> Result<()> {
+pub(crate) fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
+    ovmf_code: &Path, ovmf_vars: &Path, hardware: bool, machine: &str, usb: bool) -> Result<()> {
     fs::create_dir(dir).map_err(err)?;
     let serial = dir.join("serial.log");
     let mut qemu = Command::new("qemu-system-x86_64");
@@ -127,10 +127,14 @@ fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
             "-drive", &format!("if=pflash,format=raw,file={}", qemu_path(&vars)?)]);
     }
     qemu.args(["-drive", &format!("if=none,id=probe,format=raw,file={},snapshot=on", qemu_path(image)?),
-        "-device", "virtio-blk-pci,drive=probe,bootindex=1",
         "-serial", &format!("file:{}", serial.display())]);
-    if hardware {
+    if hardware || usb {
         qemu.args(["-device", "qemu-xhci,id=probe-xhci"]);
+    }
+    if usb {
+        qemu.args(["-device", "usb-storage,bus=probe-xhci.0,drive=probe,bootindex=1"]);
+    } else {
+        qemu.args(["-device", "virtio-blk-pci,drive=probe,bootindex=1"]);
     }
     qemu.stdin(Stdio::null())
         .stdout(Stdio::from(File::create(dir.join("qemu.stdout")).map_err(err)?))

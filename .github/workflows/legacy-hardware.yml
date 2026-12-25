@@ -102,6 +102,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: Hybrid image dependencies
+        run: sudo apt-get install -y mtools
       - name: BIOS/UEFI read-only framebuffer and classic PCI inventory
         run: cargo xtask test-legacy-hardware target/legacy-ci-hw
       - name: Preserve diagnostic logs
@@ -127,6 +129,20 @@ jobs:
             target/legacy-ci-hw/probe-bios.img
             target/legacy-ci-hw/probe-uefi.img
           if-no-files-found: error
+      - name: Same hybrid diagnostic image via BIOS/UEFI and virtio/USB
+        run: cargo xtask test-legacy-hybrid-probe target/legacy-ci-hw target/legacy-ci-hybrid
+      - name: Preserve hybrid diagnostic evidence (no disk images)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hybrid-probe-logs
+          path: |
+            target/legacy-ci-hybrid/result.txt
+            target/legacy-ci-hybrid/*/serial.log
+            target/legacy-ci-hybrid/*/qemu.stdout
+            target/legacy-ci-hybrid/*/qemu.stderr
+            target/legacy-ci-hybrid/*/command.txt
+          if-no-files-found: warn
 
   legacy-sal-sdk:
     runs-on: ubuntu-latest

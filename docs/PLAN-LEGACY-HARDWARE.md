@@ -315,3 +315,17 @@ Esto no inicia ningún controlador: las sondas terminan antes de init de
 PCI/disco (FPU) o después del inventario de solo lectura (hardware).
 El log de fallo imprime todos los diagnósticos de error aunque haya muchas
 advertencias; stderr completo queda como artefacto. Falta validar en CI.
+
+### Fixture del cargador híbrido
+
+`cargo xtask test-legacy-hybrid-probe target/legacy-ci-hw target/legacy-ci-hybrid`
+usa las imágenes independientes del diagnóstico (mismo ELF) para fabricar
+una GPT sintética con ESP real y p2-p4 de datos ficticios. Ejecuta el mismo
+preparador híbrido de producción experimental, valida GPT/MBR, comprueba
+SHA-256 de p1-p4 antes/después y arranca el mismo fichero con Nehalem bajo
+SeaBIOS y OVMF, cada uno por virtio y USB xHCI. El original se conecta con
+snapshot y se compara su hash al final. El diagnóstico no monta discos.
+La prueba se añade después de subir las imágenes independientes válidas;
+si falla el híbrido, no se pierden esas imágenes. No acredita todavía el
+rootfs live, USB EHCI ni el límite del ELF normal. No publicar el híbrido
+como instalador; pendiente de ejecutar.
