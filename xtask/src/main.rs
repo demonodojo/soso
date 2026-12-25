@@ -1890,6 +1890,47 @@ pub(crate) fn qemu_smp() -> String {
     std::env::var("SOSO_QEMU_SMP").unwrap_or_else(|_| "1".into())
 }
 
+/// Modelo explícito; max sigue siendo el valor de las suites existentes.
+fn qemu_cpu_model(value: Option<&str>) -> &str {
+    match value {
+        None => "max",
+        Some(value) => {
+            assert!(!value.trim().is_empty(), "SOSO_QEMU_CPU vacío");
+            value.trim()
+        }
+    }
+}
+
+pub(crate) fn qemu_cpu() -> String {
+    let value = std::env::var("SOSO_QEMU_CPU").ok();
+    qemu_cpu_model(value.as_deref()).to_owned()
+}
+
+#[cfg(test)]
+mod qemu_cpu_tests {
+    use super::qemu_cpu_model;
+
+    #[test]
+    fn default_preserves_existing_suites() {
+        assert_eq!(qemu_cpu_model(None), "max");
+    }
+
+    #[test]
+    fn old_cpu_models_do_not_gain_unsupported_features() {
+        for model in ["Nehalem", "SandyBridge", "Haswell", "max"] {
+            assert_eq!(qemu_cpu_model(Some(model)), model);
+        }
+        assert_eq!(qemu_cpu_model(Some(" Nehalem ")), "Nehalem");
+        assert_eq!(qemu_cpu_model(Some("Haswell,-avx2")), "Haswell,-avx2");
+    }
+
+    #[test]
+    #[should_panic(expected = "SOSO_QEMU_CPU vacío")]
+    fn empty_model_is_rejected() {
+        qemu_cpu_model(Some(" "));
+    }
+}
+
 /// Backend gráfico de QEMU (`-display`). Default `none` (CI y consola serie).
 /// Escritorio / `soso-wm`: `SOSO_QEMU_DISPLAY=gtk` o `sdl` (requiere `qemu-system-gui`
 /// y sesión gráfica con `DISPLAY` o `WAYLAND_DISPLAY`).
@@ -2550,10 +2591,10 @@ pub(crate) fn run_qemu(img: &Path, gdb: bool) {
     };
     let display = qemu_display();
     let mut qemu = Command::new("qemu-system-x86_64");
+    let cpu = qemu_cpu();
+    println!("xtask: QEMU CPU {cpu}");
     qemu.args(["-machine", "q35"])
-        // -cpu max: expone RDRAND, que la cripto de sunset (getrandom con
-        // backend rdrand) necesita; la CPU por defecto de QEMU no lo trae.
-        .args(["-cpu", "max"])
+        .args(["-cpu", &cpu])
         .args(["-m", &qemu_mem()])
         .args(["-smp", &qemu_smp()]);
     apply_qemu_accel(&mut qemu);

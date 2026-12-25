@@ -27,14 +27,20 @@ pub fn enable() {
 /// AVX para el userspace (el kernel compila sin AVX): CR4.OSXSAVE +
 /// XCR0 = x87|SSE|AVX. Sin esto, vmovups en ring 3 da #UD.
 unsafe fn habilitar_avx() {
-    use core::arch::x86_64::__cpuid;
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
     let f = __cpuid(1);
     let xsave = f.ecx & (1 << 26) != 0;
     let avx = f.ecx & (1 << 28) != 0;
-    if !(xsave && avx) {
-        // El cambio de contexto usa xsave/xrstor incondicionalmente y el
-        // userspace compila con AVX2: sin soporte no se puede continuar.
-        panic!("sse: CPU sin XSAVE/AVX (usa QEMU -cpu max o un x86_64 moderno)");
+    let fma = f.ecx & (1 << 12) != 0;
+    let f16c = f.ecx & (1 << 29) != 0;
+    let rdrand = f.ecx & (1 << 30) != 0;
+    // CPUID leaf 7 no existe en Nehalem.
+    let avx2 = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 5) != 0;
+    // El perfil actual requiere estas features; no continuar hacia un #UD.
+    if !(xsave && avx && avx2 && fma && f16c && rdrand) {
+        panic!(
+            "sse: CPU incompatible con perfil actual: XSAVE={xsave} AVX={avx} AVX2={avx2} FMA={fma} F16C={f16c} RDRAND={rdrand}"
+        );
     }
     unsafe {
         Cr4::update(|cr4| cr4.insert(Cr4Flags::OSXSAVE));
