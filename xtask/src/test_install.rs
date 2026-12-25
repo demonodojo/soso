@@ -1774,7 +1774,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
                 // An ordinary session has no SystemUpdate: nothing may start.
                 for (command,refusal) in [
                     ("/bin/soso-update aplicar --forzar --local /nonexistent-a1","hace falta permiso"),
-                    ("/bin/soso-update revertir","todavía no existe con el disco en SosoFS v12"),
+                    ("/bin/soso-update revertir","hace falta permiso"),
                     ("/bin/soso-update transicion","todavía no existe con el disco en SosoFS v12"),
                     ("/bin/soso-update recuperar --disco 0 --pedir","todavía no existe con el disco en SosoFS v12")] {
                     let (code,out)=crate::test::ssh_exec(&key,SSH_PORT,command,b"",Duration::from_secs(60))?;
@@ -3535,7 +3535,7 @@ fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2Loca
         return Err("A2 revert did not arm an operation of its own".into());
     }
     let back=A2LocalRelease{
-        marker:first.marker.clone(),release_old:second.release_old.clone(),big_new:first.big_new,
+        marker:first.marker.clone(),marker_old:Some(second.marker.clone()),release_old:second.release_old.clone(),big_new:first.big_new,
         release_old_metadata:first.release_old_metadata,
         kernel_old_hash:second.kernel_new_hash.clone(),kernel_new_hash:first.kernel_new_hash.clone(),
         version_old:second.version_new.clone(),version_new:first.version_new.clone(),id:back,
