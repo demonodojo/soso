@@ -338,3 +338,7 @@ integrado seguía en ejecución en la revisión de esta rama. Se solicita
 una nueva ejecución sobre los cambios del SDK, las sondas y el híbrido.
 No se considera válido trasladar un resultado verde de un SHA anterior
 al HEAD actual. No habilitar OTA, instalar ni fusionar por estos resultados.
+
+### Validación del 25 de diciembre y regresiones generales
+
+SHA 5e582a48e24a1ebb50c4b5a7053647f0245162bb, CI 51822655596: los cinco jobs legacy (host, FPU, boot, diagnóstico/híbrido y SDK SAL) terminaron correctamente. La matriz integrada no equivale a certificar un USB live físico; siguen pendientes EHCI, AHCI, entropía física, SAL nativo y la prueba en el Dell. CI 51822655603: qemu-shards falló exclusivamente en T39: receta de 40 pasos, cero aplicables, 40 anclas rotas, pero la aserción esperaba 36. Corregida la expectativa exacta sin relajar la comprobación. CI 51822655589: instalación clásica y A2 llegan a V12_OTA_A2_PAIR_CONFIRMED, pero falta la evidencia del compositor en v12-prueba; A1 falla antes con V12_OTA_A2_ARM_REJECTED: Read (errno 5), convfin EIO y escrituras logfs fallidas. No se declaran resueltos estos fallos ni se habilita OTA. Artefactos 17868298170, 17871666575 y 17868672595 para reproducir.
