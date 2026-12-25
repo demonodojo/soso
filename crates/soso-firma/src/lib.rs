@@ -238,7 +238,7 @@ mod tests {
     }
 
     /// The kernel verifies on a stack of its own (`task/pila.rs`): this is what
-    /// it has to hold. Unoptimized, as the kernel builds this crate.
+    /// it has to hold. Unoptimized, which needs more than the kernel's build.
     #[test]
     fn verification_fits_in_the_stack_the_kernel_gives_it() {
         let file = sign(b"program", &claim(), 1, 1);

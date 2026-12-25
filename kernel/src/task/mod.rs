@@ -2881,6 +2881,25 @@ pub fn spawn_console_io_cwd(
     };
     space.fijar_brk(brk);
     let mut fds = TablaFds::nueva(Vec::new());
+    // Decide the caller's one-shot request against the exact ELF snapshot. Any
+    // failure fails this spawn; it never silently runs without the grant. On
+    // a v11 root the child inherits everything already: nothing to decide.
+    //
+    // Before taking PROCS: hashing the program and checking its signature took
+    // seconds on an emulated CPU, and with the table locked every other CPU
+    // stopped too, long enough for the desktop to be taken for hung. The caller's
+    // credentials it uses are compared again below, under the lock.
+    let heredadas = contenedor == 0 && contenedor_padre == 0 && credentials_padre.child_covers(pedidas);
+    let decision = (pedidas != 0 && !heredadas).then(|| {
+        if candidate_wm || contenedor != 0 || contenedor_padre != 0 {
+            Err(-abi::EPERM)
+        } else if let Some(data) = v12_data.as_ref() {
+            elevacion::decidir(data, pedidas, credentials_padre.uid())
+        } else {
+            // Only the v12 loader keeps the verified snapshot to hash.
+            Err(-abi::EACCES)
+        }
+    });
     let mut procs = PROCS.lock();
     // Validate the terminal capability again after ELF loading. A
     // concurrently closed/recycled master cannot admit a late slave.
@@ -2919,19 +2938,7 @@ pub fn spawn_console_io_cwd(
     if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
-    // Decide the caller's one-shot request against the exact ELF snapshot. Any
-    // failure fails this spawn; it never silently runs without the grant. On
-    // a v11 root the child inherits everything already: nothing to decide.
-    let heredadas = contenedor == 0 && contenedor_padre == 0 && credentials_padre.child_covers(pedidas);
-    let elevada = if pedidas != 0 && !heredadas {
-        let decision = if candidate_wm || contenedor != 0 || contenedor_padre != 0 {
-            Err(-abi::EPERM)
-        } else if let Some(data) = v12_data.as_ref() {
-            elevacion::decidir(data, pedidas, credentials_padre.uid())
-        } else {
-            // Only the v12 loader keeps the verified snapshot to hash.
-            Err(-abi::EACCES)
-        };
+    let elevada = if let Some(decision) = decision {
         syscall::audit_capability(parent, contenedor, credentials_padre.uid(), pedidas,
             decision.err().unwrap_or(0));
         let nombre = decision?;

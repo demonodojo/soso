@@ -2347,8 +2347,13 @@ fn suite() -> u8 {
             }
         }
         check!(spawn_err == 0, "thread_spawn ×{N} (errno {spawn_err})");
-        while DONE.load(Ordering::Acquire) < N {
+        // One read decides both whether to wait and for which value: with two, the
+        // last thread could finish in between and this waited for N to change.
+        loop {
             let d = DONE.load(Ordering::Acquire);
+            if d >= N {
+                break;
+            }
             let _ = sys::futex_wait(&DONE as *const AtomicU32 as *const u32, d);
         }
         for h in handles {
@@ -2585,8 +2590,12 @@ fn suite() -> u8 {
             }
         }
         check!(err == 0, "thread_spawn para fs ×{FS_HILOS} (errno {err})");
-        while FS_LISTOS.load(Ordering::Acquire) < FS_HILOS {
+        // As above: a single read.
+        loop {
             let d = FS_LISTOS.load(Ordering::Acquire);
+            if d >= FS_HILOS {
+                break;
+            }
             let _ = sys::futex_wait(&FS_LISTOS as *const AtomicU32 as *const u32, d);
         }
         for h in handles {
