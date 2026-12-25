@@ -88,6 +88,14 @@ pub(crate) fn claves_de_firma() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
     soso_firma::parse_keys(option_env!("SOSO_FIRMA_CLAVES").unwrap_or("")).unwrap_or_default()
 }
 
+/// La única forma de verificar una firma en el kernel: en su propia pila, que
+/// en la de una CPU no cabe (ver `pila`).
+pub(crate) fn verificar_firma(data: &[u8]) -> Option<soso_firma::Claim> {
+    let claves = claves_de_firma();
+    if claves.is_empty() { return None; }
+    super::pila::con_pila_propia(|| soso_firma::verify(data, &claves))
+}
+
 /// Versión firmada más antigua que se admite. Se sube a mano, y sólo cuando se
 /// publica el arreglo de un fallo de seguridad del cliente: subirla con cada
 /// kernel volvería a atar el uno al otro.
@@ -99,7 +107,7 @@ fn version_minima() -> soso_firma::Version {
 }
 
 fn permitidas_por_firma(data: &[u8]) -> (u64, &'static str) {
-    let Some(claim) = soso_firma::verify(data, &claves_de_firma()) else { return (0, "") };
+    let Some(claim) = verificar_firma(data) else { return (0, "") };
     if claim.version < version_minima() {
         crate::klogln!("capa: firma válida de una versión retirada {:?}", claim.version);
         return (0, "");

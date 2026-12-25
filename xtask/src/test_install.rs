@@ -3301,7 +3301,7 @@ fn run_native_a2_qemu_lifecycle(root:&Path,dir:&Path,candidate:&Path,boot:&Path,
     let guest=launch_a2_kernel_pair_direct(&image,&boot_a,&serial_trial,
         &format!("OVMF_VARS-v12-a2-{label}-trial.fd"))?;
     esperar_en_fichero(&serial_trial,"V12_A2_TEST_KERNEL_B",Duration::from_secs(240))?;
-    esperar_en_fichero(&serial_trial,"V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",Duration::from_secs(240))?;
+    esperar_en_fichero(&serial_trial,"V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",A2_APPLY_LIMIT)?;
     // Before this, PID 1 has the updater read the whole system.
     esperar_en_fichero(&serial_trial,"V12_CANDIDATE_SHELL_READY",A2_APPLY_LIMIT)?;
     if fail_health {

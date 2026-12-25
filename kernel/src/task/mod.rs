@@ -344,6 +344,7 @@ impl core::ops::DerefMut for TablaFds {
 
 pub mod credentials;
 pub(crate) mod elevacion;
+pub(crate) mod pila;
 pub(crate) mod v12_io;
 pub use credentials::{Capability, Credentials};
 

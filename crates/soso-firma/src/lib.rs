@@ -130,6 +130,10 @@ fn ml_dsa(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     ml_dsa::VerifyingKey::<MlDsa65>::decode(&encoded).verify(message, &sig).is_ok()
 }
 
+/// Stack for `verify`: with room to spare, and far more than a kernel stack has
+/// (unoptimized it needs between 320 and 384 KiB).
+pub const STACK: usize = 1024 * 1024;
+
 /// The claim of `file` if one of `keys` signed it for exactly these bytes.
 pub fn verify(file: &[u8], keys: &[Vec<u8>]) -> Option<Claim> {
     let (body, claim, signature) = split(file)?;
@@ -147,6 +151,7 @@ pub fn parse_keys(text: &str) -> Option<Vec<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use alloc::string::String;
     use ed25519_dalek::Signer as _;
@@ -230,5 +235,16 @@ mod tests {
         let hex: String = public(1).iter().map(|b| alloc::format!("{b:02x}")).collect();
         assert_eq!(parse_keys(&hex).unwrap(), [public(1)]);
         assert!(parse_keys(&(hex + ",00")).is_none());
+    }
+
+    /// The kernel verifies on a stack of its own (`task/pila.rs`): this is what
+    /// it has to hold. Unoptimized, as the kernel builds this crate.
+    #[test]
+    fn verification_fits_in_the_stack_the_kernel_gives_it() {
+        let file = sign(b"program", &claim(), 1, 1);
+        let keys = [public(1)];
+        let limit = std::env::var("PILA_KIB").map_or(STACK / 2, |k| k.parse::<usize>().unwrap() * 1024);
+        assert!(std::thread::Builder::new().stack_size(limit)
+            .spawn(move || verify(&file, &keys).is_some()).unwrap().join().unwrap());
     }
 }

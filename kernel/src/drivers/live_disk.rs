@@ -985,8 +985,7 @@ impl NativeOtaDecision {
     #[cfg(feature="v12-ota")]
     fn verify_staged_signature(&self,expected:&soso_update_core::txn::journal::Contenido,version:&str)
         ->Result<(), &'static str> {
-        let keys=crate::task::elevacion::claves_de_firma();
-        if keys.is_empty() {
+        if crate::task::elevacion::claves_de_firma().is_empty() {
             crate::println!("V12_OTA_A2_KERNEL_SIGNATURE_NOT_REQUIRED");
             return Ok(());
         }
@@ -1008,7 +1007,7 @@ impl NativeOtaDecision {
         image.truncate(size);
         // Bind the bytes just read to the journal, not to an earlier reading.
         if soso_update_core::hex_sha256(&image)!=expected.hash {return Err("A2 staged-kernel hash mismatch");}
-        let claim=soso_firma::verify(&image,&keys).ok_or("the new kernel is not signed by a trusted key")?;
+        let claim=crate::task::elevacion::verificar_firma(&image).ok_or("the new kernel is not signed by a trusted key")?;
         let (a,b,c)=claim.version;
         if !claim.is_named("kernel") || alloc::format!("{a}.{b}.{c}")!=version {
             return Err("the kernel signature is for something else");
