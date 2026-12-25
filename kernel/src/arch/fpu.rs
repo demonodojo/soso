@@ -1,114 +1,155 @@
-//! Estado FPU/SSE/AVX por proceso vía xsave64/xrstor64 (x87 + XMM + YMM).
-//!
-//! fxsave NO basta: solo guarda los 128 bits bajos (XMM). Con dos procesos
-//! de usuario usando AVX, al alternarlos cada uno acabaría con sus mitades
-//! bajas y las mitades ALTAS (YMM) del otro — lo detecta el test `init
-//! test` (hijos "fpu"). xsave con máscara x87|SSE|AVX guarda el estado
-//! completo. Requiere XSAVE en la CPU (QEMU -cpu max y cualquier x86_64
-//! moderno; `sse::enable` lo verifica en el arranque).
-//!
-//! Dónde se preserva:
-//! - `timer_isr` hace xsave a `TIMER_FPU` antes de `net::poll` (cripto SSE)
-//!   y xrstor al volver sin desalojo; si desaloja, `timer_tick` copia el
-//!   estado a `Process.fpu` y `schedule_inner` lo restaura al reanudar.
-//! - `irq::dispatch` (MSI-X y el resto de stubs 0x42..=0x61) preserva en
-//!   `net_poll_shim` si bomba la red al salir hacia ring 3: no comparte
-//!   `TIMER_FPU` (BSP y AP a la vez la pisarían).
-//! - El page fault handler preserva alrededor de `handle_mmap_fault`.
-//! - Las syscalls NO preservan: la ABI declara los registros vectoriales
-//!   caller-saved y los wrappers de libsoso llevan `clobber_abi("C")`.
+//! FPU/SSE/AVX state: XSAVE for AVX CPUs; FXSAVE for SSE-only CPUs.
+//! FXSAVE does NOT preserve upper YMM halves. A single boot-wide format
+//! is selected before interrupts or scheduling; never mix formats across APs.
+//! The normal userspace still requires AVX2/FMA, so the legacy mode is
+//! currently reachable only in the isolated early boot probe.
 
-/// Máscara XCR0: x87 | SSE | AVX.
-const XSAVE_MASK: u64 = 0b111;
+use core::sync::atomic::{AtomicU8, Ordering};
+pub(crate) use super::fpu_layout::Mode;
+use super::fpu_layout::{self, XSAVE_MASK};
 
-/// Área xsave: 512 legacy + 64 header + 256 AVX = 832; se redondea a 1024.
-/// Un área a CERO vale para el primer `xsave` (header sin compactación) y para
-/// `xrstor` en cuanto al estado x87/SSE/AVX (XSTATE_BV=0 → init limpio), **pero
-/// no para MXCSR**: ver [`FpuArea::inicial`].
+/// Read directly by the naked timer stubs. AtomicU8 has the size/alignment
+/// of u8; value 0 is unconfigured and interrupts must still be disabled.
+pub(crate) static FPU_MODE: AtomicU8 = AtomicU8::new(0);
+const _: () = assert!(core::mem::size_of::<AtomicU8>() == 1);
+const _: () = assert!(Mode::Fx as u8 == 1 && Mode::Xsave as u8 == 2);
+
+pub(crate) fn configure(mode: Mode) {
+    match FPU_MODE.compare_exchange(0, mode as u8, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(previous) => assert_eq!(previous, mode as u8, "SMP: incompatible FPU state format"),
+    }
+}
+
+#[inline]
+pub(crate) fn mode() -> Mode {
+    match FPU_MODE.load(Ordering::Acquire) {
+        1 => Mode::Fx,
+        2 => Mode::Xsave,
+        _ => panic!("FPU state format not configured"),
+    }
+}
+
+/// Keep process, interrupt scratch and SigFrame storage exactly as before.
+/// FXSAVE consumes the first 512 bytes only; XSAVE needs 832 for mask 7.
 #[repr(C, align(64))]
 #[derive(Clone)]
 pub struct FpuArea(pub [u8; 1024]);
+
+const _: () = assert!(core::mem::size_of::<FpuArea>() == 1024);
+const _: () = assert!(core::mem::align_of::<FpuArea>() == 64);
 
 impl FpuArea {
     pub const fn empty() -> Self {
         Self([0; 1024])
     }
 
-    /// Estado inicial de un proceso: init-state limpio y **MXCSR enmascarado**.
-    ///
-    /// AVERÍA (2026-08-17, sólo en silicio real): esto devolvía el área a ceros
-    /// dando por hecho que `xrstor` dejaría MXCSR en su valor init (0x1F80).
-    /// No lo hace: `xrstor` **siempre** carga MXCSR desde la imagen en memoria
-    /// si la máscara incluye SSE o AVX, mire lo que mire `XSTATE_BV`. Así que
-    /// cada proceso arrancaba con **MXCSR = 0**, es decir con todas las
-    /// excepciones SIMD DESENMASCARADAS.
-    ///
-    /// Con eso, la primera operación de coma flotante inexacta levanta #XM. Y
-    /// lo es casi cualquiera: `"0.7".parse::<f32>()` compila a un `vdivss` en
-    /// `core::num::dec2flt`, que es justo donde moría `ask` al leer
-    /// `temp=0.7` de `/etc/llm.conf`. En QEMU no se ve —TCG no entrega #XM—,
-    /// solo en la máquina de verdad.
     pub fn inicial() -> Self {
-        let mut a = Self::empty();
-        // MXCSR va en el offset 24 del área legacy; 0x1F80 = las seis
-        // excepciones enmascaradas, redondeo al más cercano.
-        a.0[24..28].copy_from_slice(&0x0000_1F80u32.to_le_bytes());
-        // MXCSR_MASK (offset 28): 0 haría que `xrstor` rechazara bits válidos.
-        a.0[28..32].copy_from_slice(&0x0000_FFBFu32.to_le_bytes());
-        // XSTATE_BV (offset 512) con SSE marcado: sin el bit, `xrstor` deja el
-        // estado SSE en init pero YA ha cargado el MXCSR de arriba, que es lo
-        // que nos importa. Se marca para que la imagen sea autoconsistente.
-        a.0[512..520].copy_from_slice(&0x2u64.to_le_bytes());
-        a
+        Self(fpu_layout::initial(mode()))
     }
 }
 
-/// ¿Se puede pasar esta imagen a `xrstor` sin que la CPU levante #GP?
-///
-/// Hace falta para `sigreturn`: la imagen viene de la pila del usuario, y un
-/// #GP dentro de `xrstor` sería un fallo **del kernel**, no del proceso. Las
-/// condiciones son las del SDM para el formato estándar (no compactado):
-/// ningún bit de `XSTATE_BV` fuera de lo que restauramos, `XCOMP_BV = 0`, el
-/// resto de la cabecera a cero y ningún bit reservado en MXCSR.
+/// Validate untrusted sigreturn images before a hardware restore.
 pub fn imagen_valida(area: &[u8; 1024]) -> bool {
-    let u64_en = |off: usize| u64::from_le_bytes(area[off..off + 8].try_into().unwrap());
-    let mxcsr = u32::from_le_bytes(area[24..28].try_into().unwrap());
-    // 0xFFBF: la máscara conservadora (sin DAZ). Es la que pone `inicial`.
-    mxcsr & !0xFFBF == 0
-        && u64_en(512) & !XSAVE_MASK == 0
-        && u64_en(520) == 0
-        && area[528..576].iter().all(|&b| b == 0)
+    fpu_layout::valid(mode(), area)
 }
 
 /// # Safety
-/// XSAVE habilitado (XCR0 con x87|SSE|AVX) y `area` alineada a 64
-/// (garantizado por el tipo).
+/// FPU mode configured on this CPU, aligned destination; no mode changes.
+/// The caller must not run SIMD code before saving a live user context.
+#[inline(always)]
 pub unsafe fn save(area: &mut FpuArea) {
     unsafe {
+        match mode() {
+            Mode::Fx => core::arch::asm!(
+                "fxsave64 [{area}]",
+                area = in(reg) area.0.as_mut_ptr(), options(nostack),
+            ),
+            Mode::Xsave => core::arch::asm!(
+                "xsave64 [{area}]",
+                area = in(reg) area.0.as_mut_ptr(),
+                in("rax") XSAVE_MASK, in("rdx") 0u64, options(nostack),
+            ),
+        }
+    }
+}
+
+/// # Safety
+/// FPU mode configured; area contains a valid state in that format.
+/// No compiler-generated SIMD may run after restoring a user context
+/// before returning to the user (same requirement as the existing scheduler).
+#[inline(always)]
+pub unsafe fn restore(area: &FpuArea) {
+    unsafe {
+        match mode() {
+            Mode::Fx => core::arch::asm!(
+                "fxrstor64 [{area}]",
+                area = in(reg) area.0.as_ptr(),
+                options(nostack, readonly),
+            ),
+            Mode::Xsave => core::arch::asm!(
+                "xrstor64 [{area}]",
+                area = in(reg) area.0.as_ptr(),
+                in("rax") XSAVE_MASK, in("rdx") 0u64, options(nostack, readonly),
+            ),
+        }
+    }
+}
+
+/// Only the BSP uses this scratch; APs have independent areas via GS.
+pub static mut TIMER_FPU: FpuArea = FpuArea::empty();
+
+/// Isolated probe: compare x87 control, MXCSR and two XMM registers after
+/// saving/restoring. Use a single asm block so the compiler cannot silently
+/// reuse an XMM register between the operations. This is not a timer/SMP
+/// or userspace context-switch test.
+#[cfg(feature = "legacy-fpu-probe")]
+pub(crate) fn probe_fx() {
+    assert_eq!(mode(), Mode::Fx);
+    let initial = FpuArea::inicial();
+    let mut original = FpuArea::empty();
+    let mut saved = FpuArea::empty();
+    let first = [0x35u8; 16];
+    let last = [0xacu8; 16];
+    let mut observed = [0u8; 32];
+    let fcw = 0x077fu16;
+    let mxcsr = 0x3f80u32;
+    let mut observed_fcw = 0u16;
+    let mut observed_mxcsr = 0u32;
+    unsafe {
         core::arch::asm!(
-            "xsave64 [{area}]",
-            area = in(reg) area.0.as_mut_ptr(),
-            in("rax") XSAVE_MASK,
-            in("rdx") 0u64,
+            "fxsave64 [{original}]",
+            "fxrstor64 [{initial}]",
+            "movdqu xmm0, [{first}]",
+            "movdqu xmm15, [{last}]",
+            "fldcw [{fcw}]",
+            "ldmxcsr [{mxcsr}]",
+            "fxsave64 [{saved}]",
+            "pxor xmm0, xmm0",
+            "pxor xmm15, xmm15",
+            "fxrstor64 [{initial}]",
+            "fxrstor64 [{saved}]",
+            "movdqu [{observed}], xmm0",
+            "movdqu [{observed} + 16], xmm15",
+            "fnstcw [{observed_fcw}]",
+            "stmxcsr [{observed_mxcsr}]",
+            "fxrstor64 [{original}]",
+            original = in(reg) original.0.as_mut_ptr(),
+            initial = in(reg) initial.0.as_ptr(),
+            first = in(reg) first.as_ptr(),
+            last = in(reg) last.as_ptr(),
+            fcw = in(reg) &fcw,
+            mxcsr = in(reg) &mxcsr,
+            saved = in(reg) saved.0.as_mut_ptr(),
+            observed = in(reg) observed.as_mut_ptr(),
+            observed_fcw = in(reg) &mut observed_fcw,
+            observed_mxcsr = in(reg) &mut observed_mxcsr,
             options(nostack),
         );
     }
+    assert!(imagen_valida(&saved.0));
+    assert_eq!(observed[..16], first);
+    assert_eq!(observed[16..], last);
+    assert_eq!(observed_fcw, fcw);
+    assert_eq!(observed_mxcsr, mxcsr);
 }
-
-/// # Safety
-/// `area` debe contener un estado xsave válido (o ceros = estado init).
-pub unsafe fn restore(area: &FpuArea) {
-    unsafe {
-        core::arch::asm!(
-            "xrstor64 [{area}]",
-            area = in(reg) area.0.as_ptr(),
-            in("rax") XSAVE_MASK,
-            in("rdx") 0u64,
-            options(nostack, readonly),
-        );
-    }
-}
-
-/// Buffer del timer: único porque soso es monocore y el handler corre con
-/// IF=0 (no puede anidar).
-pub static mut TIMER_FPU: FpuArea = FpuArea::empty();

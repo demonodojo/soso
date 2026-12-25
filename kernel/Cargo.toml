@@ -7,6 +7,8 @@ build = "build.rs"
 
 [features]
 default = ["drv-all"]
+# Dedicated early-stop QEMU probe; no disk, network or userspace.
+legacy-fpu-probe = []
 # Dedicated early-boot QEMU storage pool test; never a release feature.
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
 # Only for the disposable secondary-image QEMU migration test.

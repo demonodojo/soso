@@ -50,6 +50,20 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
+    if cfg!(feature = "legacy-fpu-probe") {
+        #[cfg(feature = "legacy-fpu-probe")]
+        {
+            x86_64::instructions::interrupts::disable();
+            // The test image must never continue into modern userspace,
+            // disk initialization or entropy-consuming services.
+            if !qemu::bajo_hypervisor() {
+                loop { x86_64::instructions::hlt(); }
+            }
+            arch::fpu::probe_fx();
+            println!("LEGACY_FPU_PROBE_FXSAVE_OK");
+            qemu::exit(qemu::ExitCode::Success);
+        }
+    }
     #[cfg(feature = "v12-ota")]
     ota_boot_identity::capture(boot_info);
 

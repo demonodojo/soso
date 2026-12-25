@@ -4279,9 +4279,15 @@ pub extern "C" fn timer_isr() {
         // de net::poll (la cripto clobbea XMM). Si timer_tick desaloja,
         // copia TIMER_FPU al Process; si no, se restaura aquí al salir.
         // (rax/rdx ya están salvados en los push de arriba.)
+        "cmp byte ptr [rip + {mode}], 1",
+        "je 4f",
         "mov eax, 7",
         "xor edx, edx",
         "xsave64 [rip + {fpu}]",
+        "jmp 5f",
+        "4:",
+        "fxsave64 [rip + {fpu}]",
+        "5:",
         // rdi = marco para timer_tick. rsp%16 tras los 15 pushes depende
         // del alineamiento del usuario; net::poll (cripto) exige rsp%16==8
         // al entrar en timer_tick (rsp%16==0 justo antes del call).
@@ -4297,9 +4303,15 @@ pub extern "C" fn timer_isr() {
         "3:",
         "test al, al",
         "jnz 2f",
+        "cmp byte ptr [rip + {mode}], 1",
+        "je 6f",
         "mov eax, 7",
         "xor edx, edx",
         "xrstor64 [rip + {fpu}]",
+        "jmp 7f",
+        "6:",
+        "fxrstor64 [rip + {fpu}]",
+        "7:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -4321,6 +4333,7 @@ pub extern "C" fn timer_isr() {
         rust = sym timer_tick,
         sched = sym schedule_landing,
         fpu = sym crate::arch::fpu::TIMER_FPU,
+        mode = sym crate::arch::fpu::FPU_MODE,
     )
 }
 
@@ -4353,9 +4366,15 @@ pub extern "C" fn ap_timer_isr() {
         "push r15",
         // r11 libre (ya salvado arriba): puntero al FpuArea de este core.
         "mov r11, gs:[{fpu_off}]",
+        "cmp byte ptr [rip + {mode}], 1",
+        "je 4f",
         "mov eax, 7",
         "xor edx, edx",
         "xsave64 [r11]",
+        "jmp 5f",
+        "4:",
+        "fxsave64 [r11]",
+        "5:",
         "mov rdi, rsp",
         "test rsp, 8",
         "jz 1f",
@@ -4369,9 +4388,15 @@ pub extern "C" fn ap_timer_isr() {
         "test al, al",
         "jnz 2f",
         "mov r11, gs:[{fpu_off}]",
+        "cmp byte ptr [rip + {mode}], 1",
+        "je 6f",
         "mov eax, 7",
         "xor edx, edx",
         "xrstor64 [r11]",
+        "jmp 7f",
+        "6:",
+        "fxrstor64 [r11]",
+        "7:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -4393,6 +4418,7 @@ pub extern "C" fn ap_timer_isr() {
         rust = sym ap_timer_tick,
         sched = sym ap_schedule_landing,
         fpu_off = const crate::arch::percpu::OFF_FPU_SCRATCH,
+        mode = sym crate::arch::fpu::FPU_MODE,
     )
 }
 

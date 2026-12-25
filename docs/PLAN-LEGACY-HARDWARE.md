@@ -28,9 +28,13 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
 - [ ] P0: perfil base de CPU sin AVX/FMA/F16C/RDRAND, incluyendo Sal, C y
   dependencias; fallback escalar/SSE2, despacho SIMD según CPUID/XCR0.
   Mantener perfil moderno optimizado.
-- [ ] P0: FXSAVE/FXRSTOR de 512 bytes, x87 control word 0x037f y MXCSR
-  0x1f80, timers BSP/AP, IRQ, faults, planificación, SMP, fork/clone y
-  marcos de señal (task/senal.rs). No mezclar formatos entre CPUs/procesos.
+- [x] Backend FXSAVE/FXRSTOR, estado inicial x87/MXCSR y validación del
+  formato en el marco de señales, selección común BSP/AP, ramas en los
+  dos timers. Pruebas puras de formato añadidas.
+- [ ] P0: validar el backend real en QEMU, luego habilitarlo en un perfil
+  completo sin AVX/RDRAND y probar preempción, IRQ, faults, planificación,
+  SMP, fork/clone y señales. El perfil moderno sigue siendo obligatorio
+  fuera de la sonda aislada; no mezclar formatos entre CPUs/procesos.
 - [ ] P0: entropía segura independiente de RDRAND; revisar SSH, TLS,
   getrandom, ASLR, boot ID y /dev/random. Fallar cerrado mientras no haya
   entropía acreditada; nunca sustituirla por reloj o PRNG sin semilla.
@@ -93,3 +97,24 @@ requiere marcador de kernel, montaje GPT live y banner de sosh; ni el mero
 arranque del cargador ni una pantalla negra cuentan. Después se repetirá con
 Nehalem, SandyBridge y Haswell cuando se eliminen las dependencias de CPU.
 No se han ejecutado estas pruebas todavía.
+
+### Backend FPU (implementación inicial, no validada)
+
+`fpu_layout.rs` define el mismo almacenamiento de 1024 bytes para ambos
+formatos, con área legacy de 512 bytes, FCW 0x037f y MXCSR 0x1f80. El formato
+FX exige una extensión vacía; XSAVE conserva la validación previa. Se
+selecciona un formato global antes de interrupciones y se comprueba que
+los AP coincidan; el temporizador BSP y el de cada AP eligen la instrucción
+sin pasar por Rust antes de salvar XMM. Las rutas Rust de IRQ/fault,
+planificación y fork/clone pasan por el backend común. El perfil normal
+sigue exigiendo AVX2/FMA/F16C/RDRAND; no se ha habilitado un arranque general
+Nehalem. El nuevo feature de prueba `legacy-fpu-probe` fuerza FX y sale
+antes de iniciar disco, SMP, red y userspace; no es una imagen distribuible.
+Comprueba FCW, MXCSR, XMM0 y XMM15 en una secuencia indivisible de asm.
+
+```sh
+cargo test -p xtask fpu_layout::tests
+```
+
+Falta ejecutar estas pruebas y añadir el ejecutor aislado de la sonda. No
+se considera comprobada la preservación por preempción/SMP ni el estado YMM.

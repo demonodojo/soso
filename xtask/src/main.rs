@@ -20,6 +20,10 @@ mod rtl_xid;
 #[cfg(test)]
 mod heap_hueco;
 
+#[cfg(test)]
+#[path = "../../kernel/src/arch/fpu_layout.rs"]
+mod fpu_layout;
+
 mod sal;
 mod pkg_pack;
 mod legacy_hybrid;
