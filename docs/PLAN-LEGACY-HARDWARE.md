@@ -20,6 +20,8 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
 
 - [x] Selector QEMU CPU para run y shards de integración y tests unitarios.
 - [x] Diagnóstico CPUID explícito del perfil actual, guardando leaf 7.
+- [x] Prototipo de imagen híbrida separado para QEMU (`prepare-legacy-hybrid`),
+  con validación estricta de GPT y MBR, identidad de kernel, p5/p6 adicionales.
 - [ ] P0: imagen híbrida BIOS/UEFI con GPT, índices 1–4, alineación y ESP
   intactos. Resolver límite del ELF BIOS. Comprobar GPT primaria/secundaria,
   actualizaciones parciales e instalación sin pérdida de datos.
@@ -55,3 +57,16 @@ Los dos últimos comandos son reproductores del fallo actual, no se esperan
 verdes. El selector no cambia los tests especializados con comandos QEMU
 propios. No ocultar fallos añadiendo features artificialmente. Conservar
 max por defecto y no relajar las pruebas existentes.
+
+## Prototipo híbrido aislado (no flasheable)
+
+`bootloader` 0.11.15: [src/mbr.rs](https://github.com/rust-osdev/bootloader/blob/v0.11.15/src/mbr.rs), [stage 1](https://github.com/rust-osdev/bootloader/blob/v0.11.15/bios/boot_sector/src/main.rs), [stage 2](https://github.com/rust-osdev/bootloader/blob/v0.11.15/bios/stage-2/src/main.rs). Stage 1 consume la entrada MBR 0; stage 2 busca tipo 0x20 y usa la siguiente entrada FAT. El MBR protector ordinario es incompatible con esa lectura. La ESP live tiene un kernel rellenado a 64 MiB; por eso el prototipo mantiene una FAT BIOS independiente, sin padding adicional.
+
+```sh
+cargo test -p xtask legacy_hybrid::tests
+# Requiere ambas imágenes de la misma compilación (package-usb-live), mtools.
+cargo xtask prepare-legacy-hybrid target/soso-bios.img \\
+  target/usb-live/soso-live.img target/usb-live/legacy-qemu.img --qemu-only
+```
+
+La copia regular nueva conserva p1-p4 byte a byte, amplía el fichero, añade p5 stage 2 y p6 FAT BIOS después del espacio original, mueve la GPT de respaldo y construye un MBR híbrido con alias para p5/p6 y protector de p1-p4. Rechaza imágenes con GPT discrepante, geometría fuera de 32 bits, kernel distinto y destino existente. No reutiliza el USB original ni escribe dispositivos. No se debe conectar simultáneamente la imagen fuente (GUIDs existentes preservados). La ubicación alta de la FAT BIOS es experimental y podría no ser aceptada por PhoenixBIOS; el diseño final debería reservar espacio bajo LBA desde el empaquetado. El instalador, resize, OTA y actualizaciones parciales **no están preparados para este formato**. No usarlo para hardware. La compatibilidad del cargador y del kernel con SeaBIOS/OVMF aún se debe probar; el límite de tamaño del ELF BIOS no se ha resuelto.

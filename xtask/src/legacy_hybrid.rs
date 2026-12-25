@@ -1,0 +1,393 @@
+//! Experimental hybrid image, regular files only. Not a flash/install/update
+//! format: the upstream BIOS stage 1 reads MBR slot 0, and stage 2 expects a
+//! 0x20 entry immediately followed by FAT. Preserve the existing GPT p1-p4
+//! and the padded UEFI kernel; append the unmodified BIOS payload as p5-p6.
+//! See docs/PLAN-LEGACY-HARDWARE.md for the unsupported operations.
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::process::Command;
+
+use gptdisk::{self as gpt, Guid, Header};
+
+const SECTOR: u64 = 512;
+const ALIGN: u64 = 2048;
+const MBR_LIMIT: u64 = 1u64 << 32;
+type Result<T> = std::result::Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String { e.to_string() }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Extent { first: u64, count: u64 }
+
+impl Extent {
+    fn end(self) -> Result<u64> {
+        if self.count == 0 { return Err("empty extent".into()); }
+        self.first.checked_add(self.count).ok_or_else(|| "extent overflow".into())
+    }
+    fn last(self) -> Result<u64> { Ok(self.end()? - 1) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    stage2: Extent,
+    fat: Extent,
+    disk_sectors: u64,
+    backup_entries: u64,
+}
+
+fn aligned(value: u64) -> Result<u64> {
+    Ok(value.checked_add(ALIGN - 1).ok_or("alignment overflow")? / ALIGN * ALIGN)
+}
+
+fn plan(old_sectors: u64, stage2: u64, fat: u64, entries_sectors: u64) -> Result<Layout> {
+    if old_sectors < 68 || entries_sectors == 0 || stage2 == 0 || fat == 0 {
+        return Err("invalid source geometry".into());
+    }
+    let stage2 = Extent { first: aligned(old_sectors)?, count: stage2 };
+    let fat = Extent { first: aligned(stage2.end()?)?, count: fat };
+    let backup_entries = fat.end()?;
+    let disk_sectors = backup_entries.checked_add(entries_sectors)
+        .and_then(|n| n.checked_add(1)).ok_or("disk size overflow")?;
+    if disk_sectors > MBR_LIMIT { return Err("hybrid image exceeds 32-bit MBR LBA".into()); }
+    Ok(Layout { stage2, fat, disk_sectors, backup_entries })
+}
+
+fn read_at(file: &mut File, lba: u64, buf: &mut [u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(lba.checked_mul(SECTOR).ok_or("LBA overflow")?)).map_err(err)?;
+    file.read_exact(buf).map_err(err)
+}
+
+fn write_at(file: &mut File, lba: u64, buf: &[u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(lba.checked_mul(SECTOR).ok_or("LBA overflow")?)).map_err(err)?;
+    file.write_all(buf).map_err(err)
+}
+
+fn sectors(file: &File) -> Result<u64> {
+    let m = file.metadata().map_err(err)?;
+    if !m.is_file() || m.len() == 0 || m.len() % SECTOR != 0 {
+        return Err("expected non-empty sector-aligned regular image file".into());
+    }
+    Ok(m.len() / SECTOR)
+}
+
+fn entry(mbr: &[u8; 512], slot: usize) -> &[u8] {
+    &mbr[446 + 16 * slot..462 + 16 * slot]
+}
+fn extent(e: &[u8]) -> Extent {
+    Extent {
+        first: u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64,
+        count: u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64,
+    }
+}
+fn signature(mbr: &[u8; 512]) -> bool { mbr[510..512] == [0x55, 0xaa] }
+fn empty(e: &[u8]) -> bool { e.iter().all(|&b| b == 0) }
+
+fn bios_extents(mbr: &[u8; 512], size: u64) -> Result<(Extent, Extent)> {
+    // Exact layout from bootloader 0.11.15 src/mbr.rs. Do not treat arbitrary
+    // MBR images as bootloader binaries or accept unexpected partitions.
+    let a = entry(mbr, 0);
+    let b = entry(mbr, 1);
+    if !signature(mbr) || a[0] != 0x80 || a[4] != 0x20
+        || b[0] != 0x80 || b[4] != 0x0c
+        || !empty(entry(mbr, 2)) || !empty(entry(mbr, 3))
+    {
+        return Err("unexpected bootloader 0.11.15 BIOS MBR".into());
+    }
+    let stage2 = extent(a);
+    let fat = extent(b);
+    if stage2.first != 1 || stage2.count > 1024
+        || stage2.end()? != fat.first || fat.end()? != size
+    {
+        return Err("invalid BIOS payload bounds".into());
+    }
+    Ok((stage2, fat))
+}
+
+fn put_mbr_entry(mbr: &mut [u8; 512], slot: usize, active: bool, tag: u8, span: Extent) -> Result<()> {
+    let first = u32::try_from(span.first).map_err(err)?;
+    let count = u32::try_from(span.count).map_err(err)?;
+    if span.end()? > MBR_LIMIT { return Err("MBR entry exceeds address space".into()); }
+    let off = 446 + slot * 16;
+    let e = &mut mbr[off..off+16];
+    e.fill(0);
+    e[0] = if active { 0x80 } else { 0 };
+    // CHS saturated; bootloader uses INT 13h extended LBA reads.
+    e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    e[4] = tag;
+    e[5..8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    e[8..12].copy_from_slice(&first.to_le_bytes());
+    e[12..16].copy_from_slice(&count.to_le_bytes());
+    Ok(())
+}
+
+fn hybrid_mbr(bios: &[u8; 512], layout: Layout) -> Result<[u8; 512]> {
+    let mut mbr = *bios;
+    mbr[446..510].fill(0);
+    // Upstream stage 1 uses slot 0, not the first active entry. Stage 2
+    // locates type 0x20 then consumes the NEXT slot as its FAT partition.
+    put_mbr_entry(&mut mbr, 0, true, 0x20, layout.stage2)?;
+    put_mbr_entry(&mut mbr, 1, true, 0x0c, layout.fat)?;
+    // The protective range covers the original GPT and all p1-p4, stopping
+    // before the aliases. This is intentionally a hybrid, not a pure PMBR.
+    put_mbr_entry(&mut mbr, 2, false, 0xee,
+        Extent { first: 1, count: layout.stage2.first - 1 })?;
+    Ok(mbr)
+}
+
+struct Table {
+    header: Header,
+    entries: Vec<u8>,
+    backup: Header,
+}
+
+fn read_table(file: &mut File, size: u64) -> Result<Table> {
+    let mut p = [0; 512];
+    let mut b = [0; 512];
+    let end = size.checked_sub(1).ok_or("empty GPT")?;
+    read_at(file, 1, &mut p)?;
+    read_at(file, end, &mut b)?;
+    let header = gpt::validate_header(&p, size, 1).map_err(err)?;
+    let backup = gpt::validate_header(&b, size, end).map_err(err)?;
+    let mut entries = vec![0; header.entries_sectors() as usize * 512];
+    let mut mirror = vec![0; backup.entries_sectors() as usize * 512];
+    read_at(file, header.entries_lba, &mut entries)?;
+    read_at(file, backup.entries_lba, &mut mirror)?;
+    gpt::validate_entries(&p, &header, &entries).map_err(err)?;
+    gpt::validate_entries(&b, &backup, &mirror).map_err(err)?;
+    gpt::validate_mirror(&header, &entries, &backup, &mirror).map_err(err)?;
+    Ok(Table { header, entries, backup })
+}
+
+const ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+const LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+const DATA: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+const BIOS_BOOT: &str = "21686148-6449-6E6F-744E-656564454649";
+
+fn live_esp(table: &Table) -> Result<u64> {
+    if table.header.num_entries < 6 || gpt::used_count(&table.entries, &table.header) != 4 {
+        return Err("expected exactly four live GPT partitions".into());
+    }
+    for (i, kind) in [ESP, LINUX, LINUX, DATA].iter().enumerate() {
+        let e = gpt::entry(&table.entries, &table.header, i).ok_or("missing live GPT entry")?;
+        if gpt::entry_type(e) != Guid::parse(kind).unwrap() {
+            return Err(format!("unexpected live partition type p{}", i+1));
+        }
+    }
+    Ok(gpt::entry_first_lba(gpt::entry(&table.entries, &table.header, 0).unwrap()))
+}
+
+fn new_guid() -> Result<Guid> {
+    // Host-only GPT identifiers. Not a source of entropy for the guest.
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(err)?;
+    bytes[7] = (bytes[7] & 15) | 0x40;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    Ok(Guid(bytes))
+}
+
+fn add_partition(table: &mut Table, slot: usize, kind: &str, name: &str, span: Extent) -> Result<()> {
+    let e = gpt::entry_mut(&mut table.entries, &table.header, slot).ok_or("missing GPT slot")?;
+    if gpt::entry_used(e) { return Err("GPT slot is already occupied".into()); }
+    e.fill(0);
+    e[0..16].copy_from_slice(&Guid::parse(kind).ok_or("bad GPT type")?.0);
+    e[16..32].copy_from_slice(&new_guid()?.0);
+    gpt::set_entry_first_lba(e, span.first);
+    gpt::set_entry_last_lba(e, span.last()?);
+    for (i, ch) in name.encode_utf16().take(36).enumerate() {
+        e[56 + 2*i..58 + 2*i].copy_from_slice(&ch.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn extract_kernel(path: &Path, lba: u64) -> Result<Vec<u8>> {
+    let spec = format!("{}@@{}", path.display(), lba.checked_mul(SECTOR).ok_or("FAT offset overflow")?);
+    let out = Command::new("mcopy").env("MTOOLS_SKIP_CHECK", "1")
+        .args(["-i", &spec, "::kernel-x86_64", "-"]).output().map_err(err)?;
+    if !out.status.success() {
+        return Err(format!("cannot read kernel from {}: {}", path.display(),
+            String::from_utf8_lossy(&out.stderr)));
+    }
+    if out.stdout.len() > crate::package_live::LIVE_KERNEL_SLOT || !out.stdout.starts_with(b"\x7fELF") {
+        return Err("invalid or oversized kernel file".into());
+    }
+    Ok(out.stdout)
+}
+
+fn same_kernel(bios: &[u8], uefi: &[u8]) -> bool {
+    !bios.is_empty() && uefi.starts_with(bios) && uefi[bios.len()..].iter().all(|&x| x == 0)
+}
+
+fn copy_extent(src: &mut File, dst: &mut File, from: u64, to: u64, count: u64) -> Result<()> {
+    src.seek(SeekFrom::Start(from * SECTOR)).map_err(err)?;
+    dst.seek(SeekFrom::Start(to * SECTOR)).map_err(err)?;
+    let bytes = count.checked_mul(SECTOR).ok_or("copy overflow")?;
+    let mut reader = src.take(bytes);
+    if io::copy(&mut reader, dst).map_err(err)? != bytes {
+        return Err("truncated source extent".into());
+    }
+    Ok(())
+}
+
+fn copy_sparse(src: &mut File, dst: &mut File, size: u64) -> Result<()> {
+    src.seek(SeekFrom::Start(0)).map_err(err)?;
+    dst.seek(SeekFrom::Start(0)).map_err(err)?;
+    let mut buf = vec![0u8; 1024*1024];
+    let mut left = size;
+    while left != 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        src.read_exact(&mut buf[..n]).map_err(err)?;
+        if buf[..n].iter().all(|&b| b == 0) {
+            dst.seek(SeekFrom::Current(n as i64)).map_err(err)?;
+        } else {
+            dst.write_all(&buf[..n]).map_err(err)?;
+        }
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+pub fn prepare(bios_path: &Path, live_path: &Path, output: &Path) -> Result<()> {
+    let mut bios = File::open(bios_path).map_err(err)?;
+    let mut live = File::open(live_path).map_err(err)?;
+    let bios_size = sectors(&bios)?;
+    let live_size = sectors(&live)?;
+    let mut bios_mbr = [0u8; 512];
+    let mut pmbr = [0u8; 512];
+    read_at(&mut bios, 0, &mut bios_mbr)?;
+    read_at(&mut live, 0, &mut pmbr)?;
+    let (src_stage2, src_fat) = bios_extents(&bios_mbr, bios_size)?;
+    if !signature(&pmbr) || entry(&pmbr, 0)[4] != 0xee
+        || extent(entry(&pmbr, 0)).first != 1
+        || extent(entry(&pmbr, 0)).count != (live_size-1).min(u32::MAX as u64)
+        || (1..4).any(|i| !empty(entry(&pmbr, i)))
+    {
+        return Err("expected an ordinary protective MBR on the live source".into());
+    }
+    let mut table = read_table(&mut live, live_size)?;
+    let esp_lba = live_esp(&table)?;
+    let layout = plan(live_size, src_stage2.count, src_fat.count, table.header.entries_sectors())?;
+    let original_entries = table.entries.clone();
+    let kernel = extract_kernel(bios_path, src_fat.first)?;
+    let esp_kernel = extract_kernel(live_path, esp_lba)?;
+    if !same_kernel(&kernel, &esp_kernel) {
+        return Err("BIOS and UEFI kernels differ: use images from the same package build".into());
+    }
+    if kernel.len() >= 30*1024*1024 {
+        eprintln!("warning: BIOS kernel {} bytes; historical loader size limit remains unresolved", kernel.len());
+    }
+    drop(kernel);
+    drop(esp_kernel);
+    let old_backup = table.backup.entries_lba;
+    add_partition(&mut table, 4, BIOS_BOOT, "SOSOBIOS2", layout.stage2)?;
+    add_partition(&mut table, 5, DATA, "SOSOBIOSFAT", layout.fat)?;
+    table.header.alternate_lba = layout.disk_sectors - 1;
+    table.header.last_usable = layout.backup_entries - 1;
+    table.backup.my_lba = layout.disk_sectors - 1;
+    table.backup.entries_lba = layout.backup_entries;
+    table.backup.last_usable = table.header.last_usable;
+    let primary = table.header.render(&table.entries);
+    let backup = table.backup.render(&table.entries);
+    gpt::validate_entries(&primary, &table.header, &table.entries).map_err(err)?;
+    gpt::validate_entries(&backup, &table.backup, &table.entries).map_err(err)?;
+    gpt::validate_mirror(&table.header, &table.entries, &table.backup, &table.entries).map_err(err)?;
+    let mbr = hybrid_mbr(&bios_mbr, layout)?;
+
+    // Never open an existing target, device or symlink for writing.
+    let mut dst = OpenOptions::new().read(true).write(true).create_new(true).open(output).map_err(err)?;
+    let result = (|| -> Result<()> {
+        copy_sparse(&mut live, &mut dst, live_size * SECTOR)?;
+        dst.set_len(layout.disk_sectors * SECTOR).map_err(err)?;
+        // Old backup GPT is now unallocated; remove it rather than leave a
+        // stale recovery header. It was validated to lie after all old partitions.
+        let old_backup_len = usize::try_from((live_size-old_backup)*SECTOR).map_err(err)?;
+        // The standard table is small; avoid allocating the whole free tail
+        // of a pathological but otherwise valid GPT.
+        if old_backup_len > 4*1024*1024 { return Err("unexpected old backup GPT gap".into()); }
+        write_at(&mut dst, old_backup, &vec![0; old_backup_len])?;
+        copy_extent(&mut bios, &mut dst, src_stage2.first, layout.stage2.first, src_stage2.count)?;
+        copy_extent(&mut bios, &mut dst, src_fat.first, layout.fat.first, src_fat.count)?;
+        write_at(&mut dst, table.header.entries_lba, &table.entries)?;
+        write_at(&mut dst, 1, &primary)?;
+        write_at(&mut dst, table.backup.entries_lba, &table.entries)?;
+        write_at(&mut dst, table.backup.my_lba, &backup)?;
+        write_at(&mut dst, 0, &mbr)?;
+        dst.sync_all().map_err(err)?;
+        let observed = read_table(&mut dst, layout.disk_sectors)?;
+        let original_len = 4*table.header.entry_size as usize;
+        if observed.entries[..original_len] != original_entries[..original_len]
+            || observed.entries != table.entries || observed.header != table.header
+            || observed.backup != table.backup
+        {
+            return Err("read-back GPT mismatch".into());
+        }
+        let mut observed_mbr = [0; 512];
+        read_at(&mut dst, 0, &mut observed_mbr)?;
+        if observed_mbr != mbr { return Err("read-back MBR mismatch".into()); }
+        Ok(())
+    })();
+    drop(dst);
+    if let Err(e) = result {
+        if let Err(cleanup) = std::fs::remove_file(output) {
+            return Err(format!("{e}; could not remove incomplete output: {cleanup}"));
+        }
+        return Err(e);
+    }
+    println!("QEMU-only hybrid candidate: {} ({} bytes)", output.display(), layout.disk_sectors*SECTOR);
+    println!("p5 BIOS stage 2: {:?}; p6 BIOS FAT: {:?}", layout.stage2, layout.fat);
+    println!("NOT for flash, install, OTA or use beside the original disk image.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn source_mbr() -> [u8; 512] {
+        let mut m = [0; 512];
+        m[510..].copy_from_slice(&[0x55, 0xaa]);
+        put_mbr_entry(&mut m, 0, true, 0x20, Extent { first: 1, count: 32 }).unwrap();
+        put_mbr_entry(&mut m, 1, true, 0x0c, Extent { first: 33, count: 4096 }).unwrap();
+        m
+    }
+    #[test]
+    fn bios_source_contract_is_strict() {
+        let mut m = source_mbr();
+        assert_eq!(bios_extents(&m, 4129).unwrap().1.first, 33);
+        assert!(bios_extents(&m, 4128).is_err());
+        m[446+4] = 0xee;
+        assert!(bios_extents(&m, 4129).is_err());
+    }
+    #[test]
+    fn appended_layout_keeps_old_disk_and_both_aliases_disjoint() {
+        let p = plan(100_001, 32, 4096, 32).unwrap();
+        assert!(p.stage2.first >= 100_001);
+        assert_eq!(p.stage2.first % ALIGN, 0);
+        assert_eq!(p.fat.first % ALIGN, 0);
+        assert!(p.stage2.end().unwrap() <= p.fat.first);
+        assert_eq!(p.fat.end().unwrap(), p.backup_entries);
+        assert_eq!(p.disk_sectors, p.backup_entries + 33);
+        let m = hybrid_mbr(&source_mbr(), p).unwrap();
+        assert_eq!(entry(&m, 0)[4], 0x20);
+        assert_eq!(entry(&m, 1)[4], 0x0c);
+        assert_eq!(entry(&m, 2)[4], 0xee);
+        assert_eq!(extent(entry(&m, 0)), p.stage2);
+        assert_eq!(extent(entry(&m, 1)), p.fat);
+        assert_eq!(extent(entry(&m, 2)).end().unwrap(), p.stage2.first);
+        assert!(signature(&m));
+    }
+    #[test]
+    fn refuses_oversized_and_wrapping_layouts() {
+        assert!(plan(MBR_LIMIT, 1, 1, 32).is_err());
+        assert!(plan(u64::MAX, 1, 1, 32).is_err());
+        assert!(plan(100, 0, 1, 32).is_err());
+        assert!(plan(100, 1, u64::MAX, 32).is_err());
+    }
+    #[test]
+    fn kernel_identity_allows_only_zero_padding() {
+        assert!(same_kernel(b"ELF", b"ELF"));
+        assert!(same_kernel(b"ELF", b"ELF\0\0"));
+        assert!(!same_kernel(b"ELF", b"ELF\0x"));
+        assert!(!same_kernel(b"ELF", b"EL"));
+        assert!(!same_kernel(b"", b"\0"));
+    }
+}

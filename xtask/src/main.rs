@@ -22,6 +22,7 @@ mod heap_hueco;
 
 mod sal;
 mod pkg_pack;
+mod legacy_hybrid;
 
 fn main() {
     as_user::restore_invoking_env();
@@ -100,6 +101,21 @@ fn main() {
         }
         "package-usb-live" => {
             package_live::run();
+        }
+        "prepare-legacy-hybrid" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [bios, live, output, confirmation] = args.as_slice() else {
+                eprintln!("uso: cargo xtask prepare-legacy-hybrid BIOS.img LIVE.img OUTPUT.img --qemu-only");
+                exit(2);
+            };
+            if confirmation != "--qemu-only" {
+                eprintln!("prepare-legacy-hybrid: requiere --qemu-only");
+                exit(2);
+            }
+            if let Err(e) = legacy_hybrid::prepare(Path::new(bios), Path::new(live), Path::new(output)) {
+                eprintln!("prepare-legacy-hybrid: {e}");
+                exit(1);
+            }
         }
         "install-disk" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
