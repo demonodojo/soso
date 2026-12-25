@@ -39,6 +39,8 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
   xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
+- [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,
+  con virtio o USB xHCI, overlay temporal, logs nuevos y gate hasta sosh.
 - [ ] Matriz CI SeaBIOS y OVMF, Nehalem, SandyBridge, Haswell y max con
   la misma imagen híbrida: llegar a sosh; SIMD, SMP 1/2/4, señales,
   USB, SATA desechable y regresión UEFI/ROG.
@@ -70,3 +72,24 @@ cargo xtask prepare-legacy-hybrid target/soso-bios.img \\
 ```
 
 La copia regular nueva conserva p1-p4 byte a byte, amplía el fichero, añade p5 stage 2 y p6 FAT BIOS después del espacio original, mueve la GPT de respaldo y construye un MBR híbrido con alias para p5/p6 y protector de p1-p4. Rechaza imágenes con GPT discrepante, geometría fuera de 32 bits, kernel distinto y destino existente. No reutiliza el USB original ni escribe dispositivos. No se debe conectar simultáneamente la imagen fuente (GUIDs existentes preservados). La ubicación alta de la FAT BIOS es experimental y podría no ser aceptada por PhoenixBIOS; el diseño final debería reservar espacio bajo LBA desde el empaquetado. El instalador, resize, OTA y actualizaciones parciales **no están preparados para este formato**. No usarlo para hardware. La compatibilidad del cargador y del kernel con SeaBIOS/OVMF aún se debe probar; el límite de tamaño del ELF BIOS no se ha resuelto.
+
+### Prueba de arranque del prototipo (todavía sin resultados)
+
+```sh
+# Primero max, para aislar el cargador; después el perfil Nehalem.
+for fw in bios uefi; do
+  for bus in virtio usb; do
+    SOSO_QEMU_CPU=max cargo xtask test-legacy-hybrid \\
+      target/usb-live/legacy-qemu.img "target/legacy-max-$fw-$bus" "$fw" "$bus" || exit 1
+  done
+done
+```
+
+La prueba exige GPT primaria y secundaria válidas y alias MBR coincidentes,
+usa TCG, sin red ni discos extra, con snapshot temporal del único disco y
+una copia privada de OVMF_VARS. Cada directorio de evidencia debe ser nuevo.
+Se conservan los argumentos, serie y stderr, incluso en fallo. El éxito
+requiere marcador de kernel, montaje GPT live y banner de sosh; ni el mero
+arranque del cargador ni una pantalla negra cuentan. Después se repetirá con
+Nehalem, SandyBridge y Haswell cuando se eliminen las dependencias de CPU.
+No se han ejecutado estas pruebas todavía.

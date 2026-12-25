@@ -339,6 +339,126 @@ pub fn prepare(bios_path: &Path, live_path: &Path, output: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Admission check for the test harness: exact aliases of the GPT p5/p6,
+/// both GPT copies valid, no extra GPT/MBR entries. Never attach arbitrary
+/// disks. The source remains read-only through QEMU's temporary overlay.
+fn check_candidate(file: &mut File) -> Result<()> {
+    let n = sectors(file)?;
+    let table = read_table(file, n)?;
+    if gpt::used_count(&table.entries, &table.header) != 6 {
+        return Err("not a six-partition hybrid candidate".into());
+    }
+    for (i, kind) in [ESP, LINUX, LINUX, DATA, BIOS_BOOT, DATA].iter().enumerate() {
+        let e = gpt::entry(&table.entries, &table.header, i).ok_or("missing GPT partition")?;
+        if gpt::entry_type(e) != Guid::parse(kind).unwrap() {
+            return Err(format!("wrong GPT type p{}", i+1));
+        }
+    }
+    let mut mbr = [0; 512];
+    read_at(file, 0, &mut mbr)?;
+    let stage = extent(entry(&mbr, 0));
+    let fat = extent(entry(&mbr, 1));
+    let protect = extent(entry(&mbr, 2));
+    if !signature(&mbr) || entry(&mbr, 0)[4] != 0x20 || entry(&mbr, 1)[4] != 0x0c
+        || entry(&mbr, 0)[0] != 0x80 || entry(&mbr, 1)[0] != 0x80
+        || entry(&mbr, 2)[4] != 0xee || entry(&mbr, 2)[0] != 0
+        || !empty(entry(&mbr, 3)) || protect.first != 1
+        || protect.end()? != stage.first || stage.end()? > fat.first
+        || fat.end()? > table.backup.entries_lba
+    {
+        return Err("invalid candidate MBR".into());
+    }
+    for (i, span) in [(4, stage), (5, fat)] {
+        let e = gpt::entry(&table.entries, &table.header, i).ok_or("missing BIOS GPT entry")?;
+        if gpt::entry_first_lba(e) != span.first || gpt::entry_last_lba(e) != span.last()? {
+            return Err("BIOS MBR/GPT geometry disagrees".into());
+        }
+    }
+    for i in 0..4 {
+        let e = gpt::entry(&table.entries, &table.header, i).unwrap();
+        if gpt::entry_last_lba(e) >= stage.first {
+            return Err("protective entry does not cover original live partitions".into());
+        }
+    }
+    Ok(())
+}
+
+fn qemu_path(path: &Path) -> Result<String> {
+    let s = path.to_str().ok_or("QEMU path is not UTF-8")?;
+    // Escape the comma separator used by QEMU -drive.
+    Ok(s.replace(',', ",,"))
+}
+
+fn reached_shell(serial: &str) -> bool {
+    serial.contains("SOSO_KERNEL_SYMBOL kernel_main=")
+        && serial.contains("live: GPT backend=")
+        && serial.contains("sosh —")
+}
+
+pub fn test_boot(image: &Path, logdir: &Path, firmware: &str, transport: &str) -> Result<()> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if !matches!(firmware, "bios" | "uefi") || !matches!(transport, "virtio" | "usb") {
+        return Err("expected bios|uefi and virtio|usb".into());
+    }
+    let image = image.canonicalize().map_err(err)?;
+    check_candidate(&mut File::open(&image).map_err(err)?)?;
+    // Fresh evidence only; never accept an old serial log or overwrite one.
+    std::fs::create_dir(logdir).map_err(err)?;
+    let logdir = logdir.canonicalize().map_err(err)?;
+    let serial = logdir.join("serial.log");
+    let stderr = File::create(logdir.join("qemu.stderr")).map_err(err)?;
+    let stdout = File::create(logdir.join("qemu.stdout")).map_err(err)?;
+    let cpu = super::qemu_cpu();
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-accel", "tcg", "-cpu", &cpu,
+        "-m", "2G", "-smp", "2", "-display", "none", "-monitor", "none",
+        "-no-reboot", "-nic", "none", "-boot", "strict=on"]);
+    if firmware == "uefi" {
+        let (code, vars) = super::ovmf_paths().ok_or("OVMF code/vars not found")?;
+        let private_vars = logdir.join("OVMF_VARS.fd");
+        std::fs::copy(vars, &private_vars).map_err(err)?;
+        qemu.args(["-drive", &format!("if=pflash,format=raw,readonly=on,file={}", qemu_path(&code)?),
+            "-drive", &format!("if=pflash,format=raw,file={}", qemu_path(&private_vars)?)]);
+    }
+    qemu.args(["-drive", &format!("file={},format=raw,if=none,id=live0,snapshot=on", qemu_path(&image)?)]);
+    if transport == "usb" {
+        qemu.args(["-device", "qemu-xhci,id=xhci",
+            "-device", "usb-storage,bus=xhci.0,drive=live0,bootindex=1"]);
+    } else {
+        qemu.args(["-device", "virtio-blk-pci,drive=live0,bootindex=1"]);
+    }
+    // Unlike -drive, the serial file backend does not parse a comma list.
+    qemu.args(["-serial", &format!("file:{}", serial.display())]);
+    qemu.stdin(Stdio::null()).stdout(Stdio::from(stdout)).stderr(Stdio::from(stderr));
+    std::fs::write(logdir.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
+    println!("legacy hybrid boot: firmware={firmware} transport={transport} CPU={cpu}");
+    let mut child = qemu.spawn().map_err(err)?;
+    let result = (|| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let text = std::fs::read(&serial).map(|s| String::from_utf8_lossy(&s).into_owned())
+                .unwrap_or_default();
+            if reached_shell(&text) { return Ok(()); }
+            if let Some(status) = child.try_wait().map_err(err)? {
+                return Err(format!("QEMU exited before reaching live sosh: {status}"));
+            }
+            if Instant::now() >= deadline {
+                return Err("timeout before reaching live sosh".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })();
+    // Always reap the child even if polling or the guest fails.
+    let _ = child.kill();
+    child.wait().map_err(err)?;
+    println!("legacy hybrid evidence: {}", logdir.display());
+    result?;
+    println!("PASS: kernel, live GPT and sosh reached");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +501,13 @@ mod tests {
         assert!(plan(u64::MAX, 1, 1, 32).is_err());
         assert!(plan(100, 0, 1, 32).is_err());
         assert!(plan(100, 1, u64::MAX, 32).is_err());
+    }
+    #[test]
+    fn shell_gate_requires_kernel_live_gpt_and_userspace() {
+        assert!(!reached_shell("SOSO_KERNEL_SYMBOL kernel_main=0x1000"));
+        assert!(!reached_shell("live: GPT backend=Virtio0\nsosh —"));
+        assert!(!reached_shell("SOSO_KERNEL_SYMBOL kernel_main=0x1000\nsosh —"));
+        assert!(reached_shell("SOSO_KERNEL_SYMBOL kernel_main=0x1000\nlive: GPT backend=Virtio0\nsosh —"));
     }
     #[test]
     fn kernel_identity_allows_only_zero_padding() {

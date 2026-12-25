@@ -117,6 +117,17 @@ fn main() {
                 exit(1);
             }
         }
+        "test-legacy-hybrid" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [image, logdir, firmware, transport] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hybrid IMAGE.img LOGDIR bios|uefi virtio|usb");
+                exit(2);
+            };
+            if let Err(e) = legacy_hybrid::test_boot(Path::new(image), Path::new(logdir), firmware, transport) {
+                eprintln!("test-legacy-hybrid: {e}");
+                exit(1);
+            }
+        }
         "install-disk" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             install_disk::run(&args);
