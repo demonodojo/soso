@@ -421,3 +421,50 @@ pub fn msix_setup(
 pub fn msix_default_dest() -> u32 {
     apic::id()
 }
+
+
+/// Probe PCI configuration mechanism 1 even if ECAM is unavailable.
+/// Read configuration registers only: no BAR sizing or bus mastering.
+#[cfg(feature = "legacy-hardware-probe")]
+pub fn legacy_readonly_inventory() -> (usize, usize, usize) {
+    fn read(bus: u8, dev: u8, fun: u8, reg: u8) -> u32 {
+        legacy_io(bus, dev, fun, reg, || unsafe {
+            x86_64::instructions::port::Port::<u32>::new(0xcfc).read()
+        })
+    }
+    let (mut storage, mut usb, mut gpu) = (0, 0, 0);
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            let id0 = read(bus, dev, 0, 0);
+            if id0 as u16 == 0xffff || id0 as u16 == 0 { continue; }
+            let funcs = if read(bus, dev, 0, 0x0c) & (1 << 23) != 0 { 8 } else { 1 };
+            for fun in 0..funcs {
+                let id = read(bus, dev, fun, 0);
+                if id as u16 == 0xffff || id as u16 == 0 { continue; }
+                let revision = read(bus, dev, fun, 8);
+                let class = (revision >> 24) as u8;
+                let sub = (revision >> 16) as u8;
+                let pi = (revision >> 8) as u8;
+                let kind = match (class, sub, pi) {
+                    (1, 1, _) => { storage += 1; "IDE" }
+                    (1, 4, _) => { storage += 1; "RAID" }
+                    (1, 6, 1) => { storage += 1; "SATA-AHCI" }
+                    (1, 6, _) => { storage += 1; "SATA" }
+                    (1, 8, _) => { storage += 1; "NVMe" }
+                    (1, _, _) => { storage += 1; "storage-other" }
+                    (0x0c, 3, 0) => { usb += 1; "USB-UHCI" }
+                    (0x0c, 3, 0x10) => { usb += 1; "USB-OHCI" }
+                    (0x0c, 3, 0x20) => { usb += 1; "USB-EHCI" }
+                    (0x0c, 3, 0x30) => { usb += 1; "USB-xHCI" }
+                    (0x0c, 3, _) => { usb += 1; "USB-other" }
+                    (3, _, _) => { gpu += 1; "GPU" }
+                    _ => continue,
+                };
+                crate::println!(
+                    "LEGACY_HW_PCI {bus:02x}:{dev:02x}.{fun} {:04x}:{:04x} {class:02x}:{sub:02x}:{pi:02x} {kind}",
+                    id as u16, (id >> 16) as u16);
+            }
+        }
+    }
+    (storage, usb, gpu)
+}

@@ -40,7 +40,7 @@ unsafe fn habilitar_estado_vectorial() {
     // exercises the FX backend even on a modern CPU; no AVX user code or
     // RDRAND consumer can run in that build.
     let probe = cfg!(feature = "legacy-fpu-probe");
-    let legacy = cfg!(feature = "legacy-qemu-boot");
+    let legacy = cfg!(any(feature = "legacy-qemu-boot", feature = "legacy-hardware-probe"));
     if legacy && (f.ecx & (1 << 20) == 0 || f.edx & (1 << 24) == 0) {
         panic!("legacy: SSE4.2 and FXSAVE required");
     }

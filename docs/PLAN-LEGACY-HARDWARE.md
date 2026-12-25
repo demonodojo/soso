@@ -257,3 +257,22 @@ contratos host y dispatch escalar, sonda FX (4 casos), arranque integrado
 sigue intacto. Los jobs conservan logs y no publican imágenes ni semillas.
 Los resultados sólo se consideran válidos para el SHA efectivamente ejecutado.
 No equivale a certificar el USB híbrido, EHCI, AHCI, SAL nativo ni el Dell.
+
+### Diagnóstico físico sin montar discos
+
+`legacy-hardware-probe` permite probar BIOS, SSE/FX y el framebuffer
+recibido del bootloader sin usuarios, red, entropía, SMP, IOMMU, drivers de
+disco ni dimensionamiento de BARs. El inventario PCI usa lecturas CF8/CFC
+y muestra GPU, almacenamiento y USB con BDF/VID/DID/clase. No se graba un
+inventario en disco: en el Dell sin serie se fotografía la pantalla. Se
+detiene con HLT; en QEMU sale por isa-debug-exit. No instala nada.
+
+```sh
+cargo xtask test-legacy-hardware target/legacy-hw-probe-01
+```
+
+La prueba construye imágenes BIOS/UEFI independientes y exige framebuffer,
+controlador IDE/AHCI, GPU, xHCI y marcador final con exit 33 en q35 y
+Nehalem/pc BIOS. Es una primera prueba VESA/PCI, no un driver de disco o
+USB. No flashear hasta que las pruebas del diagnóstico pasen. El modo
+normal no cambia de perfil. El diagnóstico aún no se ha ejecutado.

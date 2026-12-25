@@ -17,6 +17,23 @@ fn probe_ok(code: Option<i32>, serial: &str) -> bool {
 }
 
 pub fn run(output: &Path) -> Result<()> {
+    run_probe(output, false)
+}
+
+pub fn run_hardware(output: &Path) -> Result<()> {
+    run_probe(output, true)
+}
+
+fn hardware_ok(code: Option<i32>, serial: &str) -> bool {
+    code == Some(33)
+        && serial.lines().any(|line| line.trim() == "LEGACY_HW_PROBE_COMPLETE")
+        && serial.lines().any(|line| line.starts_with("LEGACY_HW_FRAMEBUFFER=") && !line.contains("absent"))
+        && serial.lines().any(|line| line.starts_with("LEGACY_HW_PCI ") && line.ends_with(" GPU"))
+        && serial.lines().any(|line| line.starts_with("LEGACY_HW_PCI ") && (line.ends_with(" IDE") || line.ends_with(" SATA-AHCI")))
+        && serial.lines().any(|line| line.starts_with("LEGACY_HW_PCI ") && line.ends_with(" USB-xHCI"))
+}
+
+fn run_probe(output: &Path, hardware: bool) -> Result<()> {
     let root = super::project_root();
     let _as_user = crate::as_user::as_invoking_user_for_build(&root);
     let (ovmf_code, ovmf_vars) = super::ovmf_paths().ok_or("OVMF code/vars not found")?;
@@ -28,7 +45,8 @@ pub fn run(output: &Path) -> Result<()> {
     let mut cargo = Command::new("cargo");
     crate::as_user::apply_invoking_user(&mut cargo);
     cargo.current_dir(root.join("kernel"))
-        .args(["build", "--release", "--features", "legacy-fpu-probe"])
+        .args(["build", "--release", "--locked", "--no-default-features", "--features",
+            if hardware { "legacy-hardware-probe" } else { "legacy-fpu-probe" }])
         .arg("--target").arg(&target_spec)
         .arg("--target-dir").arg(&target_dir)
         .env("SOSO_VERSION", super::version::read_version(&root))
@@ -49,11 +67,13 @@ pub fn run(output: &Path) -> Result<()> {
     builder.create_uefi_image(&uefi).map_err(err)?;
 
     let mut failures = Vec::new();
+    let mut count = 0;
     for cpu in ["Nehalem", "max"] {
         for (firmware, image) in [("bios", &bios), ("uefi", &uefi)] {
+            count += 1;
             let name = format!("{cpu}-{firmware}");
             let dir = output.join(&name);
-            let result = run_one(&dir, cpu, firmware, image, &ovmf_code, &ovmf_vars);
+            let result = run_one(&dir, cpu, firmware, image, &ovmf_code, &ovmf_vars, hardware, "q35");
             match result {
                 Ok(()) => println!("PASS {name}"),
                 Err(e) => {
@@ -63,18 +83,27 @@ pub fn run(output: &Path) -> Result<()> {
             }
         }
     }
+    if hardware {
+        count += 1;
+        let name = "Nehalem-pc-bios";
+        if let Err(e) = run_one(&output.join(name), "Nehalem", "bios", &bios, &ovmf_code, &ovmf_vars, true, "pc") {
+            failures.push(format!("{name}: {e}"));
+        } else {
+            println!("PASS {name}");
+        }
+    }
     fs::write(output.join("result.txt"),
-        if failures.is_empty() { "PASS 4/4\n".into() } else { failures.join("\n") + "\n" }).map_err(err)?;
+        format!("PASS {}/{}\n{}\n", count - failures.len(), count, failures.join("\n"))).map_err(err)?;
     if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
 }
 
 fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
-    ovmf_code: &Path, ovmf_vars: &Path) -> Result<()> {
+    ovmf_code: &Path, ovmf_vars: &Path, hardware: bool, machine: &str) -> Result<()> {
     fs::create_dir(dir).map_err(err)?;
     let serial = dir.join("serial.log");
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-accel", "tcg", "-cpu", cpu,
-        "-m", "512M", "-smp", "1", "-display", "none", "-monitor", "none",
+    qemu.args(["-machine", machine, "-accel", "tcg", "-cpu", cpu,
+        "-m", if hardware { "2G" } else { "512M" }, "-smp", "1", "-display", "none", "-monitor", "none",
         "-no-reboot", "-nic", "none", "-boot", "strict=on",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
     if firmware == "uefi" {
@@ -86,6 +115,9 @@ fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
     qemu.args(["-drive", &format!("if=none,id=probe,format=raw,file={},snapshot=on", qemu_path(image)?),
         "-device", "virtio-blk-pci,drive=probe,bootindex=1",
         "-serial", &format!("file:{}", serial.display())]);
+    if hardware {
+        qemu.args(["-device", "qemu-xhci,id=probe-xhci"]);
+    }
     qemu.stdin(Stdio::null())
         .stdout(Stdio::from(File::create(dir.join("qemu.stdout")).map_err(err)?))
         .stderr(Stdio::from(File::create(dir.join("qemu.stderr")).map_err(err)?));
@@ -96,8 +128,10 @@ fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
         loop {
             if let Some(status) = child.try_wait().map_err(err)? {
                 let serial = String::from_utf8_lossy(&fs::read(&serial).map_err(err)?).into_owned();
-                return if probe_ok(status.code(), &serial) { Ok(()) }
-                    else { Err(format!("expected probe marker and exit 33; got {status}")) };
+                let ok = if hardware { hardware_ok(status.code(), &serial) }
+                    else { probe_ok(status.code(), &serial) };
+                return if ok { Ok(()) }
+                    else { Err(format!("expected probe evidence and exit 33; got {status}")) };
             }
             if Instant::now() >= deadline { return Err("timeout before probe completed".into()); }
             std::thread::sleep(Duration::from_millis(100));
@@ -111,6 +145,16 @@ fn run_one(dir: &Path, cpu: &str, firmware: &str, image: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hardware_gate_requires_framebuffer_and_real_inventory() {
+        let log = "LEGACY_HW_FRAMEBUFFER=1024x768 stride=1024 bpp=4\nLEGACY_HW_PCI 00:01.0 1234:1111 03:00:00 GPU\nLEGACY_HW_PCI 00:1f.2 8086:2922 01:06:01 SATA-AHCI\nLEGACY_HW_PCI 00:04.0 1b36:000d 0c:03:30 USB-xHCI\nLEGACY_HW_PROBE_COMPLETE\n";
+        assert!(hardware_ok(Some(33), log));
+        assert!(!hardware_ok(Some(33), &log.replace("GPU", "other")));
+        assert!(!hardware_ok(Some(33), &log.replace("USB-xHCI", "other")));
+        assert!(!hardware_ok(Some(33), &log.replace("SATA-AHCI", "other")));
+        assert!(!hardware_ok(Some(33), &log.replace("1024x768", "absent")));
+        assert!(!hardware_ok(Some(35), log));
+    }
     #[test]
     fn requires_both_fresh_marker_and_success_exit() {
         assert!(probe_ok(Some(33), "boot\nLEGACY_FPU_PROBE_FXSAVE_OK\r\n"));

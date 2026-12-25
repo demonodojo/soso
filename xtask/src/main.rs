@@ -149,6 +149,17 @@ fn main() {
                 exit(1);
             }
         }
+        "test-legacy-hardware" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hardware LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_fpu_probe::run_hardware(Path::new(logdir)) {
+                eprintln!("test-legacy-hardware: {e}");
+                exit(1);
+            }
+        }
         "test-legacy-fpu" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [logdir] = args.as_slice() else {
