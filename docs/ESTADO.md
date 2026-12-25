@@ -18,8 +18,9 @@ PR [#246](https://github.com/demonodojo/soso/pull/246): implementación
 candidata acumulada, alcance congelado y estabilización pendiente.
 No se acredita todavía el arranque instalado ni la migración física.
 Desde el 2026-12-23 el kernel normal (`live-usb`) arranca raíces v11 y v12
-instaladas según el superbloque; en v12, GPU deshabilitada. Se sigue
-instalando v11.
+instaladas según el superbloque. En v12, `ask`, el compositor, los modelos, el
+audio y el apagado funcionan con permisos por programa (sólo QEMU, sin NVIDIA
+real). Se sigue instalando v11.
 `soso-update convertir --experimental` convierte la raíz instalada al arrancar,
 con vuelta automática a v11 si no se acredita. Después la máquina prepara su
 ESP y recibe actualizaciones A2 con el kernel normal. Sólo probado en QEMU.

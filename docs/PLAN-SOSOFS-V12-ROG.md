@@ -529,6 +529,26 @@ también lo ejercita aunque no tenga `rustc`.
   los dos primeros pararon porque la prueba exigía un solo resultado en esos
   dos últimos casos. No se ha repetido de una vez. Matar QEMU no reproduce la
   pérdida de lo que un disco real tenga en su propia caché. Falta la placa.
+- [ ] **R6. La ROG.** Consultada por SSH el 2026-12-24, sin tocar nada: soso
+  0.5.1 (`963a62940`), raíz de 65536 MiB con 61560 libres (unos 4 GiB de datos)
+  y 12344 MiB de modelos. Hay sitio para alinear y convertir.
+  1. Suites previas a la release en verde sobre el mismo código: `test-update`,
+     `test-install`, `test-install-v12-a2` y `test-install-v12-a1`.
+  2. Publicar la release: la 0.5.1 instalada no sabe convertir. Antes, firma de
+     `soso-update` y del kernel (ver `PLAN-CAPACIDADES-SSH.md`): un kernel sin
+     claves no la exige, y convertir la ROG con uno así la dejaría sin ella.
+     CI ya no publica: deja un borrador que se firma con `release-firmar`.
+     Al probar la firma salió un fallo grave que ya estaba: recién convertida, sin
+     ninguna actualización nativa armada todavía, parar la máquina entre publicar
+     la primera operación y armarla (corte, o kernel rechazado) bloqueaba el
+     arranque siguiente. El ensayo de R5 cortaba a los 15 y 60 s, fuera de esa
+     ventana. `history.rs` admite ahora esa operación si su diario prueba que no
+     se aplicó nada; el ciclo A2 reinicia en ese punto.
+  3. Actualizar la ROG en v11 y comprobar escritorio, `ask` por GPU y red.
+  4. Copiar fuera lo que haya que conservar y convertir. Hasta que PID 1 la
+     acredite se vuelve solo a v11; después no hay vuelta.
+  5. Repetir escritorio, `ask` por GPU, red y apagado en v12, y hacer una
+     actualización A2 completa.
 
 ## SosoFS v12 A1: estabilización (2026-12-19)
 

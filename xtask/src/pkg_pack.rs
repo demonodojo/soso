@@ -406,7 +406,88 @@ fn leer_bin_sistema(root: &Path, binario: &str) -> Result<Vec<(String, Vec<u8>)>
         ]);
     }
     let elf = root.join("target/user/x86_64-soso-user/release").join(binario);
-    Ok(vec![(format!("bin/{binario}"), leer(elf)?)])
+    Ok(vec![(format!("bin/{binario}"), firmado_si_publicado(root, binario, leer(elf)?))])
+}
+
+/// Paquetes cuyo programa va firmado, y lo que la firma le permite pedir.
+const FIRMADOS: [(&str, &str); 1] = [("soso-update", "SystemUpdate")];
+
+/// El programa recién compilado, con la firma del catálogo si allí está ese
+/// mismo programa. Sin esto, cada build vería un binario distinto del publicado
+/// y subiría la versión; y la imagen llevaría sin firmar lo que ya tiene firma.
+pub fn firmado_si_publicado(root: &Path, nombre: &str, elf: Vec<u8>) -> Vec<u8> {
+    if !FIRMADOS.iter().any(|(n, _)| *n == nombre) { return elf; }
+    let dir = catalogo_repo(root).join(nombre);
+    let ultima = fs::read_dir(&dir).into_iter().flatten().flatten()
+        .filter_map(|e| semver(e.file_name().to_str()?).map(|v| (v, e.path())))
+        .max();
+    // Un paquete de un solo fichero: su pack es el propio programa.
+    match ultima.and_then(|(_, p)| fs::read(p.join("paquete.pack")).ok()) {
+        Some(pack) if soso_firma::split(&pack).is_some_and(|(cuerpo, ..)| cuerpo == elf) => pack,
+        _ => elf,
+    }
+}
+
+/// Mismo paquete, tal cual o salvo que al generado le falte la firma.
+fn mismo_paquete(nombre: &str, publicado: (&[u8], &[u8]), generado: (&[u8], &[u8])) -> bool {
+    publicado.0 == generado.0
+        || FIRMADOS.iter().any(|(n, _)| *n == nombre)
+            && soso_firma::split(publicado.1).is_some_and(|(cuerpo, ..)| cuerpo == soso_firma::body(generado.1))
+}
+
+/// Versiones que dejó el build y que HEAD no publica, o publica sin una firma
+/// que acepten las claves del repositorio.
+pub fn pendientes(root: &Path) -> Result<Vec<String>, String> {
+    let en_head = |ruta: &str| git_fichero(root, "HEAD", &format!("rootfs/share/paquetes/{ruta}"));
+    let mut faltan = Vec::new();
+    for (nombre, version, dir) in generadas(root)? {
+        let generado = (leer(&dir, "paquete.txt")?, leer(&dir, "paquete.pack")?);
+        let ruta = format!("{nombre}/{version}");
+        let publicado = en_head(&format!("{ruta}/paquete.txt")).zip(en_head(&format!("{ruta}/paquete.pack")));
+        if !publicado.is_some_and(|p| mismo_paquete(&nombre, (&p.0, &p.1), (&generado.0, &generado.1))) {
+            faltan.push(format!("{nombre} {version}"));
+        }
+    }
+    faltan.extend(sin_firma_valida(root)?.into_iter().map(|n| format!("{n} (sin firma válida)")));
+    Ok(faltan)
+}
+
+/// Programas firmables cuya última versión del catálogo no lo está con las
+/// claves del repositorio.
+pub fn sin_firma_valida(root: &Path) -> Result<Vec<&'static str>, String> {
+    let claves = soso_firma::parse_keys(&crate::firma::public_keys(root)?).unwrap_or_default();
+    let mut faltan = Vec::new();
+    for (nombre, _) in FIRMADOS {
+        let ultima = fs::read_dir(catalogo_repo(root).join(nombre)).into_iter().flatten().flatten()
+            .filter_map(|e| semver(e.file_name().to_str()?).map(|v| (v, e.path()))).max();
+        let firmado = ultima.is_some_and(|(v, dir)| leer(&dir, "paquete.pack").is_ok_and(|p| {
+            soso_firma::verify(&p, &claves).is_some_and(|c| c.is_named(nombre)
+                && c.version == (v.0 as u32, v.1 as u32, v.2 as u32))
+        }));
+        if !firmado { faltan.push(nombre); }
+    }
+    Ok(faltan)
+}
+
+fn leer(dir: &Path, fichero: &str) -> Result<Vec<u8>, String> {
+    fs::read(dir.join(fichero)).map_err(|e| format!("{}/{fichero}: {e}", dir.display()))
+}
+
+/// `(nombre, versión, directorio)` de lo que hay en la capa del build.
+fn generadas(root: &Path) -> Result<Vec<(String, String, PathBuf)>, String> {
+    let capa = capa_catalogo(root);
+    let paquetes = fs::read_dir(&capa)
+        .map_err(|_| format!("no hay {}; compila antes (cargo xtask build)", capa.display()))?;
+    let mut todas = Vec::new();
+    for pkg in paquetes.flatten().filter(|e| e.path().is_dir()) {
+        for ver in fs::read_dir(pkg.path()).map_err(|e| e.to_string())?.flatten() {
+            if !ver.path().join("paquete.txt").is_file() { continue; }
+            todas.push((pkg.file_name().to_string_lossy().into_owned(),
+                ver.file_name().to_string_lossy().into_owned(), ver.path()));
+        }
+    }
+    todas.sort();
+    Ok(todas)
 }
 
 fn empaquetar_bin_sistema(
@@ -418,6 +499,13 @@ fn empaquetar_bin_sistema(
         .map_err(|e| format!("{e}"))?;
     man.destino_sistema = true;
     Ok((man.format(), pack, man))
+}
+
+/// Catálogo de pruebas en `dir` con ese único `soso-update`.
+pub fn catalogo_de_prueba(dir: &Path, version: &str, elf: Vec<u8>) -> Result<(), String> {
+    let (man, pack, _) = empaquetar_bin_sistema("soso-update", version, &[("bin/soso-update".into(), elf)])?;
+    escribir_paquete(&dir.join("soso-update").join(version), &man, &pack)?;
+    generar_indice_en(dir, |_| true)
 }
 
 /// Con `--out` explícito: la versión mínima, sin mirar el catálogo.
@@ -773,38 +861,34 @@ fn actualizar_comandos_opencode(
 /// resultado. Una versión ya presente con otro contenido es un error: las
 /// versiones publicadas no cambian.
 pub fn publicar(root: &Path) -> Result<Vec<String>, String> {
-    let capa = capa_catalogo(root);
     let repo = catalogo_repo(root);
     let mut hechas = Vec::new();
-    let Ok(paquetes) = fs::read_dir(&capa) else {
-        return Err(format!("no hay {}; compila antes (cargo xtask build)", capa.display()));
-    };
-    let mut paquetes: Vec<_> = paquetes.flatten().filter(|e| e.path().is_dir()).collect();
-    paquetes.sort_by_key(|e| e.file_name());
-    for pkg in paquetes {
-        let nombre = pkg.file_name().to_string_lossy().into_owned();
-        let mut versiones: Vec<_> = fs::read_dir(pkg.path()).map_err(|e| e.to_string())?.flatten().collect();
-        versiones.sort_by_key(|e| e.file_name());
-        for ver in versiones {
-            let version = ver.file_name().to_string_lossy().into_owned();
-            let src = ver.path();
-            let Ok(man) = fs::read(src.join("paquete.txt")) else { continue };
-            let pack = fs::read(src.join("paquete.pack")).map_err(|e| format!("{}: {e}", src.display()))?;
-            let dst = repo.join(&nombre).join(&version);
-            match fs::read(dst.join("paquete.txt")) {
-                Ok(viejo) if viejo == man => continue,
-                Ok(_) => {
-                    return Err(format!(
-                        "{nombre} {version} ya está en {} con otro contenido; las versiones publicadas no cambian",
-                        repo.display()
-                    ))
-                }
-                Err(_) => {}
+    // La contraseña se pide sólo si hay algo que firmar.
+    let mut firmante = None;
+    for (nombre, version, src) in generadas(root)? {
+        let man = leer(&src, "paquete.txt")?;
+        let mut pack = leer(&src, "paquete.pack")?;
+        let mut man = String::from_utf8(man).map_err(|e| e.to_string())?;
+        let dst = repo.join(&nombre).join(&version);
+        if dst.join("paquete.txt").is_file() {
+            if mismo_paquete(&nombre, (&leer(&dst, "paquete.txt")?, &leer(&dst, "paquete.pack")?), (man.as_bytes(), &pack)) {
+                continue;
             }
-            let man = String::from_utf8(man).map_err(|e| e.to_string())?;
-            escribir_paquete(&dst, &man, &pack)?;
-            hechas.push(format!("{nombre} {version}"));
+            return Err(format!(
+                "{nombre} {version} ya está en {} con otro contenido; las versiones publicadas no cambian",
+                repo.display()
+            ));
         }
+        if let Some((_, permiso)) = FIRMADOS.iter().find(|(n, _)| *n == nombre) {
+            if firmante.is_none() { firmante = Some(crate::firma::Signer::open(root)?); }
+            let v = semver(&version).ok_or("versión inválida")?;
+            let v = (v.0 as u32, v.1 as u32, v.2 as u32);
+            let capacidades = soso_abi::cap_mascara(permiso).ok_or("permiso desconocido")?;
+            let elf = firmante.as_ref().unwrap().sign(&pack, &nombre, capacidades, v)?;
+            (man, pack, _) = empaquetar_bin_sistema(&nombre, &version, &[(format!("bin/{nombre}"), elf)])?;
+        }
+        escribir_paquete(&dst, &man, &pack)?;
+        hechas.push(format!("{nombre} {version}"));
     }
     generar_indice(root)?;
     Ok(hechas)

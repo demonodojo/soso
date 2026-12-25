@@ -181,6 +181,20 @@ jobs:
         (github.event.inputs.suite == 'e2e' || github.event.inputs.suite == 'ambas')
     timeout-minutes: 360
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Un runner por escenario USB: cada uno copia sus imágenes y los cinco
+        # juntos llenaban el disco y mataban al propio runner, sin logs.
+        # La lista es la de `run_usb` (xtask/src/test.rs).
+        suite:
+          - test-usb qemu
+          - test-usb nec
+          - test-usb kbd
+          - test-usb hub
+          - test-usb hotplug
+          - test-install
+          - test-update
     steps:
       - uses: actions/checkout@v4
       - name: Instalar toolchain
@@ -190,27 +204,34 @@ jobs:
       - name: Dependencias (OVMF + sgdisk)
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf gdisk
       - name: Liberar espacio en el runner
-        # Los escenarios USB copian varias imágenes y el runner se quedaba sin
-        # disco («No space left on device») a mitad de test-usb.
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h /
-      - name: test-usb / test-install / test-update
+      - name: Escritorio (Sal)
+        # `test-install` convierte a v12 y comprueba allí el escritorio.
+        if: matrix.suite == 'test-install'
+        run: |
+          sudo apt-get install -y clang zstd binutils
+          cargo xtask sal-build
+          test -s rootfs/bin/soso-wm
+          test -s rootfs/bin/soso-comp
+      - name: ${{ matrix.suite }}
         env:
           # Con dos QEMU TCG a la vez el xHCI pierde transferencias por timeout
           # de 5 s (falló el escenario nec-usb-xhci); igual que en los shards.
           SOSO_TEST_JOBS: "1"
-        run: |
-          cargo xtask test-usb
-          cargo xtask test-install
-          cargo xtask test-update
+        run: cargo xtask ${{ matrix.suite }}
+      - name: Disco restante
+        if: always()
+        run: df -h /
       - name: Conservar logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-live-logs
+          name: e2e-live-logs-${{ matrix.suite }}
           path: |
             target/test-*-serial.log
             target/*.log
+            target/test-install/**/*.log
           if-no-files-found: warn

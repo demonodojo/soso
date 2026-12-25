@@ -1,3 +1,6 @@
+# Prepara la release como **borrador**: ninguna máquina la ve. La clave de firma
+# no está aquí a propósito; se firma y se publica desde el PC de quien la tiene,
+# con `cargo xtask release-firmar`.
 name: Release
 on:
   workflow_run:
@@ -59,7 +62,7 @@ jobs:
       - name: Build OTA artifacts
         if: steps.version.outputs.publish == 'true'
         run: cargo xtask release
-      - name: Publish release
+      - name: Draft release
         if: steps.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,4 +73,4 @@ jobs:
           sha=$(git rev-parse HEAD)
           head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
           [ "$head" = "$sha" ] || { echo "main advanced; skipping obsolete build"; exit 0; }
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$sha" --title "soso $VERSION" --notes-file "$dir/NOTES.md" "$dir/manifest.txt" "$dir/rootfs.pack" "$dir/kernel-x86_64"
+          gh release create "v$VERSION" --draft --repo "$GITHUB_REPOSITORY" --target "$sha" --title "soso $VERSION" --notes-file "$dir/NOTES.md" "$dir/manifest.txt" "$dir/metadata.release.rec" "$dir/rootfs.pack" "$dir/kernel-x86_64"

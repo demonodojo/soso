@@ -1213,13 +1213,62 @@ fn lanzar_shell(candidate: bool) -> u8 {
     }
 }
 
+/// Una actualización que deja el sistema sin actualizador no se puede arreglar
+/// con otra: se comprueba antes de darla por buena, mientras aún se deshace.
+fn cliente_ota_util() -> bool {
+    let Some(permiso) = abi::cap_mascara("SystemUpdate") else { return false };
+    if sys::cap_request(permiso) < 0 { return false; }
+    let pid = sys::spawn_io_full("/bin/soso-update", &["soso-update", "autocomprobar"],
+        &[], [abi::FD_CLOSED, abi::FD_SERIAL_TTY, abi::FD_SERIAL_TTY, abi::FD_KERNEL_LOG]);
+    if pid < 0 {
+        println!("init: el kernel no admite /bin/soso-update (errno {})", -pid);
+        return false;
+    }
+    // Lee todo el sistema: segundos con KVM, minutos en una CPU emulada.
+    for _ in 0..3600 {
+        match sys::waitpid(pid, abi::WNOHANG) {
+            Ok(Some((_, tipo, codigo))) if tipo == abi::WAIT_EXIT => return codigo == 0,
+            Ok(Some(_)) => return false,
+            Ok(None) => { let _ = sys::sleep_ms(250); }
+            Err(_) => return false,
+        }
+    }
+    let _ = sys::kill(pid, abi::SIGKILL);
+    println!("init: soso-update no terminó de comprobarse");
+    false
+}
+
+/// En v12 PID 1 no puede reiniciar: lo hace `reboot`, que el kernel admite.
+fn reiniciar_v12() {
+    let permiso = abi::cap_mascara("Shutdown").unwrap_or(0);
+    if sys::cap_request(permiso) < 0
+        || sys::spawn_io_full("/bin/reboot", &["reboot"], &[],
+            [abi::FD_CLOSED, abi::FD_SERIAL_TTY, abi::FD_SERIAL_TTY, abi::FD_KERNEL_LOG]) < 0 {
+        println!("init: no pude reiniciar; hazlo con «reboot» para volver a la versión anterior");
+    }
+}
+
 /// Candidate readiness is not release/OTA accreditation.
 fn shell_ready_action(candidate:bool)->bool {
     if candidate {
         // Candidate boots remain read-only by default. The syscall is a
         // no-op unless the kernel has admitted a matching A2 trial; keep this
         // path silent because a no-op is not a confirmation.
-        let _=sys::txn_confirm();
+        let estado = sys::txn_lock(abi::TXN_LOCK_ESTADO, 0);
+        if estado == abi::TXN_LOCK_ARMADA as i64 && !cliente_ota_util() {
+            println!("init: con esta versión no se podría volver a actualizar; no la confirmo");
+            println!("V12_TRIAL_UPDATER_UNUSABLE");
+            let _ = sys::sleep_ms(200);
+            reiniciar_v12();
+            return true;
+        }
+        // Not knowing is not a reason to accredit: an unconfirmed trial is
+        // undone at the next boot, and without one there is nothing to confirm.
+        if estado < 0 {
+            println!("init: no sé si hay una versión a prueba (errno {}); no confirmo nada", -estado);
+        } else {
+            let _=sys::txn_confirm();
+        }
         println!("V12_CANDIDATE_SHELL_READY");
         return true;
     }
@@ -2298,8 +2347,13 @@ fn suite() -> u8 {
             }
         }
         check!(spawn_err == 0, "thread_spawn ×{N} (errno {spawn_err})");
-        while DONE.load(Ordering::Acquire) < N {
+        // One read decides both whether to wait and for which value: with two, the
+        // last thread could finish in between and this waited for N to change.
+        loop {
             let d = DONE.load(Ordering::Acquire);
+            if d >= N {
+                break;
+            }
             let _ = sys::futex_wait(&DONE as *const AtomicU32 as *const u32, d);
         }
         for h in handles {
@@ -2536,8 +2590,12 @@ fn suite() -> u8 {
             }
         }
         check!(err == 0, "thread_spawn para fs ×{FS_HILOS} (errno {err})");
-        while FS_LISTOS.load(Ordering::Acquire) < FS_HILOS {
+        // As above: a single read.
+        loop {
             let d = FS_LISTOS.load(Ordering::Acquire);
+            if d >= FS_HILOS {
+                break;
+            }
             let _ = sys::futex_wait(&FS_LISTOS as *const AtomicU32 as *const u32, d);
         }
         for h in handles {
