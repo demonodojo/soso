@@ -280,9 +280,13 @@ class ImportTests(unittest.TestCase):
                 info = tarfile.TarInfo(name)
                 info.mode, info.size = mode, 1
                 archive.addfile(info, io.BytesIO(b"x"))
+            for name, mode in (("private", 0o500), ("tmp", 0o1777)):
+                info = tarfile.TarInfo(name)
+                info.type, info.mode = tarfile.DIRTYPE, mode
+                archive.addfile(info)
         self.image([stream.getvalue()])
         oci.convert(self.layout, self.dest)
-        for name, mode in (("bin/echo", 0o755), ("secret", 0o600)):
+        for name, mode in (("bin/echo", 0o755), ("secret", 0o600), ("private", 0o700), ("tmp", 0o755)):
             self.assertEqual((self.dest / "rootfs" / name).stat().st_mode & 0o7777, mode)
 
     def test_linux_invalid_entrypoint(self):

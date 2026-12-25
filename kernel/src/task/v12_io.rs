@@ -2214,9 +2214,9 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
     if !containers_enabled() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
-    // Shared writable data volumes need independent accounting.
-    // Exclusive layers can instead receive fixed slices of the total.
-    if volumes.iter().any(|m|m._export.is_some() || ((quota!=0 || storage.is_some()) && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
+    // Exclusive layers receive fixed slices of the logical quota; volumes are
+    // outside it, as on v11. Physical limits cannot tell a shared volume apart.
+    if volumes.iter().any(|m|m._export.is_some() || (storage.is_some() && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();

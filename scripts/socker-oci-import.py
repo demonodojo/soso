@@ -211,6 +211,8 @@ def apply_layer(root, data, media, diff_id, links=None, budget=None):
                 continue
             if member.isdir():
                 ensure_dir(path, root)
+                if path != root:
+                    path.chmod(member.mode & 0o755 | 0o700)
             else:
                 ensure_dir(path.parent, root)
                 remove(path)

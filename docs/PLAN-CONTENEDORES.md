@@ -866,9 +866,14 @@ release la lleva** hasta que pasen las suites):
   origen no puede ser un enlace ni tener otro nombre. Mientras está montado, el
   host puede cambiar el contenido, pero no borrarlo, renombrarlo ni enlazarlo.
 
-Límites: un volumen escribible no se combina con cuota; no se admite un fichero
-v12 como entrada estándar; `socker` no conserva los modos de los directorios; los
-registros no cuentan para la cuota.
+- **Cuota de disco.** `--disco` limita la capa propia del contenedor. Los
+  volúmenes quedan fuera, como en v11.
+- **Permisos de directorios.** `socker` los conserva al copiar y al extraer; el
+  dueño mantiene siempre el acceso completo.
+
+Límites: la opción `v12_storage` no se combina con un volumen escribible; no se
+admite un fichero v12 como entrada estándar; los registros no cuentan para la
+cuota.
 
 Pruebas: `test-v12-overlay` (raíz sintética, con `sosh` y `socker` reales y la
 denegación sin permiso) y `test-install-v12-contenedores` (por SSH, raíz

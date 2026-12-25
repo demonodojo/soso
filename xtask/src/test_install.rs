@@ -1197,7 +1197,11 @@ fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
     paso("socker run --name seis -v comun:/datos imagen /bin/socker-prueba v12-socker-dentro",
         "V12_SOCKER_DENTRO")?;
     paso("socker exec cinco /bin/cat /datos/hecho", "guardado")?;
-    for name in ["cinco", "seis"] { paso(&format!("socker rm -f {name}"), name)?; }
+    // The disk quota is the container's own; its volume stays writable.
+    paso("rm /var/volumenes/comun/datos/hecho", "")?;
+    paso("socker run --name siete --disco 1 -v comun:/datos imagen /bin/socker-prueba v12-socker-dentro",
+        "V12_SOCKER_DENTRO")?;
+    for name in ["cinco", "seis", "siete"] { paso(&format!("socker rm -f {name}"), name)?; }
     paso("socker volumen rm comun", "comun")?;
     // Compose configs and secrets: single host files, read-only and pinned.
     paso("mkdir /var/socker-projects; mkdir /var/socker-projects/exports; \

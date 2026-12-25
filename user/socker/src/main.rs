@@ -236,6 +236,15 @@ fn copiar(origen: &str, destino: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Lo mismo para un directorio: el dueño conserva siempre el acceso completo,
+/// porque `socker` aún tiene que llenarlo, y se admite el bit de `/tmp`.
+fn fijar_modo_dir(ruta: &str, modo: u32) -> Result<(), String> {
+    match sys::chmod(ruta, (modo & 0o1777) as u16 | 0o700) {
+        r if r >= 0 || r == -abi::ENOSYS => Ok(()),
+        r => Err(format!("permisos de {ruta}: {}", errno_str(r))),
+    }
+}
+
 /// Aplica los permisos de `modo` a un fichero recién creado en SosoFS v12. El
 /// dueño conserva siempre lectura y escritura (aquí root no se salta los
 /// permisos) y no se admiten setuid ni setgid. En v11 no hay modos.
@@ -690,7 +699,13 @@ fn validar_imagenes(capas: &[String]) -> Result<(), String> {
 }
 
 fn copiar_arbol(origen: &str, destino: &str) -> Result<(), String> {
+    let nuevo = !es_dir(destino);
     mkdir_p(destino)?;
+    // A directory that was already there keeps its own mode, as in Docker.
+    let mut dir = abi::StatV12::default();
+    if nuevo && sys::stat_v12(origen, &mut dir) >= 0 && dir.file_type == abi::FT_DIR {
+        fijar_modo_dir(destino, dir.mode as u32)?;
+    }
     for h in listar_dir(origen) {
         let o = format!("{origen}/{h}");
         let d = format!("{destino}/{h}");

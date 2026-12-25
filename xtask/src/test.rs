@@ -8637,8 +8637,10 @@ pub fn run_sosofs_v12_overlay() {
             v.chmod(&path,0o755).unwrap();
         }
         for p in ["/var","/tmp","/contexto"] {v.create(p,b"",0,0o755,true).unwrap();}
-        v.create("/contexto/Sockerfile",b"FROM minima\nCOPY hola /hola\nRUN echo construido > /hecho\n",0,0o644,false).unwrap();
+        v.create("/contexto/Sockerfile",b"FROM minima\nCOPY hola /hola\nCOPY privado /privado\nRUN echo construido > /hecho\n",0,0o644,false).unwrap();
         v.create("/contexto/hola",b"hola",0,0o644,false).unwrap();
+        v.create("/contexto/privado",b"",0,0o700,true).unwrap();
+        v.create("/contexto/privado/nota",b"nota",0,0o600,false).unwrap();
     }
     drop(fs);
     let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
@@ -8679,6 +8681,8 @@ pub fn run_sosofs_v12_overlay() {
         assert_eq!(v.read("/var/imagenes/imagen/rootfs/hola").unwrap(),b"hola");
         assert_eq!(v.read("/var/imagenes/imagen/rootfs/hecho").unwrap(),b"construido\n");
         assert_eq!(v.path_metadata("/var/imagenes/imagen/rootfs/bin/cat",false).unwrap().2.mode,0o755);
+        assert_eq!(v.path_metadata("/var/imagenes/imagen/rootfs/privado",false).unwrap().2.mode,0o700);
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/privado/nota").unwrap(),b"nota");
         for name in ["uno","dos","tres","cuatro"] {
             assert!(v.path_metadata(&format!("/var/contenedores/{name}"),false).is_err(),"{name} left behind");
         }

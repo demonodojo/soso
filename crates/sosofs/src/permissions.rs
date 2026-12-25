@@ -218,18 +218,16 @@ impl OverlayMountTable {
     /// Partition a finite logical namespace budget over exclusive writable
     /// roots. Unused shares are not borrowed: every existing descriptor
     /// retains a stable per-root ceiling, including after fork.
-    /// Shared writable volumes cannot be charged this way.
+    /// Shared writable volumes are not charged, as on v11: the quota limits
+    /// the container's own layer and a volume uses the space of the system.
     pub fn partition_logical_quota(&mut self,total:u64)->Result<()> {
         if total==0 {return Err(AuthorizationError::InvalidPath);}
-        if self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
-            return Err(AuthorizationError::Denied);
-        }
-        let count=self.mounts.iter().filter(|(_,t)|!t.upper.read_only).count() as u64;
+        let count=self.mounts.iter().filter(|(_,t)|!t.upper.read_only && !t.shared_volume).count() as u64;
         if count==0 || total<count {return Err(FsError::NoSpace.into());}
         let share=total/count;
         let mut remainder=total%count;
         for (_,t) in &mut self.mounts {
-            if !t.upper.read_only {
+            if !t.upper.read_only && !t.shared_volume {
                 let extra=u64::from(remainder!=0);
                 remainder-=extra;
                 t.upper=t.upper.with_quota(share+extra);
@@ -240,7 +238,7 @@ impl OverlayMountTable {
     pub fn logical_quota(&self)->Result<Option<u64>> {
         let mut total=0u64;
         for (_,t) in &self.mounts {
-            if t.upper.read_only {continue;}
+            if t.upper.read_only || t.shared_volume {continue;}
             if t.upper.quota_bytes==0 {return Ok(None);}
             total=total.checked_add(t.upper.quota_bytes).ok_or(FsError::NoSpace)?;
         }

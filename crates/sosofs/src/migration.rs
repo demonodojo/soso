@@ -5271,6 +5271,35 @@ mod tests {
     }
 
     #[test]
+    fn v12_logical_quota_leaves_shared_volumes_out() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/upper","/volume"] {v.create(p,b"",0,0o755,true).unwrap();}
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let mut table=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        table.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        table.partition_logical_quota(4).unwrap();
+        // The whole quota belongs to the container's own layer.
+        assert_eq!(table.logical_quota().unwrap(),Some(4));
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let mut open=|p:&str|fs.open_mounted_mutating_descriptor(owner,id,p,FileAccess::ReadWrite,
+            true,false,false,false,0o600,0o022,0).unwrap();
+        let (own,shared)=(open("/file"),open("/data/file"));
+        fs.descriptor(owner,shared,id).unwrap().write_at(0,b"123456789",0).unwrap();
+        fs.descriptor(owner,own,id).unwrap().write_at(0,b"1234",0).unwrap();
+        assert!(fs.descriptor(owner,own,id).unwrap().write_at(4,b"5",0).is_err());
+    }
+
+    #[test]
     fn v12_direct_named_volume_persists_without_copy_up() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
         let mut src=image_with_blocks(512);

@@ -3098,6 +3098,7 @@ fn v12_socker()->u8 {
     };
     let activo=|s:&str|s.lines().any(|l|l.trim()=="dos");
     let listo=|s:&str|s.contains("V12_SOCKER_SERVICIO hola");
+    let reanudado=|s:&str|s.contains("V12_SOCKER_SERVICIO otra");
     // No image: the container's own tree plus a named volume.
     if !paso("socker volumen crear datos","datos")
         || !paso("socker run --red compartida --name uno -v datos:/datos soso-minimal /bin/socker-prueba v12-socker-dentro","V12_SOCKER_DENTRO")
@@ -3117,7 +3118,7 @@ fn v12_socker()->u8 {
     }
     if !paso("socker ps -q","dos") || !paso("socker stop dos","dos")
         || !espera("socker ps -q",&|s|!activo(s))
-        || !paso("socker start dos","") || !espera("socker logs dos",&listo)
+        || !paso("socker start dos","") || !espera("socker logs dos",&reanudado)
         || !paso("socker rm -f dos","dos") || !paso("socker rm uno","uno")
         || !paso("socker rm tres","tres") || !paso("socker rm cuatro","cuatro") {return 1;}
     println!("V12_SOCKER_OK");
@@ -3139,10 +3140,12 @@ fn v12_socker_dentro()->u8 {
 fn v12_socker_servicio()->u8 {
     let mut buf=[0u8;4];
     let fd=sys::open("/hola",abi::O_RDONLY);
-    if fd<0 || sys::read(fd as u64,&mut buf)!=4 || &buf!=b"hola" || sys::close(fd as u64)<0 {return 1;}
+    if fd<0 || sys::read(fd as u64,&mut buf)!=4 || sys::close(fd as u64)<0 {return 1;}
+    // A second start finds what the first one wrote in its own layer.
+    let antes=match &buf {b"hola"=>"hola",b"otra"=>"otra",_=>return 1};
     let fd=sys::open("/hola",abi::O_WRONLY|abi::O_CREAT|abi::O_TRUNC);
     if fd<0 || sys::write_all(fd as u64,b"otra").is_err() || sys::close(fd as u64)<0 {return 1;}
-    println!("V12_SOCKER_SERVICIO hola");
+    println!("V12_SOCKER_SERVICIO {antes}");
     for n in 0..600 {
         sys::sleep_ms(1000);
         println!("tic {n}");
