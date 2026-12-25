@@ -196,8 +196,9 @@ fn main() {
             test_install::run(true);
         }
         "test-install-v12-a1" => {
-            // Explicit acceptance mode: ordinary installed-root build,
-            // direct UEFI boot and disabled OTA.
+            // Explicit acceptance mode: the kernel that ships, which first
+            // prepares its own ESP; direct UEFI boot, and no update without
+            // the capability for it.
             unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
             test_install::run(true);
         }
