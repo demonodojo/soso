@@ -16,7 +16,10 @@ pub static BLK0: Once<TrackedMutex<BlkDev>> = Once::new();
 pub static BLK1: Once<TrackedMutex<BlkDev>> = Once::new();
 
 pub fn init() {
-    let (ecam_base, ecam_size) = crate::drivers::pci::ecam_mmio();
+    let Some((ecam_base, ecam_size)) = crate::drivers::pci::ecam_mmio() else {
+        klogln!("virtio-blk: ECAM unavailable; legacy physical PCI not supported by this transport");
+        return;
+    };
     crate::mm::ensure_mmio_mapped(ecam_base, ecam_size);
     let ecam_ptr = crate::mm::phys_to_virt(ecam_base).as_mut_ptr();
     let mut root = PciRoot::new(unsafe { MmioCam::new(ecam_ptr, Cam::Ecam) });

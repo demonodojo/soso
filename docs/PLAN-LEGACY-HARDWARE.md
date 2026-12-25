@@ -48,8 +48,11 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
   restantes y TLS; fuente acreditada para hardware físico sin RDRAND.
   No usar reloj como sustituto.
 - [ ] P1: framebuffer BIOS/VESA y consola de diagnóstico.
-- [ ] P1: inventario PCI y backend USB EHCI/UHCI/OHCI si procede,
-  xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
+- [x] Acceso PCI clásico CF8/CFC cuando hardware no tiene MCFG; guardas
+  CPUID en SMEP/SMAP y frecuencia; inventario distingue IDE/AHCI y USB
+  UHCI/OHCI/EHCI/xHCI.
+- [ ] P1: validar acceso PCI en hardware y backend USB EHCI/UHCI/OHCI
+  si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,
@@ -233,3 +236,15 @@ El kernel experimental no arranca en hardware ni intenta OTA. Estas
 son dos imágenes de cargador separadas, no certifican aún el híbrido.
 La prueba no arranca TLS ni servicios y no certifica el resto de paquetes.
 No se han ejecutado estos casos.
+
+### PCI de generación Legacy
+
+En hardware físico sin MCFG, no se mapea una dirección ficticia de q35:
+se usa PCI configuration mechanism 1 (CF8/CFC), con una transacción
+serializada entre CPUs e IRQ deshabilitada localmente. Las escrituras de
+16 bits ya no reescriben los bits W1C adyacentes. Los transports virtio
+que requieren ECAM se omiten cuando no existe. No se modifica la ruta
+ECAM normal. El inventario distingue IDE/RAID/SATA-AHCI/NVMe y los cuatro
+programming interfaces USB. Es detección, no driver EHCI/AHCI. La
+enumeración usa el rango PCI completo en fallback y requiere validar el
+comportamiento real del Dell. No se han ejecutado estas pruebas.

@@ -82,7 +82,10 @@ pub(crate) fn init_virtual() {
     }
     if !crate::qemu::bajo_hypervisor() { return; }
     if VIRTUAL.lock().is_some() { return; }
-    let (base, size) = crate::drivers::pci::ecam_mmio();
+    let Some((base, size)) = crate::drivers::pci::ecam_mmio() else {
+        crate::klogln!("entropy: ECAM unavailable for virtual RNG");
+        return;
+    };
     crate::mm::ensure_mmio_mapped(base, size);
     let ptr = crate::mm::phys_to_virt(base).as_mut_ptr();
     let mut root = PciRoot::new(unsafe { MmioCam::new(ptr, Cam::Ecam) });

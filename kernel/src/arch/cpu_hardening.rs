@@ -11,23 +11,9 @@ pub struct Hardening {
 }
 
 fn leaf7_ebx() -> u32 {
-    let eax = 7u32;
-    let ecx = 0u32;
-    let ebx_out: u32;
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "pop rbx",
-            ebx_out = out(reg) ebx_out,
-            inout("eax") eax => _,
-            inout("ecx") ecx => _,
-            lateout("edx") _,
-            options(nostack, preserves_flags),
-        );
-    }
-    ebx_out
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    if __cpuid(0).eax < 7 { return 0; }
+    __cpuid_count(7, 0).ebx
 }
 
 pub fn detect() -> Hardening {

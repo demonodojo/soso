@@ -7,8 +7,10 @@ use crate::klogln;
 use alloc::vec::Vec;
 use spin::Once;
 
-/// Fallback QEMU q35 si no hay MCFG.
+/// Historical fallback only for the emulated q35 board.
 const ECAM_FALLBACK: u64 = 0xB000_0000;
+const LEGACY_CONFIG: u64 = 0;
+static CONFIG_IO: spin::Mutex<()> = spin::Mutex::new(());
 
 #[derive(Clone, Copy, Debug)]
 pub struct EcamInfo {
@@ -28,34 +30,51 @@ pub fn init_ecam() {
                 bus_start: m.bus_start,
                 bus_end: m.bus_end,
             }
+        } else if crate::qemu::bajo_hypervisor() {
+            klogln!("pci: ECAM fallback {:#x} buses 0-0 (QEMU)", ECAM_FALLBACK);
+            EcamInfo { base: ECAM_FALLBACK, bus_start: 0, bus_end: 0 }
         } else {
-            klogln!("pci: ECAM fallback {:#x} buses 0-0", ECAM_FALLBACK);
-            EcamInfo {
-                base: ECAM_FALLBACK,
-                bus_start: 0,
-                bus_end: 0,
-            }
+            klogln!("pci: no MCFG; legacy PCI config mechanism 1");
+            EcamInfo { base: LEGACY_CONFIG, bus_start: 0, bus_end: 255 }
         }
     });
-    let e = ecam();
-    // Cam::Ecam indexa desde bus 0 en `base`; mapear hasta bus_end inclusive.
-    let size = (e.bus_end as u64 + 1) * 256 * 4096;
-    mm::ensure_mmio_mapped(e.base, size);
+    if let Some((base, size)) = ecam_mmio() {
+        mm::ensure_mmio_mapped(base, size);
+    }
 }
 
 pub fn ecam() -> EcamInfo {
-    *ECAM.get().unwrap_or(&EcamInfo {
-        base: ECAM_FALLBACK,
-        bus_start: 0,
-        bus_end: 0,
-    })
+    *ECAM.get().expect("PCI access must be initialized before enumeration")
 }
 
 /// Base física ECAM y tamaño (compat con virtio-drivers `MmioCam` + `Cam::Ecam`).
-pub fn ecam_mmio() -> (u64, u64) {
+pub fn ecam_mmio() -> Option<(u64, u64)> {
     let e = ecam();
+    if e.base == LEGACY_CONFIG { return None; }
     let size = (e.bus_end as u64 + 1) * 256 * 4096;
-    (e.base, size)
+    Some((e.base, size))
+}
+
+/// Encode PCI config mechanism #1 address, with dword-aligned register.
+fn config_address(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    assert!(dev < 32 && func < 8);
+    0x8000_0000 | ((bus as u32) << 16) | ((dev as u32) << 11)
+        | ((func as u32) << 8) | ((off as u32) & 0xfc)
+}
+
+/// CF8/CFC form one transaction. Serialize across cores and disable local
+/// interrupts so an ISR cannot replace CF8 between address and data.
+fn legacy_io<R>(bus: u8, dev: u8, func: u8, off: u8, f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = CONFIG_IO.lock();
+        use x86_64::instructions::port::Port;
+        let mut addr = Port::<u32>::new(0xcf8);
+        let previous = unsafe { addr.read() };
+        unsafe { addr.write(config_address(bus, dev, func, off)); }
+        let result = f();
+        unsafe { addr.write(previous); }
+        result
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,12 +114,25 @@ fn ecam_offset(bus: u8, dev: u8, func: u8, off: u8) -> u64 {
 }
 
 pub fn read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    assert_eq!(off & 3, 0);
+    if ecam().base == LEGACY_CONFIG {
+        return legacy_io(bus, dev, func, off, || unsafe {
+            x86_64::instructions::port::Port::<u32>::new(0xcfc).read()
+        });
+    }
     let addr = ecam_offset(bus, dev, func, off);
     mm::ensure_mmio_mapped(addr, 4);
     unsafe { core::ptr::read_volatile(mm::phys_to_virt(addr).as_ptr()) }
 }
 
 pub fn write32(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
+    assert_eq!(off & 3, 0);
+    if ecam().base == LEGACY_CONFIG {
+        legacy_io(bus, dev, func, off, || unsafe {
+            x86_64::instructions::port::Port::<u32>::new(0xcfc).write(val);
+        });
+        return;
+    }
     let addr = ecam_offset(bus, dev, func, off);
     mm::ensure_mmio_mapped(addr, 4);
     unsafe {
@@ -113,11 +145,17 @@ pub fn read16(bus: u8, dev: u8, func: u8, off: u8) -> u16 {
 }
 
 pub fn write16(bus: u8, dev: u8, func: u8, off: u8, val: u16) {
-    let aligned = off & !3;
-    let shift = (off & 2) * 8;
-    let old = read32(bus, dev, func, aligned);
-    let mask = !(0xffffu32 << shift);
-    write32(bus, dev, func, aligned, (old & mask) | ((val as u32) << shift));
+    assert_eq!(off & 1, 0);
+    // A real 16-bit write avoids rewriting adjacent W1C status bits.
+    if ecam().base == LEGACY_CONFIG {
+        legacy_io(bus, dev, func, off, || unsafe {
+            x86_64::instructions::port::Port::<u16>::new(0xcfc + u16::from(off & 2)).write(val);
+        });
+        return;
+    }
+    let addr = ecam_offset(bus, dev, func, off);
+    mm::ensure_mmio_mapped(addr, 2);
+    unsafe { core::ptr::write_volatile(mm::phys_to_virt(addr).as_mut_ptr::<u16>(), val); }
 }
 
 pub fn read8(bus: u8, dev: u8, func: u8, off: u8) -> u8 {
