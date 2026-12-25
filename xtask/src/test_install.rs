@@ -3449,6 +3449,64 @@ fn a2_second_update(root:&Path,work:&Path,image:&Path,boot_a:&Path,first:&A2Loca
     let serial=std::fs::read_to_string(work.join("boot-a2-chain-collect.log")).map_err(|e|e.to_string())?;
     if !serial.contains("nvme[1]") {return Err("A2 chain did not run with two NVMe disks".into());}
     println!("A2 QEMU chain: second update confirmed and the superseded operation collected OK");
+
+    // By hand and with C working: back to B, whose kernel only the ESP keeps.
+    // D is still staged and never armed: it must not get in the way.
+    let revert=|extra:&str| ssh_exec(&key,SSH_PORT,
+        &format!("/bin/capa SystemUpdate -- /bin/soso-update revertir{extra}"),
+        b"",Duration::from_secs(1200)).map(|(code,out)|(code,String::from_utf8_lossy(&out).into_owned()));
+    let guest=boot("revert",A,&[SHELL])?;
+    let (code,out)=ssh_exec(&key,SSH_PORT,"/bin/soso-update revertir --si",b"",Duration::from_secs(120))?;
+    let out=String::from_utf8_lossy(&out);
+    if code==0 || !out.contains("hace falta permiso") {
+        return Err(format!("A2 revert ran without its capability ({code}): {out}"));
+    }
+    let (code,out)=revert("")?;
+    if code!=0 || !out.contains("cancelado; no se ha escrito nada") {
+        return Err(format!("A2 revert went on without a yes ({code}): {out}"));
+    }
+    let (code,out)=revert(" --si")?;
+    if code!=0 || !out.contains(&format!("volverás a {}",first.version_new))
+        || !out.contains("plan A2 +0 -0 contenido 3 metadatos 0") {
+        return Err(format!("A2 revert was not armed ({code}): {out}"));
+    }
+    drop(guest);
+    let (back,state)=decision()?;
+    if state!=Decision::Armado || [first.id,second.id,third.id].contains(&back) {
+        return Err("A2 revert did not arm an operation of its own".into());
+    }
+    let back=A2LocalRelease{
+        marker:first.marker.clone(),release_old:second.release_old.clone(),big_new:first.big_new,
+        release_old_metadata:first.release_old_metadata,
+        kernel_old_hash:second.kernel_new_hash.clone(),kernel_new_hash:first.kernel_new_hash.clone(),
+        version_old:second.version_new.clone(),version_new:first.version_new.clone(),id:back,
+    };
+    if a2_history(image)?!=sorted(&[&second,&back]) {
+        return Err("A2 revert lost the operation it goes back from, or kept the unarmed one".into());
+    }
+    // The guest chose the identifier: only now can its test marker be written.
+    let guid=guid_particion(image,1).ok_or("A2 disk has no ESP GUID")?;
+    use soso_update_core::txn::native_publish::guest_fixture;
+    firma::put(image,&[(format!("/{}",guest_fixture::ROOT_MARKER),
+        [second.id,back.id].into_iter().map(|id|guest_fixture::marker(&guid,id)).collect::<String>().into_bytes(),0o600)])?;
+    drop(boot("revert-apply",B,&["V12_OTA_A2_ROOT_APPLIED_REBOOT_REQUIRED",
+        "V12_OTA_A2_DECISION_PUBLISHED_REBOOT_REQUIRED"])?);
+    drop(boot("revert-trial",B,&["V12_OTA_A2_TRIAL_LAUNCH_PERMITTED",SHELL,"V12_OTA_A2_PAIR_CONFIRMED"])?);
+    a2_verify_root(image,&back,true,TxnState::Confirmado)?;
+    if decision()?!=(back.id,Decision::Confirmado) {return Err("A2 revert was not confirmed".into());}
+    {
+        let mut editor=sosofs::migration::OfflineV12::open(
+            A2Root::open(image,true)?,sosofs::migration::OFFLINE_LIMIT)
+            .map_err(|e|format!("open A2 reverted root: {e:?}"))?;
+        let identity=editor.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
+            .ota_active_read("etc/soso-release",4096).map_err(|e|format!("read A2 reverted identity: {e:?}"))?;
+        if identity.as_deref()!=Some(second.release_old.as_slice()) {
+            return Err("A2 revert did not bring back the exact release identity".into());
+        }
+    }
+    drop(boot("reverted",B,&[SHELL])?);
+    a2_foreign_disk(image)?;
+    println!("A2 QEMU chain: reverted by hand from C to B, tried and confirmed OK");
     Ok(())
 }
 

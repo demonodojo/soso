@@ -81,6 +81,12 @@ fn main(args: &[String]) -> u8 {
             "help" | "--help" | "-h" => {}
             "estado" => return estado_nativo(),
             "autocomprobar" => return autocomprobar(),
+            "revertir" if native_layout_present() => return cmd_revertir_nativo(rest),
+            "revertir" => {
+                println!("soso-update: hace falta permiso para volver a la versión anterior");
+                println!("  prueba: capa SystemUpdate -- soso-update revertir");
+                return 1;
+            }
             other => {
                 println!("soso-update: «{other}» todavía no existe con el disco en SosoFS v12");
                 return 1;
@@ -456,6 +462,9 @@ fn estado_nativo()->u8 {
                 _=>"sin decisión",
             };
             println!("última actualización: {} → {}, {como}",r.version_anterior,r.version_nueva);
+            if r.decision==Decision::Confirmado {
+                println!("  para volver a {}: soso-update revertir",r.version_anterior);
+            }
         }
         Err(_)=>println!("última actualización: ninguna desde que el disco es v12"),
     }
@@ -1582,7 +1591,16 @@ fn native_save_backups(base:&str,before:&BTreeMap<String,soso_update_core::txn::
     Ok(())
 }
 
-fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
+/// De dónde salen los contenidos de una operación A2 que no están ya en uso.
+#[derive(Clone,Copy)]
+enum Fuente<'a> {
+    Release(&'a Opts),
+    /// Lo que guardó esta operación al sustituirlo: ficheros en su respaldo y
+    /// kernel en SOSOKRN.BIN.
+    Punto(TxnId),
+}
+
+fn native_stage_rootfs(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,base:&str,
     plan:&soso_update_core::txn::native_plan::Plan,
     before:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,
     after:&BTreeMap<String,soso_update_core::txn::native_plan::FileImage>)
@@ -1605,10 +1623,19 @@ fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
             .ok_or_else(||format!("el manifiesto no contiene el fichero objetivo {path}"))?;
         download_files.push(file.clone());
     }
-    let pending=descarga::pendientes_de(&download_files,|f|etapa_lista(&etapa,f));
-    let spans=plan::plan_spans(&pending,plan::GAP_MAX,plan::SPAN_MAX);
-    for span in &spans {
-        bajar_span(opts,&etapa,&pending,span).map_err(String::from)?;
+    match fuente {
+        Fuente::Release(opts)=>{
+            let pending=descarga::pendientes_de(&download_files,|f|etapa_lista(&etapa,f));
+            let spans=plan::plan_spans(&pending,plan::GAP_MAX,plan::SPAN_MAX);
+            for span in &spans {
+                bajar_span(opts,&etapa,&pending,span).map_err(String::from)?;
+            }
+        }
+        Fuente::Punto(id)=>for file in &download_files {
+            let copia=format!("{}/respaldo/{}",dir_punto(id),file.path);
+            copiar_fichero(&copia,&ruta_etapa(&etapa,file))
+                .map_err(|_|format!("no pude recuperar la copia guardada de {}",file.path))?;
+        },
     }
 
     for change in &plan.changes {
@@ -1635,19 +1662,28 @@ fn native_stage_rootfs(opts:&Opts,man:&Manifest,man_bytes:&str,base:&str,
     Ok(etapa)
 }
 
-fn native_stage_kernel(opts:&Opts,man:&Manifest,man_bytes:&str,old_kernel:&Contenido,
+fn native_stage_kernel(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,old_kernel:&Contenido,
     version_old:&str)->Result<(),String> {
     if man.kernel_size==0 || man.kernel_size>soso_abi::UPD_KERNEL_SLOT_SIZE as u64 {
         return Err("tamaño del kernel nuevo fuera del slot A2".into());
     }
-    let artifact=opts.origen.artefacto("kernel-x86_64");
-    let bytes=if opts.origen.es_local() {
-        leer_fichero_local(&artifact).ok_or_else(||format!("no pude leer {artifact}"))?
-    } else {
-        net::https_download_all(&artifact,None,man.kernel_size).map_err(String::from)?
+    let bytes=match fuente {
+        Fuente::Release(opts)=>{
+            let artifact=opts.origen.artefacto("kernel-x86_64");
+            if opts.origen.es_local() {
+                leer_fichero_local(&artifact).ok_or_else(||format!("no pude leer {artifact}"))?
+            } else {
+                net::https_download_all(&artifact,None,man.kernel_size).map_err(String::from)?
+            }
+        }
+        Fuente::Punto(_)=>leer_copia_kernel(man.kernel_size)
+            .ok_or_else(||String::from("no pude leer la copia del kernel anterior"))?,
     };
     if bytes.len() as u64!=man.kernel_size || hex_sha256(&bytes)!=man.kernel_hash {
-        return Err("el artefacto kernel-x86_64 no coincide con el manifiesto".into());
+        return Err(match fuente {
+            Fuente::Release(_)=>"el artefacto kernel-x86_64 no coincide con el manifiesto",
+            Fuente::Punto(_)=>"la copia del kernel no es la de la versión anterior",
+        }.into());
     }
     let mut offset=0usize;
     while offset<bytes.len() {
@@ -1770,13 +1806,30 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     if current_op==Some(TxnId::from_manifest(man_bytes.as_bytes())) {
         return Err("esta misma release ya es la última operación A2 de esta máquina".into());
     }
-    native_cleanup_orphan_staging()?;
-    native_retire_history(current_op)?;
-    native_cleanup_orphan_staging()?;
+    native_retire_unnamed(current_op)?;
     let (release_metadata,release_raw)=cargar_metadata_release(opts,man_bytes.as_bytes())
         .map_err(String::from)?;
     let before=native_inventory().map_err(String::from)?;
-    let after=native_target_inventory(man,&release_metadata,&before,false).map_err(String::from)?;
+    #[cfg(feature="v12-test-ota-guest-write")]
+    let cut=opts.test_cut;
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    let cut=None;
+    native_stage_and_arm(Fuente::Release(opts),man,man_bytes,&release_metadata,&release_raw,before,cut)
+}
+
+fn native_retire_unnamed(current_op:Option<TxnId>)->Result<(),String> {
+    native_cleanup_orphan_staging()?;
+    native_retire_history(current_op)?;
+    native_cleanup_orphan_staging()
+}
+
+/// `before` es el inventario medido del sistema activo. El kernel vuelve a
+/// certificarlo todo antes de publicar la decisión.
+fn native_stage_and_arm(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,
+    release_metadata:&soso_update_core::txn::metadata::release::ReleaseMetadata,release_raw:&[u8],
+    before:BTreeMap<String,soso_update_core::txn::native_plan::FileImage>,_cut:Option<TestCut>)
+    ->Result<(),String> {
+    let after=native_target_inventory(man,release_metadata,&before,false).map_err(String::from)?;
     let current=read_release().ok_or_else(||String::from("falta etc/soso-release activo"))?;
     let mut measured=soso_abi::OtaKernelIdentity::default();
     let n=sys::ota_kernel_identity(&mut measured);
@@ -1820,8 +1873,8 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     native_write_verified(&format!("{base_tmp}/diario.0"),&j0.format())?;
 
     native_save_backups(&base_tmp,&before,&plan.journal)?;
-    native_stage_rootfs(opts,man,man_bytes,&base_tmp,&plan,&before,&after)?;
-    native_stage_kernel(opts,man,man_bytes,&old_kernel,&current.version)?;
+    native_stage_rootfs(fuente,man,man_bytes,&base_tmp,&plan,&before,&after)?;
+    native_stage_kernel(fuente,man,man_bytes,&old_kernel,&current.version)?;
 
     let (j0_bytes,j1_bytes,j2_bytes,metadata_native)=native_journal_bytes(&mut plan)?;
     if j0_bytes!=j0.format() {return Err("el diario inicial cambió durante la preparación".into());}
@@ -1831,9 +1884,9 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
 
     let sidecars=[
         (soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME,man_bytes.as_bytes().to_vec()),
-        (soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME,release_raw.clone()),
+        (soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME,release_raw.to_vec()),
         (soso_update_core::txn::native_apply::NATIVE_RELEASE_DIGEST_NAME,
-            format!("{}\n",hex_sha256(&release_raw)).into_bytes()),
+            format!("{}\n",hex_sha256(release_raw)).into_bytes()),
         (soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME,metadata_native.clone()),
     ];
     for (name,bytes) in &sidecars {
@@ -1850,7 +1903,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     // Rename publishes one complete transaction directory atomically.
     crear_arbol(soso_update_core::txn::history::BASE);
     #[cfg(feature="v12-test-ota-guest-write")]
-    if opts.test_cut==Some(TestCut::BeforeRename) {
+    if _cut==Some(TestCut::BeforeRename) {
         println!("V12_OTA_A2_TEST_CUT_BEFORE_RENAME");
         return Err("corte de prueba A2 antes del rename; se conserva el staging temporal".into());
     }
@@ -1871,7 +1924,7 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
     verificar_punto(&point,&mut store).map_err(|e|format!("verificación de punto A2 falló: {e:?}"))?;
 
     #[cfg(feature="v12-test-ota-guest-write")]
-    if opts.test_cut==Some(TestCut::AfterRename) {
+    if _cut==Some(TestCut::AfterRename) {
         println!("V12_OTA_A2_TEST_CUT_AFTER_RENAME");
         return Err("corte de prueba A2 tras publicar el historial y antes del armado EFI".into());
     }
@@ -3511,6 +3564,131 @@ fn cmd_revertir(args: &[String]) -> u8 {
     0
 }
 
+/// La operación confirmada a la que se le puede dar la vuelta, con todas sus
+/// copias releídas.
+struct VueltaNativa {
+    journal: Journal,
+    metadata: soso_update_core::txn::metadata::NativeMetadata,
+    release: ReleaseInfo,
+}
+
+fn vuelta_nativa()->Result<VueltaNativa,String> {
+    use soso_update_core::txn::{bootrec::BoundBootRecord,history::MAX_RECORD,native_apply};
+    let mut raw=alloc::vec![0u8;soso_update_core::UPD_BOOTREC_NATIVE_SIZE];
+    if sys::upd_read(soso_abi::UPD_WHICH_TXN_NATIVE,0,&mut raw)!=raw.len() as i64 {
+        return Err("no pude leer la decisión de arranque".into());
+    }
+    let bound=BoundBootRecord::pick(&raw)
+        .map_err(|_|String::from("no hay ninguna actualización de la que volver"))?;
+    let record=bound.decision();
+    match record.decision {
+        Decision::Confirmado=>{}
+        Decision::Revertido=>return Err(format!("la última actualización ya se deshizo; sigues en {}",record.version_anterior)),
+        _=>return Err("hay una actualización sin terminar; reinicia antes".into()),
+    }
+    if !record.permite_version(&record.version_anterior) {
+        return Err(format!("esta instalación ya no admite volver a {}",record.version_anterior));
+    }
+    let base=dir_punto(record.id);
+    let a=native_read_verified(&format!("{base}/diario.0"),MAX_RECORD)?;
+    let b=native_read_verified(&format!("{base}/diario.1"),MAX_RECORD)?;
+    let journal=Journal::pick_native([Some(a.as_slice()),Some(b.as_slice())])
+        .map_err(|e|format!("el diario de la última actualización no es válido: {e:?}"))?;
+    if journal.id!=record.id || journal.estado!=TxnState::Confirmado {
+        return Err("el diario no es el de la última actualización".into());
+    }
+    let metadata=native_read_verified(&format!("{base}/{}",native_apply::NATIVE_TRANSACTION_METADATA_NAME),MAX_RECORD)?;
+    let metadata=bound.verify_inventory(&journal,&metadata)
+        .map_err(|e|format!("los metadatos guardados no son los de la última actualización: {e:?}"))?;
+    let point=Punto::parse(&native_read_verified(&format!("{base}/punto.rec"),MAX_RECORD)?)
+        .map_err(|e|format!("el registro de la copia no es válido: {e:?}"))?;
+    point.validar_inventario_nativo(&journal,&guid_esp())
+        .map_err(|e|format!("la copia no corresponde a la última actualización: {e:?}"))?;
+    verificar_punto(&point,&mut AlmacenSoso{libre:u64::MAX})
+        .map_err(|e|format!("la copia guardada no está completa: {e:?}"))?;
+    if leer_copia_kernel(point.kernel.size).is_none_or(|k|hex_sha256(&k)!=point.kernel.hash) {
+        return Err("la copia del kernel no es la de la versión anterior".into());
+    }
+    // Una actualización que no cambió la identidad tampoco guardó copia de ella.
+    let copia=format!("{base}/respaldo/etc/soso-release");
+    let release=if journal.entradas.iter().any(|e|e.path=="etc/soso-release") {leer_release_de(&copia)}
+        else {read_release()}.ok_or("no pude leer la versión anterior de su copia")?;
+    if release.version!=journal.version_anterior {
+        return Err("la copia guardada es de otra versión".into());
+    }
+    Ok(VueltaNativa{journal,metadata,release})
+}
+
+/// Volver en v12 es una actualización más cuyo destino es la versión anterior:
+/// se prueba, se confirma o se deshace como cualquiera, y guarda a su vez la
+/// versión que deja.
+fn cmd_revertir_nativo(args:&[String])->u8 {
+    let si=args.iter().any(|a|a=="--yes" || a=="--si");
+    #[cfg(feature="v12-test-ota-guest-write")]
+    let cut=parse_opts(args).test_cut;
+    #[cfg(not(feature="v12-test-ota-guest-write"))]
+    let cut=None;
+    let vuelta=match vuelta_nativa() {
+        Ok(v)=>v,
+        Err(e)=>{println!("soso-update: no se puede volver atrás: {e}");return 1;}
+    };
+    println!("vuelta atrás: {} → {} ({})",vuelta.journal.version_nueva,vuelta.release.version,
+        fecha_humana(&vuelta.release.fecha));
+    println!("  {} ficheros a restaurar; copia verificada",vuelta.journal.entradas.len());
+    if !si {
+        print!("¿Volver a {} en el próximo arranque? [s/N] ",vuelta.release.version);
+        let resp:String=match libsoso::linea::Lector::new().siguiente() {
+            Ok(Some(t))=>t.trim().into(),
+            _=>String::new(),
+        };
+        if !matches!(resp.chars().next(),Some('s'|'S'|'y'|'Y')) {
+            println!("cancelado; no se ha escrito nada");
+            return 0;
+        }
+    }
+    let lock=sys::txn_lock(soso_abi::TXN_LOCK_TOMAR,0);
+    if lock<0 {
+        println!("soso-update: no puedo bloquear la operación A2 (errno {})",-lock);
+        return 1;
+    }
+    match native_revert_and_arm(&vuelta,cut) {
+        Ok(())=>{
+            libsoso::logln!("actualiza: vuelta atrás a {} registrada",vuelta.release.version);
+            println!("soso-update: registrado; reinicia con «reboot» y volverás a {}.",vuelta.release.version);
+            println!("  La máquina reinicia sola un par de veces más. Si esa versión no arranca, sigues en {}.",
+                vuelta.journal.version_nueva);
+            0
+        }
+        Err(e)=>{
+            println!("soso-update: no se puede volver atrás: {e}");
+            soltar_exclusion();
+            1
+        }
+    }
+}
+
+fn native_revert_and_arm(vuelta:&VueltaNativa,cut:Option<TestCut>)->Result<(),String> {
+    use soso_update_core::txn::native_revert::{self,RevertError};
+    // Entre la comprobación y el candado pudo armarse otra operación.
+    let current=native_decision_closed()?;
+    if current!=Some(vuelta.journal.id) {
+        return Err("la última actualización cambió mientras tanto; repite la orden".into());
+    }
+    native_retire_unnamed(current)?;
+    let before=native_inventory().map_err(String::from)?;
+    let previous=native_revert::describe(&before,&vuelta.journal,&vuelta.metadata,
+        native_revert::Identity{build:&vuelta.release.build,fecha:&vuelta.release.fecha})
+        .map_err(|e|match e {
+            RevertError::EmptyFile(path)=>format!("la versión anterior tenía {path} vacío y eso no se puede restaurar"),
+            e=>format!("no pude describir la versión anterior: {e:?}"),
+        })?;
+    for path in &previous.overwritten {
+        println!("  aviso: {path} cambió después de actualizar; vuelve a como estaba antes");
+    }
+    native_stage_and_arm(Fuente::Punto(vuelta.journal.id),&previous.manifest,&previous.manifest_text,
+        &previous.metadata,&previous.metadata_raw,before,cut)
+}
+
 /// Qué hacer con el kernel para volver a `punto`, comprobando su copia.
 fn plan_kernel_vuelta(punto: &Punto) -> Result<VueltaKernel, &'static str> {
     use soso_update_core::kernel_apply::{plan_vuelta, SinCopiaKernel};
@@ -3622,7 +3800,8 @@ fn elegir_punto(mut puntos: Vec<Punto>) -> Option<Punto> {
     None
 }
 
-#[cfg(feature="v12-test-ota-guest-write")]
+/// Sólo la build de prueba puede pedir un corte.
+#[cfg_attr(not(feature="v12-test-ota-guest-write"),allow(dead_code))]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum TestCut { BeforeRename, AfterRename }
 
@@ -3701,7 +3880,11 @@ impl ReleaseInfo {
 }
 
 fn read_release() -> Option<ReleaseInfo> {
-    let text = read_file("/etc/soso-release", 512)?;
+    leer_release_de("/etc/soso-release")
+}
+
+fn leer_release_de(ruta: &str) -> Option<ReleaseInfo> {
+    let text = read_file(ruta, 512)?;
     let mut version = String::new();
     let mut build = String::new();
     let mut fecha = String::new();

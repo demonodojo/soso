@@ -2114,8 +2114,21 @@ reboot
 ```
 
 La máquina reinicia sola un par de veces mientras instala. Si la versión nueva
-no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla;
-`soso-update revertir` todavía no existe en v12.
+no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla.
+
+Para volver a mano a la versión anterior, aunque la actual funcione:
+
+```
+capa SystemUpdate -- soso-update revertir
+reboot
+```
+
+Comprueba antes la copia guardada y te deja cancelar. La vuelta se instala como
+una actualización más: se prueba al arrancar y, si esa versión ya no funciona,
+sigues en la que tenías. Repetir `revertir` después te devuelve a la más nueva.
+Sólo se guarda una versión anterior. Los programas que instalaste o actualizaste
+después se conservan, salvo los que trajo esa misma actualización: ésos vuelven
+a como estaban y la orden te dice cuáles.
 
 En v12 sólo se instala un kernel firmado por soso. Y antes de dar por buena una
 versión nueva, el arranque de prueba comprueba que con ella se podría volver a

@@ -19,7 +19,7 @@ pub(super) fn kernel(root: &Path, body: &[u8], n: u32) -> Result<Vec<u8>, String
 }
 
 /// Write `files` in the root of a disk that is off, creating their directories.
-fn put(image: &Path, files: &[(String, Vec<u8>, u16)]) -> Result<(), String> {
+pub(super) fn put(image: &Path, files: &[(String, Vec<u8>, u16)]) -> Result<(), String> {
     let mut editor = sosofs::migration::OfflineV12::open(A2Root::open(image, true)?, sosofs::migration::OFFLINE_LIMIT)
         .map_err(|e| format!("{e:?}"))?;
     let mut view = editor.authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o022);
