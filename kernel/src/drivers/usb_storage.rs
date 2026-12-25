@@ -391,6 +391,7 @@ pub fn supports_durable_flush() -> bool {
 }
 
 pub fn flush() -> Result<(), &'static str> {
+    let _pausa = crate::drivers::fb::pausar_vigilante();
     let mut guard = HOSTS.lock();
     let host = guard
         .iter_mut()
@@ -745,6 +746,7 @@ pub fn datos_escribir(id: u32, lba: u64, buf: &[u8]) -> bool {
 
 /// SYNCHRONIZE CACHE, si el pendrive lo admite.
 pub fn datos_flush(id: u32) -> bool {
+    let _pausa = crate::drivers::fb::pausar_vigilante();
     con_datos(id, |ctrl, ms| !ms.sync_cache || ctrl.synchronize_cache10(ms)).unwrap_or(false)
 }
 

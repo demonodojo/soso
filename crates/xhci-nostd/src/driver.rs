@@ -37,7 +37,7 @@ const EVENT_POLL_INTERVAL_US: u32 = 10;
 /// Timeout de comandos xHCI (Linux XHCI_CMD_DEFAULT_TIMEOUT ≈ 5 s).
 const CMD_TIMEOUT_US: u32 = 5_000_000;
 /// Timeout de transfer events.
-const TRANSFER_TIMEOUT_US: u32 = 5_000_000;
+pub(crate) const TRANSFER_TIMEOUT_US: u32 = 5_000_000;
 /// Toque corto para SET_IDLE en teclado/puntero HID (no bloquear el arranque 5 s).
 const HID_SET_IDLE_TIMEOUT_US: u32 = 200_000;
 /// Timeout EP0 (SET_CONFIGURATION, GET_DESCRIPTOR). Linux USB_CTRL_SET_TIMEOUT = 5 s.

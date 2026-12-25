@@ -6,6 +6,7 @@ use crate::device::{
 use crate::dma::delay_us;
 use crate::driver::DevPath;
 use crate::driver::XhciController;
+use crate::driver::TRANSFER_TIMEOUT_US;
 use crate::registers::{PORTSC_CCS, PORTSC_SPEED_MASK, PORTSC_SPEED_SHIFT};
 use crate::ring::{
     completion_name, Trb, TRB_CHAIN, TRB_COMPLETION_SHORT_PACKET, TRB_COMPLETION_SUCCESS,
@@ -66,6 +67,11 @@ const BLOCK_SIZE: u32 = 512;
 const UNIT_READY_TRIES: u32 = 10;
 const UNIT_READY_DELAY_US: u32 = 100_000;
 
+/// Plazo del CSW de SYNCHRONIZE CACHE. Vaciar una caché llena puede costar
+/// muchos segundos; con el reintento suma los 60 s que da Linux
+/// (`SD_FLUSH_TIMEOUT`).
+const SYNC_CACHE_TIMEOUT_US: u32 = 30_000_000;
+
 static TAG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
 
 /// Resultado de un comando BOT completo (CBW → [datos] → CSW).
@@ -79,6 +85,30 @@ enum Bot {
     Error,
 }
 
+/// Cómo acabó un SYNCHRONIZE CACHE(10), ya con su reintento.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Vaciado {
+    Hecho,
+    /// El dispositivo lo rechazó. Lleva la clave de sense, si la dio.
+    Rechazado(Option<u8>),
+    /// No contestó, ni tras reiniciar el protocolo.
+    SinRespuesta,
+}
+
+impl Vaciado {
+    /// ¿Se le puede seguir pidiendo? Un error de medio o de unidad no lista
+    /// dice que falló, no que el comando falte: hay que volver a pedirlo y
+    /// contar el fallo. Sin sense que lo explique, o con ILLEGAL REQUEST (5),
+    /// no lo admite; y a quien no contesta dos veces no se le espera más.
+    fn admitido(self) -> bool {
+        match self {
+            Vaciado::Hecho => true,
+            Vaciado::Rechazado(clave) => !matches!(clave, None | Some(0 | 5)),
+            Vaciado::SinRespuesta => false,
+        }
+    }
+}
+
 /// Dispositivo mass-storage enumerado (bulk IN/OUT + capacidad).
 #[derive(Clone, Copy, Debug)]
 pub struct MassStorage {
@@ -87,7 +117,7 @@ pub struct MassStorage {
     pub bulk_out_dci: u8,
     pub bulk_in_dci: u8,
     pub sectors: u64,
-    /// SYNCHRONIZE CACHE(10) contestó CSW OK al enumerar.
+    /// Admite SYNCHRONIZE CACHE(10), según lo que contestó al enumerar.
     pub sync_cache: bool,
 }
 
@@ -119,22 +149,14 @@ impl XhciController {
             log::warn!("xhci: mass storage slot={slot_id} READ CAPACITY falló");
             return;
         };
-        let sync_cache =
-            self.synchronize_cache10_raw(slot_id, bulk_out.dci(), bulk_in.dci());
-        if !sync_cache {
-            log::info!("xhci: slot={slot_id} SYNCHRONIZE CACHE(10) no disponible");
-        }
-        log::info!(
-            "xhci: mass storage slot={slot_id} iface={iface} sectors={sectors} sync_cache={sync_cache}"
-        );
-        let ms = MassStorage {
+        let ms = self.con_vaciado_sondeado(MassStorage {
             slot_id,
             iface,
             bulk_out_dci: bulk_out.dci(),
             bulk_in_dci: bulk_in.dci(),
             sectors,
-            sync_cache,
-        };
+            sync_cache: false,
+        });
         if primero {
             self.mass_storage = Some(ms);
         } else {
@@ -187,9 +209,9 @@ impl XhciController {
     /// Lee y valida el CSW (firma, tag y estado), como `usb_stor_Bulk_transport`
     /// de Linux. Saltarse esta comprobación hace que un comando fallido pase por
     /// bueno y se interpreten como datos los bytes que el búfer DMA tuviera.
-    fn read_csw(&mut self, slot_id: u8, in_dci: u8, tag: u32, got: usize) -> Bot {
+    fn read_csw(&mut self, slot_id: u8, in_dci: u8, tag: u32, got: usize, plazo_us: u32) -> Bot {
         let mut csw = [0u8; 13];
-        let n = match self.bulk_in_len(slot_id, in_dci, &mut csw) {
+        let n = match self.bulk_in_len(slot_id, in_dci, &mut csw, plazo_us) {
             Some(n) => n,
             None => return Bot::Error,
         };
@@ -224,6 +246,20 @@ impl XhciController {
         cdb: &[u8],
         data: Option<&mut [u8]>,
     ) -> Bot {
+        self.bot_in_plazo(slot_id, out_dci, in_dci, cdb, data, TRANSFER_TIMEOUT_US)
+    }
+
+    /// Como [`Self::bot_in`], con el plazo del CSW: es donde se espera a que
+    /// el dispositivo termine un comando sin datos.
+    fn bot_in_plazo(
+        &mut self,
+        slot_id: u8,
+        out_dci: u8,
+        in_dci: u8,
+        cdb: &[u8],
+        data: Option<&mut [u8]>,
+        plazo_us: u32,
+    ) -> Bot {
         let tag = TAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let dlen = data.as_ref().map(|d| d.len()).unwrap_or(0);
         let cbw = Self::cbw(tag, dlen as u32, dlen > 0, cdb);
@@ -233,7 +269,7 @@ impl XhciController {
         let mut got = 0usize;
         if let Some(buf) = data {
             let want = buf.len();
-            match self.bulk_in_len(slot_id, in_dci, buf) {
+            match self.bulk_in_len(slot_id, in_dci, buf, TRANSFER_TIMEOUT_US) {
                 Some(n) => {
                     got = n;
                     if n != want {
@@ -248,7 +284,7 @@ impl XhciController {
                 None => return Bot::Error,
             }
         }
-        self.read_csw(slot_id, in_dci, tag, got)
+        self.read_csw(slot_id, in_dci, tag, got, plazo_us)
     }
 
     /// Comando BOT con fase de datos OUT.
@@ -261,24 +297,29 @@ impl XhciController {
         if !self.bulk_out(slot_id, out_dci, data) {
             return Bot::Error;
         }
-        self.read_csw(slot_id, in_dci, tag, data.len())
+        self.read_csw(slot_id, in_dci, tag, data.len(), TRANSFER_TIMEOUT_US)
     }
 
     /// REQUEST SENSE: además de informar, es lo que **limpia** la condición
-    /// pendiente para que el siguiente comando no vuelva a fallar.
-    fn request_sense(&mut self, slot_id: u8, out_dci: u8, in_dci: u8) {
+    /// pendiente para que el siguiente comando no vuelva a fallar. Devuelve la
+    /// clave de sense.
+    fn request_sense(&mut self, slot_id: u8, out_dci: u8, in_dci: u8) -> Option<u8> {
         let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
         let mut sense = [0u8; 18];
         match self.bot_in(slot_id, out_dci, in_dci, &cdb, Some(&mut sense)) {
-            Bot::Ok(n) if n >= 14 => log::info!(
-                "xhci: sense slot={slot_id} key={:#x} asc={:#04x} ascq={:#04x}",
-                sense[2] & 0x0F,
-                sense[12],
-                sense[13],
-            ),
+            Bot::Ok(n) if n >= 14 => {
+                let clave = sense[2] & 0x0F;
+                log::info!(
+                    "xhci: sense slot={slot_id} key={clave:#x} asc={:#04x} ascq={:#04x}",
+                    sense[12],
+                    sense[13],
+                );
+                return Some(clave);
+            }
             Bot::Ok(n) => log::warn!("xhci: sense corto ({n} bytes) slot={slot_id}"),
             r => log::warn!("xhci: REQUEST SENSE slot={slot_id}: {r:?}"),
         }
+        None
     }
 
     /// TEST UNIT READY hasta que el dispositivo conteste bien, limpiando con
@@ -471,26 +512,41 @@ impl XhciController {
 
     /// SYNCHRONIZE CACHE(10) — barrera durable si el medio la admite.
     pub fn synchronize_cache10(&mut self, ms: &MassStorage) -> bool {
-        self.synchronize_cache10_raw(ms.slot_id, ms.bulk_out_dci, ms.bulk_in_dci)
+        self.vaciar_cache(ms) == Vaciado::Hecho
     }
 
-    fn synchronize_cache10_raw(&mut self, slot_id: u8, out_dci: u8, in_dci: u8) -> bool {
-        let cdb = sync_cache10_cdb();
-        for intento in 0..2 {
-            match self.bot_in(slot_id, out_dci, in_dci, &cdb, None) {
-                Bot::Ok(_) => return true,
-                Bot::Failed if intento == 0 => {
-                    log::info!("xhci: SYNCHRONIZE CACHE(10) falló; pido sense y reintento");
-                    self.request_sense(slot_id, out_dci, in_dci);
-                }
-                Bot::Failed => {
-                    log::warn!("xhci: SYNCHRONIZE CACHE(10) no soportado o falló");
-                    return false;
-                }
-                Bot::Error => return false,
-            }
+    /// Al enumerar: pide un vaciado y anota si el dispositivo lo admite.
+    fn con_vaciado_sondeado(&mut self, mut ms: MassStorage) -> MassStorage {
+        let vaciado = self.vaciar_cache(&ms);
+        ms.sync_cache = vaciado.admitido();
+        if !ms.sync_cache {
+            log::info!("xhci: slot={} SYNCHRONIZE CACHE(10) no disponible: {vaciado:?}", ms.slot_id);
         }
-        false
+        log::info!(
+            "xhci: mass storage slot={} iface={} sectors={} sync_cache={}",
+            ms.slot_id, ms.iface, ms.sectors, ms.sync_cache,
+        );
+        ms
+    }
+
+    fn vaciar_cache(&mut self, ms: &MassStorage) -> Vaciado {
+        let (slot_id, out_dci, in_dci) = (ms.slot_id, ms.bulk_out_dci, ms.bulk_in_dci);
+        let cdb = sync_cache10_cdb();
+        let mut fin = Vaciado::SinRespuesta;
+        for intento in 1..=2 {
+            fin = match self.bot_in_plazo(slot_id, out_dci, in_dci, &cdb, None, SYNC_CACHE_TIMEOUT_US) {
+                Bot::Ok(_) => return Vaciado::Hecho,
+                Bot::Failed => Vaciado::Rechazado(self.request_sense(slot_id, out_dci, in_dci)),
+                Bot::Error => {
+                    // También tras el último: el CSW que llegue tarde no puede
+                    // pasar por la respuesta del comando siguiente.
+                    self.bot_reset(ms);
+                    Vaciado::SinRespuesta
+                }
+            };
+            log::warn!("xhci: SYNCHRONIZE CACHE(10) slot={slot_id} intento {intento}: {fin:?}");
+        }
+        fin
     }
 
     fn setup_mass_storage(&mut self, slot_id: u8, path: DevPath, speed: UsbSpeed) -> Option<MassStorage> {
@@ -540,25 +596,14 @@ impl XhciController {
             return None;
         }
         let sectors = self.read_capacity10(slot_id, bulk_out.dci(), bulk_in.dci())?;
-        let sync_cache =
-            self.synchronize_cache10_raw(slot_id, bulk_out.dci(), bulk_in.dci());
-        if !sync_cache {
-            log::info!("xhci: slot={slot_id} SYNCHRONIZE CACHE(10) no disponible");
-        }
-        log::info!(
-            "xhci: mass storage slot={} iface={} sectors={} sync_cache={sync_cache}",
-            slot_id,
-            iface,
-            sectors
-        );
-        Some(MassStorage {
+        Some(self.con_vaciado_sondeado(MassStorage {
             slot_id,
             iface,
             bulk_out_dci: bulk_out.dci(),
             bulk_in_dci: bulk_in.dci(),
             sectors,
-            sync_cache,
-        })
+            sync_cache: false,
+        }))
     }
 
     /// READ CAPACITY(10). Devuelve el número de sectores de 512 B.
@@ -636,16 +681,16 @@ impl XhciController {
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), va, data.len());
         }
-        self.bulk_xfer_single(slot_id, dci, phys, data.len() as u32)
+        self.bulk_xfer_single(slot_id, dci, phys, data.len() as u32, TRANSFER_TIMEOUT_US)
             .is_some()
     }
 
     /// Bulk IN devolviendo **cuántos bytes llegaron**. Un BOT que falla salta la
     /// fase de datos y contesta el CSW directamente: sin el recuento no hay forma
     /// de distinguirlo de una lectura buena.
-    pub(crate) fn bulk_in_len(&mut self, slot_id: u8, dci: u8, buf: &mut [u8]) -> Option<usize> {
+    pub(crate) fn bulk_in_len(&mut self, slot_id: u8, dci: u8, buf: &mut [u8], plazo_us: u32) -> Option<usize> {
         let (va, phys) = self.bounce_buffer(buf.len());
-        let n = self.bulk_xfer_in(slot_id, dci, phys, buf.len() as u32)? as usize;
+        let n = self.bulk_xfer_in(slot_id, dci, phys, buf.len() as u32, plazo_us)? as usize;
         let n = n.min(buf.len());
         let got = unsafe { read_dma_buffer(va, buf.len()) };
         buf[..n].copy_from_slice(&got[..n]);
@@ -653,9 +698,9 @@ impl XhciController {
     }
 
     /// Bulk IN: un TRB si `len ≤ 64 KiB`; si no, TD encadenado hasta 512 KiB.
-    fn bulk_xfer_in(&mut self, slot_id: u8, dci: u8, phys: u64, len: u32) -> Option<u32> {
+    fn bulk_xfer_in(&mut self, slot_id: u8, dci: u8, phys: u64, len: u32, plazo_us: u32) -> Option<u32> {
         if len <= MAX_XFER as u32 {
-            return self.bulk_xfer_single(slot_id, dci, phys, len);
+            return self.bulk_xfer_single(slot_id, dci, phys, len, plazo_us);
         }
         let ring = self.transfer_ring(slot_id, dci)?;
         let mut remaining = len;
@@ -674,7 +719,7 @@ impl XhciController {
             offset += chunk as u64;
         }
         self.ring_ep(slot_id, dci);
-        let evt = self.wait_transfer_on(slot_id, dci, Some(last_trb_phys))?;
+        let evt = self.wait_transfer_on_timeout(slot_id, dci, Some(last_trb_phys), plazo_us)?;
         let code = evt.completion_code();
         if code != TRB_COMPLETION_SUCCESS && code != TRB_COMPLETION_SHORT_PACKET {
             log::warn!(
@@ -688,7 +733,7 @@ impl XhciController {
     }
 
     /// Un solo Normal TRB (lectura o escritura).
-    fn bulk_xfer_single(&mut self, slot_id: u8, dci: u8, phys: u64, len: u32) -> Option<u32> {
+    fn bulk_xfer_single(&mut self, slot_id: u8, dci: u8, phys: u64, len: u32, plazo_us: u32) -> Option<u32> {
         let ring = match self.transfer_ring(slot_id, dci) {
             Some(r) => r,
             None => return None,
@@ -696,7 +741,7 @@ impl XhciController {
         let trb = Trb::normal(phys, len, true, false);
         let trb_phys = ring.enqueue(trb);
         self.ring_ep(slot_id, dci);
-        let evt = self.wait_transfer_on(slot_id, dci, Some(trb_phys))?;
+        let evt = self.wait_transfer_on_timeout(slot_id, dci, Some(trb_phys), plazo_us)?;
         let code = evt.completion_code();
         if code != TRB_COMPLETION_SUCCESS && code != TRB_COMPLETION_SHORT_PACKET {
             log::warn!(
@@ -754,5 +799,17 @@ mod tests {
         assert_eq!(cdb[0], SCSI_SYNC_CACHE10);
         assert_eq!(cdb[1], 0, "IMMED debe estar apagado");
         assert_eq!(&cdb[2..], &[0; 8]);
+    }
+
+    #[test]
+    fn a_failed_flush_is_not_a_missing_command() {
+        assert!(Vaciado::Hecho.admitido());
+        for clave in [2, 3, 4, 6, 0xB] {
+            assert!(Vaciado::Rechazado(Some(clave)).admitido(), "key {clave:#x}");
+        }
+        for vaciado in [Vaciado::Rechazado(Some(5)), Vaciado::Rechazado(Some(0)),
+            Vaciado::Rechazado(None), Vaciado::SinRespuesta] {
+            assert!(!vaciado.admitido(), "{vaciado:?}");
+        }
     }
 }
