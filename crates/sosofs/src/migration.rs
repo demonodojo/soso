@@ -5300,6 +5300,43 @@ mod tests {
     }
 
     #[test]
+    fn v12_parent_index_follows_mutations_and_rollback() {
+        use crate::permissions::Identity;
+        let mut src=image_with_blocks(4096);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,4096,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,4096).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let mut fs=RestrictedV12::open(editor.into_device(),4096).unwrap();
+        for p in ["/a","/b"] {fs.authorized(id,0o077).create(p,b"",0,0o755,true).unwrap();}
+        fs.authorized(id,0o077).create("/a/f",b"x",0,0o644,false).unwrap();
+        let ino=|fs:&mut RestrictedV12<MemBlockDevice>,p:&str|
+            fs.authorized(id,0o077).path_metadata(p,false).unwrap().0;
+        let (a,b,f)=(ino(&mut fs,"/a"),ino(&mut fs,"/b"),ino(&mut fs,"/a/f"));
+        // parents_of also compares the whole index with the tree in debug.
+        assert_eq!(fs.0.parents_of(f).unwrap(),[a]);
+        assert!(fs.0.parents.active());
+        fs.authorized(id,0o077).link_file("/a/f","/a/g").unwrap();
+        assert_eq!(fs.0.parents_of(f).unwrap(),[a,a]);
+        fs.authorized(id,0o077).rename_entry("/a/g","/b/g",0).unwrap();
+        let mut both=[a,b]; both.sort();
+        assert_eq!(fs.0.parents_of(f).unwrap(),both);
+        // A refused operation stages nothing and keeps the index.
+        assert!(fs.0.unlink(a,"missing").is_err());
+        assert!(fs.0.parents.active());
+        fs.authorized(id,0o077).unlink_file("/a/f").unwrap();
+        assert_eq!(fs.0.parents_of(f).unwrap(),[b]);
+        // A staged but unpublished removal is visible, then undone.
+        let (min,max)=Key::range(b,KIND_DIRENT);
+        let (key,_)=fs.0.find_first(min,max,&mut |_|true).unwrap().unwrap();
+        fs.0.tree_delete(key).unwrap();
+        assert!(fs.0.parents_of(f).unwrap().is_empty());
+        fs.0.rollback();
+        assert_eq!(fs.0.parents_of(f).unwrap(),[b]);
+    }
+
+    #[test]
     fn v12_direct_named_volume_persists_without_copy_up() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
         let mut src=image_with_blocks(512);

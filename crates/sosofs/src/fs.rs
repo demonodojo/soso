@@ -65,6 +65,8 @@ pub struct Sosofs<D: BlockDevice> {
     /// olvidándose, sólo de no ganar.
     nodos_libres: Vec<Box<Block>>,
     pub(crate) next_inode: u64,
+    /// Derived child -> parents index, see `parents.rs`.
+    pub(crate) parents: crate::parents::ParentIndex,
     /// Asignación de la generación en construcción (se muta al asignar/liberar).
     pub(crate) bitmap: alloc::vec::Vec<u8>,
     /// Asignación de la generación comprometida: nada marcado aquí puede
@@ -171,6 +173,7 @@ impl<D: BlockDevice> Sosofs<D> {
             tree_root: sb.tree_root.get(),
             nodos_leidos: 0,
             nodos_libres: Vec::new(),
+            parents: Default::default(),
             next_inode: sb.next_inode.get(),
             frozen,
             bitmap,

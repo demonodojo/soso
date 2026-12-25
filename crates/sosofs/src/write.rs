@@ -210,6 +210,14 @@ impl<D: BlockDevice> Sosofs<D> {
 
     fn tree_insert_raw(&mut self, key: Key, payload: &[u8; ITEM_PAYLOAD]) -> Result<(), FsError> {
         self.guard_image_write(key.inode)?;
+        let old = self.indexed_dirent(key)?;
+        let result = self.tree_insert_node(key, payload);
+        if result.is_err() { self.parents.discard(); }
+        else if key.kind == KIND_DIRENT { self.parents.replace(key.inode, old.as_ref(), Some(payload)); }
+        result
+    }
+
+    fn tree_insert_node(&mut self, key: Key, payload: &[u8; ITEM_PAYLOAD]) -> Result<(), FsError> {
         let root = self.tree_root;
         let level = self.node_level(root)?;
         let cow = self.insert_rec(root, level, key, payload)?;
@@ -282,6 +290,14 @@ impl<D: BlockDevice> Sosofs<D> {
 
     pub(crate) fn tree_delete(&mut self, key: Key) -> Result<(), FsError> {
         self.guard_image_write(key.inode)?;
+        let old = self.indexed_dirent(key)?;
+        let result = self.tree_delete_node(key);
+        if result.is_err() { self.parents.discard(); }
+        else if key.kind == KIND_DIRENT { self.parents.replace(key.inode, old.as_ref(), None); }
+        result
+    }
+
+    fn tree_delete_node(&mut self, key: Key) -> Result<(), FsError> {
         let root = self.tree_root;
         let level = self.node_level(root)?;
         match self.delete_rec(root, level, key)? {
@@ -476,6 +492,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.frozen.copy_from_slice(&self.bitmap);
         self.transaction_allocated = 0;
         self.dirty = false;
+        self.parents.committed();
         Ok(())
     }
 
@@ -504,6 +521,7 @@ impl<D: BlockDevice> Sosofs<D> {
         self.next_inode = self.sb.next_inode.get();
         self.transaction_allocated = 0;
         self.dirty = false;
+        self.parents.rolled_back();
         self.alloc_hint = 2;
     }
 

@@ -306,10 +306,8 @@ impl OverlayMountTable {
 /// Verify that every namespace-visible reference to an inode stays under
 /// the selected root. This is deliberately conservative: a shared hardlink
 /// spanning roots is not a writable or readable namespace capability.
-/// Bounded slow path, until v12 gains a persistent reverse-dirent index.
+/// The parents come from the in-memory index kept by `parents.rs`.
 fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) -> Result<()> {
-    use crate::layout::{Key,KIND_DIRENT,DirentItem};
-    use zerocopy::FromBytes;
     if root==ROOT_INODE { return Ok(()); }
     let kind=fs.stat_inode(root)?.file_type;
     // A single-file root contains exactly itself.
@@ -317,25 +315,13 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     if kind!=FT_DIR { return Err(AuthorizationError::Denied); }
     if ino==root { return Ok(()); }
     let st=fs.stat_inode(ino)?;
-    let mut budget=1usize<<20;
-    fn parents<D:BlockDevice>(fs:&mut Sosofs<D>,child:u64,budget:&mut usize) -> Result<Vec<u64>> {
-        let mut result=Vec::new();
-        let mut invalid=false;
-        fs.find_first_keyed(Key::MIN,Key::MAX,&mut |key,payload| {
-            if *budget==0 {return true;}
-            *budget-=1;
-            if key.kind!=KIND_DIRENT {return false;}
-            let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {invalid=true;return true;};
-            if entry.child.get()==child {
-                if result.len()>=4096 || result.try_reserve(1).is_err() {invalid=true;return true;}
-                result.push(key.inode);
-            }
-            false
-        })?;
-        if invalid || *budget==0 {return Err(AuthorizationError::Denied);}
-        Ok(result)
-    }
-    let references=parents(fs,ino,&mut budget)?;
+    // Any doubt about the reverse references is a denial.
+    let parents=|fs:&mut Sosofs<D>,child:u64| match fs.parents_of(child) {
+        Ok(found) if found.len()<=4096 => Ok(found),
+        Err(FsError::Io) => Err(AuthorizationError::from(FsError::Io)),
+        _ => Err(AuthorizationError::Denied),
+    };
+    let references=parents(fs,ino)?;
     let expected=if st.file_type==FT_DIR {1} else {st.nlink() as usize};
     if references.is_empty() || references.len()!=expected {return Err(AuthorizationError::Denied);}
     let mut verified=alloc::collections::BTreeSet::new();
@@ -345,7 +331,7 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
         while !verified.contains(&parent) {
             if parent==ROOT_INODE || chain.len()>=256 || !chain.insert(parent)
                 || fs.stat_inode(parent)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
-            let next=parents(fs,parent,&mut budget)?;
+            let next=parents(fs,parent)?;
             if next.len()!=1 {return Err(AuthorizationError::Denied);}
             parent=next[0];
         }
@@ -357,10 +343,7 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
 /// Walk actual directory ancestry to the volume root, independently of
 /// caller DAC and path spelling. A malformed or incompletely scanned tree
 /// is an error, never proof that two roots are disjoint.
-fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
-    budget: &mut usize) -> Result<Vec<u64>> {
-    use crate::layout::{Key, KIND_DIRENT, DirentItem};
-    use zerocopy::FromBytes;
+fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64) -> Result<Vec<u64>> {
     let mut chain = Vec::new();
     loop {
         if chain.len() >= 256 || chain.contains(&ino)
@@ -370,54 +353,25 @@ fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
         chain.try_reserve(1).map_err(|_| FsError::NoSpace)?;
         chain.push(ino);
         if ino == ROOT_INODE { return Ok(chain); }
-        let mut parent = None;
-        let mut error = None;
-        fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
-            if *budget == 0 { error = Some(FsError::NoSpace); return true; }
-            *budget -= 1;
-            if key.kind != KIND_DIRENT { return false; }
-            let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else {
-                error = Some(FsError::Corrupt);
-                return true;
-            };
-            if entry.child.get() == ino {
-                if parent.replace(key.inode).is_some() {
-                    error = Some(FsError::Corrupt);
-                    return true;
-                }
-            }
-            false
-        })?;
-        if let Some(e) = error { return Err(e.into()); }
-        ino = parent.ok_or(FsError::Corrupt)?;
+        ino = only_parent(fs, ino)?;
+    }
+}
+
+fn only_parent<D: BlockDevice>(fs: &mut Sosofs<D>, ino: u64) -> Result<u64> {
+    match fs.parents_of(ino)?[..] {
+        [parent] => Ok(parent),
+        _ => Err(FsError::Corrupt.into()),
     }
 }
 
 /// Ancestry of a mount root. A single-file root starts at the file, which
 /// must have one name; everything above it is a directory as usual.
-fn root_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, ino: u64, budget: &mut usize) -> Result<Vec<u64>> {
-    use crate::layout::{Key, KIND_DIRENT, DirentItem};
-    use zerocopy::FromBytes;
+fn root_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, ino: u64) -> Result<Vec<u64>> {
     let st = fs.stat_inode(ino)?;
-    if st.file_type != FT_FILE { return directory_ancestors(fs, ino, budget); }
-    let mut parent = None;
-    let mut error = (st.nlink() != 1).then_some(FsError::Corrupt);
-    fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
-        if error.is_some() { return true; }
-        if *budget == 0 { error = Some(FsError::NoSpace); return true; }
-        *budget -= 1;
-        if key.kind != KIND_DIRENT { return false; }
-        match DirentItem::read_from_prefix(payload) {
-            Ok((entry, _)) if entry.child.get() == ino => {
-                if parent.replace(key.inode).is_some() { error = Some(FsError::Corrupt); }
-            }
-            Ok(_) => {}
-            Err(_) => error = Some(FsError::Corrupt),
-        }
-        false
-    })?;
-    if let Some(e) = error { return Err(e.into()); }
-    let mut chain = directory_ancestors(fs, parent.ok_or(FsError::Corrupt)?, budget)?;
+    if st.file_type != FT_FILE { return directory_ancestors(fs, ino); }
+    if st.nlink() != 1 { return Err(FsError::Corrupt.into()); }
+    let parent = only_parent(fs, ino)?;
+    let mut chain = directory_ancestors(fs, parent)?;
     chain.try_reserve(1).map_err(|_| FsError::NoSpace)?;
     chain.insert(0, ino);
     Ok(chain)
@@ -427,10 +381,9 @@ fn root_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, ino: u64, budget: &mut usi
 /// their RO flag, quota or spelling. Disjoint sibling trees are allowed.
 pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot,
     b: NamespaceRoot) -> Result<bool> {
-    let mut budget = 1usize << 20;
-    let aa = root_ancestors(fs, a.ino, &mut budget)?;
+    let aa = root_ancestors(fs, a.ino)?;
     if aa.contains(&b.ino) { return Ok(true); }
-    let bb = root_ancestors(fs, b.ino, &mut budget)?;
+    let bb = root_ancestors(fs, b.ino)?;
     Ok(bb.contains(&a.ino))
 }
 
@@ -543,12 +496,11 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
     let mut ancestors=Vec::new();
     let mut seen=alloc::collections::BTreeSet::new();
     let mut budget=1usize<<16;
-    let mut ancestry_budget=1usize<<20;
     for reservation in reservations {
         let root=reservation.root;
         // Pin exclusive upper roots as well, but do not freeze their
         // contents. All live reservations protect directory topology.
-        let chain=root_ancestors(fs,root.ino,&mut ancestry_budget)?;
+        let chain=root_ancestors(fs,root.ino)?;
         ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
         ancestors.extend(chain);
         if !reservation.shared_lower {continue;}
@@ -663,8 +615,7 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     active.try_reserve_exact(lowers.len()+1).map_err(|_| FsError::NoSpace)?;
     for scope in core::iter::once(upper).chain(lowers.iter().rev().copied()) {
         if scope != upper && !scope.read_only { return Err(AuthorizationError::Denied); }
-        let mut budget = 1usize << 20;
-        root_ancestors(fs, scope.ino, &mut budget)?;
+        root_ancestors(fs, scope.ino)?;
         for &(other, _, _) in &active {
             if roots_overlap(fs, scope, other)? { return Err(AuthorizationError::Denied); }
         }
@@ -918,8 +869,7 @@ pub(crate) fn overlay_directory_identity<D:BlockDevice>(fs:&mut Sosofs<D>,id:Ide
 }
 pub(crate) fn overlay_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,ino:u64,hint:&str)->Result<String> {
-    let mut budget=1usize<<20;
-    let ancestors=directory_ancestors(fs,ino,&mut budget)?;
+    let ancestors=directory_ancestors(fs,ino)?;
     let mut matching=core::iter::once(topology.upper()).chain(topology.lowers().iter().copied())
         .filter(|root|ancestors.contains(&root.ino));
     let scope=matching.next().ok_or(AuthorizationError::Denied)?;
@@ -2090,7 +2040,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
     }
     /// Recover a directory's canonical path after a rename, preserving
     /// identity instead of reopening whatever now occupies the old name.
-    /// No reverse index exists on disk yet; bound the slow-path scan.
+    /// The parent comes from the in-memory index, the name from its entries.
     pub fn directory_path_for_inode(&mut self, ino: u64, hint: &str) -> Result<String> {
         use crate::layout::{Key, KIND_DIRENT, DirentItem};
         use zerocopy::FromBytes;
@@ -2098,29 +2048,29 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if let Ok((current, _, _)) = self.resolve_canonical(hint) {
             if current == ino { return self.directory_path(hint); }
         }
-        let mut budget = 1usize << 20;
         let mut child = ino;
         let mut parts = Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
         while child != self.root {
             if !seen.insert(child) || parts.len() >= 256 { return Err(FsError::Corrupt.into()); }
+            let holder = match self.fs.parents_of(child)?[..] {
+                [] => return Err(FsError::NotFound.into()),
+                [holder] => holder,
+                _ => return Err(FsError::Corrupt.into()),
+            };
             let mut parent = None;
             let mut invalid = false;
-            self.fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
-                if budget == 0 { return true; }
-                budget -= 1;
-                if key.kind != KIND_DIRENT { return false; }
+            let (min, max) = Key::range(holder, KIND_DIRENT);
+            self.fs.find_first_keyed(min, max, &mut |key, payload| {
                 let Ok((entry, _)) = DirentItem::read_from_prefix(payload) else { invalid = true; return true; };
                 if entry.child.get() != child { return false; }
-                if parent.is_some() { invalid = true; return true; }
                 if entry.name_len == 0 || usize::from(entry.name_len) > NAME_MAX { invalid = true; return true; }
                 let Ok(name) = core::str::from_utf8(entry.name_bytes()) else { invalid = true; return true; };
                 if Self::component(name).is_err() { invalid = true; return true; }
                 parent = Some((key.inode, String::from(name)));
-                false
+                true
             })?;
             if invalid { return Err(FsError::Corrupt.into()); }
-            if budget == 0 { return Err(AuthorizationError::InvalidPath); }
             let (dir, name) = parent.ok_or(FsError::NotFound)?;
             if self.fs.stat_inode(dir)?.file_type != FT_DIR { return Err(FsError::Corrupt.into()); }
             parts.push(name);
@@ -2161,9 +2111,8 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         };
         self.check_scope(ino)?;
         if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Ok(false); }
-        let mut budget = 1usize << 20;
         for root in protected {
-            if root_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
+            if root_ancestors(self.fs, root.ino)?.contains(&ino) {
                 return Ok(true);
             }
         }
