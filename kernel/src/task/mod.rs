@@ -1221,13 +1221,16 @@ pub fn senal_a(pid: u64, sig: u64) {
 /// UID or namespace. Unprivileged host tasks retain self/thread/child control;
 /// arbitrary host process control requires ProcessAdmin. ContainerAdmin
 /// covers what `socker` has to stop: processes inside containers and, for the
-/// same user, another holder such as the Compose supervisor. Containers retain
+/// same user, another holder such as the Compose supervisor. Only on a
+/// v12 root, where that capability is granted to `socker` alone: on v11 every
+/// host process starts with it, and dropping ProcessAdmin must still count.
+/// Containers retain
 /// their existing namespace-local process-group semantics.
 fn may_signal(caller: &Process, target: &Process) -> bool {
     if caller.credentials.allows(caller.contenedor, Capability::ProcessAdmin) {
         return true;
     }
-    if caller.credentials.allows(caller.contenedor, Capability::ContainerAdmin)
+    if v12_io::root_test() && caller.credentials.allows(caller.contenedor, Capability::ContainerAdmin)
         && (target.contenedor != 0
             || (caller.credentials.uid() == target.credentials.uid()
                 && target.credentials.allows(0, Capability::ContainerAdmin))) {

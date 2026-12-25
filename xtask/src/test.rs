@@ -4591,8 +4591,8 @@ socker compose --profile extra down
 socker volumen borrar recrea-datos
 mkdir /tmp/recrea/img
 cd /tmp/recrea/img
-echo 'FROM minima' > Sockerfile
-echo 'COPY dato /dato' >> Sockerfile
+echo 'FROM minima' > Dockerfile
+echo 'COPY dato /dato' >> Dockerfile
 echo version-1 > dato
 echo 'name: recreaimg' > compose.yml
 echo 'services:' >> compose.yml
