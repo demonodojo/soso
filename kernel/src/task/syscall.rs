@@ -5326,8 +5326,12 @@ fn sys_esperar(f: &mut SyscallFrame, lista: u64, n: u64, plazo_ms: u64) -> Resul
 }
 
 fn sys_isatty(fd: u64) -> Result<u64, i64> {
-    let es_tty = with_fd(fd, |slot| Ok(matches!(slot, Fd::Tty | Fd::PtyMaster(_))))
-        .unwrap_or(false);
+    let (consola, maestro) = with_fd(fd, |slot| Ok((matches!(slot, Fd::Tty), matches!(slot, Fd::PtyMaster(_)))))
+        .unwrap_or((false, false));
+    // Una orden suelta por SSH, sin pty, tiene un tubo por consola: al otro lado
+    // puede no haber nadie que conteste una pregunta.
+    let es_tty = maestro || consola && !matches!(super::with_current(|p| p.console),
+        super::Console::Ssh(slot) if crate::net::ssh::crudo(slot as usize));
     Ok(u64::from(es_tty))
 }
 

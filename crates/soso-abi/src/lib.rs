@@ -144,7 +144,8 @@ pub const SYS_WAITPID: u64 = 112;
 pub const SYS_WRITE_TIMEOUT: u64 = 113;
 /// `(fd)` → `1` si el descriptor es una terminal (consola del proceso o
 /// maestro de PTY), `0` si no. Un fd cerrado o fuera de rango no es error:
-/// también devuelve `0`, como `isatty(3)`.
+/// también devuelve `0`, como `isatty(3)`. Tampoco es terminal la consola de una
+/// orden suelta por SSH sin pty: es un tubo.
 pub const SYS_ISATTY: u64 = 114;
 /// `(lista, n, plazo_ms)`: duerme hasta que alguna de las `n` entradas `u32` de
 /// `lista` esté lista o venza el plazo (`0` = sólo mirar; `u64::MAX` = sin
