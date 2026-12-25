@@ -329,3 +329,12 @@ La prueba se añade después de subir las imágenes independientes válidas;
 si falla el híbrido, no se pierden esas imágenes. No acredita todavía el
 rootfs live, USB EHCI ni el límite del ELF normal. No publicar el híbrido
 como instalador; pendiente de ejecutar.
+
+### Evidencia y siguiente validación
+
+CI 51821845621 en b4720830: legacy-host vuelve a pasar; los dos fallos
+reducidos de FPU y diagnóstico están corregidos en de2748be. El arranque
+integrado seguía en ejecución en la revisión de esta rama. Se solicita
+una nueva ejecución sobre los cambios del SDK, las sondas y el híbrido.
+No se considera válido trasladar un resultado verde de un SHA anterior
+al HEAD actual. No habilitar OTA, instalar ni fusionar por estos resultados.
