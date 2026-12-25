@@ -11,7 +11,7 @@ use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 pub fn enable() {
     unsafe {
         Cr0::update(|cr0| {
-            cr0.remove(Cr0Flags::EMULATE_COPROCESSOR); // EM=0: SSE real, no emulado
+            cr0.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED); // EM=TS=0
             cr0.insert(Cr0Flags::MONITOR_COPROCESSOR); // MP=1
         });
         Cr4::update(|cr4| {

@@ -116,5 +116,19 @@ Comprueba FCW, MXCSR, XMM0 y XMM15 en una secuencia indivisible de asm.
 cargo test -p xtask fpu_layout::tests
 ```
 
-Falta ejecutar estas pruebas y añadir el ejecutor aislado de la sonda. No
-se considera comprobada la preservación por preempción/SMP ni el estado YMM.
+Ejecutor aislado añadido:
+
+```sh
+cargo test -p xtask legacy_fpu_probe::tests
+cargo xtask test-legacy-fpu target/legacy-fpu-probe-01
+```
+
+Construye una sola vez en un target-dir privado, sin reemplazar el kernel
+ni las imágenes normales. Ejecuta Nehalem y max bajo SeaBIOS y OVMF, con
+una CPU, sin red ni discos extra, y requiere marcador exacto y salida
+isa-debug-exit 33. Conserva logs separados y prueba los cuatro escenarios
+aunque falle uno. Requiere QEMU/OVMF; no reutiliza directorios de resultados.
+
+Falta ejecutar estas pruebas. No se considera comprobada la preservación
+por preempción/SMP ni el estado YMM. El uso de CPU max aquí fuerza FX:
+las suites normales siguen cubriendo XSAVE y deben volver a pasar.

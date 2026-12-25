@@ -27,6 +27,7 @@ mod fpu_layout;
 mod sal;
 mod pkg_pack;
 mod legacy_hybrid;
+mod legacy_fpu_probe;
 
 fn main() {
     as_user::restore_invoking_env();
@@ -118,6 +119,17 @@ fn main() {
             }
             if let Err(e) = legacy_hybrid::prepare(Path::new(bios), Path::new(live), Path::new(output)) {
                 eprintln!("prepare-legacy-hybrid: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-fpu" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-fpu LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_fpu_probe::run(Path::new(logdir)) {
+                eprintln!("test-legacy-fpu: {e}");
                 exit(1);
             }
         }
