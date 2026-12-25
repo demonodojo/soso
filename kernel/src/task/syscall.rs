@@ -3132,10 +3132,13 @@ fn sys_spawn_io(
                     montajes.iter().any(|m|m.destino==dest || m.destino.starts_with(&format!("{dest}/"))
                         || dest.starts_with(&format!("{}/",m.destino))) {return Err(-abi::EINVAL);}
                 montajes.push(super::path::Montaje{destino:dest.into(),origen:source.into(),
-                    solo_lectura:ro,_export:None});
+                    solo_lectura:ro,fichero:false,_export:None});
             } else if let Some((file, spec)) = t.strip_prefix("bind_ro=").map(|s| (false, s))
                 .or_else(|| t.strip_prefix("file_ro=").map(|s| (true, s))) {
-                if super::v12_io::root_test() || !super::with_current(|p| p.credentials.uid() == 0) {
+                // On v12 only `file_ro` gets here: `bind_ro` was taken above.
+                let v12 = super::v12_io::root_test();
+                if (v12 && !super::v12_io::containers_enabled())
+                    || !super::with_current(|p| p.credentials.uid() == 0) {
                     return Err(-abi::EPERM);
                 }
                 let (dest, source) = spec.split_once('|').ok_or(-abi::EINVAL)?;
@@ -3146,9 +3149,20 @@ fn sys_spawn_io(
                         || dest.starts_with(&format!("{}/", m.destino))) {
                     return Err(-abi::EINVAL);
                 }
-                let pin = with_vfs(|| crate::vfs::pin_export(source, file))?;
+                let pin = if v12 {
+                    // Same exported tree as v11. Admission resolves the file,
+                    // refuses links and pins the v12 inode with its ancestors.
+                    if !source.starts_with("/var/socker-projects/") || source.len() > 256
+                        || source.contains(['\0','\r','\t','|',':'])
+                        || source[1..].split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
+                        return Err(-abi::EINVAL);
+                    }
+                    None
+                } else {
+                    Some(with_vfs(|| crate::vfs::pin_export(source, file))?)
+                };
                 montajes.push(super::path::Montaje { destino: dest.into(), origen: source.into(),
-                    solo_lectura: true, _export: Some(pin) });
+                    solo_lectura: true, fichero: file, _export: pin });
             } else if let Some((solo_lectura, v)) = t.strip_prefix("vol=")
                 .map(|v| (false, v)).or_else(|| t.strip_prefix("vol_ro=").map(|v| (true, v))) {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
@@ -3180,7 +3194,7 @@ fn sys_spawn_io(
                     if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
                 }
                 montajes.push(super::path::Montaje {
-                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura, _export: None,
+                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura, fichero: false, _export: None,
                 });
             } else {
                 caps.push(t.to_string());

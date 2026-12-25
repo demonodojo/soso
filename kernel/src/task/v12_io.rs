@@ -2235,7 +2235,8 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
         for volume in volumes {
             // Several containers may use one volume at once, as in Compose;
             // read-only is a property of each mount, not of the data.
-            let topology=fs.prepare_shared_volume(id,&volume.origen,volume.solo_lectura).map_err(errno)?;
+            let topology=if volume.fichero {fs.prepare_file_mount(id,&volume.origen)}
+                else {fs.prepare_shared_volume(id,&volume.origen,volume.solo_lectura)}.map_err(errno)?;
             table.add(&volume.destino,topology).map_err(errno)?;
         }
         if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}

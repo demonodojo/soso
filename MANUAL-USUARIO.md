@@ -1815,7 +1815,7 @@ secrets:
     file: ./token
 ```
 
-El servicio recibe `/run/secrets/token`. Para `configs` el destino predeterminado es `/NOMBRE`. Sólo se acepta el modo 0444. Los archivos permanecen en el host. La aplicación puede leerlos, por lo que debe evitar imprimirlos. El sistema clásico requiere un host de confianza. Las exportaciones no están disponibles en la raíz experimental v12.
+El servicio recibe `/run/secrets/token`. Para `configs` el destino predeterminado es `/NOMBRE`. Sólo se acepta el modo 0444. Los archivos permanecen en el host. La aplicación puede leerlos, por lo que debe evitar imprimirlos. El sistema clásico requiere un host de confianza. Mientras un servicio usa un archivo, el host puede cambiar su contenido, pero no borrarlo ni renombrarlo. En la raíz experimental v12 no están disponibles, porque las versiones publicadas aún no arrancan contenedores sobre ella.
 
 #### Reinicio, salud y variables en Compose
 

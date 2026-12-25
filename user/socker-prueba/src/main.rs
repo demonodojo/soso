@@ -171,6 +171,29 @@ fn main(args: &[String]) -> u8 {
             println!("COMPOSE_EXPORTS_OK");
             0
         }
+        "v12-exports" => {
+            // Compose config/secret on v12: one host file each, read-only.
+            for path in ["/run/secrets/token", "/settings"] {
+                let fd = sys::open(path, abi::O_RDONLY);
+                let mut buf = [0; 8];
+                if fd < 0 || sys::read(fd as u64, &mut buf) != 5 || &buf[..5] != b"safe\n"
+                    || sys::close(fd as u64) < 0 { println!("V12_EXPORTS_FAIL read {path}"); return 1; }
+                for flags in [abi::O_WRONLY, abi::O_WRONLY | abi::O_TRUNC, abi::O_RDWR] {
+                    let rc = sys::open(path, flags);
+                    if rc != -abi::EACCES && rc != -abi::EROFS {
+                        println!("V12_EXPORTS_FAIL write {path} {rc}"); return 1;
+                    }
+                }
+                if sys::unlink(path) >= 0 || sys::rename(path, "/moved") >= 0 {
+                    println!("V12_EXPORTS_FAIL remove {path}"); return 1;
+                }
+            }
+            for path in ["/run/secrets/other", "/run/secrets/token/../other", "/var/socker-projects"] {
+                if sys::open(path, abi::O_RDONLY) >= 0 { println!("V12_EXPORTS_FAIL {path}"); return 1; }
+            }
+            println!("V12_EXPORTS_OK");
+            0
+        }
         "compose-ro-host" => compose_ro_host(),
         "compose-ro-guest" => compose_ro_guest(true),
         "compose-ro-cli" => {

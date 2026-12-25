@@ -1572,7 +1572,8 @@ impl<D: BlockDevice> Sosofs<D> {
         self.finish(r)
     }
     fn link_inner(&mut self,ino:u64,dir:u64,name:&str)->Result<(),FsError>{
-        self.guard_image_write(ino)?;
+        // A mounted single file must keep exactly one name.
+        self.guard_image_remove(ino)?;
         self.guard_image_write(dir)?;
         self.check_dir(dir)?;
         if name.is_empty()||name=="."||name==".."||name.contains('/')||name.as_bytes().contains(&0)||name.len()>NAME_MAX{return Err(FsError::NameTooLong)}

@@ -133,6 +133,8 @@ pub struct OverlayRoots {
     canonical_upper:String,
     canonical_lowers:Vec<String>,
     shared_volume:bool,
+    /// The root is one regular file, always read-only (Compose configs).
+    file:bool,
 }
 impl OverlayRoots {
     pub fn upper(&self)->NamespaceRoot {self.upper}
@@ -311,7 +313,10 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     use crate::layout::{Key,KIND_DIRENT,DirentItem};
     use zerocopy::FromBytes;
     if root==ROOT_INODE { return Ok(()); }
-    if fs.stat_inode(root)?.file_type!=FT_DIR { return Err(AuthorizationError::Denied); }
+    let kind=fs.stat_inode(root)?.file_type;
+    // A single-file root contains exactly itself.
+    if kind==FT_FILE && ino==root { return Ok(()); }
+    if kind!=FT_DIR { return Err(AuthorizationError::Denied); }
     if ino==root { return Ok(()); }
     let st=fs.stat_inode(ino)?;
     let mut budget=1usize<<20;
@@ -390,14 +395,44 @@ fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
     }
 }
 
+/// Ancestry of a mount root. A single-file root starts at the file, which
+/// must have one name; everything above it is a directory as usual.
+fn root_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, ino: u64, budget: &mut usize) -> Result<Vec<u64>> {
+    use crate::layout::{Key, KIND_DIRENT, DirentItem};
+    use zerocopy::FromBytes;
+    let st = fs.stat_inode(ino)?;
+    if st.file_type != FT_FILE { return directory_ancestors(fs, ino, budget); }
+    let mut parent = None;
+    let mut error = (st.nlink() != 1).then_some(FsError::Corrupt);
+    fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
+        if error.is_some() { return true; }
+        if *budget == 0 { error = Some(FsError::NoSpace); return true; }
+        *budget -= 1;
+        if key.kind != KIND_DIRENT { return false; }
+        match DirentItem::read_from_prefix(payload) {
+            Ok((entry, _)) if entry.child.get() == ino => {
+                if parent.replace(key.inode).is_some() { error = Some(FsError::Corrupt); }
+            }
+            Ok(_) => {}
+            Err(_) => error = Some(FsError::Corrupt),
+        }
+        false
+    })?;
+    if let Some(e) = error { return Err(e.into()); }
+    let mut chain = directory_ancestors(fs, parent.ok_or(FsError::Corrupt)?, budget)?;
+    chain.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+    chain.insert(0, ino);
+    Ok(chain)
+}
+
 /// Equal roots and ancestor/descendant roots conflict, regardless of
 /// their RO flag, quota or spelling. Disjoint sibling trees are allowed.
 pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot,
     b: NamespaceRoot) -> Result<bool> {
     let mut budget = 1usize << 20;
-    let aa = directory_ancestors(fs, a.ino, &mut budget)?;
+    let aa = root_ancestors(fs, a.ino, &mut budget)?;
     if aa.contains(&b.ino) { return Ok(true); }
-    let bb = directory_ancestors(fs, b.ino, &mut budget)?;
+    let bb = root_ancestors(fs, b.ino, &mut budget)?;
     Ok(bb.contains(&a.ino))
 }
 
@@ -439,19 +474,34 @@ pub(crate) fn prepare_mount_roots<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identit
         lower_roots.push(root);
         canonical_lowers.push(canonical);
     }
-    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers,shared_volume:false})
+    Ok(OverlayRoots{upper,lowers:lower_roots,canonical_upper,canonical_lowers,shared_volume:false,file:false})
 }
 
 pub(crate) fn prepare_readonly_mount<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str)->Result<OverlayRoots> {
     let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,true)?;
-    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:false})
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:false,file:false})
 }
 
 /// Live data mounts share only an identical physical root. The RO bit
 /// belongs to the lease, not to the underlying data or image guards.
 pub(crate) fn prepare_shared_volume<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str,ro:bool)->Result<OverlayRoots> {
     let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,ro)?;
-    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true})
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true,file:false})
+}
+
+/// One regular file, read-only for the namespace and live for the host. Its
+/// only name is pinned while mounted, so ancestry stays unambiguous.
+pub(crate) fn prepare_file_mount<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str)->Result<OverlayRoots> {
+    let (dir,name)=path.rsplit_once('/').ok_or(AuthorizationError::InvalidPath)?;
+    AuthorizedV12::<D>::component(name)?;
+    let mut host=AuthorizedV12::new(fs,setup,0o077);
+    let (_,parent)=host.directory_identity(if dir.is_empty() {"/"} else {dir})?;
+    let canonical_upper=alloc::format!("{}/{name}",parent.trim_end_matches('/'));
+    let (ino,st,_)=host.path_metadata(&canonical_upper,false)?;
+    if st.file_type!=FT_FILE {return Err(FsError::NotAFile.into());}
+    if st.nlink()!=1 {return Err(AuthorizationError::Denied);}
+    Ok(OverlayRoots{upper:NamespaceRoot{ino,read_only:true,quota_bytes:0},canonical_upper,
+        lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true,file:true})
 }
 
 pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
@@ -459,13 +509,15 @@ pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:I
     // All paths must still denote exactly the previously admitted root.
     // Revalidate aliases/canonical spelling and pairwise disjointness.
     let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
-    let current=if prepared.shared_volume {
+    let current=if prepared.file {
+        prepare_file_mount(fs,setup,&prepared.canonical_upper)?
+    }else if prepared.shared_volume {
         prepare_shared_volume(fs,setup,&prepared.canonical_upper,prepared.upper.read_only)?
     }else if prepared.upper.read_only {
         prepare_readonly_mount(fs,setup,&prepared.canonical_upper)?
     }else{prepare_mount_roots(fs,setup,&prepared.canonical_upper,&lower_names,
         prepared.upper.quota_bytes)?};
-    if current.shared_volume!=prepared.shared_volume || current.upper!=prepared.upper || current.lowers!=prepared.lowers
+    if current.file!=prepared.file || current.shared_volume!=prepared.shared_volume || current.upper!=prepared.upper || current.lowers!=prepared.lowers
         || current.canonical_upper!=prepared.canonical_upper
         || current.canonical_lowers!=prepared.canonical_lowers {
         return Err(AuthorizationError::Denied);
@@ -498,7 +550,7 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
         let root=reservation.root;
         // Pin exclusive upper roots as well, but do not freeze their
         // contents. All live reservations protect directory topology.
-        let chain=directory_ancestors(fs,root.ino,&mut ancestry_budget)?;
+        let chain=root_ancestors(fs,root.ino,&mut ancestry_budget)?;
         ancestors.try_reserve(chain.len()).map_err(|_|FsError::NoSpace)?;
         ancestors.extend(chain);
         if !reservation.shared_lower {continue;}
@@ -614,11 +666,15 @@ fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     for scope in core::iter::once(upper).chain(lowers.iter().rev().copied()) {
         if scope != upper && !scope.read_only { return Err(AuthorizationError::Denied); }
         let mut budget = 1usize << 20;
-        directory_ancestors(fs, scope.ino, &mut budget)?;
+        root_ancestors(fs, scope.ino, &mut budget)?;
         for &(other, _, _) in &active {
             if roots_overlap(fs, scope, other)? { return Err(AuthorizationError::Denied); }
         }
-        active.push((scope, scope.ino, FT_DIR));
+        let kind = fs.stat_inode(scope.ino)?.file_type;
+        if kind != FT_DIR && (kind != FT_FILE || !upper.read_only || !lowers.is_empty()) {
+            return Err(AuthorizationError::Denied);
+        }
+        active.push((scope, scope.ino, kind));
     }
     if path == "/" { return Ok(active); }
     let mut parts = path[1..].split('/').peekable();
@@ -673,8 +729,9 @@ pub(crate) fn mount_canonical<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     table:&OverlayMountTable,path:&str,follow_final:bool,allow_missing:bool)->Result<String> {
     virtual_canonical(fs,id,path,follow_final,allow_missing,|fs,id,path|{
         let (topology,local)=table.route(path)?;
-        // Crossing a mount requires a real directory at the covered
-        // location, resolved in the nearest enclosing mount.
+        // Crossing a mount requires a real directory (or, for a single
+        // file, a real file) at the covered location, resolved in the
+        // nearest enclosing mount.
         if path!="/" && local=="/" {
             let (prefix,covered)=table.mounts.iter().filter(|(p,_)|
                 p.as_str()!=path && (p=="/" || path.strip_prefix(p.as_str()).is_some_and(|t|t.starts_with('/'))))
@@ -682,6 +739,10 @@ pub(crate) fn mount_canonical<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
             let relative=if prefix=="/"{path}else{&path[prefix.len()..]};
             let rows=overlay_resolve(fs,id,covered.upper(),covered.lowers(),relative)?;
             for (_,ino,kind) in rows {
+                if topology.file {
+                    if kind!=FT_FILE {return Err(FsError::NotAFile.into());}
+                    continue;
+                }
                 if kind!=FT_DIR {return Err(FsError::NotADir.into());}
                 if !permits(id,fs.inode_permissions(ino)?,Access::SEARCH){return Err(AuthorizationError::Denied);}
             }
@@ -2104,7 +2165,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Ok(false); }
         let mut budget = 1usize << 20;
         for root in protected {
-            if directory_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
+            if root_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
                 return Ok(true);
             }
         }

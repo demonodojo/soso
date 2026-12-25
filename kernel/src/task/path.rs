@@ -111,6 +111,8 @@ pub struct Montaje {
     pub destino: String,
     pub origen: String,
     pub solo_lectura: bool,
+    /// `origen` is one regular file, not a directory (Compose configs).
+    pub fichero: bool,
     pub(crate) _export: Option<alloc::sync::Arc<crate::vfs::Export>>,
 }
 

@@ -861,12 +861,17 @@ release la lleva** hasta que pasen las suites):
   cliente, sin setuid ni escritura para otros en lo que crea. El importador OCI
   del host conserva el modo de cada fichero.
 
-Límites: un volumen escribible no se combina con cuota; `file_ro=` de Compose
-(`configs` y `secrets`) no está soportado; no se admite un fichero v12 como
-entrada estándar; `socker` no conserva los modos de los directorios; los
+- **`configs` y `secrets` de Compose.** Cada uno monta un solo fichero de
+  `/var/socker-projects`, de sólo lectura y sin copiarlo en el contenedor. El
+  origen no puede ser un enlace ni tener otro nombre. Mientras está montado, el
+  host puede cambiar el contenido, pero no borrarlo, renombrarlo ni enlazarlo.
+
+Límites: un volumen escribible no se combina con cuota; no se admite un fichero
+v12 como entrada estándar; `socker` no conserva los modos de los directorios; los
 registros no cuentan para la cuota.
 
 Pruebas: `test-v12-overlay` (raíz sintética, con `sosh` y `socker` reales y la
 denegación sin permiso) y `test-install-v12-contenedores` (por SSH, raíz
-instalada, red propia, un volumen compartido, Alpine 3.22 y Compose). Para lanzar sólo esas dos en el CI:
+instalada, red propia, un volumen compartido, Alpine 3.22 y Compose con
+`configs` y `secrets`). Para lanzar sólo esas dos en el CI:
 `gh workflow run sosofs-migration.yml --ref <rama> -f solo_contenedores=true`.

@@ -873,6 +873,12 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::prepare_shared_volume(&mut self.0,setup,root,ro)
     }
 
+    /// One host file, read-only inside the namespace.
+    pub fn prepare_file_mount(&mut self,setup:crate::permissions::Identity<'_>,path:&str)
+        ->core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
+        crate::permissions::prepare_file_mount(&mut self.0,setup,path)
+    }
+
     /// A read-only direct mount is frozen for the lifetime of its leases.
     pub fn prepare_readonly_mount(&mut self,setup:crate::permissions::Identity<'_>,root:&str)
         ->core::result::Result<crate::permissions::OverlayRoots,crate::permissions::AuthorizationError> {
@@ -5149,6 +5155,78 @@ mod tests {
         fs.close_descriptor(reader,r,id).unwrap();
         fs.retire_overlay_namespace(1).unwrap();
         fs.retire_overlay_namespace(2).unwrap();
+    }
+
+    #[test]
+    fn v12_single_file_mount_is_read_only_pinned_and_confined() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/a","/a/run","/a/dir","/b","/b/run","/project"] {v.create(p,b"",0,0o755,true).unwrap();}
+            for p in ["/a/run/token","/b/run/token"] {v.create(p,b"",0,0o600,false).unwrap();}
+            v.create("/project/token",b"safe",0,0o600,false).unwrap();
+            v.create("/project/other",b"other",0,0o600,false).unwrap();
+            v.symlink("/project/link","/project/token",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        assert!(fs.prepare_file_mount(id,"/project").is_err());
+        assert!(fs.prepare_file_mount(id,"/project/link").is_err());
+        assert!(fs.prepare_file_mount(Identity{uid:7,gid:7,groups:&[]},"/project/token").is_err());
+        // A file may not cover a directory.
+        let mut bad=OverlayMountTable::new(fs.prepare_direct_mount(id,"/a",0).unwrap());
+        bad.add("/dir",fs.prepare_file_mount(id,"/project/token").unwrap()).unwrap();
+        let bad=fs.prepare_mounted_spawn(id,bad).unwrap();
+        assert!(fs.prepared_overlay_executable(&bad,id,"/dir").is_err());
+        // Two containers use the same file at once.
+        for (ns,root) in [(1,"/a"),(2,"/b")] {
+            let mut table=OverlayMountTable::new(fs.prepare_direct_mount(id,root,0).unwrap());
+            table.add("/run/token",fs.prepare_file_mount(id,"/project/token").unwrap()).unwrap();
+            fs.admit_overlay_mounts(ns,id,table,&[]).unwrap();
+        }
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/run/token",true).unwrap();
+        let mut buf=[0;4];
+        fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut buf).unwrap();
+        assert_eq!(&buf,b"safe");
+        assert_eq!(fs.mounted_path_metadata(1,id,"/run/token",true).unwrap().1.size.get(),4);
+        let dir=fs.open_overlay_directory_descriptor(owner,id,"/run",false).unwrap();
+        let names=fs.overlay_directory_page(owner,dir,id,0,8,false).unwrap();
+        assert_eq!(names.len(),1);
+        assert_eq!(names[0].0,"token");
+        assert_eq!(names[0].2,FT_FILE);
+        for mode in [FileAccess::Write,FileAccess::ReadWrite] {
+            assert!(fs.open_mounted_mutating_descriptor(owner,id,"/run/token",mode,
+                false,false,true,false,0o600,0,0).is_err());
+        }
+        assert!(fs.mounted_check_access(1,id,"/run/token",2).is_err());
+        assert!(fs.mounted_update(1,id,"/run/token",OverlayUpdate::Chmod(0o777),0).is_err());
+        assert!(fs.mounted_remove(1,id,"/run/token",false,0).is_err());
+        assert!(fs.mounted_rename(1,id,"/run/token","/run/moved",0).is_err());
+        assert!(fs.mounted_link(1,id,"/run/token","/run/alias").is_err());
+        assert!(fs.open_mounted_read_descriptor(owner,id,"/run/token/x",true).is_err());
+        assert!(fs.open_mounted_read_descriptor(owner,id,"/run/token/../other",true).is_err());
+        {
+            // The host keeps its file, but not under another or no name.
+            let mut v=fs.authorized(id,0o022);
+            assert!(v.remove_entry("/project/token").is_err());
+            assert!(v.rename_entry("/project/token","/project/moved",0).is_err());
+            assert!(v.rename_entry("/project/other","/project/token",0).is_err());
+            assert!(v.link_file("/project/token","/project/alias").is_err());
+            v.replace("/project/token",b"new!",0).unwrap();
+        }
+        fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut buf).unwrap();
+        assert_eq!(&buf,b"new!");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.close_descriptor(owner,dir,id).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        fs.retire_overlay_namespace(2).unwrap();
+        fs.authorized(id,0o022).remove_entry("/project/token").unwrap();
     }
 
     #[test]
