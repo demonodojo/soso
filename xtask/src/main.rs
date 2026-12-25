@@ -1313,6 +1313,7 @@ pub(crate) fn build_user() -> bool {
         "notifybug",
         "soso-tls",
         "tls",
+        "ssh",
     ] {
         let src = out.join(prog);
         let dst = bin.join(prog);

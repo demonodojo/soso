@@ -50,6 +50,7 @@ ecdsa256 = [
 ]
 embedded-io = ["dep:embedded-io"]
 larger = []
+client-window = ["alloc"]
 mlkem = ["dep:ml-kem"]
 mldsa = ["dep:ml-dsa", "dep:signature3"]
 openssh-key = ["ssh-key"]

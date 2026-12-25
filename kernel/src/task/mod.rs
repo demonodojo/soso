@@ -3486,7 +3486,12 @@ pub fn block_current(ctx: Context, state: State) -> ! {
 /// dejaría una tecla sin atender.
 pub fn kick_if_tty_waiting() {
     let need = match PROCS.try_lock() {
-        Some(procs) => procs.iter().any(|p| matches!(p.state, State::WaitingTty { .. })),
+        Some(procs) => procs.iter().any(|p| match p.state {
+            State::WaitingTty { .. } => true,
+            State::WaitingEventos { .. } =>
+                p.espera.iter().any(|(_, f)| matches!(f, espera::Fuente::Consola(_))),
+            _ => false,
+        }),
         None => true,
     };
     if need {

@@ -18,6 +18,7 @@ use block_dev::BlockDevice;
 pub const PRIVATE_PATHS: &[&str] = &[
     "/etc/ssh_host_key",
     "/etc/ssh_host_mldsa",
+    "/etc/ssh_id",
     "/etc/wifi.conf",
 ];
 
