@@ -1022,6 +1022,8 @@ fn retire_v12_overlay_if_last(procs:&[Process],namespace:u64) {
     if namespace==0 || !v12_io::root_test() {return;}
     if procs.iter().any(|p|p.contenedor==namespace && p.space.is_some()
         && !matches!(p.state,State::Zombie(_))) {return;}
+    // Do not infer an entry from image layers: a container without an image
+    // but with a volume has one too, and its root stayed reserved forever.
     // Ordinary single-root namespaces have no registry entry. A failed
     // retirement is fail-closed; old guards remain installed.
     let _=v12_io::retire_overlay_namespace(namespace);
@@ -1105,7 +1107,7 @@ fn finish_death_locked(procs: &mut Vec<Process>, idx: usize, code: u8) {
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
     // alguien lo recogiera con `wait`.
-    let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+    let overlay_namespace=if procs[idx].v12_scope.is_some() {
         procs[idx].contenedor
     }else{0};
     syscall::soltar_fds(&mut procs[idx].fds, pid);
@@ -3357,7 +3359,7 @@ pub fn exit_current(code: u8) -> ! {
         dejar_huerfanos(&mut procs, pid);
         let idx = procs.iter().position(|p| p.pid == pid).expect("exit sin proceso");
         let is_thread = procs[idx].is_thread;
-        let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+        let overlay_namespace=if procs[idx].v12_scope.is_some() {
             procs[idx].contenedor
         }else{0};
         let join_uaddr = procs[idx].join_uaddr;
@@ -4611,7 +4613,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
                 return 1;
             }
             let parent = procs[idx].parent;
-            let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+            let overlay_namespace=if procs[idx].v12_scope.is_some() {
                 procs[idx].contenedor
             }else{0};
             syscall::soltar_fds(&mut procs[idx].fds, pid);
