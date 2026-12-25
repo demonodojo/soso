@@ -39,9 +39,12 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
   completo sin AVX/RDRAND y probar preempción, IRQ, faults, planificación,
   SMP, fork/clone y señales. El perfil moderno sigue siendo obligatorio
   fuera de la sonda aislada; no mezclar formatos entre CPUs/procesos.
-- [ ] P0: entropía segura independiente de RDRAND; revisar SSH, TLS,
-  getrandom, ASLR, boot ID y /dev/random. Fallar cerrado mientras no haya
-  entropía acreditada; nunca sustituirla por reloj o PRNG sin semilla.
+- [x] Centralización del backend de entropía (CPUID antes de RDRAND,
+  getrandom custom, ASLR, boot ID, /dev/random y /dev/urandom).
+  Backend virtual experimental virtio-rng + HMAC_DRBG con pruebas host.
+- [ ] P0: validar backend virtual y habilitarlo en kernel de prueba
+  Nehalem; auditar consumidores restantes y TLS; fuente acreditada para
+  hardware físico sin RDRAND. No usar reloj como sustituto.
 - [ ] P1: framebuffer BIOS/VESA y consola de diagnóstico.
 - [ ] P1: inventario PCI y backend USB EHCI/UHCI/OHCI si procede,
   xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
@@ -186,3 +189,30 @@ pero todavía hay que revisar las dependencias y garantizar que no se
 introduce otra fuente RDRAND ni se degrada TLS. No se modifica esa política
 hasta disponer de un kernel con entropía acreditada. No se han ejecutado
 las pruebas Rust ni la matriz QEMU en esta sesión.
+
+### Entropía: frontera común y primera fuente virtual
+
+Se elimina +rdrand del target del kernel y se usa getrandom custom. La
+ruta normal mantiene RDRAND con comprobación CPUID y reintentos acotados.
+ASLR, boot ID, getrandom, dispositivos aleatorios y semilla de red pasan
+por la misma frontera; se retira el fallback de red basado en uptime y
+se rechaza iniciar SSH si falla la generación de host key.
+
+`legacy-qemu-entropy` permite sembrar HMAC_DRBG(SHA-256) únicamente con
+48 bytes del dispositivo virtio-rng de un hipervisor confiable. Usa
+la secuencia instantiate/update/generate de SP800-90A; límite local
+2^20 peticiones, sin reseeding todavía. No guarda ni registra la semilla.
+Se limita a pruebas virtuales, no es una solución para el Dell físico.
+El driver 0.13.0 usa una cola síncrona sin timeout: el runner QEMU debe
+poner límite de tiempo y no se permiten peticiones DMA desde IRQ.
+La sonda FPU sigue aislada; aún no se ha relajado el gate del kernel
+normal. No se certifica el backend criptográfico hasta pruebas/revisión.
+
+```sh
+cargo test -p xtask entropy_drbg::tests
+```
+
+Pendiente: conectar el perfil completo a un runner con virtio-rng,
+pruebas de ausencia/fallo de fuente y regresión SSH/TLS. Para hardware
+real, investigar TPM o una fuente de entropía validada; no acreditar
+jitter/reloj sin validación ni introducir una semilla fija en la imagen.

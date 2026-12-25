@@ -23,6 +23,9 @@ mod heap_hueco;
 #[cfg(test)]
 #[path = "../../kernel/src/arch/fpu_layout.rs"]
 mod fpu_layout;
+#[cfg(test)]
+#[path = "../../kernel/src/entropy_drbg.rs"]
+mod entropy_drbg;
 
 mod sal;
 mod pkg_pack;

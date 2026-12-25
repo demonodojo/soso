@@ -6,6 +6,9 @@ extern crate alloc;
 
 mod arch;
 mod drivers;
+mod entropy;
+#[cfg(feature = "legacy-qemu-entropy")]
+mod entropy_drbg;
 mod fs;
 mod fs_resize;
 mod vfs;
@@ -175,6 +178,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("boot: pci");
     drivers::pci::init_ecam();
     drivers::pci::init();
+    #[cfg(feature = "legacy-qemu-entropy")]
+    entropy::init_virtual();
     #[cfg(feature = "drv-nvme")]
     {
         println!("boot: nvme");

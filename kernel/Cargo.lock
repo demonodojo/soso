@@ -522,6 +522,7 @@ dependencies = [
  "pbkdf2",
  "pic8259",
  "sha1",
+ "sha2",
  "smoltcp",
  "soso-abi",
  "soso-bateria",

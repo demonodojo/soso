@@ -2227,12 +2227,7 @@ fn sys_read(f: &mut SyscallFrame, fd: u64, buf: u64, len: u64) -> Result<u64, i6
                 1=>Ok(0),
                 2=>{dst.as_mut_slice().fill(0);dst.flush()?;Ok(len)},
                 4|5=>{
-                    if (unsafe{core::arch::x86_64::__cpuid(1)}).ecx & (1<<30)==0{return Err(-abi::EIO)}
-                    for chunk in dst.as_mut_slice().chunks_mut(8){
-                        let mut v=0u64;
-                        if !(0..16).any(|_|unsafe{core::arch::x86_64::_rdrand64_step(&mut v)}==1){return Err(-abi::EAGAIN)}
-                        chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
-                    }
+                    crate::entropy::fill(dst.as_mut_slice()).map_err(|_| -abi::EIO)?;
                     dst.flush()?;Ok(len)
                 },
                 8..=10=>Err(-abi::EISDIR),
@@ -6182,12 +6177,8 @@ fn sys_boot_id() -> Result<u64, i64> {
     use core::sync::atomic::Ordering::{Acquire, AcqRel};
     let existente = BOOT_ID.load(Acquire);
     if existente != 0 { return Ok(existente); }
-    if unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) == 0 {
-        return Err(-abi::ENOSYS);
-    }
     for _ in 0..16 {
-        let mut v = 0u64;
-        if unsafe { core::arch::x86_64::_rdrand64_step(&mut v) } == 0 { continue; }
+        let mut v = crate::entropy::word().map_err(|_| -abi::EIO)?;
         v &= i64::MAX as u64;
         if v == 0 { continue; }
         return Ok(match BOOT_ID.compare_exchange(0, v, AcqRel, Acquire) {
@@ -6204,16 +6195,7 @@ fn sys_getrandom(buf: u64, len: u64, _flags: u64) -> Result<u64, i64> {
         return Ok(0);
     }
     let mut dst = user_slice_mut(buf, len)?;
-    for chunk in dst.as_mut_slice().chunks_mut(8) {
-        let mut v: u64 = 0;
-        let ok = unsafe { core::arch::x86_64::_rdrand64_step(&mut v) };
-        if ok == 0 {
-            return Err(-abi::EIO);
-        }
-        for (i, b) in chunk.iter_mut().enumerate() {
-            *b = (v >> (i * 8)) as u8;
-        }
-    }
+    crate::entropy::fill(dst.as_mut_slice()).map_err(|_| -abi::EIO)?;
     dst.flush()?;
     Ok(len)
 }
