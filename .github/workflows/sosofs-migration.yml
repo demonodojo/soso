@@ -178,6 +178,9 @@ jobs:
           command -v mcopy
           command -v fsck.fat
           command -v mkfs.vfat
+      - name: Tools for the real Alpine image
+        if: matrix.suite == 'test-install-v12-contenedores'
+        run: sudo apt-get install -y skopeo
       - name: Build required A1 desktop applications
         if: matrix.suite == 'test-install-v12-a1'
         run: |

@@ -2746,8 +2746,9 @@ pub fn spawn_console_io_cwd(
         // Linux exec/fork and mmap are separate integration gates.
         space.set_v12_executable();
         if elf::linux::marked(data) {
-            if elf::has_interp(data) { return Err(-abi::ENOSYS); }
-            elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), |_| Err("v12 Linux interpreter disabled")).map_err(|_|-abi::EINVAL)?
+            // The interpreter comes from the child's own root, with the same
+            // execute check as the program.
+            elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), &fetch_library).map_err(|_|-abi::EINVAL)?
         } else {
             match spawn_into_linked(&space, data, argv, &fetch_library) {
                 Err(_) if candidate_wm && desktop_dso_rejected.get() => return Err(-abi::EACCES),
@@ -4681,9 +4682,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
             || (!capas.is_empty() && !layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?;
-        if elf::has_interp(&bytes) { return Err(-abi::ENOSYS); }
-        bytes
+        v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?
     } else {
         let ino=crate::vfs::resolve(real).map_err(syscall::fs_errno)?;
         let st=crate::vfs::stat_inode(ino).map_err(syscall::fs_errno)?;
@@ -4692,7 +4691,9 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     if !elf::linux::marked(&data){return Err(-8)} // ENOEXEC
     let fetch=|path_name:&str|->Result<Vec<u8>, &'static str>{
-        if v12 { return Err("v12 Linux interpreter disabled"); }
+        if v12 {
+            return v12_io::load_executable(path_name,credentials,v12_scope).map_err(|_|"v12 interpreter denied or absent");
+        }
         let v=path::follow_links(&raiz,&capas,&montajes,"/",path_name,true,false).map_err(|_|"interpreter path")?;
         let real=if let Some(r)=path::en_volumen(&montajes,&v){r}
             else if !raiz.is_empty() && !capas.is_empty(){capas::buscar(&raiz,&capas,&v).map_err(|_|"interpreter absent")?.0}

@@ -1189,6 +1189,14 @@ fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
     espera("socker logs dos", &|s| s.contains("V12_SOCKER_SERVICIO hola"))?;
     paso("socker exec dos /bin/cat /hola", "otra")?;
     paso("socker run --name tres imagen /bin/cat /hola", "hola")?;
+    // Two containers write to the same volume while both are alive.
+    paso("socker volumen crear comun", "comun")?;
+    paso("socker run -d --name cinco -v comun:/datos imagen /bin/socker-prueba v12-socker-servicio", "")?;
+    paso("socker run --name seis -v comun:/datos imagen /bin/socker-prueba v12-socker-dentro",
+        "V12_SOCKER_DENTRO")?;
+    paso("socker exec cinco /bin/cat /datos/hecho", "guardado")?;
+    for name in ["cinco", "seis"] { paso(&format!("socker rm -f {name}"), name)?; }
+    paso("socker volumen rm comun", "comun")?;
     paso("socker stop dos", "dos")?;
     espera("socker ps -q", &|s| !s.lines().any(|l| l.trim() == "dos"))?;
     for name in ["uno", "dos", "tres"] { paso(&format!("socker rm -f {name}"), name)?; }
@@ -1458,7 +1466,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         }
         Ok(())
     };
-    if containers { comprobar_contenedores_v12(&key)?; }
+    if containers {
+        comprobar_contenedores_v12(&key)?;
+        // Dynamically linked Linux programs and Compose, with a real image.
+        crate::test::preparar_alpine(dir)?;
+        crate::test::aceptar_alpine(&key, SSH_PORT, dir)?;
+    }
     probe("v12-candidate-native-apps", &["V12_CANDIDATE_NATIVE_APPS_OK"], 240)?;
     probe("v12-candidate-tls", &["V12_CANDIDATE_TLS_SERVICE_OK"], 60)?;
     probe("v12-candidate-models", &["V12_CANDIDATE_MODELS_IO_OK",

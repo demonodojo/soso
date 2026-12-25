@@ -273,6 +273,18 @@ class ImportTests(unittest.TestCase):
         self.assertEqual((self.dest / "rootfs/bin/echo").read_bytes(), bytes(elf))
         self.assertEqual((self.dest / "rootfs/data").read_bytes(), b"unchanged")
 
+    def test_file_modes(self):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            for name, mode in (("bin/echo", 0o4777), ("secret", 0o400)):
+                info = tarfile.TarInfo(name)
+                info.mode, info.size = mode, 1
+                archive.addfile(info, io.BytesIO(b"x"))
+        self.image([stream.getvalue()])
+        oci.convert(self.layout, self.dest)
+        for name, mode in (("bin/echo", 0o755), ("secret", 0o600)):
+            self.assertEqual((self.dest / "rootfs" / name).stat().st_mode & 0o7777, mode)
+
     def test_linux_invalid_entrypoint(self):
         self.image([tar({"bin/echo": b"#!/bin/sh"})], os="linux")
         with self.assertRaises(ValueError):

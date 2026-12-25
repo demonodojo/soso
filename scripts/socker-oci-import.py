@@ -216,6 +216,9 @@ def apply_layer(root, data, media, diff_id, links=None, budget=None):
                 remove(path)
                 with archive.extractfile(member) as src, path.open("xb") as dst:
                     shutil.copyfileobj(src, dst)
+                    # SosoFS v12 honours the execute bits. Never setuid, setgid
+                    # or writable by others; the owner can always rewrite it.
+                    os.fchmod(dst.fileno(), member.mode & 0o755 | 0o600)
 
 
 def write_hardlinks(root, stage):

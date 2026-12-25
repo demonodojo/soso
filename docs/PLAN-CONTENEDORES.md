@@ -850,13 +850,23 @@ release la lleva** hasta que pasen las suites):
   de ejecución sólo lo da `chmod`. El setuid y el setgid no se conservan.
 - **`flock`** funciona sobre ficheros v12 del host, no dentro de contenedores.
 
-Límites: un volumen escribible es de un solo contenedor a la vez y no se combina
-con cuota; `file_ro=` de Compose y los ELF de Linux con intérprete no están
-soportados; no se admite un fichero v12 como entrada estándar; los modos de los
-directorios no se conservan; los registros no cuentan para la cuota. Compose
-sobre v12 no está validado.
+- **Volúmenes compartidos.** Varios contenedores pueden montar el mismo volumen a
+  la vez. Sólo lectura es una propiedad de cada montaje: el que lo tiene así ve
+  lo que escriben los demás.
+- **Programas de Linux dinámicos.** El intérprete (`ld-musl`, `ld-linux`) se lee
+  de la raíz del contenedor y tiene que ser ejecutable, en el lanzamiento y en
+  `execve`. Como en v11, las bibliotecas que el intérprete carga aparte, además
+  de libc, no están acreditadas.
+- **Modos por `scp`.** `sftp-server` aplica en v12 los permisos que manda el
+  cliente, sin setuid ni escritura para otros en lo que crea. El importador OCI
+  del host conserva el modo de cada fichero.
+
+Límites: un volumen escribible no se combina con cuota; `file_ro=` de Compose
+(`configs` y `secrets`) no está soportado; no se admite un fichero v12 como
+entrada estándar; `socker` no conserva los modos de los directorios; los
+registros no cuentan para la cuota.
 
 Pruebas: `test-v12-overlay` (raíz sintética, con `sosh` y `socker` reales y la
 denegación sin permiso) y `test-install-v12-contenedores` (por SSH, raíz
-instalada y red propia). Para lanzar sólo esas dos en el CI:
+instalada, red propia, un volumen compartido, Alpine 3.22 y Compose). Para lanzar sólo esas dos en el CI:
 `gh workflow run sosofs-migration.yml --ref <rama> -f solo_contenedores=true`.
