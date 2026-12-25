@@ -40,12 +40,16 @@ unsafe fn habilitar_estado_vectorial() {
     // exercises the FX backend even on a modern CPU; no AVX user code or
     // RDRAND consumer can run in that build.
     let probe = cfg!(feature = "legacy-fpu-probe");
-    if !probe && !(xsave && avx && avx2 && fma && f16c && rdrand) {
+    let legacy = cfg!(feature = "legacy-qemu-boot");
+    if legacy && (f.ecx & (1 << 20) == 0 || f.edx & (1 << 24) == 0) {
+        panic!("legacy: SSE4.2 and FXSAVE required");
+    }
+    if !probe && !legacy && !(xsave && avx && avx2 && fma && f16c && rdrand) {
         panic!(
             "sse: CPU incompatible con perfil actual: XSAVE={xsave} AVX={avx} AVX2={avx2} FMA={fma} F16C={f16c} RDRAND={rdrand}"
         );
     }
-    let mode = if probe {
+    let mode = if probe || legacy {
         super::fpu::Mode::Fx
     } else {
         super::fpu_layout::select(xsave, avx)

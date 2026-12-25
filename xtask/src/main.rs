@@ -32,6 +32,7 @@ mod pkg_pack;
 mod legacy_hybrid;
 mod legacy_fpu_probe;
 mod legacy_user;
+mod legacy_boot;
 
 fn main() {
     as_user::restore_invoking_env();
@@ -123,6 +124,17 @@ fn main() {
             }
             if let Err(e) = legacy_hybrid::prepare(Path::new(bios), Path::new(live), Path::new(output)) {
                 eprintln!("prepare-legacy-hybrid: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-boot" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [output] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-boot OUTPUT");
+                exit(2);
+            };
+            if let Err(e) = legacy_boot::run(Path::new(output)) {
+                eprintln!("test-legacy-boot: {e}");
                 exit(1);
             }
         }

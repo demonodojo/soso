@@ -11,6 +11,8 @@ default = ["drv-all"]
 legacy-fpu-probe = []
 # Trusted virtual RNG only; never included in a production image.
 legacy-qemu-entropy = []
+# Disposable test kernel; never use for hardware or release. Only virtio root.
+legacy-qemu-boot = ["legacy-qemu-entropy", "drv-virtio-blk"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
 # Only for the disposable secondary-image QEMU migration test.

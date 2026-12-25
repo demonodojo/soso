@@ -42,9 +42,11 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
 - [x] Centralización del backend de entropía (CPUID antes de RDRAND,
   getrandom custom, ASLR, boot ID, /dev/random y /dev/urandom).
   Backend virtual experimental virtio-rng + HMAC_DRBG con pruebas host.
-- [ ] P0: validar backend virtual y habilitarlo en kernel de prueba
-  Nehalem; auditar consumidores restantes y TLS; fuente acreditada para
-  hardware físico sin RDRAND. No usar reloj como sustituto.
+- [x] Kernel experimental QEMU con FX y fuente virtual, rootfs aislado,
+  prueba de ring 3, señales, preempción, SMP y rechazo sin entropía.
+- [ ] P0: ejecutar y estabilizar esa matriz; auditar consumidores
+  restantes y TLS; fuente acreditada para hardware físico sin RDRAND.
+  No usar reloj como sustituto.
 - [ ] P1: framebuffer BIOS/VESA y consola de diagnóstico.
 - [ ] P1: inventario PCI y backend USB EHCI/UHCI/OHCI si procede,
   xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
@@ -216,3 +218,18 @@ Pendiente: conectar el perfil completo a un runner con virtio-rng,
 pruebas de ausencia/fallo de fuente y regresión SSH/TLS. Para hardware
 real, investigar TPM o una fuente de entropía validada; no acreditar
 jitter/reloj sin validación ni introducir una semilla fija en la imagen.
+
+### Arranque integrado legacy (fixture QEMU)
+
+`cargo xtask test-legacy-boot target/legacy-boot-01` construye un kernel
+privado sin default features, con legacy-qemu-boot y virtio-blk, compila
+userspace legacy y fabrica un rootfs SosoFS de 128 MiB con una lista
+cerrada de binarios. No instala nada en el rootfs habitual. La prueba
+requiere CPUs en línea exactas, entropía, rootfs montado, init ring 3,
+pruebas XMM/señales y marca de sosh. Incluye Nehalem 1/2/4 SMP,
+SandyBridge/Haswell/max 2 SMP, ambos firmwares, y ausencia de RNG en
+Nehalem (exit 35 antes de init). Usa snapshot y sin red/discos del host.
+El kernel experimental no arranca en hardware ni intenta OTA. Estas
+son dos imágenes de cargador separadas, no certifican aún el híbrido.
+La prueba no arranca TLS ni servicios y no certifica el resto de paquetes.
+No se han ejecutado estos casos.

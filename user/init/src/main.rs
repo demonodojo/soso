@@ -42,6 +42,10 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    #[cfg(not(target_feature = "avx2"))]
+    if cmd == "legacy-acceptance" {
+        return legacy_acceptance();
+    }
     if cmd == "cache-exit-write" {
         let fd = sys::open("/tmp/init-cache-exit", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
         if fd < 0 || sys::write(fd as u64, b"exit-writeback") != 14 {
@@ -1404,6 +1408,35 @@ fn wait_pid(want: u64) -> Result<(u64, u8), i64> {
             Err(e) => return Err(e),
         }
     }
+}
+
+
+/// Test fixture only. Keep the existing full init suite untouched. No
+/// installers, OTA, services or external binaries required by this path.
+#[cfg(not(target_feature = "avx2"))]
+fn legacy_acceptance() -> u8 {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    check!(sys::getrandom(&mut a) == 32 && sys::getrandom(&mut b) == 32,
+        "legacy: getrandom two successful requests");
+    check!(a != b && a.iter().any(|&v| v != 0) && b.iter().any(|&v| v != 0),
+        "legacy: distinct nonzero output (smoke only)");
+    let f1 = sys::spawn("/bin/init", "fpu 3");
+    let f2 = sys::spawn("/bin/init", "fpu 5");
+    check!(f1 > 0 && f2 > 0, "legacy: two CPU-bound XMM children");
+    let ra = esperar(f1, 0);
+    let rb = esperar(f2, 0);
+    check!(ra == Some((abi::WAIT_EXIT, 0)) && rb == Some((abi::WAIT_EXIT, 0)),
+        "legacy: XMM survived preemption ({ra:?}, {rb:?})");
+    check!(leer_mxcsr() & 0x1f80 == 0x1f80, "legacy: MXCSR exception masks");
+    check!(suite_senales() == 0, "legacy: signals and context preservation");
+    println!("LEGACY_USER_FPU_SIGNALS_ENTROPY_OK");
+    let _ = sys::unlink("/tmp/sosh-ready");
+    let shell = sys::spawn("/bin/sosh", "");
+    check!(shell > 0, "legacy: start shell");
+    check!(esperar_sosh_lista(shell), "legacy: shell readiness marker");
+    println!("LEGACY_USER_SOSH_READY");
+    loop { let _ = sys::sleep_ms(1000); }
 }
 
 fn suite() -> u8 {

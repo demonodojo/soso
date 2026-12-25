@@ -53,6 +53,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
+    #[cfg(feature = "legacy-qemu-boot")]
+    if !qemu::bajo_hypervisor() {
+        // This kernel is for a disposable VM only, never touch hardware.
+        x86_64::instructions::interrupts::disable();
+        loop { x86_64::instructions::hlt(); }
+    }
     if cfg!(feature = "legacy-fpu-probe") {
         #[cfg(feature = "legacy-fpu-probe")]
         {
@@ -180,6 +186,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::pci::init();
     #[cfg(feature = "legacy-qemu-entropy")]
     entropy::init_virtual();
+    #[cfg(feature = "legacy-qemu-boot")]
+    {
+        if entropy::word().is_err() {
+            println!("LEGACY_QEMU_ENTROPY_REQUIRED");
+            qemu::exit(qemu::ExitCode::Failed);
+        }
+        println!("LEGACY_QEMU_ENTROPY_READY");
+        println!("LEGACY_QEMU_CPUS={}", arch::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::Acquire));
+    }
     #[cfg(feature = "drv-nvme")]
     {
         println!("boot: nvme");
@@ -324,6 +339,28 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
     task::init();
+
+    #[cfg(feature = "legacy-qemu-boot")]
+    {
+        // The isolated fixture must have been constructed for this profile.
+        // Never start ordinary init, the installer or an OTA trial.
+        let marker = vfs::resolve("/etc/legacy-qemu-fixture").ok()
+            .and_then(|ino| vfs::read_file(ino).ok());
+        if marker.as_deref() != Some(b"legacy-qemu-fixture-v1\n") || !pareja_coherente {
+            println!("LEGACY_QEMU_FIXTURE_REJECTED");
+            qemu::exit(qemu::ExitCode::Failed);
+        }
+        match task::spawn("/bin/init", "legacy-acceptance", 0) {
+            Ok(pid) => {
+                println!("LEGACY_QEMU_INIT={pid}");
+                task::schedule();
+            }
+            Err(e) => {
+                println!("LEGACY_QEMU_INIT_FAILED {e}");
+                qemu::exit(qemu::ExitCode::Failed);
+            }
+        }
+    }
 
     #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
     if task::v12_io::root_test() {

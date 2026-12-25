@@ -76,7 +76,11 @@ pub(crate) fn init_virtual() {
     use virtio_drivers::transport::pci::bus::{Cam, Command, MmioCam, PciRoot};
     use virtio_drivers::transport::pci::{PciTransport, virtio_device_type};
 
-    if cpu_has_rdrand() || !crate::qemu::bajo_hypervisor() { return; }
+    if cpu_has_rdrand() {
+        crate::klogln!("entropy: CPUID RDRAND available");
+        return;
+    }
+    if !crate::qemu::bajo_hypervisor() { return; }
     if VIRTUAL.lock().is_some() { return; }
     let (base, size) = crate::drivers::pci::ecam_mmio();
     crate::mm::ensure_mmio_mapped(base, size);
