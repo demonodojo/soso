@@ -835,8 +835,11 @@ impl<S: Sectores> Volumen<S> {
             return Ok(false);
         }
         let mut cluster = inicio;
+        // Un hueco de 64 MiB son 131072 clusters: sin caché, otras tantas
+        // lecturas de USB en cada arranque.
+        let mut cache = FatCache::vacia();
         for i in 0..necesarios {
-            let siguiente = self.leer_fat(cluster)?;
+            let siguiente = self.leer_fat_cache(&mut cache, cluster)?;
             if i + 1 < necesarios {
                 if siguiente != cluster + 1 {
                     return Ok(false);
@@ -857,12 +860,13 @@ impl<S: Sectores> Volumen<S> {
         let mut n = 0u32;
         let mut contiguo = true;
         let tope = self.p.clusters_de_datos().saturating_add(2);
+        let mut cache = FatCache::vacia();
         loop {
             n += 1;
             if n > tope {
                 return Err(FatError::CadenaRota);
             }
-            let sig = self.leer_fat(c)?;
+            let sig = self.leer_fat_cache(&mut cache, c)?;
             if self.p.fin_de_cadena(sig) {
                 return Ok((n, contiguo));
             }

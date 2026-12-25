@@ -1574,6 +1574,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "soso-firma"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ml-dsa",
+ "sha2",
+ "signature 3.0.0",
+]
+
+[[package]]
 name = "soso-fondo"
 version = "0.1.0"
 dependencies = [
@@ -2229,6 +2239,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "soso-abi",
+ "soso-firma",
  "soso-improve-core",
  "soso-llm-api",
  "soso-pkg-core",

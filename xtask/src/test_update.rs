@@ -45,6 +45,7 @@ pub fn run(filtro: Option<&str>) {
         // alguien pide otro por entorno, se respeta.
         if std::env::var_os("SOSO_MODELS_DIR").is_none() {
             std::env::set_var("SOSO_MODELS_DIR", root.join("target/tiny-model"));
+            crate::live_models::ensure_tiny(&root);
         }
     }
     crate::package_live::run();

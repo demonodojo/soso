@@ -40,6 +40,15 @@ pub fn run(args: &[String]) {
         exit(2);
     }
     let root = crate::project_root();
+    // Antes de tocar nada: sin claves o sin contraseña no hay release.
+    let firmante = publish.then(|| {
+        crate::firma::require_release_keys(&root)
+            .and_then(|()| crate::firma::Signer::open(&root))
+            .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) })
+    });
+    // Con el último build, para no dejar un commit de versión sin release; se
+    // repite después de compilar, que puede generar versiones nuevas.
+    if publish { exigir_paquetes_publicados(&root); }
     if let Some(kind) = bump {
         aplicar_bump(&root, kind);
     }
@@ -87,6 +96,14 @@ pub fn run(args: &[String]) {
     let kernel_dst = out_dir.join("kernel-x86_64");
     std::fs::copy(&kernel_src, &kernel_dst).expect("copiar kernel");
     strip_kernel(&kernel_dst);
+    if let Some(firmante) = &firmante {
+        exigir_paquetes_publicados(&root);
+        let v = parse_semver(&ver).unwrap();
+        let sin_firma = std::fs::read(&kernel_dst).expect("leer kernel");
+        let firmado = firmante.sign(&sin_firma, "kernel", 0, (v.major as u32, v.minor as u32, v.patch as u32))
+            .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) });
+        std::fs::write(&kernel_dst, firmado).expect("escribir kernel firmado");
+    }
 
     // El cliente OTA se distribuye por soso-pkg: no actualizar el ejecutable
     // mientras se está usando para armar/aplicar la pareja kernel+rootfs.
@@ -225,6 +242,100 @@ pub fn run(args: &[String]) {
         exit(status.code().unwrap_or(1));
     }
     println!("release: publicado {tag} ({destino})");
+}
+
+const ARTEFACTOS: [&str; 4] = ["manifest.txt", "metadata.release.rec", "rootfs.pack", "kernel-x86_64"];
+
+/// `release-firmar [vX.Y.Z]`: firma y publica el borrador que dejó CI, que no
+/// tiene la clave. Se firma lo que CI compiló, sin recompilarlo aquí.
+pub fn firmar_borrador(args: &[String]) -> Result<(), String> {
+    let root = crate::project_root();
+    let ver = match args {
+        [] => version::read_version(&root),
+        [v] => v.trim_start_matches('v').to_string(),
+        _ => return Err("uso: cargo xtask release-firmar [vX.Y.Z]".into()),
+    };
+    parse_semver(&ver).ok_or_else(|| format!("versión inválida: {ver}"))?;
+    let tag = format!("v{ver}");
+    crate::firma::require_release_keys(&root)?;
+    let sin_firma = crate::pkg_pack::sin_firma_valida(&root)?;
+    if !sin_firma.is_empty() {
+        return Err(format!("el catálogo no tiene firmado {}: cargo xtask pkg-publicar", sin_firma.join(", ")));
+    }
+    let gh = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("gh").args(args).current_dir(&root).output().map_err(|e| format!("gh: {e}"))?;
+        if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()) }
+        else { Err(format!("gh {} {}: {}", args[0], args[1], String::from_utf8_lossy(&out.stderr).trim())) }
+    };
+    let datos = gh(&["release", "view", &tag, "--json", "isDraft,targetCommitish",
+        "--jq", "\"\\(.isDraft) \\(.targetCommitish)\""])?;
+    let Some(("true", commit)) = datos.split_once(' ') else {
+        return Err(format!("{tag} no es un borrador: ya está publicada y no se cambia"));
+    };
+    let dir = root.join("target/release-soso").join(format!("borrador-{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    println!("release: bajando el borrador {tag} (commit {commit})");
+    gh(&["release", "download", &tag, "--dir", dir.to_str().ok_or("ruta no UTF-8")?])?;
+    let firmante = crate::firma::Signer::open(&root)?;
+    firmar_artefactos(&dir, &ver, commit, &firmante)?;
+    let rutas: Vec<String> = ARTEFACTOS.iter().filter(|a| **a != "rootfs.pack")
+        .map(|a| dir.join(a).to_string_lossy().into_owned()).collect();
+    let mut subir = vec!["release", "upload", &tag, "--clobber"];
+    subir.extend(rutas.iter().map(String::as_str));
+    gh(&subir)?;
+    // Lo último: hasta aquí un fallo deja un borrador que se puede repetir.
+    gh(&["release", "edit", &tag, "--draft=false", "--latest"])?;
+    println!("release: publicado {tag} firmado ({commit})");
+    Ok(())
+}
+
+/// Firma el kernel de `dir` y rehace lo que depende de sus bytes. Antes
+/// comprueba que los artefactos son los que dice el manifiesto.
+fn firmar_artefactos(dir: &Path, ver: &str, commit: &str, firmante: &crate::firma::Signer) -> Result<(), String> {
+    let leer = |n: &str| std::fs::read(dir.join(n)).map_err(|e| format!("{n}: {e}"));
+    let viejo = leer("manifest.txt")?;
+    let mut man = Manifest::parse(std::str::from_utf8(&viejo).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("manifiesto del borrador: {e}"))?;
+    man.validate().map_err(|e| format!("manifiesto del borrador: {e}"))?;
+    let (kernel, pack) = (leer("kernel-x86_64")?, leer("rootfs.pack")?);
+    if man.version_raw != ver { return Err(format!("el borrador es de la {}, no de la {ver}", man.version_raw)); }
+    // `git describe` da el commit abreviado, o `vX.Y.Z-N-gCOMMIT`.
+    // Compilar en CI puede tocar algún fichero generado que está en git.
+    let build = man.build.trim_end_matches("-dirty").rsplit("-g").next().unwrap_or("");
+    if build.len() < 7 || !commit.starts_with(build) {
+        return Err(format!("el borrador se compiló desde «{}», no desde {commit}", man.build));
+    }
+    if hex_sha256(&kernel) != man.kernel_hash || hex_sha256(&pack) != man.pack_hash {
+        return Err("los ficheros del borrador no son los de su manifiesto".into());
+    }
+    let raw = leer("metadata.release.rec")?;
+    let meta = ReleaseMetadata::admit(&raw, &viejo, soso_update_core::sha256(&viejo), soso_update_core::sha256(&raw))
+        .map_err(|e| format!("metadata del borrador: {e:?}"))?;
+    let v = man.version;
+    let kernel = firmante.sign(&kernel, "kernel", 0, (v.major, v.minor, v.patch))?;
+    man.kernel_hash = hex_sha256(&kernel);
+    man.kernel_size = kernel.len() as u64;
+    let nuevo = man.format();
+    Manifest::parse(&nuevo).map_err(|e| e.to_string())?.validate().map_err(|e| e.to_string())?;
+    let meta = ReleaseMetadata::new(nuevo.as_bytes(), meta.iter().map(|(p, m)| (p.to_string(), m.clone())).collect())
+        .and_then(|m| m.format(nuevo.as_bytes())).map_err(|e| format!("metadata nativa: {e:?}"))?;
+    for (n, bytes) in [("kernel-x86_64", &kernel[..]), ("manifest.txt", nuevo.as_bytes()), ("metadata.release.rec", &meta)] {
+        std::fs::write(dir.join(n), bytes).map_err(|e| format!("{n}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `soso-update` y `soso-pkg` llegan sólo por el catálogo: una release con
+/// paquetes sin publicar deja a las máquinas con los clientes viejos.
+fn exigir_paquetes_publicados(root: &Path) {
+    let faltan = crate::pkg_pack::pendientes(root)
+        .unwrap_or_else(|e| { eprintln!("release: ABORTADO — {e}"); exit(1) });
+    if faltan.is_empty() { return; }
+    eprintln!("release: ABORTADO — hay paquetes sin publicar en el catálogo:");
+    for f in &faltan { eprintln!("  {f}"); }
+    eprintln!("  ejecuta «cargo xtask pkg-publicar» y commitea rootfs/share/paquetes");
+    exit(1);
 }
 
 /// Argumentos de `gh release create`. `--target` es el commit empujado:
@@ -564,6 +675,51 @@ mod tests {
         let (publish, bump) = parse_args(&args(&["--bump", "--publish"]));
         assert!(publish);
         assert_eq!(bump, Some(Bump::Patch));
+    }
+
+    #[test]
+    fn a_draft_is_signed_only_if_it_is_what_it_says() {
+        let dir = std::env::temp_dir().join(format!("xtask-borrador-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("raiz/etc")).unwrap();
+        std::fs::write(dir.join("raiz/etc/motd"), "hola\n").unwrap();
+        let firmante = crate::firma::signer_in(&dir);
+        let (pack, files) = pack_rootfs_con(&dir.join("raiz"), |_| true).unwrap();
+        let (perfil, nombre) = live_profile();
+        let kernel = b"\x7fELF kernel".to_vec();
+        let man = Manifest {
+            version: parse_semver("0.6.0").unwrap(), version_raw: "0.6.0".into(),
+            build: "0123456-dirty".into(), fecha: "2026-12-24".into(),
+            kernel_hash: hex_sha256(&kernel), kernel_size: kernel.len() as u64,
+            pack_hash: hex_sha256(&pack), pack_size: pack.len() as u64,
+            compat: Some(compat_de(&perfil, &nombre)), files,
+        }.format();
+        let uno = FileMetadata { uid: 0, gid: 0, mode: 0o644, mtime: 7 };
+        let meta = ReleaseMetadata::new(man.as_bytes(), BTreeMap::from([("etc/motd".to_string(), uno.clone()), ("etc/soso-release".to_string(), uno)]))
+            .unwrap().format(man.as_bytes()).unwrap();
+        let poner = |k: &[u8]| {
+            for (n, b) in [("kernel-x86_64", k), ("manifest.txt", man.as_bytes()), ("rootfs.pack", &pack), ("metadata.release.rec", &meta)] {
+                std::fs::write(dir.join(n), b).unwrap();
+            }
+        };
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        poner(b"otro kernel");
+        assert!(firmar_artefactos(&dir, "0.6.0", commit, &firmante).is_err());
+        poner(&kernel);
+        assert!(firmar_artefactos(&dir, "0.6.1", commit, &firmante).is_err());
+        assert!(firmar_artefactos(&dir, "0.6.0", &commit.replace('0', "f"), &firmante).is_err());
+        firmar_artefactos(&dir, "0.6.0", commit, &firmante).unwrap();
+
+        let firmado = std::fs::read(dir.join("kernel-x86_64")).unwrap();
+        let claim = soso_firma::verify(&firmado, &[firmante.key().to_vec()]).unwrap();
+        assert!(claim.is_named("kernel") && claim.version == (0, 6, 0) && claim.capabilities == 0);
+        assert_eq!(soso_firma::body(&firmado), kernel);
+        let nuevo = std::fs::read(dir.join("manifest.txt")).unwrap();
+        let man = Manifest::parse(std::str::from_utf8(&nuevo).unwrap()).unwrap();
+        assert_eq!((man.kernel_hash.as_str(), man.kernel_size), (hex_sha256(&firmado).as_str(), firmado.len() as u64));
+        let raw = std::fs::read(dir.join("metadata.release.rec")).unwrap();
+        ReleaseMetadata::admit(&raw, &nuevo, soso_update_core::sha256(&nuevo), soso_update_core::sha256(&raw)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

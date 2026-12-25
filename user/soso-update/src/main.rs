@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod cliente;
 mod net;
 
 use alloc::format;
@@ -79,6 +80,7 @@ fn main(args: &[String]) -> u8 {
             }
             "help" | "--help" | "-h" => {}
             "estado" => return estado_nativo(),
+            "autocomprobar" => return autocomprobar(),
             other => {
                 println!("soso-update: «{other}» todavía no existe con el disco en SosoFS v12");
                 return 1;
@@ -96,6 +98,16 @@ fn main(args: &[String]) -> u8 {
         }
         OtaPolicy::Legacy => saldar_acreditacion(),
     }
+    let mut parts = parts.clone();
+    if parts.is_empty() { parts.push("aplicar".into()); }
+    if matches!(cmd, "comprobar" | "aplicar") || cmd.starts_with('-') {
+        match cliente::comprobar(&mut parts, ota_policy() == OtaPolicy::Native) {
+            cliente::Paso::Seguir => {}
+            cliente::Paso::Hecho(codigo) => return codigo,
+        }
+    }
+    let cmd = parts.first().map(|s| s.as_str()).unwrap_or("aplicar");
+    let rest: &[String] = parts.get(1..).unwrap_or(&[]);
     match cmd {
         "estado" => cmd_estado(),
         "comprobar" => cmd_comprobar(rest),
@@ -168,6 +180,28 @@ mod a1_policy_tests {
         assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
         assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
     }
+}
+
+/// La lanza PID 1 en el arranque de prueba de una actualización: ¿podría este
+/// programa instalar la siguiente? Que haya arrancado ya prueba que el kernel
+/// nuevo le concede el permiso. No mira la red, que puede faltar sin culpa de
+/// nadie, ni escribe nada.
+fn autocomprobar() -> u8 {
+    // Failing undoes the update, and the inventory also fails when somebody
+    // writes in /etc while it is being read: one bad reading is not enough.
+    for intento in 0..3 {
+        if intento > 0 { let _ = sys::sleep_ms(2000); }
+        let fallo = if !native_layout_present() { "no puedo leer el registro de arranque" }
+            else if read_release().is_none() { "no puedo leer la versión instalada" }
+            else {
+                match native_inventory() {
+                    Ok(_) => return 0,
+                    Err(e) => e,
+                }
+            };
+        println!("soso-update: {fallo}");
+    }
+    1
 }
 
 fn saldar_acreditacion() {
@@ -347,7 +381,7 @@ fn cmd_convertir(args:&[String])->u8 {
     if !tiene("--experimental") {
         println!("soso-update: la conversión a SosoFS v12 es experimental");
         println!("  una vez que arranque bien no se puede volver a v11,");
-        println!("  y v12 todavía no tiene GPU, audio ni gestión de modelos");
+        println!("  y todavía no se ha probado en ninguna máquina real");
         println!("  si aun así la quieres: soso-update convertir --experimental");
         return 1;
     }
@@ -1842,7 +1876,8 @@ fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<()
         return Err("corte de prueba A2 tras publicar el historial y antes del armado EFI".into());
     }
     let armed=sys::txn_arm_a2();
-    if armed<0 {return Err(format!("el kernel rechazó el armado A2 (errno {})",-armed));}
+    // The kernel allows one attempt to arm per boot, whatever its outcome.
+    if armed<0 {return Err(format!("el kernel no la aceptó (errno {}). Sigues con la versión que tenías; para volver a intentarlo, reinicia antes",-armed));}
     let lock=sys::txn_lock(soso_abi::TXN_LOCK_ARMADO,0);
     if lock<0 {
         println!("soso-update: el registro A2 ya está publicado; la exclusión se transferirá en el próximo arranque");

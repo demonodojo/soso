@@ -51,6 +51,9 @@ fn main(args: &[String]) -> u8 {
     if pid < 0 {
         if pid == -(abi::EACCES as i64) {
             println!("capa: permiso denegado: {ruta} no tiene autorizadas esas capacidades");
+            if ruta == "/bin/soso-update" {
+                println!("  este soso-update no va firmado ni es el de este kernel; prueba: soso-pkg actualizar soso-update");
+            }
         } else {
             println!("capa: no pude lanzar {ruta} (errno {})", -pid);
         }

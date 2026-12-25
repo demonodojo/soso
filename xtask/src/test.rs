@@ -2270,7 +2270,7 @@ fn ssh_improve_receta(key: &Path, ssh_port: u16) -> Result<(), String> {
     // Directorio vacío: ni la plantilla ni el vendor existen, así que ningún
     // paso se puede aplicar. «Falta» significaría que repetir la preparación
     // lo arregla, y aquí no hay nada que copiar.
-    if !salida.contains("0 por aplicar · 36 con el ancla rota") {
+    if !salida.contains("0 por aplicar · 40 con el ancla rota") {
         return Err(format!("la cuenta de la receta no cuadra: {salida:?}"));
     }
     Ok(())
@@ -7575,6 +7575,9 @@ fn run_usb_scenario(
         guest,
     };
 
+    // La primera orden de vaciado del guest es un fsync de esta imagen: recién
+    // escrita, el disco del CI tardó más de los 5 s que espera el driver.
+    std::fs::File::open(live).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", live.display()))?;
     let mut qemu = lanzar_qemu(&slot).map_err(|e| e.to_string())?;
 
     if let Err(e) = esperar_en_fichero(serial, "sosh —", Duration::from_secs(180)) {
