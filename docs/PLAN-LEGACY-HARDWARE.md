@@ -25,9 +25,13 @@ El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
 - [ ] P0: imagen híbrida BIOS/UEFI con GPT, índices 1–4, alineación y ESP
   intactos. Resolver límite del ELF BIOS. Comprobar GPT primaria/secundaria,
   actualizaciones parciales e instalación sin pérdida de datos.
-- [ ] P0: perfil base de CPU sin AVX/FMA/F16C/RDRAND, incluyendo Sal, C y
-  dependencias; fallback escalar/SSE2, despacho SIMD según CPUID/XCR0.
-  Mantener perfil moderno optimizado.
+- [x] Target Rust legacy SSE4.2 separado y build aislado de init, sosh,
+  coreutils, inferencia y demo GPU. Alternativa XMM a las pruebas YMM
+  de init sin eliminar las modernas. Pruebas de contrato del target.
+- [ ] P0: validar compilación/ejecución y completar perfil base sin
+  AVX/FMA/F16C/RDRAND, incluyendo Sal, C, paquetes, TLS y dependencias;
+  auditar el código de máquina y decidir despacho SIMD por CPUID/XCR0
+  o distribución explícita de perfiles. Mantener perfil moderno optimizado.
 - [x] Backend FXSAVE/FXRSTOR, estado inicial x87/MXCSR y validación del
   formato en el marco de señales, selección común BSP/AP, ramas en los
   dos timers. Pruebas puras de formato añadidas.
@@ -132,3 +136,32 @@ aunque falle uno. Requiere QEMU/OVMF; no reutiliza directorios de resultados.
 Falta ejecutar estas pruebas. No se considera comprobada la preservación
 por preempción/SMP ni el estado YMM. El uso de CPU max aquí fuerza FX:
 las suites normales siguen cubriendo XSAVE y deben volver a pasar.
+
+### Userspace Nehalem: build aislado (no rootfs completo)
+
+El target `user/x86_64-soso-user-legacy.json` mantiene ABI y SSE4.2,
+pero elimina AVX/AVX2/FMA/F16C, RDRAND, RDSEED, BMI y AVX512F. El target
+moderno permanece sin cambios. Los kernels de inferencia que seleccionan
+AVX2/FMA por `cfg(target_feature)` usan sus alternativas escalares en el
+perfil legacy; no se ha demostrado paridad ni despacho dinámico dentro
+de un único ELF. `init` conserva la prueba YMM en el perfil moderno y
+usa una prueba XMM equivalente, también en señales, en el legacy.
+
+```sh
+cargo test -p xtask legacy_user::tests
+cargo xtask build-legacy-user target/legacy-user-01
+```
+
+Compila un conjunto explícito de paquetes Rust (init, sosh, coreutils,
+soso-llm, soso-voz, demo GPU), con target-dir propio, --locked, logs y
+manifiesto SHA-256 de los ELF. No copia nada a rootfs/bin ni ejecuta
+sal::install, pkg_pack o release. Los binarios de instalación/resize
+presentes en coreutils **no están autorizados para uso real**. La selección
+no certifica instrucciones de asm manual ni bibliotecas externas.
+
+Pendiente: compilar y revisar fallos, auditar todos los caminos SIMD,
+SAL (compilador nativo, SDK, runtime y aplicaciones), C/ring, TLS, std,
+paquetes precompilados y resto del workspace; posteriormente empaquetado
+con manifiesto de arquitectura, impedir mezclas de perfiles y prueba
+integrada con kernel FXSAVE y entropía segura. Ninguna prueba ejecutada
+para este bloque.
