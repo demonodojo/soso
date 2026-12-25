@@ -165,3 +165,24 @@ paquetes precompilados y resto del workspace; posteriormente empaquetado
 con manifiesto de arquitectura, impedir mezclas de perfiles y prueba
 integrada con kernel FXSAVE y entropía segura. Ninguna prueba ejecutada
 para este bloque.
+
+#### Revisión de SIMD y dependencias externas
+
+Las comparaciones SSE de init cargan los patrones mediante MOVUPS antes de
+PCMPEQD registro-registro, sin exigir alineación de 16 bytes al array Rust.
+Se añade una prueba host del dispatch público F32/Q8_0/Q4_K sin AVX2/FMA:
+
+```sh
+RUSTFLAGS='-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c' \\
+  cargo test -p soso-llm-core --features std legacy_dispatch_uses_scalar_matvec
+```
+
+La auditoría localiza dos límites adicionales: scripts/sal-sdk.sh copia
+explícitamente libsal_runtime.a del target moderno, y scripts/sal-native.sh
+construye con x86_64-unknown-soso y su sysroot. No reutilizar esos artefactos
+sin un perfil legacy verificable. soso-http activa crypto-ring por defecto
+(asm/C pregenerado y dependencia ring); la alternativa crypto-rust existe,
+pero todavía hay que revisar las dependencias y garantizar que no se
+introduce otra fuente RDRAND ni se degrada TLS. No se modifica esa política
+hasta disponer de un kernel con entropía acreditada. No se han ejecutado
+las pruebas Rust ni la matriz QEMU en esta sesión.

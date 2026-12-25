@@ -546,8 +546,8 @@ fn fpu_stress(seed: u8) -> u8 {
             "movups xmm3, [{pat}]",
             "xor {fallos}, {fallos}",
             "2:",
-            "movdqa xmm4, xmm3",
-            "pcmpeqd xmm4, [{pat}]",
+            "movups xmm4, [{pat}]",
+            "pcmpeqd xmm4, xmm3",
             "pmovmskb {t:e}, xmm4",
             "cmp {t:e}, 65535",
             "je 3f",
@@ -795,7 +795,10 @@ fn suite_senales_casos() -> u8 {
             // El hijo sale solo si ve un YMM o un registro cambiados tras un
             // manejador: su código (1 = YMM, 2 = registro) dice cuál.
             let c = esperar(h, 0);
+            #[cfg(target_feature = "avx2")]
             check!(false, "sig-ymm salió tras el USR1 #{i}: {c:?} (1 = YMM pisado, 2 = registro pisado)");
+            #[cfg(not(target_feature = "avx2"))]
+            check!(false, "sig-xmm salió tras el USR1 #{i}: {c:?} (1 = XMM pisado, 2 = registro pisado)");
         }
         let _ = sys::sleep_ms(20);
     }
@@ -1071,8 +1074,8 @@ fn modo_senal(modo: &str, padre: Option<i64>) -> u8 {
                         "mov {m}, 0x5050505050505050",
                         "xor {fallos}, {fallos}",
                         "2:",
-                        "movdqa xmm4, xmm3",
-                        "pcmpeqd xmm4, [{pat}]",
+                        "movups xmm4, [{pat}]",
+                        "pcmpeqd xmm4, xmm3",
                         "pmovmskb {t:e}, xmm4",
                         "cmp {t:e}, 65535",
                         "je 3f",
