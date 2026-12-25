@@ -127,3 +127,30 @@ jobs:
             target/legacy-ci-hw/probe-bios.img
             target/legacy-ci-hw/probe-uefi.img
           if-no-files-found: error
+
+  legacy-sal-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang binutils
+      - name: Build isolated SDK from pinned SAL version
+        run: cargo xtask sal-build-legacy-sdk ci-sdk
+      - name: Reject reuse and invalid output names
+        run: |
+          if cargo xtask sal-build-legacy-sdk ci-sdk; then exit 1; fi
+          if cargo xtask sal-build-legacy-sdk ../sal; then exit 1; fi
+          test ! -e target/sal/sdk/manifest.txt
+          grep -Fx 'cpu-profile=legacy-nehalem' target/sal-legacy/ci-sdk/sdk/manifest.txt
+      - name: Preserve build manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-sal-sdk-evidence
+          path: |
+            target/sal-legacy/ci-sdk/sdk/manifest.txt
+            target/sal-legacy/ci-sdk/archive-headers.txt
+          if-no-files-found: warn

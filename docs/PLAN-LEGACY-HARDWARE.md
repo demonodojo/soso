@@ -289,3 +289,17 @@ Linux AT_RANDOM pasa por la misma frontera de entropía, sin RDRAND directo.
 Los ejecutores imprimen el final de stderr ante fallo de compilación y se
 incorpora un job independiente del diagnóstico de hardware. Las imágenes
 independientes se conservan solamente si sus cinco escenarios pasan.
+
+### SDK SAL legacy aislado
+
+`cargo xtask sal-build-legacy-sdk NAME` usa las fuentes de la versión
+fijada en config/sal-version (o SOSO_SAL_SOURCE explícito), compila el
+runtime Rust para el target legacy y los objetos C con -march=nehalem
+y exclusión explícita de AVX/FMA/RDRAND/AES. El resultado se guarda en
+target/sal-legacy/NAME/sdk, nunca en target/sal/sdk; se rechazan nombres
+con rutas, destinos existentes y padres symlink. Verifica objetos ELF
+relocables x86-64 y SHA-256, e incluye el target y perfil en el manifiesto.
+El job legacy-sal-sdk prueba la compilación real y el rechazo de reutilizar
+el destino. No distribuye el SDK ni instala binarios; el compilador nativo,
+LLVM, sysroot, aplicaciones SAL y auditoría de instrucciones siguen
+pendientes. La cabecera ELF no certifica el conjunto de instrucciones.

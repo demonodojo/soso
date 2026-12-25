@@ -272,6 +272,29 @@ fn compilar_apps(root: &Path, sal_bin: &Path, lld: &Path) {
 /// `cargo xtask sal-build`: compila las aplicaciones Sal de soso y prepara el
 /// SDK y el compilador nativo para la imagen.
 ///
+/// Experimental freestanding SDK only, never installed into target/sal/sdk.
+pub fn build_legacy_sdk(args: &[String]) {
+    let [name] = args else {
+        eprintln!("uso: cargo xtask sal-build-legacy-sdk NAME");
+        exit(2);
+    };
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        eprintln!("legacy SDK: NAME must contain only ASCII letters, numbers, - or _");
+        exit(2);
+    }
+    let root = super::project_root();
+    let source = if let Some(source) = sal_source_dev() {
+        source.canonicalize().expect("legacy SDK: SAL source")
+    } else {
+        preparar_version(&root, &version_fijada(&root), true).join("raiz")
+    };
+    ejecutar(Command::new("bash")
+        .current_dir(&root)
+        .env("SOSO_SAL_SOURCE", source)
+        .arg("scripts/sal-sdk-legacy.sh")
+        .arg(name));
+}
+
 /// Por defecto con la versión publicada de `config/sal-version`
 /// ([`preparar_version`]). Con `SOSO_SAL_SOURCE=<checkout>` usa ese checkout
 /// en desarrollo (compila Sal, y con LLVM 19 el compilador nativo salvo
