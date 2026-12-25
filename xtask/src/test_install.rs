@@ -1208,7 +1208,7 @@ fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
         cd /var/socker-projects/exports; echo safe > token; echo safe > settings; \
         echo 'name: exports' > compose.yaml; echo 'services:' >> compose.yaml; \
         echo '  app:' >> compose.yaml; echo '    image: imagen' >> compose.yaml; \
-        echo '    command: [/bin/socker-prueba, espera, 600]' >> compose.yaml; \
+        echo '    command: [/bin/socker-prueba, espera, \"${SEG:-600}\"]' >> compose.yaml; \
         echo '    secrets: [token]' >> compose.yaml; echo '    configs: [settings]' >> compose.yaml; \
         echo 'secrets:' >> compose.yaml; echo '  token:' >> compose.yaml; \
         echo '    file: ./token' >> compose.yaml; echo 'configs:' >> compose.yaml; \
@@ -1222,6 +1222,11 @@ fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
     paso("cat /var/socker-projects/exports/token", "safe")?;
     // An in-place change on the host is visible at once inside.
     paso("echo nuevo > /var/socker-projects/exports/token", "")?;
+    paso(&format!("{compose} exec app /bin/cat /run/secrets/token"), "nuevo")?;
+    // up replaces a container whose configuration changed, and only then.
+    paso("echo SEG=601 > /var/socker-projects/exports/.env", "")?;
+    paso(&format!("{compose} up -d"), "app: se recrea")?;
+    paso(&format!("{compose} up -d"), "app: ya en marcha")?;
     paso(&format!("{compose} exec app /bin/cat /run/secrets/token"), "nuevo")?;
     paso(&format!("{compose} down"), "")?;
     paso("rm /var/socker-projects/exports/token", "")?;

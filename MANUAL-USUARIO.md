@@ -1742,7 +1742,9 @@ volumes:
 | `socker compose config --profiles` | Enumera los perfiles declarados. Usa `--profile NOMBRE` antes de la orden para activar uno. |
 | `socker compose pull` | Descarga e instala las imágenes OCI ausentes que admite Soso. Conserva las etiquetas locales. |
 | `socker compose build` | Construye las imágenes que falten. |
-| `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados. |
+| `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados y recrea los que cambiaron. |
+| `socker compose up -d --force-recreate [servicio]` | Recrea los contenedores aunque no hayan cambiado. Si indicas servicios, no toca sus dependencias. |
+| `socker compose up -d --remove-orphans` | Borra además los contenedores del proyecto cuyo servicio ya no está en el fichero. También vale con `down`. No borra los servicios de un perfil inactivo. |
 | `socker compose up --wait --wait-timeout 30` | Espera hasta 30 segundos tras el arranque a que las réplicas estén activas o sanas. |
 | `socker compose up -d --scale worker=3` | Ajusta el número de réplicas. Al reducirlo conserva los volúmenes. |
 | `socker compose create` y `start` | Crea sin ejecutar y arranca los contenedores ya creados, respectivamente. |
@@ -1763,8 +1765,14 @@ El nombre del proyecto sale de `name` o del directorio del fichero. Para
 cambiarlo usa `-p` y mantén ese nombre en las demás órdenes. Por defecto
 los contenedores y volúmenes se llaman `proyecto-servicio` y
 `proyecto-volumen`. Usa `container_name` para fijar el nombre del contenedor.
-Ejecuta `down` antes de cambiar la configuración, quitar servicios o mover
-el fichero. Guarda los datos que quieras conservar en volúmenes.
+Tras cambiar el YAML, `.env` o un `env_file`, ejecuta `socker compose up -d`.
+Compose para, borra y vuelve a crear sólo los servicios cuya configuración
+cambió. Los volúmenes se conservan, pero se pierde lo escrito en la capa del
+contenedor, así que guarda en volúmenes los datos que quieras conservar.
+`start` y `restart` no recrean y fallan si la configuración cambió. Un cambio
+en el contenido de una imagen con la misma etiqueta no se detecta.
+Al quitar un servicio, usa `--remove-orphans` para borrar su contenedor.
+Ejecuta `down` antes de mover el fichero, porque su ruta identifica el proyecto.
 
 Compose admite un subconjunto de YAML con mapas en bloque, listas con
 guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.

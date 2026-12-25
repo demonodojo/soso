@@ -61,6 +61,8 @@ With repeated `-f`, Socker merges `depends_on` by service name. A later mapping 
 
 ### Lifecycle and image behavior
 
+- `up` compares the recorded configuration fingerprint and replaces only the containers that changed, after images and volumes have been validated. The writable layer is discarded; named volumes are kept. If the replacement fails to start, the old container is not restored. `create`, `start`, `restart` and the dependencies of `run` still refuse a changed service. `--force-recreate` with explicit services leaves their dependencies alone.
+- `--remove-orphans` (`up`, `down`) compares the exact ownership marker with the complete model, all profiles active. Containers of another file set, another project or `run` are never candidates. There is no warning about orphans without the flag, and no `--no-recreate`.
 - `wait SERVICE [SERVICE ...]` selects existing owned replicas, without implicitly waiting on dependencies. It waits outside the project lock and returns the first nonzero status in selection order after all complete. Missing or stale exit records are errors.
 - `depends_on.condition: service_completed_successfully` requires all replicas of a one-shot dependency to exit zero. The startup lock prevents concurrent retry, so restart policies other than `no` are rejected on these dependencies. Each dependency has a 60-second startup budget across replicas.
 - `logs --index 2 --no-log-prefix worker` selects one replica and suppresses the header. Follow still requires one replica. `--tail N` (or `-n N`) takes the last N lines of stdout and stderr separately for each replica. `--tail all` is the default. Use `--tail 0 -f` to see only new output.

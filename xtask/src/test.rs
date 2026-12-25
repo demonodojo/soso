@@ -1193,6 +1193,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_supervision(key, port)
             });
         });
+        filter.if_step(sid, "socker: compose recrea", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: compose recrea", || {
+                ssh_socker_recrear(key, port)
+            });
+        });
         filter.if_step(sid, "socker: logs -f", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: logs -f", || {
                 ssh_socker_logs(key, port)
@@ -4533,6 +4538,77 @@ exit
     }
     if !texto.lines().any(|l| l.trim() == "GRUPO_BORRADO") {
         return Err(format!("socker-parar: falta GRUPO_BORRADO; stdout: {texto:?}"));
+    }
+    Ok(())
+}
+
+/// `up` recrea sólo lo que cambió y conserva los volúmenes; los huérfanos se
+/// retiran con `--remove-orphans`, salvo los servicios de un perfil inactivo.
+fn ssh_socker_recrear(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = r#"socker rm --forzar recrea-api
+socker rm --forzar recrea-fijo
+socker rm --forzar recrea-viejo
+socker rm --forzar recrea-aparte
+socker volumen borrar recrea-datos
+rm -r /tmp/recrea
+mkdir /tmp/recrea
+cd /tmp/recrea
+echo 'name: recrea' > compose.yml
+echo 'volumes:' >> compose.yml
+echo '  datos: {}' >> compose.yml
+echo 'services:' >> compose.yml
+echo '  api:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    volumes: [datos:/datos]' >> compose.yml
+echo '    environment: ["VER=${VER:-uno}"]' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+echo '  fijo:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+echo '  aparte:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    profiles: [extra]' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+cp compose.yml base.yml
+echo '  viejo:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+socker compose --profile extra up -d
+socker exec recrea-api sosh -c 'echo persiste > /datos/marca'
+echo VER=dos > .env
+cp base.yml compose.yml
+echo RECREA_CAMBIO
+socker compose up -d
+socker compose exec api socker-prueba env VER
+socker compose exec api cat /datos/marca
+ls /var/contenedores
+echo RECREA_FORZAR
+socker compose up -d --force-recreate --remove-orphans fijo
+echo RECREA_FIN
+ls /var/contenedores
+echo RECREA_DOWN
+socker compose --profile extra down
+socker volumen borrar recrea-datos
+exit
+"#;
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    let tramo = |desde: &str, hasta: &str| -> Result<String, String> {
+        let resto = texto.split_once(desde).ok_or(format!("recrea sin {desde}: {texto:?}"))?.1;
+        Ok(resto.split_once(hasta).ok_or(format!("recrea sin {hasta}: {texto:?}"))?.0.to_string())
+    };
+    let cambio = tramo("RECREA_CAMBIO", "RECREA_FORZAR")?;
+    let forzar = tramo("RECREA_FORZAR", "RECREA_FIN")?;
+    let fin = tramo("RECREA_FIN", "RECREA_DOWN")?;
+    if !cambio.contains("api: se recrea") || !cambio.contains("fijo: ya en marcha")
+        || !cambio.contains("ENV VER=dos") || !cambio.contains("persiste")
+        || !cambio.contains("recrea-viejo") {
+        return Err(format!("up tras un cambio: {cambio:?}"));
+    }
+    if !forzar.contains("fijo: se recrea") || forzar.contains("api: se recrea") || !forzar.contains("recrea-viejo") {
+        return Err(format!("--force-recreate o --remove-orphans: {forzar:?}"));
+    }
+    if fin.contains("recrea-viejo") || !fin.contains("recrea-aparte") {
+        return Err(format!("huérfanos: {fin:?}"));
     }
     Ok(())
 }

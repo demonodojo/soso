@@ -45,6 +45,23 @@ pub fn indice(base: &str, candidato: &str) -> Option<u32> {
     (n >= 2 && n.to_string() == sufijo).then_some(n)
 }
 
+/// Service recorded in an ownership marker, only if the marker was written by
+/// exactly this file set and project.
+pub fn servicio_marcado<'a>(marca: &'a str, identidad: &str, proyecto: &str) -> Option<&'a str> {
+    let servicio = marca.strip_prefix("SOCKER-COMPOSE v1\n")?
+        .strip_prefix(identidad)?.strip_prefix('\n')?
+        .strip_prefix(proyecto)?.strip_prefix('\n')?
+        .split_once('\n')?.0;
+    crate::nombre_valido(servicio).ok().map(|_| servicio)
+}
+
+/// An owned container is an orphan when no service of the complete model
+/// (every profile active) could have created it under that name.
+pub fn es_huerfano(modelo: &Proyecto, servicio: &str, contenedor: &str) -> bool {
+    !modelo.servicios.iter().any(|s| s.nombre == servicio
+        && indice(&s.contenedor, contenedor).is_some_and(|i| i == 1 || !s.nombre_explicito))
+}
+
 impl Escala {
     pub fn parse(spec: &str) -> Result<Self, String> {
         let (s, n) = spec.split_once('=').ok_or("scale requiere SERVICIO=N")?;
@@ -137,6 +154,29 @@ mod tests {
         assert!(!permite_reduccion("worker", &["client"], &[]));
         assert!(!permite_reduccion("db", &["client"], &escala));
         assert!(permite_reduccion("worker", &["client"], &escala));
+    }
+
+    #[test]
+    fn huerfanos_exigen_marca_exacta_y_modelo_completo() {
+        let marca = "SOCKER-COMPOSE v1\n/a/compose.yml\t/a/dev.yml\ndemo\nviejo\n0123\n";
+        let id = "/a/compose.yml\t/a/dev.yml";
+        assert_eq!(servicio_marcado(marca, id, "demo"), Some("viejo"));
+        assert_eq!(servicio_marcado(marca, "/a/compose.yml", "demo"), None);
+        assert_eq!(servicio_marcado(marca, id, "dem"), None);
+        assert_eq!(servicio_marcado("one-off v1\n", id, "demo"), None);
+        assert_eq!(servicio_marcado("SOCKER-COMPOSE v1\n/a\ndemo\n../x\n", "/a", "demo"), None);
+
+        let yaml = "services:\n  web:\n    image: minima\n  job:\n    image: minima\n    profiles: [jobs]\n  fijo:\n    image: minima\n    container_name: propio\n";
+        let modelo = super::super::parsear_seleccion(&[yaml], "demo", None, "", "", &["*"],
+            super::super::Seleccion::ConDependencias(&[]), |_| Ok(None)).unwrap();
+        // A service of an inactive profile and extra replicas are not orphans.
+        for (servicio, contenedor) in [("web", "demo-web"), ("web", "demo-web-3"), ("job", "demo-job"), ("fijo", "propio")] {
+            assert!(!es_huerfano(&modelo, servicio, contenedor), "{contenedor}");
+        }
+        // Removed services and names a service no longer uses are.
+        for (servicio, contenedor) in [("viejo", "demo-viejo"), ("fijo", "demo-fijo"), ("fijo", "propio-2"), ("web", "demo-job")] {
+            assert!(es_huerfano(&modelo, servicio, contenedor), "{contenedor}");
+        }
     }
 
     #[test]
