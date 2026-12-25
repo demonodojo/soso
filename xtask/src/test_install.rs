@@ -261,7 +261,9 @@ pub fn run(test_v12: bool) {
     }
 
     // --- 6. la propia máquina pasa su disco a v12 --------------------------
-    if fallos == 0 {
+    // `test-install` rehearses it with the desktop; the container suite converts
+    // offline below and needs neither the Sal desktop nor those ten boots.
+    if fallos == 0 && std::env::var_os("SOSO_V12_TEST_CONTAINERS").is_none() {
         match conversion::run(&ovmf_code, &vars, &dir, &target, &key, None, None) {
             Ok(()) => marca("conversión a v12 pedida desde soso, con vuelta a v11", true),
             Err(e) => {

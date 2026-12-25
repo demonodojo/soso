@@ -3060,7 +3060,24 @@ fn v12_socker()->u8 {
         }};
         (codigo,alloc::string::String::from_utf8_lossy(&salida).into_owned())
     };
-    let sesion=|orden:&str|ejecutar(&["/bin/sosh","-c",orden]);
+    // `sosh -c` gives its programs the terminal, not its own pipe, so each
+    // step writes to a file: also what a script on a v12 host would do.
+    let sesion=|orden:&str|->(i64,alloc::string::String) {
+        let linea=alloc::format!("{orden} > /tmp/salida");
+        let (codigo,propia)=ejecutar(&["/bin/sosh","-c",&linea]);
+        let fd=sys::open("/tmp/salida",abi::O_RDONLY);
+        if fd<0 {return (codigo,alloc::format!("{propia}[no output file {fd}]"));}
+        let mut salida=propia.into_bytes();
+        let mut buf=[0u8;512];
+        loop {
+            let n=sys::read(fd as u64,&mut buf);
+            if n==-abi::EINTR {continue;}
+            if n<=0 {break;}
+            salida.extend_from_slice(&buf[..n as usize]);
+        }
+        let _=sys::close(fd as u64);
+        (codigo,alloc::string::String::from_utf8_lossy(&salida).into_owned())
+    };
     let paso=|orden:&str,contiene:&str|->bool {
         let (codigo,salida)=sesion(orden);
         let bien=codigo==0 && salida.contains(contiene);
