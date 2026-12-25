@@ -125,6 +125,8 @@ impl TarSink for Extractor<'_> {
             if sys::lstat(&path,&mut st)<0||st.file_type!=abi::FT_FILE||st.size!=e.size{
                 return Err("staged TAR file size mismatch".into());
             }
+            // The mode follows the inode through the later renames and links.
+            fijar_modo(&path,e.mode)?;
         }
         Ok(())
     }

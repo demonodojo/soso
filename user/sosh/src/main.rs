@@ -1168,7 +1168,15 @@ fn ejecutar_pipeline(cmds: &[CmdSpec], ctx: Option<usize>) -> u8 {
         if matches!(path.as_str(), "/bin/halt" | "/bin/reboot") {
             let _ = sys::cap_request(abi::CAP_SHUTDOWN);
         }
-        let pid = sys::spawn_io_full(&path, &argv, &env, stdio);
+        let contenedores = path == "/bin/socker";
+        if contenedores {
+            let _ = sys::cap_request(abi::CAP_CONTAINER_ADMIN);
+        }
+        let mut pid = sys::spawn_io_full(&path, &argv, &env, stdio);
+        // Sin el permiso, `socker ls` o `socker logs` siguen sirviendo.
+        if contenedores && (pid == -(abi::EACCES as i64) || pid == -(abi::EPERM as i64)) {
+            pid = sys::spawn_io_full(&path, &argv, &env, stdio);
+        }
         if pid < 0 {
             let msg = format!("{}: {}", cmd.prog, errno_str(pid));
             return abortar_pipeline(&msg, ctx, &mut abiertos, &pipes);

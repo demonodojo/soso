@@ -111,6 +111,9 @@ impl Aplicacion<'_> {
             abi::FD_SERIAL_TTY,
             abi::FD_KERNEL_LOG,
         ];
+        // En SosoFS v12 el permiso no se hereda: el supervisor lanza y para
+        // contenedores, así que se pide también para él.
+        let _ = sys::cap_request(abi::CAP_CONTAINER_ADMIN);
         let pid = sys::spawn_io_full(args[0], &args, &entorno, fds);
         if pid < 0 {
             return Err(format!("supervisor: {}", errno_str(pid)));

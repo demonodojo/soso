@@ -690,6 +690,11 @@ Mantener la interfaz Docker (`--storage-opt`, `storage_opt`) y documentar
 las claves específicas del controlador SosoFS; no añadir flags
 experimentales como interfaz pública definitiva.
 
+**Avance de B (2026-12-25):** `socker` con capas, volúmenes, registros y permiso
+propio sobre la raíz v12, tras la función `v12-containers` y fuera de los
+perfiles de release hasta pasar QEMU. Alcance, límites y pruebas en
+[PLAN-CONTENEDORES](PLAN-CONTENEDORES.md), C18.
+
 **Seguimiento #234:** contiene trabajo de aliases/copy-up, múltiples
 montajes, cuotas físicas de datos y registros, presupuestos CoW,
 contabilización de bloques del árbol B y cuota equivalente de metadatos,

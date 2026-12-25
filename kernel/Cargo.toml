@@ -35,6 +35,10 @@ v12-a1-desktop = ["v12-installed-root"]
 # Updates (A2) on an installed v12 root: staged pair, trial, confirmation and
 # automatic rollback. Part of the live-usb profile; never entered on v11.
 v12-ota = ["v12-installed-root"]
+# Containers with image layers, volumes, quotas and logs on an installed v12
+# root (docs/PLAN-CONTENEDORES.md). Opt-in: not part of any release profile
+# until its QEMU acceptance passes and it has been tried on real hardware.
+v12-containers = ["v12-installed-root"]
 # The same writer, but only on a tagged emulated NVMe whose root carries a
 # marker, plus the QEMU rehearsals. Never include in a release.
 v12-test-ota-guest-write = ["v12-ota"]

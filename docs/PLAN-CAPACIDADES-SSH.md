@@ -111,6 +111,9 @@ lo contrario.
   (`ModelStore`), `soso-voz` (`Audio`, `Gpu`), `halt` y `reboot` (`Shutdown`).
   La shell pide `Shutdown` sólo al lanzar esos dos. `SystemUpdate`,
   `ModelStore` y `Shutdown` se deniegan si quien pide no es uid 0.
+- **Contenedores (2026-12-25):** entrada para `socker` (`ContainerAdmin`, sólo
+  uid 0), únicamente en kernels con `v12-containers`. La shell lo pide al
+  lanzarlo; si se deniega, lo lanza sin él para que `ls` y `logs` sirvan.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle

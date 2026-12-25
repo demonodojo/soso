@@ -1408,6 +1408,13 @@ impl<D: BlockDevice> RestrictedV12<D> {
         -> core::result::Result<u64, crate::permissions::AuthorizationError> {
         self.1.delegate(&mut self.0, owner, id, identity, target, target_identity)
     }
+    /// Hand a write-only host file to a new container; see `delegate_output`.
+    pub fn delegate_output_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
+        identity: crate::permissions::Identity<'_>, target: crate::permissions::DescriptorOwner,
+        target_identity: crate::permissions::Identity<'_>)
+        -> core::result::Result<u64, crate::permissions::AuthorizationError> {
+        self.1.delegate_output(&mut self.0, owner, id, identity, target, target_identity)
+    }
     pub fn close_descriptor(&mut self, owner: crate::permissions::DescriptorOwner, id: u64,
         identity: crate::permissions::Identity<'_>)
         -> core::result::Result<(), crate::permissions::AuthorizationError> {
@@ -5523,6 +5530,101 @@ mod tests {
         assert!(fs.authorized(id,0o022).replace("/tools/tool",b"bad",0).is_err());
         fs.close_descriptor(owner,fd,id).unwrap();
         fs.authorized(id,0o022).replace("/tools/tool",b"released",0).unwrap();
+    }
+
+    #[test]
+    fn v12_container_output_is_write_only_and_survives_its_starter() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let other=Identity{uid:2000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/base/file",b"lower",0,0o600,false).unwrap();
+            v.create("/log",b"",0,0o666,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let host=DescriptorOwner{process:1,epoch:1,namespace:0};
+        let seed=DescriptorOwner{process:2,epoch:2,namespace:21};
+        let log=fs.open_descriptor(host,id,"/log",FileAccess::Write).unwrap();
+        let read=fs.open_descriptor(host,id,"/log",FileAccess::Read).unwrap();
+        let both=fs.open_descriptor(host,id,"/log",FileAccess::ReadWrite).unwrap();
+        let dir=fs.open_descriptor(host,id,"/base",FileAccess::Directory).unwrap();
+        let image=fs.open_descriptor(host,id,"/base/file",FileAccess::Write).unwrap();
+        // The general delegation still refuses to change namespace.
+        assert!(fs.delegate_descriptor(host,log,id,seed,id).is_err());
+        for fd in [read,both,dir] {
+            assert!(fs.delegate_output_descriptor(host,fd,id,seed,id).is_err());
+        }
+        assert!(fs.delegate_output_descriptor(host,log,id,seed,other).is_err());
+        assert!(fs.delegate_output_descriptor(host,log,id,DescriptorOwner{namespace:0,..seed},id).is_err());
+        assert!(fs.delegate_output_descriptor(seed,log,id,DescriptorOwner{epoch:3,..seed},id).is_err());
+        // The handover comes before the namespace is published.
+        let out=fs.delegate_output_descriptor(host,log,id,seed,id).unwrap();
+        let topology=fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(topology)).unwrap();
+        assert!(fs.publish_overlay_spawn(21,id,candidate,&[]).unwrap());
+        // A mounted image is never an output, however early it was opened.
+        assert!(fs.delegate_output_descriptor(host,image,id,DescriptorOwner{namespace:22,..seed},id).is_err());
+        // The starter exits; the container and its children keep writing.
+        fs.revoke_descriptors(host);
+        fs.descriptor(seed,out,id).unwrap().append(b"one",1).unwrap();
+        assert!(fs.duplicate_descriptor(seed,out,id,FileAccess::Read).is_err());
+        let mut buf=[0u8;8];
+        assert!(fs.descriptor(seed,out,id).unwrap().read_at(0,&mut buf).is_err());
+        let child=DescriptorOwner{process:3,epoch:3,namespace:21};
+        let inherited=fs.delegate_descriptor(seed,out,id,child,id).unwrap();
+        fs.close_descriptor(seed,out,id).unwrap();
+        fs.descriptor(child,inherited,id).unwrap().append(b"two",2).unwrap();
+        // The log keeps a dead container's roots reserved until it closes.
+        fs.retire_overlay_namespace(21).unwrap();
+        assert!(!fs.live_overlay_reservations().unwrap().is_empty());
+        fs.close_descriptor(child,inherited,id).unwrap();
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.authorized(id,0o022).read("/log").unwrap(),b"onetwo");
+    }
+
+    /// `-v` on a container without an image: a plain writable root plus data.
+    #[test]
+    fn v12_plain_root_accepts_a_volume_without_an_image() {
+        use crate::permissions::{Identity,DescriptorOwner,FileAccess,OverlayMountTable};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/root-dir","/root-dir/bin","/root-dir/data","/volume"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/root-dir/bin/tool",b"tool",0,0o600,false).unwrap();
+            v.chmod("/root-dir/bin/tool",0o700).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let mut table=OverlayMountTable::new(fs.prepare_direct_mount(id,"/root-dir",0).unwrap());
+        table.add("/data",fs.prepare_direct_mount(id,"/volume",0).unwrap()).unwrap();
+        let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
+        let root=candidate.topology().upper();
+        assert_eq!(fs.prepared_overlay_executable(&candidate,id,"/bin/tool").unwrap(),b"tool");
+        assert!(fs.publish_overlay_spawn(31,id,candidate,&[]).unwrap());
+        assert_eq!(fs.mount_namespace_for_root(Some(root)).unwrap(),Some(31));
+        assert_eq!(fs.mounted_load_executable(31,id,"/bin/tool").unwrap(),b"tool");
+        let owner=DescriptorOwner{process:4,epoch:4,namespace:31};
+        for path in ["/data/kept","/own"] {
+            let fd=fs.open_mounted_mutating_descriptor(owner,id,path,FileAccess::Write,
+                true,true,false,false,0o600,0,1).unwrap();
+            fs.descriptor(owner,fd,id).unwrap().append(path.as_bytes(),1).unwrap();
+            fs.close_descriptor(owner,fd,id).unwrap();
+        }
+        fs.retire_overlay_namespace(31).unwrap();
+        let mut v=fs.authorized(id,0o022);
+        assert_eq!(v.read("/volume/kept").unwrap(),b"/data/kept");
+        assert_eq!(v.read("/root-dir/own").unwrap(),b"/own");
     }
 
     #[test]

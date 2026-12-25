@@ -74,6 +74,11 @@ on:
       - 'scripts/test-sosofs-hardware-validation.py'
       - '.github/workflows/sosofs-migration.yml'
   workflow_dispatch:
+    inputs:
+      solo_contenedores:
+        description: Only the container suites on SosoFS v12
+        type: boolean
+        default: false
 
 jobs:
   migration-host:
@@ -118,6 +123,8 @@ jobs:
           (cd kernel && cargo check --features v12-a1-desktop)
           (cd kernel && cargo check --features v12-test-ota-guest-write)
           (cd kernel && cargo check --features v12-test-ota-fail-health)
+          (cd kernel && cargo check --features v12-containers)
+          (cd kernel && cargo check --features v12-test-overlay)
           cargo check -p xtask
           python3 scripts/test-sosofs-hardware-validation.py
       - name: Ensure no-std filesystem build remains available
@@ -130,18 +137,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {suite: test-install, shard: none}
-          - {suite: test-install-v12-a1, shard: none}
-          - {suite: test-install-v12-a2, shard: none}
-          - {suite: test-resize, shard: none}
-          - {suite: test-v12-boot, shard: none}
-          - {suite: test-v12-large, shard: none}
-          - {suite: test-v12-namespace, shard: none}
-          - {suite: test-v12-crash, shard: "0"}
-          - {suite: test-v12-crash, shard: "1"}
-          - {suite: test-v12-crash, shard: "2"}
-          - {suite: test-v12-crash, shard: "3"}
+        # A manual run can ask for the container suites alone: the runners are
+        # shared with every open pull request.
+        include: >-
+          ${{ fromJSON(inputs.solo_contenedores && '[
+          {"suite":"test-v12-overlay","shard":"none"},
+          {"suite":"test-install-v12-contenedores","shard":"none"}
+          ]' || '[
+          {"suite":"test-install","shard":"none"},
+          {"suite":"test-install-v12-a1","shard":"none"},
+          {"suite":"test-install-v12-a2","shard":"none"},
+          {"suite":"test-resize","shard":"none"},
+          {"suite":"test-v12-boot","shard":"none"},
+          {"suite":"test-v12-large","shard":"none"},
+          {"suite":"test-v12-namespace","shard":"none"},
+          {"suite":"test-v12-crash","shard":"0"},
+          {"suite":"test-v12-crash","shard":"1"},
+          {"suite":"test-v12-crash","shard":"2"},
+          {"suite":"test-v12-crash","shard":"3"},
+          {"suite":"test-v12-overlay","shard":"none"},
+          {"suite":"test-install-v12-contenedores","shard":"none"}
+          ]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -200,5 +216,6 @@ jobs:
             target/test-v12-crash-*/*.log
             target/test-v12-large-*/*.log
             target/test-v12-namespace-*/*.log
+            target/test-v12-overlay-*/*.log
             target/*.log
           if-no-files-found: warn

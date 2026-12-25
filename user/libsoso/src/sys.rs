@@ -1283,6 +1283,11 @@ pub fn lstat(path:&str,out:&mut abi::Stat)->i64{
     syscall4(abi::SYS_LSTAT,path.as_ptr() as u64,path.len() as u64,out as *mut abi::Stat as u64,0)
 }
 
+/// SosoFS v12 permission bits. `-ENOSYS` on a v11 root, which has none.
+pub fn chmod(path: &str, mode: u16) -> i64 {
+    syscall4(abi::SYS_CHMOD, path.as_ptr() as u64, path.len() as u64, mode as u64, 0)
+}
+
 /// Native SosoFS v12 lstat with ownership, mode and link count; no legacy fallback.
 pub fn stat_v12(path:&str,out:&mut abi::StatV12)->i64{
     syscall4(abi::SYS_STAT_V12,path.as_ptr() as u64,path.len() as u64,out as *mut abi::StatV12 as u64,0)

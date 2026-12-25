@@ -65,6 +65,15 @@ const POLITICA: &[Entrada] = &[
         sha256: option_env!("SOSO_CAPA_SOSO_HF_SHA256"),
         capacidades: 1 << Capability::ModelStore as u8,
     },
+    // Contenedores. Sin las funciones de contenedores de v12 en el kernel no se
+    // concede: `socker` sigue listando y borrando, pero no lanza nada.
+    Entrada {
+        nombre: "socker",
+        sha256: if cfg!(any(feature = "v12-containers", feature = "v12-test-overlay")) {
+            option_env!("SOSO_CAPA_SOCKER_SHA256")
+        } else { None },
+        capacidades: 1 << Capability::ContainerAdmin as u8,
+    },
     Entrada {
         nombre: "halt",
         sha256: option_env!("SOSO_CAPA_HALT_SHA256"),
@@ -81,7 +90,8 @@ const POLITICA: &[Entrada] = &[
 /// máquina para todos sus usuarios.
 const SOLO_ROOT: u64 = 1 << Capability::SystemUpdate as u8
     | 1 << Capability::Shutdown as u8
-    | 1 << Capability::ModelStore as u8;
+    | 1 << Capability::ModelStore as u8
+    | 1 << Capability::ContainerAdmin as u8;
 
 const SECURITY_ADMIN: u64 = 1 << Capability::SecurityAdmin as u8;
 

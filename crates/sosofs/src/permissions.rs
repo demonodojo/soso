@@ -3114,6 +3114,9 @@ struct DescriptorEntry {
     ino: u64,
     mode: FileAccess,
     scope: Option<NamespaceRoot>,
+    /// Host output handed to a container by its administrator. It names no
+    /// inode of the container's own roots; see `delegate_output`.
+    output: bool,
 }
 
 /// Mount-local, bounded descriptor registry. IDs are never reused during
@@ -3152,7 +3155,7 @@ impl DescriptorTable {
     pub(crate) fn admit_overlay_mounts<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
         setup:Identity<'_>, table:OverlayMountTable, external:&[RootReservation])->Result<()> {
         if namespace==0 || namespace<=self.last_overlay_id || self.overlays.len()>=256
-            || self.entries.values().any(|e|e.owner.namespace==namespace) {
+            || self.entries.values().any(|e|e.owner.namespace==namespace && !e.output) {
             return Err(AuthorizationError::Denied);
         }
         let mut live=self.overlay_reservations()?;
@@ -3305,7 +3308,7 @@ impl DescriptorTable {
         let expected = if mode == FileAccess::Directory { FT_DIR } else { FT_FILE };
         if view.fs.stat_inode(ino)?.file_type != expected { return Err(AuthorizationError::Denied); }
         view.check(ino, mode.required())?;
-        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope, output: false })
     }
     /// Open a regular file in the merged view as an inode-bound read
     /// lease. No lower write mode, no directory lease, no legacy fallback.
@@ -3318,7 +3321,7 @@ impl DescriptorTable {
         self.check_overlay_topology(owner.namespace,topology)?;
         let (scope,ino)=overlay_file_target(fs,identity,topology,path,follow_final,Access::READ)?;
         self.insert(DescriptorEntry{owner,uid:identity.uid,gid:identity.gid,ino,
-            mode:FileAccess::Read,scope:Some(scope)})
+            mode:FileAccess::Read,scope:Some(scope), output: false})
     }
 
     /// Resolve within the entire namespace before selecting a physical
@@ -3331,7 +3334,7 @@ impl DescriptorTable {
         let (topology,local)=table.route(&canonical)?;
         let (scope,ino)=overlay_file_target(fs,id,topology,local,false,Access::READ)?;
         self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
-            mode:FileAccess::Read,scope:Some(scope)})
+            mode:FileAccess::Read,scope:Some(scope), output: false})
     }
 
     pub(crate) fn open_mounted_mutating<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>,
@@ -3371,7 +3374,7 @@ impl DescriptorTable {
         // Verify all merged contributors, not just the first layer.
         overlay_names(fs,id,topology.upper(),topology.lowers(),&canonical)?;
         let fd=self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
-            mode:FileAccess::Directory,scope:Some(scope)})?;
+            mode:FileAccess::Directory,scope:Some(scope), output: false})?;
         self.overlay_dirs.insert(fd,OverlayDirAnchor{mount,scope,ino,hint:canonical});
         Ok(fd)
     }
@@ -3501,7 +3504,7 @@ impl DescriptorTable {
             if scope==upper {
                 fs.guard_image_write(ino)?;
                 if truncate {fs.truncate_file(ino,0,mtime)?;}
-                return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)});
+                return self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper), output: false});
             }
             // Copying contents requires read authority; truncation
             // discards contents and needs only the requested open rights.
@@ -3527,7 +3530,7 @@ impl DescriptorTable {
             aliases
         }else{Vec::new()};
         let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime,&aliases)?;
-        self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper)})
+        self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,mode,scope:Some(upper), output: false})
     }
 
     /// Create a new regular file and an append-only write descriptor under
@@ -3569,7 +3572,7 @@ impl DescriptorTable {
         check_quota_new_entry(view.fs, scope, 0)?;
         let ino = view.fs.create_owned(parent, name, &[], mtime, perms, false)?;
         self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid,
-            ino, mode: FileAccess::Write, scope })
+            ino, mode: FileAccess::Write, scope, output: false })
     }
     /// Open with explicit create/exclusive/truncate semantics. Admission,
     /// path resolution, authorization and any mutation share the volume borrow.
@@ -3623,7 +3626,7 @@ impl DescriptorTable {
             check_quota_new_entry(view.fs, scope, 0)?;
             view.fs.create_owned(parent, name, &[], mtime, perms, false)?
         };
-        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope })
+        self.insert(DescriptorEntry { owner, uid: identity.uid, gid: identity.gid, ino, mode, scope, output: false })
     }
 
     fn entry(&self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<DescriptorEntry> {
@@ -3685,6 +3688,26 @@ impl DescriptorTable {
         let new=self.insert(DescriptorEntry { owner: target, ..entry })?;
         if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
         Ok(new)
+    }
+    /// Hand a host log to a new container, as its stdout or stderr. This is
+    /// the only namespace crossing: from the host, write-only, one regular
+    /// file, same identity. The trusted caller checks ContainerAdmin. Rights
+    /// never grow later: `duplicate` cannot add READ to a write-only entry.
+    /// Image guards still apply, so it cannot write into a mounted image.
+    pub(crate) fn delegate_output<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>,
+        owner: DescriptorOwner, id: u64, identity: Identity<'_>,
+        target: DescriptorOwner, target_identity: Identity<'_>) -> Result<u64> {
+        let entry = self.entry(owner, id, identity)?;
+        if owner.namespace != 0 || target.namespace == 0 || !Self::valid(target)
+            || target.epoch == owner.epoch || entry.scope.is_some()
+            || !matches!(entry.mode, FileAccess::Write | FileAccess::WritePositioned)
+            || target_identity.uid != identity.uid || target_identity.gid != identity.gid
+            || fs.stat_inode(entry.ino)?.file_type != FT_FILE
+            || !permits(target_identity, fs.inode_permissions(entry.ino)?, entry.mode.required()) {
+            return Err(AuthorizationError::Denied);
+        }
+        fs.guard_image_write(entry.ino)?;
+        self.insert(DescriptorEntry { owner: target, output: true, ..entry })
     }
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
         self.entry(owner, id, identity)?;

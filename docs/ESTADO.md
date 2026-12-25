@@ -24,7 +24,8 @@ instalando v11.
 con vuelta automática a v11 si no se acredita. Después la máquina prepara su
 ESP y recibe actualizaciones A2 con el kernel normal. Sólo probado en QEMU.
 Prioridad: CI completo, regresiones, copia/restauración verificadas
-y hardware desechable. B (contenedores avanzados) se aplaza.
+y hardware desechable. B (contenedores) empezada el 2026-12-25: `socker` sobre
+v12 implementado tras `v12-containers`, sin aceptar en QEMU ni en las releases.
 [Plan y criterios](PLAN-SOSOFS-V12-ROG.md).
 
 ## Ciclo B (sept 2026)

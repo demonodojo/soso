@@ -8616,6 +8616,17 @@ pub fn run_sosofs_v12_overlay() {
         v.create("/overlay-base/sub/hidden",b"hidden",0,0o644,false).unwrap();
         v.create("/outside",b"secret",0,0o644,false).unwrap();
         v.symlink("/overlay-base/link","/sub/data",0).unwrap();
+        // The real shell and `socker`, plus what a minimal container needs.
+        v.create("/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        v.chmod("/bin/socker-prueba",0o755).unwrap();
+        for name in ["socker","sosh","cat","echo"] {
+            let path=format!("/bin/{name}");
+            v.create(&path,&std::fs::read(root.join("rootfs/bin").join(name)).unwrap(),0,0o755,false).unwrap();
+            v.chmod(&path,0o755).unwrap();
+        }
+        for p in ["/var","/tmp","/contexto"] {v.create(p,b"",0,0o755,true).unwrap();}
+        v.create("/contexto/Sockerfile",b"FROM minima\nCOPY hola /hola\nRUN echo construido > /hecho\n",0,0o644,false).unwrap();
+        v.create("/contexto/hola",b"hola",0,0o644,false).unwrap();
     }
     drop(fs);
     let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
@@ -8635,7 +8646,8 @@ pub fn run_sosofs_v12_overlay() {
             .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
             .stdout(Stdio::null()).stderr(Stdio::null());
         let guest=QemuVivo(qemu.spawn().unwrap());
-        let result=esperar_en_fichero(&serial,"V12_OVERLAY_HOST_OK",Duration::from_secs(240));
+        let result=esperar_en_fichero(&serial,"V12_OVERLAY_HOST_OK",Duration::from_secs(240))
+            .and_then(|_|esperar_socker_v12(&serial,Duration::from_secs(900)));
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
@@ -8650,8 +8662,32 @@ pub fn run_sosofs_v12_overlay() {
             v.path_metadata("/overlay-b/moved/alias",true).unwrap().0);
         assert!(v.path_metadata("/overlay-b/moved/hidden",false).is_err());
         assert_eq!(v.read("/outside").unwrap(),b"secret");
+        // What `socker` left behind: data and image kept, containers gone.
+        assert_eq!(v.read("/var/volumenes/datos/datos/hecho").unwrap(),b"guardado");
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/hola").unwrap(),b"hola");
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/hecho").unwrap(),b"construido\n");
+        assert_eq!(v.path_metadata("/var/imagenes/imagen/rootfs/bin/cat",false).unwrap().2.mode,0o755);
+        for name in ["uno","dos","tres","cuatro"] {
+            assert!(v.path_metadata(&format!("/var/contenedores/{name}"),false).is_err(),"{name} left behind");
+        }
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
+}
+
+/// Wait for the `socker` part of the overlay fixture; stop at its first failure.
+fn esperar_socker_v12(serial:&Path,limite:Duration)->Result<(),String> {
+    let fin=std::time::Instant::now()+limite;
+    loop {
+        let log=String::from_utf8_lossy(&std::fs::read(serial).unwrap_or_default()).into_owned();
+        if log.contains("V12_SOCKER_OK") {return Ok(());}
+        let fallo=log.lines().find(|l|l.contains("V12_SOCKER_FAIL") || l.contains("!!! panic"));
+        if fallo.is_some() || std::time::Instant::now()>=fin {
+            let cola:Vec<&str>=log.lines().rev().take(40).collect();
+            return Err(format!("socker on v12: {}\n{}",fallo.unwrap_or("timeout"),
+                cola.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Real guest kernel test on a synthetic root with over 18k actual

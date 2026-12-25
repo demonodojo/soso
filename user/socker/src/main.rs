@@ -227,7 +227,40 @@ fn copiar(origen: &str, destino: &str) -> Result<(), String> {
     if sys::close(dst as u64) < 0 || !ok {
         return Err(format!("no se pudo copiar {origen} → {destino}"));
     }
+    // SosoFS v12 crea todo fichero sin permiso de ejecución: sin esto, los
+    // programas copiados no arrancan dentro del contenedor.
+    let mut st = abi::StatV12::default();
+    if sys::stat_v12(origen, &mut st) >= 0 && st.file_type == abi::FT_FILE {
+        fijar_modo(destino, st.mode as u32)?;
+    }
     Ok(())
+}
+
+/// Aplica los permisos de `modo` a un fichero recién creado en SosoFS v12. El
+/// dueño conserva siempre lectura y escritura (aquí root no se salta los
+/// permisos) y no se admiten setuid ni setgid. En v11 no hay modos.
+fn fijar_modo(ruta: &str, modo: u32) -> Result<(), String> {
+    let modo = (modo & 0o777) as u16 | 0o600;
+    if modo == 0o600 {
+        return Ok(());
+    }
+    match sys::chmod(ruta, modo) {
+        r if r >= 0 || r == -abi::ENOSYS => Ok(()),
+        r => Err(format!("permisos de {ruta}: {}", errno_str(r))),
+    }
+}
+
+/// En SosoFS v12 el kernel prepara la raíz sobre una generación del sistema de
+/// ficheros y devuelve `EAGAIN` si otro proceso escribe antes de publicarla.
+fn con_reintento(mut lanzar: impl FnMut() -> i64) -> i64 {
+    for _ in 0..50 {
+        let r = lanzar();
+        if r != -abi::EAGAIN {
+            return r;
+        }
+        let _ = sys::sleep_ms(20);
+    }
+    lanzar()
 }
 
 fn listar_dir(ruta: &str) -> Vec<String> {
@@ -322,7 +355,9 @@ fn pid_registrado(nombre: &str) -> Option<u64> {
 /// PID del proceso principal si sigue vivo en este mismo arranque.
 fn pid_vivo(nombre: &str) -> Option<u64> {
     let pid = pid_registrado(nombre)?;
-    (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
+    // EPERM: existe, pero esta sesión no tiene permiso para tocarlo.
+    let r = sys::kill(pid as i64, abi::SIGPROBE);
+    (r >= 0 || r == -abi::EPERM).then_some(pid)
 }
 
 fn crear_topes(
@@ -899,11 +934,11 @@ fn ejecutar_run_build(raiz: &str, cwd: &str, env: &[String], comando: &str) -> R
     }
     let argv = ["/bin/sosh", "-c", comando];
     let entorno: Vec<&str> = env.iter().map(String::as_str).collect();
-    let pid = sys::spawn_io_raiz(
+    let pid = con_reintento(|| sys::spawn_io_raiz(
         "/bin/sosh", &argv, &entorno,
         [abi::FD_CLOSED, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG],
         cwd, raiz,
-    );
+    ));
     if pid < 0 {
         return Err(format!("no se pudo iniciar RUN: {}", errno_str(pid)));
     }
@@ -1112,7 +1147,7 @@ fn terminal() -> [u64; 4] {
 fn entrar(nombre: &str, pid: u64, argv: &[&str], fds: [u64; 4], sonda: bool) -> i64 {
     let tipo = if sonda { "sonda" } else { "exec" };
     let bloque = format!("{}\n{tipo}={pid}", core_::raiz(nombre));
-    sys::spawn_io_raiz(argv[0], argv, &[], fds, "", &bloque)
+    con_reintento(|| sys::spawn_io_raiz(argv[0], argv, &[], fds, "", &bloque))
 }
 
 fn exec_cmd(args: &[&str]) -> Result<u8, String> {
@@ -1553,7 +1588,7 @@ fn lanzar_configurado(
             bloque.push_str(&format!("\nprivada={red}"));
         }
     }
-    let pid = sys::spawn_io_raiz_topes_capas(
+    let pid = con_reintento(|| sys::spawn_io_raiz_topes_capas(
         argv[0],
         argv,
         &env,
@@ -1563,12 +1598,15 @@ fn lanzar_configurado(
         &[],
         mem_paginas,
         m.cpu_pct,
-    );
+    ));
+    // En v12 el hijo recibe su propia copia y los originales siguen aquí: el
+    // supervisor de Compose perdería dos descriptores en cada reinicio. En v11
+    // ya se movieron al hijo y `close` responde EBADF.
+    if segundo_plano {
+        let _ = sys::close(fds[1]);
+        let _ = sys::close(fds[2]);
+    }
     if pid < 0 {
-        if segundo_plano {
-            let _ = sys::close(fds[1]);
-            let _ = sys::close(fds[2]);
-        }
         if pid == -abi::ENOENT {
             println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
             return Ok(127);
@@ -1844,9 +1882,24 @@ fn borrar(args: &[&str]) -> Result<u8, String> {
         if !o.forzar {
             return Err(format!("«{nombre}» tiene en marcha el pid {pid} (usa --forzar)"));
         }
-        let _ = sys::kill(pid as i64, abi::SIGKILL);
+        // Todo el grupo, como `stop`: en SosoFS v12 la raíz queda reservada
+        // mientras viva cualquiera de sus procesos y no se puede borrar.
+        let grupo = -(pid as i64);
+        if sys::kill(grupo, abi::SIGKILL) < 0 {
+            let _ = sys::kill(pid as i64, abi::SIGKILL);
+        }
+        let fin = sys::uptime_ms() + 5000;
+        while (sys::kill(grupo, abi::SIGPROBE) >= 0 || pid_vivo(nombre).is_some())
+            && sys::uptime_ms() < fin {
+            let _ = sys::sleep_ms(20);
+        }
     }
     borrar_arbol(&dir);
+    for _ in 0..20 {
+        if !existe(&dir) { break; }
+        let _ = sys::sleep_ms(50);
+        borrar_arbol(&dir);
+    }
     if existe(&dir) {
         return Err(format!("no se pudo borrar {dir} entero"));
     }

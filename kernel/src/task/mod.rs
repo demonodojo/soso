@@ -1217,10 +1217,18 @@ pub fn senal_a(pid: u64, sig: u64) {
 
 /// Authorize a live target using kernel identities, never a caller-supplied
 /// UID or namespace. Unprivileged host tasks retain self/thread/child control;
-/// arbitrary host process control requires ProcessAdmin. Containers retain
+/// arbitrary host process control requires ProcessAdmin. ContainerAdmin
+/// covers what `socker` has to stop: processes inside containers and, for the
+/// same user, another holder such as the Compose supervisor. Containers retain
 /// their existing namespace-local process-group semantics.
 fn may_signal(caller: &Process, target: &Process) -> bool {
     if caller.credentials.allows(caller.contenedor, Capability::ProcessAdmin) {
+        return true;
+    }
+    if caller.credentials.allows(caller.contenedor, Capability::ContainerAdmin)
+        && (target.contenedor != 0
+            || (caller.credentials.uid() == target.credentials.uid()
+                && target.credentials.allows(0, Capability::ContainerAdmin))) {
         return true;
     }
     if caller.contenedor != target.contenedor { return false; }
@@ -2432,11 +2440,11 @@ pub fn spawn_console_io_cwd(
     }else{Vec::new()};
     let mut storage=None;
     for spec in capas_pedidas.iter().filter(|s|s.starts_with(v12_io::STORAGE_SPEC_PREFIX)) {
-        if raiz_pedida.is_none() || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+        if raiz_pedida.is_none() || !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
         if storage.is_some(){return Err(-abi::EINVAL);}
         storage=Some(v12_io::parse_storage_spec(spec)?);
     }
-    if !mount_specs.is_empty() && !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+    if !mount_specs.is_empty() && !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
     let capas: Vec<String> = if raiz_pedida.is_some() {
         capas_pedidas.iter().filter(|s|!s.starts_with(v12_io::MOUNT_SPEC_PREFIX) && !s.starts_with(v12_io::STORAGE_SPEC_PREFIX)).cloned().collect()
     } else {
@@ -2451,9 +2459,9 @@ pub fn spawn_console_io_cwd(
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
             if contenedor_padre!=0 || !pedida.starts_with('/') {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            if (!mount_specs.is_empty() || !montajes.is_empty() || storage.is_some()) && capas.is_empty() {return Err(-abi::ENOSYS);}
-            if !capas.is_empty() {
-                if read_only || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+            // A plain writable root with volumes also needs the mount registry.
+            if !capas.is_empty() || !mount_specs.is_empty() || !montajes.is_empty() || storage.is_some() {
+                if read_only || !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
                 let lowers:Vec<&str>=capas.iter().map(|s|s.as_str()).collect();
                 let candidate=v12_io::prepare_configured_overlay_spawn(pedida,&lowers,&mount_specs,&montajes,credentials_padre,disco_tope_bytes,storage)?;
                 // The registry owns v12 mounts. Never pass them to legacy VFS routing.
@@ -2489,7 +2497,7 @@ pub fn spawn_console_io_cwd(
         }
     };
     let nueva_raiz = raiz != raiz_padre || v12_scope!=scope_padre;
-    let v12_layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+    let v12_layered=v12_io::containers_enabled() && v12_scope.is_some() && !capas.is_empty();
     let env_block = if env.is_empty() {
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
@@ -2664,7 +2672,9 @@ pub fn spawn_console_io_cwd(
         });
     }
     let cruce = if nueva_raiz || entrar.is_some() {
-        syscall::CruceRaiz::Si { ro: inodos_solo_lectura(&montajes) }
+        // ContainerAdmin was checked above and is checked again under PROCS.
+        syscall::CruceRaiz::Si { ro: inodos_solo_lectura(&montajes),
+            v12_output: v12_io::containers_enabled() }
     } else { syscall::CruceRaiz::No };
     let mut stdio_fds = syscall::build_child_fds(stdio, &cruce)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
@@ -4666,7 +4676,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     }
     let v12 = request.is_some();
     let data = if v12 {
-        let layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+        let layered=v12_io::containers_enabled() && v12_scope.is_some() && !capas.is_empty();
         if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty()))
             || (!capas.is_empty() && !layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);

@@ -195,6 +195,11 @@ fn main() {
             unsafe { std::env::set_var("SOSO_V12_TEST_A1","1"); }
             test_install::run(true);
         }
+        "test-install-v12-contenedores" => {
+            // `socker` over SSH on the installed root, with the opt-in feature.
+            unsafe { std::env::set_var("SOSO_V12_TEST_CONTAINERS","1"); }
+            test_install::run(true);
+        }
         "test-install-v12-a2" => {
             // Disposable QEMU-only shim and kernel writers. Never use on
             // hardware; the production shim and OTA policy remain read-only.
@@ -332,7 +337,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-conversion | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-conversion | test-install-v12 | test-install-v12-a1 | test-install-v12-contenedores | test-v12-boot | test-v12-namespace | test-v12-overlay | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }
@@ -954,6 +959,7 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     for (bin, var) in [("soso-update", "SOSO_CAPA_SOSO_UPDATE_SHA256"),
         ("soso-llm", "SOSO_CAPA_SOSO_LLM_SHA256"), ("soso-comp", "SOSO_CAPA_SOSO_COMP_SHA256"),
         ("soso-voz", "SOSO_CAPA_SOSO_VOZ_SHA256"), ("soso-hf", "SOSO_CAPA_SOSO_HF_SHA256"),
+        ("socker", "SOSO_CAPA_SOCKER_SHA256"),
         ("halt", "SOSO_CAPA_HALT_SHA256"), ("reboot", "SOSO_CAPA_REBOOT_SHA256")] {
         match std::fs::read(root.join("rootfs/bin").join(bin)) {
             Ok(bytes) => { cmd.env(var, soso_update_core::hex_sha256(&bytes)); }
