@@ -7628,6 +7628,9 @@ fn run_usb_scenario(
         guest,
     };
 
+    // La primera orden de vaciado del guest es un fsync de esta imagen: recién
+    // escrita, el disco del CI tardó más de los 5 s que espera el driver.
+    std::fs::File::open(live).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", live.display()))?;
     let mut qemu = lanzar_qemu(&slot).map_err(|e| e.to_string())?;
 
     if let Err(e) = esperar_en_fichero(serial, "sosh —", Duration::from_secs(180)) {
