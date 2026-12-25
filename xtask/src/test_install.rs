@@ -2901,6 +2901,8 @@ fn a2_active_stat<D:block_dev::BlockDevice>(view:&mut sosofs::permissions::Autho
 
 struct A2LocalRelease {
     marker: Vec<u8>,
+    /// Marker of the release this one replaces, which a rollback brings back.
+    marker_old: Option<Vec<u8>>,
     release_old: Vec<u8>,
     /// Whether this release puts the big test file in its new contents.
     big_new: bool,
@@ -3111,7 +3113,7 @@ fn build_a2_local_release(root:&Path,image:&Path,kernel_old:&[u8],kernel_new:&[u
     std::fs::OpenOptions::new().read(true).write(true).open(image)
         .and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
     Ok(A2LocalRelease{
-        marker,release_old:release_raw,big_new,release_old_metadata,kernel_old_hash,kernel_new_hash,
+        marker,marker_old:previous.last().map(|p|p.marker.clone()),release_old:release_raw,big_new,release_old_metadata,kernel_old_hash,kernel_new_hash,
         version_old,version_new,id,
     })
 }
@@ -3188,11 +3190,12 @@ fn a2_verify_root(image:&Path,release:&A2LocalRelease,expected_new:bool,
             || marker_image.permissions.mode!=0o644 || marker_image.mtime!=0 {
             return Err("A2 marker metadata was not published exactly".into());
         }
-    } else if marker.is_some() {
-        return Err("A2 rollback left the new root marker installed".into());
+    } else if marker!=release.marker_old {
+        return Err("A2 rollback did not restore the previous root marker".into());
     }
     let want=soso_update_core::txn::journal::Contenido::de(&a2_big_file(release.big_new==expected_new));
-    let metadata=if expected_new {(0o644,0)} else {(0o755,7)};
+    // The first release replaces a hand-made file; a later one, a published one.
+    let metadata=if expected_new || release.marker_old.is_some() {(0o644,0)} else {(0o755,7)};
     if a2_active_stat(&mut view,A2_BIG_PATH)?.is_none_or(|(c,m)|c!=want
         || (m.uid,m.gid)!=(0,0) || (m.mode,m.mtime)!=metadata) {
         return Err("A2 big file was not published or restored exactly".into());
