@@ -8,9 +8,9 @@ build = "build.rs"
 [features]
 default = ["drv-all"]
 # Dedicated early-stop QEMU probe; no disk, network or userspace.
-legacy-fpu-probe = []
+legacy-fpu-probe = ["drv-virtio-blk"]
 # Standalone physical inventory, never starts storage or userspace.
-legacy-hardware-probe = []
+legacy-hardware-probe = ["drv-virtio-blk"]
 # Trusted virtual RNG only; never included in a production image.
 legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.

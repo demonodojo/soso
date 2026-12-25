@@ -58,8 +58,17 @@ fn run_probe(output: &Path, hardware: bool) -> Result<()> {
     let status = cargo.status().map_err(err)?;
     if !status.success() {
         let log = fs::read_to_string(output.join("build.stderr")).unwrap_or_default();
-        let tail: Vec<_> = log.lines().rev().take(180).collect();
-        for line in tail.into_iter().rev() { eprintln!("{line}"); }
+        // Include all compiler errors even if warnings push them beyond
+        // the tail. The full stderr is retained in the CI artifact.
+        let lines: Vec<_> = log.lines().collect();
+        let mut selected = std::collections::BTreeSet::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with("error") {
+                selected.extend(i..(i + 14).min(lines.len()));
+            }
+        }
+        selected.extend(lines.len().saturating_sub(40)..lines.len());
+        for i in selected { eprintln!("{}", lines[i]); }
         return Err(format!("probe build failed: {status}"));
     }
 

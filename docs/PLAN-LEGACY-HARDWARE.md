@@ -303,3 +303,15 @@ El job legacy-sal-sdk prueba la compilación real y el rechazo de reutilizar
 el destino. No distribuye el SDK ni instala binarios; el compilador nativo,
 LLVM, sysroot, aplicaciones SAL y auditoría de instrucciones siguen
 pendientes. La cabecera ELF no certifica el conjunto de instrucciones.
+
+### Segunda ejecución y corrección de las sondas reducidas
+
+CI 51821845621 en b4720830: legacy-fpu y legacy-hardware-probe fallan
+al compilar con todos los backends de almacenamiento eliminados; los
+matches sobre referencias a RootDev/ModelsDev sin variantes no son
+exhaustivos (E0004). Ambas features declaran drv-virtio-blk, igual que
+legacy-qemu-boot, para que los tipos y el VFS sigan siendo compilables.
+Esto no inicia ningún controlador: las sondas terminan antes de init de
+PCI/disco (FPU) o después del inventario de solo lectura (hardware).
+El log de fallo imprime todos los diagnósticos de error aunque haya muchas
+advertencias; stderr completo queda como artefacto. Falta validar en CI.
