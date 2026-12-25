@@ -56,7 +56,12 @@ fn run_probe(output: &Path, hardware: bool) -> Result<()> {
         .stderr(Stdio::from(File::create(output.join("build.stderr")).map_err(err)?));
     fs::write(output.join("build.command"), format!("{cargo:?}\n")).map_err(err)?;
     let status = cargo.status().map_err(err)?;
-    if !status.success() { return Err(format!("probe build failed: {status}")); }
+    if !status.success() {
+        let log = fs::read_to_string(output.join("build.stderr")).unwrap_or_default();
+        let tail: Vec<_> = log.lines().rev().take(180).collect();
+        for line in tail.into_iter().rev() { eprintln!("{line}"); }
+        return Err(format!("probe build failed: {status}"));
+    }
 
     let elf = target_dir.join("x86_64-soso/release/kernel");
     if !elf.is_file() { return Err(format!("missing probe kernel: {}", elf.display())); }

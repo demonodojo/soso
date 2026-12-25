@@ -276,3 +276,16 @@ controlador IDE/AHCI, GPU, xHCI y marcador final con exit 33 en q35 y
 Nehalem/pc BIOS. Es una primera prueba VESA/PCI, no un driver de disco o
 USB. No flashear hasta que las pruebas del diagnóstico pasen. El modo
 normal no cambia de perfil. El diagnóstico aún no se ha ejecutado.
+
+### Primera ejecución CI y corrección de features
+
+CI [51821044240](https://github.com/demonodojo/soso/actions/runs/51821044240),
+SHA 670bd925dfc33c422e235c83f1b202f307240a26: legacy-host y legacy-fpu
+correctos; legacy-boot falló compilando el kernel reducido (7 errores,
+ninguna VM ejecutada). El userspace Rust legacy y el fixture se construyeron.
+Se corrigen guards de HDA, GPU, resize GPT y bootreq; la conversión VFS a
+streaming no depende del driver live y recupera su disponibilidad común.
+Linux AT_RANDOM pasa por la misma frontera de entropía, sin RDRAND directo.
+Los ejecutores imprimen el final de stderr ante fallo de compilación y se
+incorpora un job independiente del diagnóstico de hardware. Las imágenes
+independientes se conservan solamente si sus cinco escenarios pasan.

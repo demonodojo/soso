@@ -92,3 +92,38 @@ jobs:
             target/legacy-ci-boot/*/qemu.stderr
             target/legacy-ci-boot/*/command.txt
           if-no-files-found: warn
+
+  legacy-hardware-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: BIOS/UEFI read-only framebuffer and classic PCI inventory
+        run: cargo xtask test-legacy-hardware target/legacy-ci-hw
+      - name: Preserve diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hardware-probe-logs
+          path: |
+            target/legacy-ci-hw/build.stdout
+            target/legacy-ci-hw/build.stderr
+            target/legacy-ci-hw/build.command
+            target/legacy-ci-hw/result.txt
+            target/legacy-ci-hw/*/serial.log
+            target/legacy-ci-hw/*/qemu.stdout
+            target/legacy-ci-hw/*/qemu.stderr
+            target/legacy-ci-hw/*/command.txt
+          if-no-files-found: warn
+      - name: Preserve standalone diagnostic images only after success
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hardware-probe-images
+          path: |
+            target/legacy-ci-hw/probe-bios.img
+            target/legacy-ci-hw/probe-uefi.img
+          if-no-files-found: error

@@ -13,7 +13,12 @@ fn command(mut cmd: Command, dir: &Path, name: &str) -> Result<()> {
         .stderr(Stdio::from(File::create(dir.join(format!("{name}.stderr"))).map_err(err)?));
     fs::write(dir.join(format!("{name}.command")), format!("{cmd:?}\n")).map_err(err)?;
     let status = cmd.status().map_err(err)?;
-    if status.success() { Ok(()) } else { Err(format!("{name}: {status}")) }
+    if status.success() { return Ok(()); }
+    // Preserve full artifacts and also expose compiler diagnostics in CI.
+    let log = fs::read_to_string(dir.join(format!("{name}.stderr"))).unwrap_or_default();
+    let tail: Vec<_> = log.lines().rev().take(180).collect();
+    for line in tail.into_iter().rev() { eprintln!("{line}"); }
+    Err(format!("{name}: {status}"))
 }
 fn qpath(path: &Path) -> Result<String> {
     Ok(path.to_str().ok_or("QEMU path not UTF-8")?.replace(',', ",,"))
