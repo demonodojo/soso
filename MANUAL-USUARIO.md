@@ -1678,6 +1678,13 @@ imagen guarda `ENV`, `WORKDIR` y `CMD` como valores por defecto. `CMD` acepta
 una lista JSON de argumentos o shell form. Las instrucciones no soportadas
 dan error; no es una implementación compatible con Docker ni OCI.
 
+Si repites `socker build` con la misma etiqueta, los contenedores nuevos usan
+el resultado nuevo y los existentes conservan los ficheros con los que se
+crearon. Si nada cambió, la imagen queda igual. Soso guarda la versión actual,
+la anterior y las que use algún contenedor. Las demás se borran al reconstruir.
+No hay caché de pasos: cada construcción repite todos los `RUN`. Una imagen
+instalada con `socker image install` o `pull` no se puede reemplazar así.
+
 Volúmenes persistentes gestionados por socker (C11):
 
 ```text
@@ -1741,7 +1748,8 @@ volumes:
 | `socker compose config` | Valida el YAML y muestra el orden de arranque, los nombres, los puertos y los volúmenes. |
 | `socker compose config --profiles` | Enumera los perfiles declarados. Usa `--profile NOMBRE` antes de la orden para activar uno. |
 | `socker compose pull` | Descarga e instala las imágenes OCI ausentes que admite Soso. Conserva las etiquetas locales. |
-| `socker compose build` | Construye las imágenes que falten. |
+| `socker compose build [servicio]` | Construye las imágenes, también las que ya existen. Los contenedores creados siguen con la versión anterior hasta el siguiente `up`. |
+| `socker compose up -d --build` | Reconstruye las imágenes y recrea los servicios cuya imagen cambió. |
 | `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados y recrea los que cambiaron. |
 | `socker compose up -d --force-recreate [servicio]` | Recrea los contenedores aunque no hayan cambiado. Si indicas servicios, no toca sus dependencias. |
 | `socker compose up -d --remove-orphans` | Borra además los contenedores del proyecto cuyo servicio ya no está en el fichero. También vale con `down`. No borra los servicios de un perfil inactivo. |
@@ -1769,8 +1777,8 @@ Tras cambiar el YAML, `.env` o un `env_file`, ejecuta `socker compose up -d`.
 Compose para, borra y vuelve a crear sólo los servicios cuya configuración
 cambió. Los volúmenes se conservan, pero se pierde lo escrito en la capa del
 contenedor, así que guarda en volúmenes los datos que quieras conservar.
-`start` y `restart` no recrean y fallan si la configuración cambió. Un cambio
-en el contenido de una imagen con la misma etiqueta no se detecta.
+`start` y `restart` no recrean y fallan si la configuración cambió. `up` también
+recrea un servicio si has reconstruido su imagen.
 Al quitar un servicio, usa `--remove-orphans` para borrar su contenedor.
 Ejecuta `down` antes de mover el fichero, porque su ruta identifica el proyecto.
 
@@ -1781,8 +1789,8 @@ guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
   contexto de `build` se resuelve desde el directorio del YAML. También puedes
   indicar un mapa con `context` y `dockerfile` relativo al contexto. Si indicas
   ambos campos `image` y `build`, `image` da nombre al resultado. Las imágenes
-  se reutilizan por nombre y origen. Para construir cambios usa una etiqueta
-  nueva en `image`.
+  se reutilizan por nombre y origen. Para incorporar cambios del contexto usa
+  `socker compose build` o `up --build`.
 - `command` admite texto ejecutado por `sosh -c` o una lista de argumentos,
   por ejemplo `["/bin/echo", "hola mundo"]`. Si lo omites se usa el comando
   de la imagen. `environment` admite un mapa o una lista de `CLAVE=VALOR`.

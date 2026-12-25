@@ -23,6 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use libsoso::{abi, errno_str, println, sys};
+use socker_core::image_ref::{VERSIONES, dir_version, numero_version, version_de_capa};
 use socker_core::{self as core_, Base, CODIGO_ERROR, InstruccionBuild, Manifiesto, Red};
 
 libsoso::entry!(main);
@@ -651,6 +652,8 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
         core_::capa_valida(v).map_err(|e| format!("--imagen: {e}"))
     } else {
         let dir = directorio_imagen(v)?;
+        let version = version_actual(&dir)?;
+        if version != 0 { return Ok(format!("{}/rootfs", dir_version(&dir, version))); }
         let anidada = format!("{dir}/rootfs");
         if dir.starts_with(&format!("{}/.oci/", core_::DIR_IMAGENES)) || es_dir(&anidada) {
             Ok(anidada)
@@ -662,6 +665,101 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
 
 fn directorio_imagen(referencia: &str) -> Result<String, String> {
     core_::image_ref::ImageRef::parse(referencia)?.local_tag_dir()
+}
+
+/// Published version of a rebuilt tag; 0 when it was never rebuilt.
+fn version_actual(dir: &str) -> Result<u32, String> {
+    let ruta = format!("{dir}/{VERSIONES}/actual");
+    if !existe(&ruta) { return Ok(0); }
+    leer_limitado(&ruta, 16).and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| numero_version(&t))
+        .ok_or_else(|| format!("versión de imagen no válida en {ruta}"))
+}
+
+/// Same names, kinds, modes, link targets and contents.
+fn arboles_iguales(a: &str, b: &str) -> bool {
+    let (mut sa, mut sb) = (abi::Stat::default(), abi::Stat::default());
+    if sys::lstat(a, &mut sa) < 0 || sys::lstat(b, &mut sb) < 0 || sa.file_type != sb.file_type { return false; }
+    if sa.file_type == 3 {
+        let (mut ta, mut tb) = (alloc::vec![0u8; 4096], alloc::vec![0u8; 4096]);
+        let (na, nb) = (sys::readlink(a, &mut ta), sys::readlink(b, &mut tb));
+        return na >= 0 && na == nb && ta[..na as usize] == tb[..na as usize];
+    }
+    let (mut ma, mut mb) = (abi::StatV12::default(), abi::StatV12::default());
+    let (ra, rb) = (sys::stat_v12(a, &mut ma), sys::stat_v12(b, &mut mb));
+    if (ra >= 0) != (rb >= 0) || (ra >= 0 && ma.mode != mb.mode) { return false; }
+    if sa.file_type == abi::FT_DIR {
+        let (mut ha, mut hb) = (listar_dir(a), listar_dir(b));
+        ha.sort_unstable();
+        hb.sort_unstable();
+        return ha == hb && ha.iter().all(|h| arboles_iguales(&format!("{a}/{h}"), &format!("{b}/{h}")));
+    }
+    if sa.size != sb.size { return false; }
+    let (fa, fb) = (sys::open(a, abi::O_RDONLY), sys::open(b, abi::O_RDONLY));
+    let mut iguales = fa >= 0 && fb >= 0;
+    let (mut ba, mut bb) = (alloc::vec![0u8; 64 * 1024], alloc::vec![0u8; 64 * 1024]);
+    while iguales {
+        let (na, nb) = (leer_lleno(fa as u64, &mut ba), leer_lleno(fb as u64, &mut bb));
+        iguales = na.is_some() && na == nb && ba[..na.unwrap_or(0)] == bb[..na.unwrap_or(0)];
+        if na == Some(0) { break; }
+    }
+    if fa >= 0 { let _ = sys::close(fa as u64); }
+    if fb >= 0 { let _ = sys::close(fb as u64); }
+    iguales
+}
+
+fn leer_lleno(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    let mut leidos = 0;
+    while leidos < buf.len() {
+        let n = sys::read(fd, &mut buf[leidos..]);
+        if n == -abi::EINTR { continue; }
+        if n < 0 { return None; }
+        if n == 0 { break; }
+        leidos += n as usize;
+    }
+    Some(leidos)
+}
+
+/// Publish a finished build. Called with the image store lock held.
+fn publicar_imagen(temporal: &str, destino: &str) -> Result<bool, String> {
+    if !existe(destino) {
+        if sys::rename(temporal, destino) < 0 { return Err("no se pudo publicar".into()); }
+        return Ok(true);
+    }
+    let actual = version_actual(destino)?;
+    let vigente = dir_version(destino, actual);
+    let meta = |dir: &str| leer(&format!("{dir}/socker-image.txt"));
+    if meta(&vigente).is_some() && meta(&vigente) == meta(temporal)
+        && arboles_iguales(&format!("{vigente}/rootfs"), &format!("{temporal}/rootfs")) {
+        borrar_arbol(temporal);
+        return Ok(false);
+    }
+    let versiones = format!("{destino}/{VERSIONES}");
+    mkdir_p(&versiones)?;
+    let numeros = || listar_dir(&versiones).iter().filter_map(|n| numero_version(n)).collect::<Vec<_>>();
+    let nueva = numeros().into_iter().max().unwrap_or(0).max(actual)
+        .checked_add(1).ok_or("demasiadas versiones de la imagen")?;
+    let dir = dir_version(destino, nueva);
+    if sys::rename(temporal, &dir) < 0 { return Err("no se pudo publicar la versión nueva".into()); }
+    if let Err(e) = escribir_estado_atomico(&format!("{versiones}/actual"), nueva.to_string().as_bytes()) {
+        borrar_arbol(&dir);
+        return Err(e);
+    }
+    // Reclaim old contents only with a complete view of what containers use.
+    // A container without a readable manifest may be in the middle of `create`.
+    let mut capas = Vec::new();
+    for c in listar_dir(core_::DIR_CONTENEDORES) {
+        let Ok(m) = cargar(&c) else { return Ok(true); };
+        capas.extend(m.capas);
+    }
+    let mut existentes = numeros();
+    if es_dir(&format!("{destino}/rootfs")) { existentes.push(0); }
+    for n in core_::image_ref::versiones_sobrantes(destino, &existentes, nueva, &capas) {
+        // Version 0 shares its directory with the others and the marker.
+        if n == 0 { borrar_arbol(&format!("{destino}/rootfs")); }
+        else { borrar_arbol(&dir_version(destino, n)); }
+    }
+    Ok(true)
 }
 
 fn meta_imagen(capa: &str) -> Option<(Manifiesto, String)> {
@@ -1029,7 +1127,13 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
     let bytes = leer(&ruta_fichero).ok_or_else(|| format!("build: no se puede leer {ruta_fichero}"))?;
     let texto = core::str::from_utf8(&bytes).map_err(|_| "build: Sockerfile no es UTF-8")?;
     let instrucciones = core_::parsear_sockerfile(texto)?;
-    if existe(&destino) { return Err(format!("build: ya existe la imagen «{nombre}»")); }
+    // Only an image that was built here can be rebuilt. An installed one keeps
+    // its contents.
+    let construida = |dir: &str| leer(&format!("{dir}/socker-image.txt")).is_some_and(|b|
+        core::str::from_utf8(&b).is_ok_and(|t| t.lines().any(|l| l.starts_with("from="))));
+    if existe(&destino) && !construida(&dir_version(&destino, version_actual(&destino)?)) {
+        return Err(format!("build: «{nombre}» ya existe y no se construyó aquí, elige otra etiqueta"));
+    }
     mkdir_p(destino.rsplit_once('/').ok_or("build: ruta de imagen inválida")?.0)?;
     let temporal = format!("{}/.build-{}", core_::DIR_IMAGENES, sys::getpid());
     if sys::mkdir(&temporal) < 0 {
@@ -1087,19 +1191,19 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         let lock = format!("{}/.oci-install.lock", core_::DIR_IMAGENES);
         let fd = sys::open(&lock, abi::O_WRONLY | abi::O_CREAT);
         if fd < 0 { return Err("build: no se pudo abrir el cerrojo".into()); }
-        let publicado = sys::flock(fd as u64, abi::LOCK_EX) >= 0
-            && !existe(&destino) && sys::rename(&temporal, &destino) >= 0;
+        let publicado = if sys::flock(fd as u64, abi::LOCK_EX) < 0 { Err("cerrojo".into()) }
+            else { publicar_imagen(&temporal, &destino) };
         let _ = sys::close(fd as u64);
-        if !publicado {
-            return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
-        }
-        Ok::<(), String>(())
+        publicado.map_err(|e| format!("build: no se pudo publicar la imagen «{nombre}»: {e}"))
     })();
-    if let Err(e) = resultado {
-        borrar_arbol(&temporal);
-        return Err(e);
+    match resultado {
+        Err(e) => {
+            borrar_arbol(&temporal);
+            return Err(e);
+        }
+        Ok(true) => println!("socker: imagen «{nombre}» construida desde {ruta_fichero}"),
+        Ok(false) => println!("socker: imagen «{nombre}» sin cambios"),
     }
-    println!("socker: imagen «{nombre}» construida desde {ruta_fichero}");
     Ok(0)
 }
 
@@ -1499,7 +1603,12 @@ fn lanzar_configurado(
     for (source,_,_) in m.binds() {if !es_dir(source){return Err(format!("bind: no existe el directorio {source}"));}}
     if let Some(s) = servicio {
         let layer=if s.v12_storage.is_some() || !s.v12_mounts.is_empty() {
-            Some(normalizar_imagen(&s.imagen)?)
+            // A restart keeps the version the container was created with.
+            let dir = directorio_imagen(&s.imagen)?;
+            match m.capas.first() {
+                Some(c) if version_de_capa(&dir, c).is_some() => Some(c.clone()),
+                _ => Some(normalizar_imagen(&s.imagen)?),
+            }
         } else {None};
         core_::compose::validar_almacenamiento_v12(s,m,layer.as_deref())?;
     }

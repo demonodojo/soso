@@ -1227,6 +1227,11 @@ fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
     paso("echo SEG=601 > /var/socker-projects/exports/.env", "")?;
     paso(&format!("{compose} up -d"), "app: se recrea")?;
     paso(&format!("{compose} up -d"), "app: ya en marcha")?;
+    // A rebuilt tag is a new version; containers keep the one they started with.
+    paso("echo hola2 > /contexto/hola; socker build -t imagen /contexto", "construida")?;
+    paso("socker exec dos /bin/cat /hola", "otra")?;
+    paso(&format!("{compose} up -d"), "app: se recrea")?;
+    paso(&format!("{compose} exec app /bin/cat /hola"), "hola2")?;
     paso(&format!("{compose} exec app /bin/cat /run/secrets/token"), "nuevo")?;
     paso(&format!("{compose} down"), "")?;
     paso("rm /var/socker-projects/exports/token", "")?;

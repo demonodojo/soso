@@ -4589,9 +4589,32 @@ ls /var/contenedores
 echo RECREA_DOWN
 socker compose --profile extra down
 socker volumen borrar recrea-datos
+mkdir /tmp/recrea/img
+cd /tmp/recrea/img
+echo 'FROM minima' > Sockerfile
+echo 'COPY dato /dato' >> Sockerfile
+echo version-1 > dato
+echo 'name: recreaimg' > compose.yml
+echo 'services:' >> compose.yml
+echo '  app:' >> compose.yml
+echo '    build: .' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+socker compose up -d
+echo RECREA_IGUAL
+socker compose up -d --build
+echo version-2 > dato
+echo RECREA_BUILD
+socker compose build
+socker compose exec app cat /dato
+echo RECREA_UP
+socker compose up -d
+socker compose exec app cat /dato
+echo RECREA_IMG_FIN
+socker compose down
+rm -r /var/imagenes/recreaimg-app
 exit
 "#;
-    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(240))?;
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(420))?;
     let tramo = |desde: &str, hasta: &str| -> Result<String, String> {
         let resto = texto.split_once(desde).ok_or(format!("recrea sin {desde}: {texto:?}"))?.1;
         Ok(resto.split_once(hasta).ok_or(format!("recrea sin {hasta}: {texto:?}"))?.0.to_string())
@@ -4609,6 +4632,18 @@ exit
     }
     if fin.contains("recrea-viejo") || !fin.contains("recrea-aparte") {
         return Err(format!("huérfanos: {fin:?}"));
+    }
+    let igual = tramo("RECREA_IGUAL", "RECREA_BUILD")?;
+    let build = tramo("RECREA_BUILD", "RECREA_UP")?;
+    let up = tramo("RECREA_UP", "RECREA_IMG_FIN")?;
+    if !igual.contains("sin cambios") || !igual.contains("app: ya en marcha") {
+        return Err(format!("up --build sin cambios: {igual:?}"));
+    }
+    if !build.contains("construida") || !build.contains("version-1") {
+        return Err(format!("build cambió un contenedor en marcha: {build:?}"));
+    }
+    if !up.contains("app: se recrea") || !up.contains("version-2") {
+        return Err(format!("up con imagen nueva: {up:?}"));
     }
     Ok(())
 }
@@ -5560,6 +5595,12 @@ socker build -f Derived -t sf-derived /tmp/sf-context
 socker run --name sf-derived-container --red compartida sf-derived
 socker run --name sf-derived-file --red compartida sf-derived cat env.txt
 socker run --name sf-derived-env --red compartida sf-derived socker-prueba env GREETING
+socker build -t sf-smoke /tmp/sf-context
+echo payload-nuevo > /tmp/sf-context/payload
+socker build -t sf-smoke /tmp/sf-context
+socker start -a sf-container
+socker run --name sf-nuevo --red compartida sf-smoke
+socker rm --forzar sf-nuevo
 socker rm --forzar sf-container
 socker rm --forzar sf-derived-container
 socker rm --forzar sf-smoke-file
@@ -5576,7 +5617,11 @@ exit
     if !texto.contains("socker: imagen «sf-smoke» construida") {
         return Err(format!("sockerfile: no se publicó la imagen; stdout: {texto:?}"));
     }
-    for marca in ["payload-sockerfile", "run-ok", "derived-ok", "ENV GREETING=hola", "SOCKERFILE_PASO_OK"] {
+    if !texto.contains("socker: imagen «sf-smoke» sin cambios")
+        || texto.lines().filter(|l| l.trim() == "payload-sockerfile").count() < 3 {
+        return Err(format!("sockerfile: reconstruir alteró un contenedor existente; stdout: {texto:?}"));
+    }
+    for marca in ["payload-nuevo", "payload-sockerfile", "run-ok", "derived-ok", "ENV GREETING=hola", "SOCKERFILE_PASO_OK"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("sockerfile: falta «{marca}»; stdout: {texto:?}"));
         }
