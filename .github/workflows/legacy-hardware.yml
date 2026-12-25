@@ -1,0 +1,94 @@
+name: Legacy hardware validation
+
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'user/**'
+      - 'xtask/**'
+      - 'crates/**'
+      - 'scripts/sal-*.sh'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/legacy-hardware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Host contract tests
+        run: |
+          cargo test --locked -p xtask legacy_
+          cargo test --locked -p xtask fpu_layout::tests
+          cargo test --locked -p xtask entropy_drbg::tests
+          cargo test --locked -p xtask qemu_cpu_tests
+      - name: Scalar inference dispatch
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c"
+        run: cargo test --locked -p soso-llm-core --features std legacy_dispatch_uses_scalar_matvec
+
+  legacy-fpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: FXSAVE probe (four firmware and CPU cases)
+        run: cargo xtask test-legacy-fpu target/legacy-ci-fpu
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-fpu-logs
+          path: |
+            target/legacy-ci-fpu/build.stdout
+            target/legacy-ci-fpu/build.stderr
+            target/legacy-ci-fpu/build.command
+            target/legacy-ci-fpu/result.txt
+            target/legacy-ci-fpu/*/serial.log
+            target/legacy-ci-fpu/*/qemu.stdout
+            target/legacy-ci-fpu/*/qemu.stderr
+            target/legacy-ci-fpu/*/command.txt
+          if-no-files-found: warn
+
+  legacy-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: Legacy ring 3, FPU, signals, entropy and SMP
+        run: cargo xtask test-legacy-boot target/legacy-ci-boot
+      - name: Preserve evidence (never upload disk images or entropy)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-boot-logs
+          path: |
+            target/legacy-ci-boot/*.stdout
+            target/legacy-ci-boot/*.stderr
+            target/legacy-ci-boot/*.command
+            target/legacy-ci-boot/result.txt
+            target/legacy-ci-boot/user/build.stdout
+            target/legacy-ci-boot/user/build.stderr
+            target/legacy-ci-boot/user/build.command
+            target/legacy-ci-boot/user/manifest.txt
+            target/legacy-ci-boot/*/serial.log
+            target/legacy-ci-boot/*/qemu.stdout
+            target/legacy-ci-boot/*/qemu.stderr
+            target/legacy-ci-boot/*/command.txt
+          if-no-files-found: warn

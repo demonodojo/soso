@@ -248,3 +248,12 @@ ECAM normal. El inventario distingue IDE/RAID/SATA-AHCI/NVMe y los cuatro
 programming interfaces USB. Es detección, no driver EHCI/AHCI. La
 enumeración usa el rango PCI completo en fallback y requiere validar el
 comportamiento real del Dell. No se han ejecutado estas pruebas.
+
+### CI de estabilización
+
+Se añade `.github/workflows/legacy-hardware.yml` con tres jobs independientes:
+contratos host y dispatch escalar, sonda FX (4 casos), arranque integrado
+(12 casos positivos y un rechazo por ausencia de entropía). El CI estándar
+sigue intacto. Los jobs conservan logs y no publican imágenes ni semillas.
+Los resultados sólo se consideran válidos para el SHA efectivamente ejecutado.
+No equivale a certificar el USB híbrido, EHCI, AHCI, SAL nativo ni el Dell.
