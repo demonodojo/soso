@@ -172,7 +172,10 @@ pub(super) fn broken_updater(root: &Path, work: &Path, image: &Path, boot_a: &Pa
         .map_err(|e| format!("{e:?}"))?;
     let installed = editor.authorized(sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] }, 0o077)
         .ota_active_file_image("bin/soso-update", usize::MAX).map_err(|e| format!("{e:?}"))?.ok_or("falta soso-update")?;
-    if installed.data != updater(root, 99)? { return Err("el soso-update aceptado no es el que quedó instalado".into()); }
+    // Without the signature itself: ML-DSA is randomized, no two are equal.
+    let signed = |file: &[u8]| soso_firma::split(file).map(|(body, claim, _)| (body.to_vec(), claim));
+    let accepted = signed(&updater(root, 99)?);
+    if accepted.is_none() || signed(&installed.data) != accepted { return Err("el soso-update aceptado no es el que quedó instalado".into()); }
     drop(editor);
     println!("A2 QEMU firma: soso-update arreglado por el catálogo y sustituido por el más nuevo al aceptarlo.");
     std::fs::remove_dir_all(&work).map_err(|e| e.to_string())
