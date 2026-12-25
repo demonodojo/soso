@@ -10,11 +10,12 @@ use espfat_core::{FatError, Sectores, Volumen, SECTOR};
 struct Disco {
     datos: Vec<u8>,
     fallar_desde: Option<u64>,
+    lecturas: usize,
 }
 
 impl Disco {
     fn nuevo(sectores: usize) -> Self {
-        Self { datos: vec![0u8; sectores * SECTOR], fallar_desde: None }
+        Self { datos: vec![0u8; sectores * SECTOR], fallar_desde: None, lecturas: 0 }
     }
     fn sector(&self, lba: u64) -> &[u8] {
         &self.datos[lba as usize * SECTOR..(lba as usize + 1) * SECTOR]
@@ -26,6 +27,7 @@ impl Disco {
 
 impl Sectores for &mut Disco {
     fn leer(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError> {
+        self.lecturas += 1;
         if self.fallar_desde.is_some_and(|f| lba >= f) {
             return Err(FatError::Io);
         }
@@ -220,6 +222,17 @@ fn localiza_por_nombre_y_tamano() {
         assert_eq!(slot.size, 2048);
         assert_eq!(slot.data_lba, f.cluster_lba(slot.cluster));
     }
+}
+
+/// Los huecos del kernel miden 64 MiB: leer la FAT una vez por cluster eran
+/// minutos de arranque desde un USB lento.
+#[test]
+fn localizar_un_fichero_grande_lee_cada_sector_de_la_fat_una_vez() {
+    let f = Formato::fat32();
+    let mut d = volumen(&f, &[fichero("SOSOKRN", "BIN", 900 * 512)]);
+    Volumen::abrir(&mut d).unwrap().localizar(&n8("SOSOKRN"), &n3("BIN"), 900 * 512).unwrap();
+    // 900 entradas, 128 por sector: 8 sectores, más el BPB y el directorio.
+    assert!(d.lecturas <= 16, "{} lecturas", d.lecturas);
 }
 
 #[test]
