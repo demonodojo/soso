@@ -74,7 +74,13 @@ fn publicada(catalogo: Option<&str>) -> Option<String> {
 }
 
 fn lanzar(ruta: &str, argv: &[&str]) -> Option<u8> {
-    let pid = sys::spawn_io_full(ruta, argv, &[], [0, 1, 2, soso_abi::FD_KERNEL_LOG]);
+    // Lanzar mueve al hijo los descriptores que recibe: con los propios, este
+    // proceso se quedaría sin salida y no podría lanzar nada más.
+    let copia = |fd| u64::try_from(sys::dup(fd)).unwrap_or(soso_abi::FD_CLOSED);
+    let copias = [copia(0), copia(1), copia(2)];
+    let pid = sys::spawn_io_full(ruta, argv, &[], [copias[0], copias[1], copias[2], soso_abi::FD_KERNEL_LOG]);
+    // Las que no se movieron (el lanzamiento falló, o son ficheros de v12).
+    for fd in copias { if fd != soso_abi::FD_CLOSED { let _ = sys::close(fd); } }
     if pid < 0 { return None; }
     loop {
         match sys::waitpid(pid, 0) {
