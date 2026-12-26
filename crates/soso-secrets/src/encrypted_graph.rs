@@ -2,7 +2,7 @@
 //! Not the SosoFS B+ tree item encoding yet. The walker authenticates all
 //! reachable records before a mount/allocator can use their information.
 extern crate alloc;
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::{BTreeMap,BTreeSet}, vec::Vec};
 use crate::{block::{self, BlockContext, DataKey, Kind, RecordRef, RootCommitment},
     encrypted_storage::Storage, Error};
 use block_dev::BlockDevice;
@@ -134,6 +134,7 @@ fn decode_bitmap_leaf(bytes:&[u8;block::PLAINTEXT_BYTES],geometry:u64)
 pub struct VerifiedGraph {
     root:RootCommitment,
     occupied:BTreeSet<u64>,
+    references:BTreeMap<u64,Child>,
 }
 
 impl VerifiedGraph {
@@ -141,6 +142,7 @@ impl VerifiedGraph {
     pub fn is_occupied(&self,slot:u64)->bool{self.occupied.contains(&slot)}
     pub fn occupied_slots(&self)->u64{self.occupied.len() as u64}
     pub fn free_records(&self)->u64{self.root.geometry-self.occupied_slots()}
+    pub(crate) fn references(&self)->&BTreeMap<u64,Child>{&self.references}
 }
 
 struct Pending { child:Child, expected_level:Option<u8>, parent_generation:u64 }
@@ -161,6 +163,7 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
     occupied.insert(0);
     occupied.insert(1);
     let mut identity=BTreeSet::new();
+    let mut references=BTreeMap::new();
     let mut bitmap=BTreeSet::new();
     let mut ranges=BTreeSet::new();
     let mut pending=Vec::new();
@@ -174,6 +177,7 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
             || r.generation>parent_generation || r.digest==[0;32]
             || !occupied.insert(r.physical) || !identity.insert(c.identity())
         {return Err(Error::Authentication);}
+        references.insert(r.physical,c);
         let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
             generation:r.generation,physical:r.physical,owner:c.owner,logical:r.logical,kind:c.kind};
         let bytes=storage.read_record(r.physical)?;
@@ -207,5 +211,5 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
     if ranges.len() as u64!=root.geometry.div_ceil(BITS_PER_LEAF)
         || bitmap!=occupied
     {return Err(Error::Authentication);}
-    Ok(VerifiedGraph{root,occupied})
+    Ok(VerifiedGraph{root,occupied,references})
 }
