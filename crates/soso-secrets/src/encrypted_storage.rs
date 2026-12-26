@@ -172,7 +172,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     {
         let result=(|| {
             self.check()?;
-            if self.root_staged || graph.root()!=self.active
+            if self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
                 || graph.is_occupied(context.physical)
                 || self.staged.contains_key(&context.physical)
                 || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
@@ -207,7 +207,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             // Reverify current ownership at the publication boundary.
             let fresh=self.verify_current(key,max_slots)?;
             if fresh.references()!=previous.references(){return Err(Error::Authentication);}
-            let mut io=JournalStorage(self);
+            let mut io=JournalStorage(&mut *self);
             let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
             journal.publish(expected,next,|io,root|{
                 let storage=&mut *io.0;
