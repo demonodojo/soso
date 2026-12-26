@@ -762,3 +762,232 @@ pub mod custody {
         }
     }
 }
+
+ 
+/// Experimental host-only authenticated CoW block records. Not yet an
+/// on-disk SosoFS format; no legacy mount or production integration.
+pub mod block {
+    extern crate alloc;
+    use super::*;
+    use crate::authority::{CurrentSelection, SeedCustody};
+
+    const MAGIC: &[u8;8] = b"SOSOEB01";
+    const DOMAIN: &[u8] = b"soso: encrypted cow block v1 hkdf-sha256 aes-256-gcm";
+    const HEADER_BYTES: usize = 80;
+    const SALT_END: usize = HEADER_BYTES + 32;
+    const NONCE_END: usize = SALT_END + 12;
+    pub const PLAINTEXT_BYTES: usize = 4096;
+    const TAG_START: usize = NONCE_END + PLAINTEXT_BYTES;
+    pub const RECORD_BYTES: usize = TAG_START + 16;
+
+    /// A separately provisioned 256-bit data key, never the TPM authValue
+    /// or custody root. No Debug/Clone; the key is zeroized on drop.
+    pub struct DataKey {
+        device: [u8;16],
+        epoch: u64,
+        secret: Zeroizing<[u8;SECRET_BYTES]>,
+    }
+
+    impl DataKey {
+        pub fn generate(device: [u8;16], epoch: u64) -> Result<Self,Error> {
+            if device == [0;16] || epoch == 0 { return Err(Error::InvalidContext); }
+            let mut secret = Zeroizing::new([0;SECRET_BYTES]);
+            random(&mut secret[..])?;
+            Ok(Self { device, epoch, secret })
+        }
+
+        /// Transfer for ML-KEM envelope provisioning only. Never persist
+        /// plaintext key material with the encrypted records.
+        pub fn into_secret(self) -> Zeroizing<[u8;SECRET_BYTES]> { self.secret }
+
+        /// A key may be recovered only from an independently selected,
+        /// hybrid-authorized ML-KEM-1024 envelope with the DataKey purpose.
+        /// Revision of this envelope is the data-key epoch, not the CoW
+        /// generation or the TPM quota revision.
+        pub fn from_authorized(selection: CurrentSelection, manifest: &[u8],
+            signature: &[u8], envelope: &[u8], keys: &[alloc::vec::Vec<u8>],
+            custody: &mut impl SeedCustody) -> Result<Self,Error>
+        {
+            if selection.context.purpose != Purpose::DataKey {
+                return Err(Error::InvalidContext);
+            }
+            let secret = crate::authority::open_authorized(selection,manifest,signature,
+                envelope,keys,custody)?;
+            Ok(Self { device: selection.context.device,
+                epoch: selection.context.revision, secret })
+        }
+    }
+
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    #[repr(u8)]
+    pub enum Kind { Data=1, Tree=2, Bitmap=3 }
+
+    /// The expected identity is supplied by authenticated parent metadata
+    /// or the authenticated root commitment, never inferred from ciphertext.
+    /// For data, owner is the inode and logical is the logical block index.
+    /// For tree/bitmap metadata owner must be zero; logical identifies
+    /// the node/bitmap position in the authenticated parent.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct BlockContext {
+        pub device: [u8;16],
+        pub key_epoch: u64,
+        pub generation: u64,
+        pub physical: u64,
+        pub owner: u64,
+        pub logical: u64,
+        pub kind: Kind,
+    }
+
+    impl BlockContext {
+        fn header(self, key: &DataKey) -> Result<[u8;HEADER_BYTES],Error> {
+            if self.device != key.device || self.key_epoch != key.epoch
+                || self.generation == 0 || self.physical < 2
+                || (self.kind == Kind::Data && self.owner == 0)
+                || (self.kind != Kind::Data && self.owner != 0)
+            {
+                return Err(Error::InvalidContext);
+            }
+            let mut out = [0;HEADER_BYTES];
+            out[..8].copy_from_slice(MAGIC);
+            out[8..10].copy_from_slice(&SUITE.to_le_bytes());
+            out[10] = self.kind as u8;
+            out[16..32].copy_from_slice(&self.device);
+            out[32..40].copy_from_slice(&self.key_epoch.to_le_bytes());
+            out[40..48].copy_from_slice(&self.generation.to_le_bytes());
+            out[48..56].copy_from_slice(&self.physical.to_le_bytes());
+            out[56..64].copy_from_slice(&self.owner.to_le_bytes());
+            out[64..72].copy_from_slice(&self.logical.to_le_bytes());
+            Ok(out)
+        }
+    }
+
+    fn derive(key: &DataKey, aad: &[u8]) -> Result<Zeroizing<[u8;32]>,Error> {
+        let mut derived = Zeroizing::new([0;32]);
+        let context_hash = digest(aad);
+        Hkdf::<Sha256>::new(Some(&aad[HEADER_BYTES..SALT_END]), &key.secret[..])
+            .expand_multi_info(&[DOMAIN,&context_hash], &mut derived[..])
+            .map_err(|_|Error::Authentication)?;
+        Ok(derived)
+    }
+
+    /// A fresh 256-bit salt derives a per-write key, and a fresh 96-bit
+    /// nonce is generated for every invocation. Repeating a CoW address
+    /// or generation after an interrupted write therefore does not
+    /// deterministically repeat a key/nonce pair. This assumes a healthy
+    /// OS CSPRNG even after reboot; snapshot rollback of RNG state is not
+    /// supported. Entropy failure returns an error, never a fallback.
+    pub fn seal_block(key: &DataKey, context: BlockContext,
+        plain: &[u8;PLAINTEXT_BYTES]) -> Result<[u8;RECORD_BYTES],Error>
+    {
+        let mut out = [0;RECORD_BYTES];
+        out[..HEADER_BYTES].copy_from_slice(&context.header(key)?);
+        random(&mut out[HEADER_BYTES..SALT_END])?;
+        random(&mut out[SALT_END..NONCE_END])?;
+        let derived = derive(key,&out[..NONCE_END])?;
+        let cipher = Aes256Gcm::new_from_slice(&derived[..]).map_err(|_|Error::Authentication)?;
+        let mut payload = Zeroizing::new(*plain);
+        let tag = cipher.encrypt_in_place_detached(
+            Nonce::from_slice(&out[SALT_END..NONCE_END]),&out[..NONCE_END],&mut payload[..],
+        ).map_err(|_|Error::Authentication)?;
+        out[NONCE_END..TAG_START].copy_from_slice(&payload[..]);
+        out[TAG_START..].copy_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// The expected digest must come from an authenticated parent or
+    /// independently pinned current root. AEAD alone cannot detect replay
+    /// of an older valid record at the same logical/physical address.
+    /// No plaintext is returned on any validation or authentication error.
+    pub fn open_block(key: &DataKey, context: BlockContext, expected_digest: [u8;32],
+        bytes: &[u8]) -> Result<Zeroizing<[u8;PLAINTEXT_BYTES]>,Error>
+    {
+        let header = context.header(key)?;
+        if bytes.len() != RECORD_BYTES || bytes[..HEADER_BYTES] != header {
+            return Err(Error::InvalidEnvelope);
+        }
+        if expected_digest == [0;32] || digest(bytes) != expected_digest {
+            return Err(Error::Authentication);
+        }
+        let derived = derive(key,&bytes[..NONCE_END])?;
+        let cipher = Aes256Gcm::new_from_slice(&derived[..]).map_err(|_|Error::Authentication)?;
+        let mut plain = Zeroizing::new([0;PLAINTEXT_BYTES]);
+        plain.copy_from_slice(&bytes[NONCE_END..TAG_START]);
+        cipher.decrypt_in_place_detached(
+            Nonce::from_slice(&bytes[SALT_END..NONCE_END]),&bytes[..NONCE_END],
+            &mut plain[..],Tag::from_slice(&bytes[TAG_START..]),
+        ).map_err(|_|Error::Authentication)?;
+        Ok(plain)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn fixture() -> (DataKey,BlockContext) {
+            let device=[3;16];
+            let key=DataKey::generate(device,1).unwrap();
+            let context=BlockContext{device,key_epoch:1,generation:7,physical:42,
+                owner:9,logical:0,kind:Kind::Data};
+            (key,context)
+        }
+
+        #[test]
+        fn cow_retry_uses_fresh_keys_and_exact_record_selection() {
+            let (key,context)=fixture();
+            let plain=[42;PLAINTEXT_BYTES];
+            let old=seal_block(&key,context,&plain).unwrap();
+            let retry=seal_block(&key,context,&plain).unwrap();
+            assert_ne!(&old[HEADER_BYTES..SALT_END],&retry[HEADER_BYTES..SALT_END]);
+            assert_ne!(&old[NONCE_END..TAG_START],&retry[NONCE_END..TAG_START]);
+            assert_eq!(&open_block(&key,context,digest(&retry),&retry).unwrap()[..],&plain);
+            assert!(open_block(&key,context,digest(&retry),&old).is_err());
+            // A historic record remains cryptographically valid if its
+            // historic digest is explicitly supplied: freshness is external.
+            assert_eq!(&open_block(&key,context,digest(&old),&old).unwrap()[..],&plain);
+        }
+
+        #[test]
+        fn block_rejects_context_substitution_corruption_and_downgrade() {
+            let (key,context)=fixture();
+            let bytes=seal_block(&key,context,&[42;PLAINTEXT_BYTES]).unwrap();
+            let expected=digest(&bytes);
+            for wrong in [
+                BlockContext{device:[4;16],..context},
+                BlockContext{key_epoch:2,..context},
+                BlockContext{generation:8,..context},
+                BlockContext{physical:43,..context},
+                BlockContext{owner:10,..context},
+                BlockContext{logical:1,..context},
+                BlockContext{kind:Kind::Tree,owner:0,..context},
+            ] {
+                assert!(open_block(&key,wrong,expected,&bytes).is_err());
+            }
+            let other=DataKey::generate(context.device,context.key_epoch).unwrap();
+            assert!(open_block(&other,context,expected,&bytes).is_err());
+            for i in [0,8,10,11,72,HEADER_BYTES,SALT_END,NONCE_END,TAG_START,RECORD_BYTES-1] {
+                let mut changed=bytes;
+                changed[i]^=1;
+                assert!(open_block(&key,context,digest(&changed),&changed).is_err());
+            }
+            for n in 0..bytes.len() {
+                assert!(open_block(&key,context,expected,&bytes[..n]).is_err());
+            }
+            assert!(open_block(&key,context,[0;32],&bytes).is_err());
+            assert!(seal_block(&key,BlockContext{generation:0,..context},&[0;PLAINTEXT_BYTES]).is_err());
+        }
+
+        #[test]
+        fn data_and_metadata_domains_are_not_interchangeable() {
+            let (key,data)=fixture();
+            let tree=BlockContext{owner:0,kind:Kind::Tree,..data};
+            let bitmap=BlockContext{kind:Kind::Bitmap,..tree};
+            let plain=[0;PLAINTEXT_BYTES];
+            let bytes=seal_block(&key,tree,&plain).unwrap();
+            assert_eq!(&open_block(&key,tree,digest(&bytes),&bytes).unwrap()[..],&plain);
+            assert!(open_block(&key,data,digest(&bytes),&bytes).is_err());
+            assert!(open_block(&key,bitmap,digest(&bytes),&bytes).is_err());
+            assert!(seal_block(&key,BlockContext{owner:0,..data},&plain).is_err());
+            assert!(seal_block(&key,BlockContext{owner:1,..tree},&plain).is_err());
+        }
+    }
+}
