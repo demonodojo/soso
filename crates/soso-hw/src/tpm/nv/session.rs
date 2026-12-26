@@ -150,3 +150,107 @@ pub fn flush_session_command(handle:u32)->Result<[u8;14],Error>{
     cmd[10..].copy_from_slice(&handle.to_be_bytes());
     Ok(cmd)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const INDEX:u32=0x01501234;
+    const HANDLE:u32=0x02000001;
+    fn start_response()->[u8;48] {
+        let mut r=[0;48];
+        header(&mut r,0x8001,0);
+        r[10..14].copy_from_slice(&HANDLE.to_be_bytes());
+        r[14..16].copy_from_slice(&32u16.to_be_bytes());
+        r[16..].fill(2);
+        r
+    }
+    fn public()->NvPublic<'static>{
+        let mut name=[5;34];
+        name[..2].copy_from_slice(&super::super::SHA256.to_be_bytes());
+        NvPublic{index:INDEX,attributes:AUTHREAD|WRITTEN,policy:&[],data_size:8,name}
+    }
+    fn pending()->PendingRead{
+        let s=Session::from_start_response(&start_response(),[1;32]).unwrap();
+        let (cmd,pending)=s.prepare_read(&public(),0,8,[3;32],|cp|{
+            assert_eq!(cp.len(),76);
+            assert_eq!(&cp[..4],&NV_READ.to_be_bytes());
+            assert_eq!(&cp[4..38],&public().name);
+            assert_eq!(&cp[38..72],&public().name);
+            assert_eq!(&cp[72..],&[0,8,0,0]);
+            [6;32]
+        },|msg|{
+            assert_eq!(&msg[..32],&[6;32]);
+            assert_eq!(&msg[32..64],&[3;32]);
+            assert_eq!(&msg[64..96],&[2;32]);
+            assert_eq!(msg[96],0);
+            [7;32]
+        }).unwrap();
+        assert_eq!(&cmd[..10],&[0x80,2,0,0,0,99,0,0,1,0x4e]);
+        assert_eq!(&cmd[18..28],&[0,0,0,73,2,0,0,1,0,32]);
+        assert_eq!(&cmd[28..60],&[3;32]);
+        assert_eq!(&cmd[60..63],&[0,0,32]);
+        assert_eq!(&cmd[63..95],&[7;32]);
+        assert_eq!(&cmd[95..],&[0,8,0,0]);
+        pending
+    }
+    fn response()->[u8;93]{
+        let mut r=[0;93];
+        header(&mut r,0x8002,0);
+        r[10..14].copy_from_slice(&10u32.to_be_bytes());
+        r[14..16].copy_from_slice(&8u16.to_be_bytes());
+        r[16..24].copy_from_slice(&42u64.to_be_bytes());
+        r[24..26].copy_from_slice(&32u16.to_be_bytes());
+        r[26..58].fill(4);
+        r[59..61].copy_from_slice(&32u16.to_be_bytes());
+        r[61..].fill(8);
+        r
+    }
+    #[test]
+    fn session_wire_and_nonce_checks(){
+        let cmd=start_hmac_session_command([1;32]).unwrap();
+        assert_eq!(&cmd[..20],&[0x80,1,0,0,0,59,0,0,1,0x76,
+            0x40,0,0,7,0x40,0,0,7,0,32]);
+        assert_eq!(&cmd[52..],&[0,0,0,0,0x10,0,0x0b]);
+        assert!(start_hmac_session_command([0;32]).is_err());
+        let r=start_response();
+        for n in 0..r.len(){assert!(Session::from_start_response(&r[..n],[1;32]).is_err());}
+        let s=Session::from_start_response(&r,[1;32]).unwrap();
+        assert_eq!(s.handle(),HANDLE);
+        assert!(s.prepare_read(&public(),0,8,[1;32],|_|[0;32],|_|[0;32]).is_err());
+        assert_eq!(flush_session_command(HANDLE).unwrap(),
+            [0x80,1,0,0,0,14,0,0,1,0x65,2,0,0,1]);
+        assert!(flush_session_command(INDEX).is_err());
+    }
+    #[test]
+    fn authenticated_response_checks_parameters_nonces_and_mac(){
+        let r=response();
+        let data=pending().finish(&r,|rp|{
+            assert_eq!(&rp[..8],&[0,0,0,0,0,0,1,0x4e]);
+            assert_eq!(&rp[8..],&r[14..24]);
+            [9;32]
+        },|msg|{
+            assert_eq!(&msg[..32],&[9;32]);
+            assert_eq!(&msg[32..64],&[4;32]);
+            assert_eq!(&msg[64..96],&[3;32]);
+            assert_eq!(msg[96],0);
+            [8;32]
+        }).unwrap();
+        assert_eq!(data,&42u64.to_be_bytes());
+        for n in 0..r.len(){
+            assert!(pending().finish(&r[..n],|_|[9;32],|_|[8;32]).is_err());
+        }
+        let mut bad=r;
+        bad[92]^=1;
+        assert!(pending().finish(&bad,|_|[9;32],|_|[8;32]).is_err());
+        let mut bad=r;
+        bad[26..58].fill(2);
+        assert!(pending().finish(&bad,|_|[9;32],|_|[8;32]).is_err());
+        let mut bad=r;
+        bad[58]=1;
+        assert!(pending().finish(&bad,|_|[9;32],|_|[8;32]).is_err());
+        let mut bad=r;
+        bad[23]^=1;
+        assert!(pending().finish(&bad,|rp|if rp[17]==42{[9;32]}else{[0;32]},
+            |msg|if msg[0]==9{[8;32]}else{[0;32]}).is_err());
+    }
+}
