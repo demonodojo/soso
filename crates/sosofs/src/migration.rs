@@ -5145,6 +5145,82 @@ mod tests {
     }
 
     #[test]
+    fn v12_shared_volume_limit_is_common_and_survives_retired_leases() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,
+            SharedVolumeLimits,AuthorizationError,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/a","/b","/c","/volume"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/volume/one",b"",0,0o600,false).unwrap();
+            v.create("/volume/two",b"",0,0o600,false).unwrap();
+            v.symlink("/alias","/volume",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let mut a=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/a",&["/base"],0).unwrap());
+        let mut b=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap());
+        a.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()
+            .with_shared_volume_limits(limits).unwrap()).unwrap();
+        b.add("/data",fs.prepare_shared_volume(id,"/alias",false).unwrap()
+            .with_shared_volume_limits(limits).unwrap()).unwrap();
+        fs.admit_overlay_mounts(1,id,a,&[]).unwrap();
+        fs.admit_overlay_mounts(2,id,b,&[]).unwrap();
+
+        // An alias without a ceiling or with a different ceiling must not
+        // change the policy. RO aliases also have to agree.
+        for (ro,policy) in [(false,None),(true,None),(false,Some(SharedVolumeLimits{
+            data_blocks:2,..limits}))] {
+            let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+            let volume=fs.prepare_shared_volume(id,"/alias",ro).unwrap();
+            let volume=match policy {
+                Some(limit)=>volume.with_shared_volume_limits(limit).unwrap(),
+                None=>volume,
+            };
+            c.add("/data",volume).unwrap();
+            assert!(fs.admit_overlay_mounts(3,id,c,&[]).is_err());
+        }
+        let owner_a=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let owner_b=DescriptorOwner{process:2,epoch:1,namespace:2};
+        let x=fs.open_mounted_mutating_descriptor(owner_a,id,"/data/one",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let y=fs.open_mounted_mutating_descriptor(owner_b,id,"/data/two",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner_a,x,id).unwrap().write_at(0,b"a",0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.descriptor(owner_b,y,id).unwrap().write_at(0,b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Space released by the first writer becomes available to the second.
+        fs.mounted_update(1,id,"/data/one",OverlayUpdate::Truncate(0),0).unwrap();
+        fs.descriptor(owner_b,y,id).unwrap().write_at(0,b"b",0).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        fs.close_descriptor(owner_b,y,id).unwrap();
+        fs.retire_overlay_namespace(2).unwrap();
+
+        // Only a retired namespace with a descriptor remains. The common
+        // ceiling must still be enforced even for an administrative write.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        c.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        assert!(fs.admit_overlay_mounts(3,id,c.clone(),&[]).is_err());
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.authorized(id,0o022).replace("/volume/one",b"x",0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.close_descriptor(owner_a,x,id).unwrap();
+        fs.reap_overlay_namespaces().unwrap();
+        // This is a lease-scoped policy, not yet a persistent disk quota.
+        fs.admit_overlay_mounts(3,id,c,&[]).unwrap();
+        fs.retire_overlay_namespace(3).unwrap();
+    }
+
+    #[test]
     fn v12_readonly_volume_denies_mutations_and_pins_data() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,OverlayUpdate};
         let mut src=image_with_blocks(512);
