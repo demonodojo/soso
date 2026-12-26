@@ -5218,6 +5218,45 @@ mod tests {
         // This is a lease-scoped policy, not yet a persistent disk quota.
         fs.admit_overlay_mounts(3,id,c,&[]).unwrap();
         fs.retire_overlay_namespace(3).unwrap();
+
+        // Admission measures actual committed contents, not a fresh zero
+        // counter. Zero blocks must reject the existing nonempty file.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        let volume=fs.prepare_shared_volume(id,"/volume",true).unwrap();
+        c.add("/data",volume.with_shared_volume_limits(SharedVolumeLimits{
+            data_blocks:0,..limits}).unwrap()).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.admit_overlay_mounts(4,id,c,&[]),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+
+        // Independently exercise logical and metadata ceilings with a
+        // physical block ceiling that has ample room.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        let volume=fs.prepare_shared_volume(id,"/volume",false).unwrap();
+        let mut budget=1024;
+        let usage=crate::permissions::root_storage_usage(&mut fs.0,volume.upper(),&mut budget).unwrap();
+        assert_eq!(usage.logical_bytes,1);
+        assert_eq!(usage.data_blocks,1);
+        c.add("/data",volume.with_shared_volume_limits(SharedVolumeLimits{
+            logical_bytes:1,data_blocks:4,
+            metadata_items:usage.inode_items+usage.dirent_items+usage.extent_items,
+        }).unwrap()).unwrap();
+        fs.admit_overlay_mounts(4,id,c,&[]).unwrap();
+        let owner_c=DescriptorOwner{process:3,epoch:1,namespace:4};
+        let z=fs.open_mounted_mutating_descriptor(owner_c,id,"/data/two",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.descriptor(owner_c,z,id).unwrap().write_at(1,b"x",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.mounted_create(4,id,"/data/new",None,0o755,0o022,0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Existing content can still be overwritten at the ceiling.
+        fs.descriptor(owner_c,z,id).unwrap().write_at(0,b"c",0).unwrap();
+        fs.close_descriptor(owner_c,z,id).unwrap();
+        fs.retire_overlay_namespace(4).unwrap();
     }
 
     #[test]
