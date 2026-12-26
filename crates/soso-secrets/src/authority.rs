@@ -127,6 +127,30 @@ mod tests {
         }
     }
     #[test]
+    fn hybrid_manifest_opens_with_independent_root_custody() {
+        use crate::custody::{Binding, Root, OfflineCustody, seal_seed};
+        let seed = [7; SEED_BYTES];
+        let public = crate::public_key(&seed).unwrap();
+        let context = Context { device: [9;16], recipient: digest(&public),
+            revision: 1, purpose: Purpose::TpmNvAuth };
+        let binding = [4;32];
+        let custody_binding = Binding { context, provisioning: binding, root_epoch: 1 };
+        let root = Root::generate().unwrap();
+        let wrapped = seal_seed(&root, custody_binding, &seed).unwrap();
+        let envelope = crate::seal(&public, context, &[42;SECRET_BYTES]).unwrap();
+        let record = Manifest::for_envelope(context, binding, &envelope).unwrap().encode().unwrap();
+        let selection = CurrentSelection { context, binding, manifest_digest: digest(&record) };
+        let (key, sig) = sign(&record);
+        let keys = [key];
+        let mut custody = OfflineCustody::new(root, custody_binding, digest(&wrapped), &wrapped);
+        // Invalid signatures must not consume the one-use root.
+        assert!(open_authorized(selection, &record, &sig[..64], &envelope, &keys, &mut custody).is_err());
+        assert_eq!(&open_authorized(selection, &record, &sig, &envelope, &keys, &mut custody)
+            .unwrap()[..], &[42;SECRET_BYTES]);
+        assert!(open_authorized(selection, &record, &sig, &envelope, &keys, &mut custody).is_err());
+    }
+
+    #[test]
     fn verify_before_unlock_and_reject_historical_or_substituted_envelopes(){
         let public=crate::public_key(&[7;SEED_BYTES]).unwrap();
         let context=Context{device:[9;16],recipient:digest(&public),
