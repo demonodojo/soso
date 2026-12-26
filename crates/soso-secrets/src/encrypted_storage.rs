@@ -63,13 +63,17 @@ fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
     out
 }
 
-/// Storage adapter only. Requires exclusive ownership of an isolated
+/// Storage adapter for a single transaction. Reattach against a newly
+/// authenticated pin after publication; cannot overwrite either root again
+/// with the same instance. Requires exclusive ownership of an isolated
 /// volume; allocation, authenticated graph validation and authority CAS
 /// are external. Does not select a root from the disk itself.
 pub struct Storage<'a,D> {
     device:&'a mut D,
     geometry:Geometry,
     fenced:bool,
+    active:RootCommitment,
+    root_staged:bool,
 }
 
 impl<'a,D:BlockDevice> Storage<'a,D> {
@@ -91,7 +95,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),root_staged:false})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -127,6 +131,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     {
         let result=(|| {
             self.check()?;
+            if self.root_staged {return Err(Error::Authentication);}
             let start=self.geometry.record_start(slot)?;
             // Reject record copies to another slot before any I/O. The
             // caller must also authenticate it with the expected key.
@@ -164,14 +169,18 @@ impl<D:BlockDevice> RootStorage for Storage<'_,D> {
     fn write_root(&mut self,slot:u8,bytes:&[u8;block::ROOT_BYTES])->Result<(),Error>{
         let result=(|| {
             self.check()?;
-            if slot>1{return Err(Error::InvalidContext);}
+            if slot>1 || self.root_staged || u64::from(slot)==((self.active.generation-1)&1) {
+                return Err(Error::InvalidContext);
+            }
             let root=RootCommitment::decode(bytes)?;
+            self.active.successor(root)?;
             if root.geometry!=self.geometry.slots() || ((root.generation-1)&1)!=u64::from(slot) {
                 return Err(Error::InvalidContext);
             }
             self.device.write_block(u64::from(slot),&wrap_root(bytes))
                 .map_err(|_|Error::Authentication)?;
             self.device.invalidate_block(u64::from(slot));
+            self.root_staged=true;
             Ok(())
         })();
         if result.is_err(){self.fenced=true;}
