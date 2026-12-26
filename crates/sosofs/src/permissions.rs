@@ -1681,6 +1681,14 @@ impl RootStorageUsage {
 }
 pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,
     budget:&mut usize)->Result<RootStorageUsage> {
+    root_storage_usage_inner(fs,root,budget,None)
+}
+
+/// In strict mode, prove that all incoming names of the charged inodes
+/// are contained in this root. The root itself has one external parent.
+/// Use an independent, shared work budget for the reverse-reference scan.
+fn root_storage_usage_inner<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,
+    budget:&mut usize,reference_budget:Option<&mut usize>)->Result<RootStorageUsage> {
     use crate::layout::{Key,KIND_DIRENT,KIND_EXTENT,DirentItem,ExtentItem};
     use zerocopy::FromBytes;
     if fs.write_fenced {return Err(FsError::Io.into());}
@@ -1688,9 +1696,16 @@ pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:Namespace
     let mut pending=alloc::vec![root.ino];
     let mut seen=alloc::collections::BTreeSet::new();
     let mut ranges=alloc::collections::BTreeMap::<u64,u64>::new();
+    let mut references=alloc::collections::BTreeMap::<u64,(u64,u64)>::new();
     let blocks=fs.block_count();
     while let Some(ino)=pending.pop() {
         let st=fs.stat_inode(ino)?;
+        if reference_budget.is_some() {
+            let expected=if st.file_type==FT_DIR {1} else {u64::from(st.nlink())};
+            let count=references.entry(ino).or_insert((0,expected));
+            count.0=count.0.checked_add(1).ok_or(FsError::Corrupt)?;
+            if count.0>count.1 {return Err(FsError::Corrupt.into());}
+        }
         if !seen.insert(ino) {
             if st.file_type==FT_DIR {return Err(FsError::Corrupt.into());}
             continue;
@@ -1746,6 +1761,35 @@ pub(crate) fn root_storage_usage<D:BlockDevice>(fs:&mut Sosofs<D>,root:Namespace
             _=>return Err(FsError::Corrupt.into()),
         }
         if let Some(e)=error {return Err(e.into());}
+    }
+    if let Some(work)=reference_budget {
+        // Legitimate internal hardlinks consume one data/inode charge and
+        // one dirent charge per name. A link escaping the root is forbidden.
+        if references.values().any(|(local,declared)|local!=declared) {
+            return Err(FsError::ReadOnly.into());
+        }
+        let mut error=None;
+        fs.find_first_keyed(Key::MIN,Key::MAX,&mut |key,payload|{
+            if *work==0 {error=Some(FsError::NoSpace);return true;}
+            *work-=1;
+            if key.kind!=KIND_DIRENT {return false;}
+            let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {
+                error=Some(FsError::Corrupt);return true;
+            };
+            let child=entry.child.get();
+            let Some((remaining,_))=references.get_mut(&child) else{return false;};
+            // Every descendant name must originate inside this tree.
+            // Only the root's unique incoming name may be outside it.
+            if (child!=root.ino && !seen.contains(&key.inode)) || *remaining==0 {
+                error=Some(FsError::ReadOnly);return true;
+            }
+            *remaining-=1;
+            false
+        })?;
+        if let Some(e)=error {return Err(e.into());}
+        if references.values().any(|(remaining,_)|*remaining!=0) {
+            return Err(FsError::Corrupt.into());
+        }
     }
     Ok(usage)
 }
@@ -1863,9 +1907,10 @@ pub(crate) fn with_transaction_limit<D:BlockDevice,T>(fs:&mut Sosofs<D>,limit:Op
     result
 }
 
-fn shared_usage_within<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,limits:SharedVolumeLimits)->Result<()> {
+fn shared_usage_within<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,limits:SharedVolumeLimits,
+    reference_budget:&mut usize)->Result<()> {
     let mut budget=MAX_QUOTA_ENTRIES;
-    let usage=root_storage_usage(fs,root,&mut budget)?;
+    let usage=root_storage_usage_inner(fs,root,&mut budget,Some(reference_budget))?;
     let items=usage.inode_items.checked_add(usage.dirent_items)
         .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
     if usage.logical_bytes>limits.logical_bytes || usage.data_blocks>limits.data_blocks ||
@@ -1887,6 +1932,7 @@ fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayM
         entries.extend_from_slice(policy.entries());
     }
     let mut ancestry_budget=1usize<<20;
+    let mut reference_budget=1usize<<20;
     for entry in &entries {
         let ino=entry.root_inode;
         if fs.stat_inode(ino)?.file_type!=FT_DIR ||
@@ -1899,7 +1945,7 @@ fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayM
             return Err(AuthorizationError::Denied);
         }
         roots.insert(ino,entry.limits);
-        shared_usage_within(fs,NamespaceRoot{ino,read_only:false,quota_bytes:0},entry.limits)?;
+        shared_usage_within(fs,NamespaceRoot{ino,read_only:false,quota_bytes:0},entry.limits,&mut reference_budget)?;
     }
     for table in tables {
         for (_,topology) in &table.mounts {
@@ -1909,7 +1955,7 @@ fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayM
                 if previous!=limits {return Err(AuthorizationError::Denied);}
                 continue;
             }
-            shared_usage_within(fs,topology.upper,limits)?;
+            shared_usage_within(fs,topology.upper,limits,&mut reference_budget)?;
         }
     }
     Ok(())
