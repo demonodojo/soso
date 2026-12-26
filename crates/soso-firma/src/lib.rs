@@ -24,6 +24,10 @@ pub const MAGIC: &[u8; 8] = b"SOSOSIG1";
 /// First bytes of everything signed, so that a signature these keys made for
 /// another purpose is not valid here.
 const DOMAIN: &[u8] = b"soso: programa firmado v1\0";
+/// Separate authorization domain: program/release signatures are never
+/// valid for the persistent shared-volume quota authority.
+const QUOTA_DOMAIN: &[u8] = b"soso: shared quota anchor v1\0";
+pub const QUOTA_ANCHOR_BYTES: usize = 72;
 const ED_KEY: usize = 32;
 const ED_SIG: usize = 64;
 const PQ_KEY: usize = 1952;
@@ -141,6 +145,28 @@ pub fn verify(file: &[u8], keys: &[Vec<u8>]) -> Option<Claim> {
     keys.iter().any(|k| signed_by(k, &message, signature)).then_some(claim)
 }
 
+/// The exact detached message to sign for a canonical quota anchor.
+pub fn quota_anchor_message(record: &[u8]) -> Option<Vec<u8>> {
+    if record.len() != QUOTA_ANCHOR_BYTES || &record[..8] != b"SOSOQA01"
+        || record[8..24] == [0; 16] || record[24..32] == [0; 8]
+        || record[32] > 1 || record[33..40] != [0; 7] {
+        return None;
+    }
+    let mut out = Vec::with_capacity(QUOTA_DOMAIN.len() + QUOTA_ANCHOR_BYTES);
+    out.extend_from_slice(QUOTA_DOMAIN);
+    out.extend_from_slice(record);
+    Some(out)
+}
+
+/// Use a separately provisioned quota keyring. Both signatures must be
+/// valid under the same hybrid key. Caller supplies the monotonic anchor
+/// storage; a valid signature does not establish freshness by itself.
+/// The same STACK contract as verify() applies to ML-DSA verification.
+pub fn verify_quota_anchor(record: &[u8], signature: &[u8], keys: &[Vec<u8>]) -> bool {
+    quota_anchor_message(record).is_some_and(|msg|
+        keys.iter().any(|key| signed_by(key, &msg, signature)))
+}
+
 /// Public keys in hexadecimal, separated by commas. All of them or none.
 pub fn parse_keys(text: &str) -> Option<Vec<Vec<u8>>> {
     text.split(',').filter(|k| !k.is_empty()).map(|k| {
@@ -193,6 +219,33 @@ mod tests {
         let stranger = sign(b"\x7fELF program", &claim(), 3, 3);
         assert_eq!(verify(&stranger, &keys), None);
         assert_eq!(verify(&stranger, &[]), None);
+    }
+
+    #[test]
+    fn quota_anchor_has_separate_domain_and_hybrid_verification() {
+        let mut record = [0; QUOTA_ANCHOR_BYTES];
+        record[..8].copy_from_slice(b"SOSOQA01");
+        record[8..24].fill(7);
+        record[24..32].copy_from_slice(&2u64.to_le_bytes());
+        record[32] = 1;
+        record[40..].fill(9);
+        let keys = [public(1), public(2)];
+        let msg = quota_anchor_message(&record).unwrap();
+        let sig = signature(&msg, 1, 1);
+        assert!(verify_quota_anchor(&record, &sig, &keys));
+        assert!(!verify_quota_anchor(&record, &sig, &[public(3)]));
+        assert!(!verify_quota_anchor(&record, &signature(&msg, 1, 2), &keys));
+        assert!(!verify_quota_anchor(&record, &signature(&message(&record, &claim()), 1, 1), &keys));
+        for offset in [8, 24, 32, 40, 71] {
+            let mut changed = record;
+            changed[offset] ^= 1;
+            assert!(!verify_quota_anchor(&changed, &sig, &keys));
+        }
+        let mut reserved = record;
+        reserved[33] = 1;
+        assert!(quota_anchor_message(&reserved).is_none());
+        assert!(quota_anchor_message(&record[..71]).is_none());
+        assert!(!verify_quota_anchor(&record, &sig[..SIGNATURE-1], &keys));
     }
 
     #[test]
