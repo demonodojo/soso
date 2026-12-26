@@ -4,6 +4,7 @@
 //! References: TCG ACPI 1.50, TPM 2.0 Library and PC Client PTP.
 
 pub mod crb;
+pub mod nv;
 
 pub const FIFO_FIXED_BASE:u64=0xfed4_0000;
 pub const LOCALITY_BYTES:u64=4096;
