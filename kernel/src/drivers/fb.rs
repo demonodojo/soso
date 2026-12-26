@@ -1765,37 +1765,38 @@ pub fn keepalive_at() -> u64 {
     KEEPALIVE_AT.load(Ordering::Relaxed)
 }
 
-/// Certificar una actualización retiene la raíz (y con una CPU, la máquina)
-/// decenas de segundos: el dueño no puede dar señales y no es culpa suya.
-/// Mientras viva la guarda su plazo no corre; al soltarla empieza de cero.
-#[cfg(feature = "v12-ota")]
-pub struct VigilanteEnPausa(());
-
-#[cfg(feature = "v12-ota")]
-static VIGILANTE_PAUSAS: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "v12-ota")]
-pub fn pausar_vigilante() -> VigilanteEnPausa {
-    VIGILANTE_PAUSAS.fetch_add(1, Ordering::AcqRel);
-    VigilanteEnPausa(())
+/// Certificar una actualización o vaciar un USB lento retiene la raíz (y con
+/// una CPU, la máquina) decenas de segundos: el dueño no puede dar señales y
+/// no es culpa suya. Mientras viva la guarda su plazo no corre; al soltarla
+/// empieza de cero.
+pub struct VigilanteEnPausa {
+    desde: u64,
 }
 
-#[cfg(feature = "v12-ota")]
+/// Una pausa más corta no le quita al dueño ocasión de dar señales. Si también
+/// reiniciara su plazo, un goteo de vaciados cortos taparía a un dueño colgado.
+const PAUSA_CORTA_MS: u64 = 1000;
+
+static VIGILANTE_PAUSAS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn pausar_vigilante() -> VigilanteEnPausa {
+    VIGILANTE_PAUSAS.fetch_add(1, Ordering::AcqRel);
+    VigilanteEnPausa { desde: crate::arch::pit::uptime_ms() }
+}
+
 impl Drop for VigilanteEnPausa {
     fn drop(&mut self) {
         // La hora, antes de reanudar: otro core puede estar mirando el plazo.
-        KEEPALIVE_AT.store(crate::arch::pit::uptime_ms(), Ordering::Release);
+        let ahora = crate::arch::pit::uptime_ms();
+        if ahora.saturating_sub(self.desde) >= PAUSA_CORTA_MS {
+            KEEPALIVE_AT.store(ahora, Ordering::Release);
+        }
         VIGILANTE_PAUSAS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 pub fn vigilante_en_pausa() -> bool {
-    #[cfg(feature = "v12-ota")]
-    {
-        VIGILANTE_PAUSAS.load(Ordering::Acquire) != 0
-    }
-    #[cfg(not(feature = "v12-ota"))]
-    false
+    VIGILANTE_PAUSAS.load(Ordering::Acquire) != 0
 }
 
 pub fn clear_keepalive() {
