@@ -246,6 +246,51 @@ mod tests {
         fn sha256(&self,bytes:&[u8])->[u8;32]{sha256(bytes)}
     }
 
+    // The test authority models an independent atomic store. It is not
+    // a production TPM or authenticated durable backend.
+    struct AnchorOnly(PolicyAnchor);
+    impl PolicyAuthority for AnchorOnly {
+        fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{Ok(self.0)}
+        fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>{
+            if self.0!=old || old.revision.checked_add(1)!=Some(new.revision)
+                || old.slot==new.slot || old.volume_id!=new.volume_id {
+                return Err(FsError::Corrupt);
+            }
+            self.0=new;
+            Ok(())
+        }
+        fn sha256(&self,bytes:&[u8])->[u8;32]{sha256(bytes)}
+    }
+
+    #[test]
+    fn block_journal_roundtrip_bounds_and_padding() {
+        use block_dev::{MemBlockDevice,BLOCK_SIZE};
+        let initial=policy(1).encode().unwrap();
+        let mut authority=AnchorOnly(PolicyAnchor{volume_id:ID,revision:1,slot:0,digest:sha256(&initial)});
+        let mut device=MemBlockDevice::new(JOURNAL_BLOCKS);
+        device.data_mut()[..initial.len()].copy_from_slice(&initial);
+        assert!(BlockPolicyJournal::new(&mut MemBlockDevice::new(JOURNAL_BLOCKS-1),&mut authority).is_err());
+        let next=SharedVolumePolicy::new(ID,2,(2..2+MAX_SHARED_POLICY_ENTRIES as u64)
+            .map(|ino|SharedVolumePolicyEntry{root_inode:ino,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:1,data_blocks:1,metadata_items:8,
+            }}).collect()).unwrap();
+        {
+            let mut store=BlockPolicyJournal::new(&mut device,&mut authority).unwrap();
+            assert_eq!(recover(&mut store,ID).unwrap().1,policy(1));
+            assert_eq!(store.write_slot(0,&initial),Err(FsError::Corrupt));
+            publish(&mut store,ID,1,&next,|_|Ok(())).unwrap();
+            assert_eq!(recover(&mut store,ID).unwrap().1,next);
+        }
+        let start=SLOT_BLOCKS as usize*BLOCK_SIZE;
+        assert_eq!(&device.data()[..initial.len()],initial.as_slice());
+        let bytes=next.encode().unwrap();
+        assert_eq!(&device.data()[start..start+bytes.len()],bytes.as_slice());
+        assert!(device.data()[start+bytes.len()..].iter().all(|&b|b==0));
+        device.data_mut()[start+bytes.len()]=1;
+        let mut store=BlockPolicyJournal::new(&mut device,&mut authority).unwrap();
+        assert_eq!(recover(&mut store,ID),Err(FsError::Corrupt));
+    }
+
     #[test]
     fn journal_cut_recovers_only_the_authorized_revision() {
         for cut in [Cut::TornWrite,Cut::BeforeFlush,Cut::AfterFlush,Cut::BeforeAnchor,
