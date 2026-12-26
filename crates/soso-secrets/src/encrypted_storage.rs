@@ -459,6 +459,132 @@ mod tests {
         RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
     }
 
+    fn packed_fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(62);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::with_layout(62,Layout::Packed).unwrap();
+        let mut sidecar=[0;BLOCK_SIZE];
+        sidecar[..8].copy_from_slice(TAG_MAGIC);
+        let mut put=|c:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES]|{
+            let bytes=block::seal_block(&key,c,plain).unwrap();
+            let start=geometry.record_start(c.physical).unwrap();
+            let offset=TAG_HEADER+((c.physical-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+            sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+            sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+            device.write_block(start,bytes[block::NONCE_END..block::TAG_START].try_into().unwrap()).unwrap();
+            RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+        };
+        let data=put(context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry.slots(),1).unwrap();
+        let tree=put(context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry.slots(),&[31,0,0,0,0,0,0,0]).unwrap();
+        let bitmap=put(context(Kind::Bitmap,3,1,0,0),&plain);
+        drop(put);
+        device.write_block(geometry.sidecar(0).unwrap(),&sidecar).unwrap();
+        let root=RootCommitment{layout:Layout::Packed,device:DEVICE,binding:BINDING,
+            key_epoch:1,generation:1,geometry:geometry.slots(),previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    fn packed_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(authority,graph,key,context(Kind::Data,31,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],old.geometry,2).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,32,2,0,0),&plain).unwrap();
+        let plain=encode_bitmap_leaf(0,old.geometry,&[3,0,0,128,3,0,0,0]).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,33,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    #[test]
+    fn packed_geometry_counts_groups_not_free_holes(){
+        for n in [0,2,30,31,33,61,u64::MAX]{
+            assert!(Geometry::with_layout(n,Layout::Packed).is_err());
+        }
+        let g=Geometry::with_layout(62,Layout::Packed).unwrap();
+        assert_eq!(g.slots(),60);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(30).unwrap(),30);
+        assert_eq!(g.sidecar(0).unwrap(),31);
+        assert_eq!(g.record_start(31).unwrap(),32);
+        assert_eq!(g.record_start(59).unwrap(),60);
+        assert_eq!(g.sidecar(1).unwrap(),61);
+        assert_eq!(g.physical_cost(0).unwrap(),0);
+        assert_eq!(g.physical_cost(1).unwrap(),30);
+        assert_eq!(g.physical_cost(29).unwrap(),30);
+        assert_eq!(g.physical_cost(30).unwrap(),60);
+        assert!(g.physical_cost(59).is_err());
+        let (mut device,key,_,pin)=packed_fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(graph.free_records(),55);
+            assert_eq!(g.available_records(&graph).unwrap(),29);
+            // Hole 5 is logically free but shares a live sidecar.
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,1),&[9;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+    }
+
+    #[test]
+    fn packed_group_cut_and_authority_failure_preserve_live_sidecar(){
+        for (fail_at,authority_fail) in [(0,0),(1,0),(4,0),(5,0),(0,1),(0,2)]{
+            let (device,key,old,pin)=packed_fixture();
+            let original=device.clone();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:authority_fail};
+            {
+                let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                if fail_at==1{
+                    assert!(storage.stage(&mut authority,&graph,&key,
+                        context(Kind::Data,31,2,7,0),&[43;4096]).is_err());
+                }else{
+                    let next=packed_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                    let result=storage.publish(&mut authority,&key,&graph,pin,next,60);
+                    assert_eq!(result.is_ok(),fail_at==0 && authority_fail==0);
+                }
+            }
+            // Group 0, including its shared sidecar, was untouched.
+            assert_eq!(&cut.device.data()[2*BLOCK_SIZE..32*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..32*BLOCK_SIZE]);
+            let current=authority.pin;
+            let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(current.generation,if fail_at==0 && authority_fail!=1{2}else{1});
+            assert_eq!(graph.root().generation,current.generation);
+            assert_eq!(storage.geometry().available_records(&graph).unwrap(),29);
+        }
+    }
+
+    #[test]
+    fn packed_marker_layout_and_sidecar_corruption_fail_closed(){
+        let (device,key,old,pin)=packed_fixture();
+        for offset in [0,18]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            assert!(Storage::attach(&mut corrupt,pin).is_err());
+        }
+        for offset in [31*BLOCK_SIZE,31*BLOCK_SIZE+TAG_HEADER,32*BLOCK_SIZE-1,2*BLOCK_SIZE]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,60).is_err());
+        }
+        let next=RootCommitment{layout:Layout::Pairs,generation:2,previous:pin.digest,..old};
+        assert!(old.successor(next).is_err());
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(MAGIC);
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+    }
+
     #[test]
     fn multi_level_graph_rejects_aliasing_wrong_levels_and_duplicate_identity(){
         for variant in 0..4 {
