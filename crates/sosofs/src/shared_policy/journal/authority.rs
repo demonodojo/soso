@@ -127,3 +127,89 @@ impl<S:TrustedAnchorStore,V:Fn(&[u8],&[u8])->bool,H:Fn(&[u8])->[u8;32]>
     }
     fn sha256(&self,bytes:&[u8])->[u8;32]{(self.hash)(bytes)}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soso_update_core::sha256;
+    const ID:[u8;16]=[7;16];
+
+    // A fake signature verifier exercises the adapter's authorization
+    // and CAS checks. The real hybrid verifier has separate crypto tests
+    // in soso-firma; this mock is never used in a kernel build.
+    fn mock_verify(bytes:&[u8],signature:&[u8])->bool{
+        signature.len()==HYBRID_SIGNATURE_BYTES &&
+            signature[..32]==sha256(bytes) && signature[32..].iter().all(|&b|b==0)
+    }
+    fn anchor(revision:u64,slot:u8,digest:[u8;32])->PolicyAnchor{
+        PolicyAnchor{volume_id:ID,revision,slot,digest}
+    }
+    fn signed(anchor:PolicyAnchor)->SignedAnchor{
+        let record=anchor.encode().unwrap();
+        let mut signature=alloc::vec![0;HYBRID_SIGNATURE_BYTES];
+        signature[..32].copy_from_slice(&sha256(&record));
+        SignedAnchor::new(record,signature).unwrap()
+    }
+    struct Store {current:SignedAnchor,ambiguous:bool,writes:u32}
+    impl TrustedAnchorStore for Store {
+        fn read_current(&mut self)->Result<SignedAnchor,FsError>{Ok(self.current.clone())}
+        fn compare_exchange(&mut self,old:&SignedAnchor,new:&SignedAnchor)->Result<(),FsError>{
+            if &self.current!=old {return Err(FsError::Corrupt);}
+            self.current=new.clone();
+            self.writes+=1;
+            if self.ambiguous {return Err(FsError::Io);}
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn signed_authority_rejects_mismatched_transition_and_replay(){
+        let old=anchor(1,0,[1;32]);
+        let next=anchor(2,1,[2;32]);
+        let mut store=Store{current:signed(old),ambiguous:false,writes:0};
+        {
+            let mut authority=SignedPolicyAuthority::new(&mut store,ID,Some(signed(next)),mock_verify,sha256).unwrap();
+            assert_eq!(authority.read_anchor().unwrap(),old);
+            assert_eq!(authority.compare_exchange_anchor(old,anchor(2,1,[3;32])),Err(FsError::Corrupt));
+            assert_eq!(authority.read_anchor().unwrap(),old);
+            authority.compare_exchange_anchor(old,next).unwrap();
+            assert_eq!(authority.read_anchor().unwrap(),next);
+            assert_eq!(authority.compare_exchange_anchor(old,next),Err(FsError::Corrupt));
+            assert_eq!(authority.compare_exchange_anchor(next,anchor(3,0,[3;32])),Err(FsError::ReadOnly));
+        }
+        assert_eq!(store.writes,1);
+        assert!(SignedPolicyAuthority::new(&mut store,ID,Some(signed(old)),mock_verify,sha256).is_err());
+        assert!(SignedPolicyAuthority::new(&mut store,[8;16],None,mock_verify,sha256).is_err());
+        store.current.signature[0]^=1;
+        assert!(SignedPolicyAuthority::new(&mut store,ID,None,mock_verify,sha256).is_err());
+    }
+
+    #[test]
+    fn signed_authority_ambiguous_cas_requires_recovery(){
+        let old=anchor(1,0,[1;32]);
+        let next=anchor(2,1,[2;32]);
+        let mut store=Store{current:signed(old),ambiguous:true,writes:0};
+        {
+            let mut authority=SignedPolicyAuthority::new(&mut store,ID,Some(signed(next)),mock_verify,sha256).unwrap();
+            assert_eq!(authority.compare_exchange_anchor(old,next),Err(FsError::Io));
+        }
+        let mut authority=SignedPolicyAuthority::new(&mut store,ID,None,mock_verify,sha256).unwrap();
+        assert_eq!(authority.read_anchor().unwrap(),next);
+        assert_eq!(authority.compare_exchange_anchor(old,next),Err(FsError::Corrupt));
+        assert_eq!(store.writes,1);
+    }
+
+    #[test]
+    fn anchor_record_encoding_is_strict(){
+        let a=anchor(1,0,[1;32]);
+        let bytes=a.encode().unwrap();
+        assert_eq!(PolicyAnchor::decode(&bytes).unwrap(),a);
+        for n in 0..bytes.len(){assert!(PolicyAnchor::decode(&bytes[..n]).is_err());}
+        let mut bad=bytes;
+        bad[33]=1;
+        assert!(PolicyAnchor::decode(&bad).is_err());
+        assert!(anchor(0,0,[0;32]).encode().is_err());
+        assert!(anchor(1,2,[0;32]).encode().is_err());
+        assert!(SignedAnchor::new(bytes,alloc::vec![0;HYBRID_SIGNATURE_BYTES-1]).is_err());
+    }
+}
