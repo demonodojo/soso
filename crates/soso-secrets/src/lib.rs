@@ -473,6 +473,206 @@ pub mod custody {
         seal_seed(new, Binding { root_epoch: next_epoch, ..binding }, &seed)
     }
 
+    /// Crash-safe publication over an *external* trusted root provider.
+    /// No filesystem-backed provider is implied by these traits.
+    pub mod publication {
+        use super::*;
+
+        /// Secret root and selected pin must be read/committed as a single
+        /// authenticated, rollback-resistant unit. The provider must
+        /// enforce device identity and freshness and hold an exclusive
+        /// maintenance lease until the transaction ends. Ordinary files
+        /// on the target disk cannot implement this contract.
+        pub trait RootProvider {
+            fn current(&mut self) -> Result<Option<(Root, BootstrapPin)>, Error>;
+            /// Commit atomically and durably. On error the result may be
+            /// ambiguous; the next operation must recover, not retry.
+            fn compare_exchange(&mut self, old: Option<BootstrapPin>,
+                root: Root, next: BootstrapPin) -> Result<(), Error>;
+        }
+
+        /// Two separately provisioned untrusted storage slots. The active
+        /// slot is never overwritten. Flush/readback must be durable and
+        /// bypass stale caches; actual I/O failures must be errors.
+        pub trait CustodySlots {
+            fn read(&mut self, slot: u8) -> Result<[u8;RECORD_BYTES], Error>;
+            fn write(&mut self, slot: u8, record: &[u8;RECORD_BYTES]) -> Result<(), Error>;
+            fn flush(&mut self) -> Result<(), Error>;
+        }
+
+        pub struct SignedEnvelope<'a> {
+            pub manifest: &'a [u8],
+            pub signature: &'a [u8],
+            pub envelope: &'a [u8],
+            /// Dedicated provisioning keyring from independent trusted
+            /// configuration, not from either disk slot.
+            pub keys: &'a [alloc::vec::Vec<u8>],
+        }
+
+        struct BorrowedCustody<'a> {
+            root: &'a Root,
+            pin: BootstrapPin,
+            record: &'a [u8;RECORD_BYTES],
+        }
+
+        impl SeedCustody for BorrowedCustody<'_> {
+            fn unlock_seed(&mut self, context: Context, binding: [u8;32])
+                -> Result<Zeroizing<[u8;SEED_BYTES]>, Error>
+            {
+                if context != self.pin.binding.context || binding != self.pin.binding.provisioning {
+                    return Err(Error::Authentication);
+                }
+                open_seed(self.root, self.pin.binding, self.pin.custody_digest, self.record)
+            }
+        }
+
+        fn verify(root: &Root, pin: BootstrapPin, record: &[u8;RECORD_BYTES],
+            bundle: &SignedEnvelope<'_>) -> Result<Zeroizing<[u8;SECRET_BYTES]>, Error>
+        {
+            pin.encode()?;
+            let selection = crate::authority::CurrentSelection {
+                context: pin.binding.context,
+                binding: pin.binding.provisioning,
+                manifest_digest: pin.manifest_digest,
+            };
+            let mut custody = BorrowedCustody { root, pin, record };
+            crate::authority::open_authorized(selection, bundle.manifest, bundle.signature,
+                bundle.envelope, bundle.keys, &mut custody)
+        }
+
+        /// All callers must exclusively own the provider and both slots.
+        /// Recovery never learns the expected device/binding from disk.
+        pub struct Manager<'a, P, S> {
+            provider: &'a mut P,
+            slots: &'a mut S,
+            device: [u8;16],
+            provisioning: [u8;32],
+            fenced: bool,
+        }
+
+        impl<'a, P: RootProvider, S: CustodySlots> Manager<'a,P,S> {
+            pub fn new(provider: &'a mut P, slots: &'a mut S,
+                device: [u8;16], provisioning: [u8;32]) -> Result<Self,Error>
+            {
+                if device == [0;16] || provisioning == [0;32] {
+                    return Err(Error::InvalidContext);
+                }
+                Ok(Self { provider, slots, device, provisioning, fenced: false })
+            }
+
+            fn check(&self, pin: BootstrapPin) -> Result<(),Error> {
+                if self.fenced || pin.binding.context.device != self.device
+                    || pin.binding.provisioning != self.provisioning
+                {
+                    return Err(Error::Authentication);
+                }
+                pin.encode()?;
+                Ok(())
+            }
+
+            fn current(&mut self) -> Result<(Root,BootstrapPin),Error> {
+                let (root,pin) = self.provider.current()?.ok_or(Error::Authentication)?;
+                self.check(pin)?;
+                Ok((root,pin))
+            }
+
+            fn selected(&mut self, pin: BootstrapPin) -> Result<[u8;RECORD_BYTES],Error> {
+                self.check(pin)?;
+                let record = self.slots.read(pin.slot()?)?;
+                if digest(&record) != pin.custody_digest { return Err(Error::Authentication); }
+                Ok(record)
+            }
+
+            fn stage(&mut self, pin: BootstrapPin, record: &[u8;RECORD_BYTES])
+                -> Result<(),Error>
+            {
+                self.check(pin)?;
+                if digest(record) != pin.custody_digest { return Err(Error::Authentication); }
+                self.slots.write(pin.slot()?,record)?;
+                self.slots.flush()?;
+                if self.selected(pin)? != *record { return Err(Error::Authentication); }
+                Ok(())
+            }
+
+            fn recover_inner(&mut self, bundle: &SignedEnvelope<'_>)
+                -> Result<(BootstrapPin,Zeroizing<[u8;SECRET_BYTES]>),Error>
+            {
+                if self.fenced { return Err(Error::Authentication); }
+                let (root,pin) = self.current()?;
+                let record = self.selected(pin)?;
+                let auth = verify(&root,pin,&record,bundle)?;
+                Ok((pin,auth))
+            }
+
+            /// Boot/recovery never initializes a missing provider or
+            /// falls back to another slot or a historical root.
+            pub fn recover(&mut self, bundle: &SignedEnvelope<'_>)
+                -> Result<(BootstrapPin,Zeroizing<[u8;SECRET_BYTES]>),Error>
+            {
+                let result = self.recover_inner(bundle);
+                if result.is_err() { self.fenced = true; }
+                result
+            }
+
+            /// Explicit genesis, using root and pin already authorized by
+            /// independent provisioning. Never called by normal recovery.
+            pub fn provision(&mut self, root: Root, pin: BootstrapPin,
+                record: &[u8;RECORD_BYTES], bundle: &SignedEnvelope<'_>)
+                -> Result<(),Error>
+            {
+                let result = (|| {
+                    self.check(pin)?;
+                    if pin.binding.root_epoch != 1 || self.provider.current()?.is_some() {
+                        return Err(Error::Authentication);
+                    }
+                    drop(verify(&root,pin,record,bundle)?);
+                    self.stage(pin,record)?;
+                    self.provider.compare_exchange(None,root,pin)?;
+                    let (confirmed,auth) = self.recover_inner(bundle)?;
+                    drop(auth);
+                    if confirmed != pin { return Err(Error::Authentication); }
+                    Ok(())
+                })();
+                if result.is_err() { self.fenced = true; }
+                result
+            }
+
+            /// Root-only rotation: the recipient, envelope, authValue,
+            /// device and provisioning definition remain unchanged. Root
+            /// replacement and pin selection share one durable commit.
+            /// Keep the active slot and external backup until confirmation.
+            pub fn rotate(&mut self, expected: BootstrapPin,
+                bundle: &SignedEnvelope<'_>) -> Result<BootstrapPin,Error>
+            {
+                let result = (|| {
+                    self.check(expected)?;
+                    let (old,pin) = self.current()?;
+                    if pin != expected { return Err(Error::Authentication); }
+                    let record = self.selected(pin)?;
+                    drop(verify(&old,pin,&record,bundle)?);
+                    let epoch = pin.binding.root_epoch.checked_add(1).ok_or(Error::InvalidContext)?;
+                    let root = Root::generate()?;
+                    let next_record = prepare_rotation(&old,&root,pin.binding,
+                        pin.custody_digest,&record,epoch)?;
+                    let next = BootstrapPin {
+                        binding: Binding { root_epoch: epoch, ..pin.binding },
+                        custody_digest: digest(&next_record), ..pin
+                    };
+                    if next.slot()? == pin.slot()? { return Err(Error::Authentication); }
+                    drop(verify(&root,next,&next_record,bundle)?);
+                    self.stage(next,&next_record)?;
+                    self.provider.compare_exchange(Some(pin),root,next)?;
+                    let (confirmed,auth) = self.recover_inner(bundle)?;
+                    drop(auth);
+                    if confirmed != next { return Err(Error::Authentication); }
+                    Ok(next)
+                })();
+                if result.is_err() { self.fenced = true; }
+                result
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
