@@ -94,6 +94,10 @@ pub struct Sosofs<D: BlockDevice> {
     // Includes data, tree rewrites and replacement bitmap blocks.
     pub(crate) transaction_block_limit: Option<u64>,
     pub(crate) transaction_allocated: u64,
+    // Experimental mount-local protected headroom, enforced by the allocator
+    // for all writers (including metadata and publication bitmap). Not a
+    // durable per-owner reservation or a logical quota.
+    pub(crate) global_capacity_reserve: Option<u64>,
 }
 
 impl<D: BlockDevice> Sosofs<D> {
@@ -186,6 +190,7 @@ impl<D: BlockDevice> Sosofs<D> {
             shared_policy: None,
             transaction_block_limit: None,
             transaction_allocated: 0,
+            global_capacity_reserve: None,
             dev,
             sb,
         })
@@ -225,6 +230,37 @@ impl<D: BlockDevice> Sosofs<D> {
         (0..total).filter(|&b| self.bitmap[(b / 8) as usize] & (1 << (b % 8)) == 0
             && !self.is_pinned(b)).count()
             as u64
+    }
+
+    /// Physically allocatable 4 KiB blocks, excluding the union of staged,
+    /// committed (frozen) and conversion-pinned allocations. A block freed
+    /// in the staged tree is not reusable until publication is durable.
+    pub fn allocatable_blocks(&self) -> Result<u64, FsError> {
+        self.allocatable_blocks_with_geometry(self.sb.block_count.get())
+    }
+
+    /// The offline grow path may allocate its replacement bitmap within
+    /// the proposed geometry, which already has extended bitmap storage.
+    pub(crate) fn allocatable_blocks_with_geometry(&self, total: u64)
+        -> Result<u64, FsError>
+    {
+        if total < 2 { return Err(FsError::Corrupt); }
+        let bytes = usize::try_from(total.div_ceil(8)).map_err(|_| FsError::Corrupt)?;
+        if bytes > self.bitmap.len() || bytes > self.frozen.len() {
+            return Err(FsError::Corrupt);
+        }
+        let mut available = 0u64;
+        for i in 0..bytes {
+            let unavailable = self.bitmap[i] | self.frozen[i]
+                | self.pinned.get(i).copied().unwrap_or(0);
+            let mut valid = u8::MAX;
+            if i == 0 { valid &= !3; } // superblock slots
+            if i == bytes - 1 && total % 8 != 0 {
+                valid &= (1u8 << (total % 8)) - 1;
+            }
+            available += u64::from((!unavailable & valid).count_ones());
+        }
+        Ok(available)
     }
 
     /// Held for a possible return to v11: neither free nor allocatable.
