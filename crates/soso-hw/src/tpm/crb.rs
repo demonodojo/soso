@@ -115,3 +115,93 @@ pub fn probe(io:&mut impl CrbIo,out:&mut [u8],timeout_us:u64,max_polls:u32)
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RESPONSE:[u8;27]=[
+        0x80,1,0,0,0,27,0,0,0,0,0,0,0,0,6,0,0,0,1,0,0,1,0,b'2',b'.',b'0',0,
+    ];
+    struct Mock {
+        assigned:bool,idle:bool,started:bool,blocked:bool,
+        address:u64,size:u32,now:u64,starts:u32,cancels:u32,released:u32,
+        buffer:[u8;128],
+    }
+    impl Mock {
+        fn new()->Self{Self{assigned:false,idle:true,started:false,blocked:false,
+            address:FIFO_FIXED_BASE+DATA_START,size:128,now:0,starts:0,cancels:0,
+            released:0,buffer:[0;128]}}
+    }
+    impl FifoIo for Mock {
+        fn read8(&mut self,reg:u16)->u8{self.buffer[usize::from(reg)-DATA_START as usize]}
+        fn read32(&mut self,reg:u16)->u32{
+            match reg {
+                INTF_ID=>1,
+                LOC_STATE=>LOC_VALID|if self.assigned{LOC_ASSIGNED}else{0},
+                LOC_STS=>u32::from(self.assigned),
+                REQ=>0,
+                STS=>if self.idle{IDLE}else{0},
+                START=>u32::from(self.started),
+                CMD_SIZE|RSP_SIZE=>self.size,
+                CMD_ADDR|RSP_ADDR=>self.address as u32,
+                0x60|0x6c=>(self.address>>32) as u32,
+                _=>panic!("unexpected read"),
+            }
+        }
+        fn write8(&mut self,reg:u16,value:u8){self.buffer[usize::from(reg)-DATA_START as usize]=value;}
+        fn now_us(&self)->u64{self.now}
+        fn pause(&mut self){self.now+=1;}
+    }
+    impl CrbIo for Mock {
+        fn write32(&mut self,reg:u16,value:u32){
+            match (reg,value) {
+                (LOC_CTRL,REQUEST)=>self.assigned=true,
+                (LOC_CTRL,RELINQUISH)=>{self.assigned=false;self.released+=1;}
+                (REQ,READY)=>self.idle=false,
+                (REQ,IDLE)=>self.idle=true,
+                (START,INVOKE)=>{
+                    assert_eq!(&self.buffer[..GET_FAMILY.len()],&GET_FAMILY);
+                    self.starts+=1;
+                    self.started=self.blocked;
+                    if !self.blocked{self.buffer[..RESPONSE.len()].copy_from_slice(&RESPONSE);}
+                }
+                (CANCEL,INVOKE)=>{self.started=false;self.cancels+=1;}
+                (CANCEL,0)=>{},
+                _=>panic!("unexpected write"),
+            }
+        }
+    }
+    #[test]
+    fn crb_probe_and_bounded_cancellation(){
+        let mut io=Mock::new();
+        let mut out=[0;64];
+        let n=probe(&mut io,&mut out,100,100).unwrap();
+        assert_eq!(super::super::verify_family(&out[..n]),Ok(()));
+        assert_eq!(io.starts,1);
+        assert_eq!(io.released,1);
+        let mut io=Mock::new();
+        io.blocked=true;
+        assert_eq!(probe(&mut io,&mut out,10,100),Err(Error::Timeout));
+        assert_eq!(io.starts,1);
+        assert_eq!(io.cancels,1);
+        assert_eq!(io.released,1);
+    }
+    #[test]
+    fn crb_never_uses_unvalidated_buffers_or_steals_locality(){
+        let mut out=[0;64];
+        for (addr,size) in [(0x1000,128),(FIFO_FIXED_BASE+0x40,128),
+                            (FIFO_FIXED_BASE+0xff0,128),(FIFO_FIXED_BASE+0x80,9)] {
+            let mut io=Mock::new();
+            io.address=addr;
+            io.size=size;
+            assert_eq!(probe(&mut io,&mut out,100,100),Err(Error::Unsupported));
+            assert_eq!(io.starts,0);
+            assert_eq!(io.released,1);
+        }
+        let mut io=Mock::new();
+        io.assigned=true;
+        assert_eq!(probe(&mut io,&mut out,100,100),Err(Error::Protocol));
+        assert_eq!(io.starts,0);
+        assert_eq!(io.released,0);
+    }
+}
