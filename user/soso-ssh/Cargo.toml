@@ -1,0 +1,13 @@
+[package]
+name = "soso-ssh"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "ssh"
+path = "src/main.rs"
+
+[dependencies]
+libsoso = { workspace = true }
+soso-ssh-core = { path = "../../crates/soso-ssh-core" }

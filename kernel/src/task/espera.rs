@@ -22,6 +22,8 @@ pub enum Fuente {
     SiempreEscribible,
     Tuberia(super::pipe::PipeId),
     Pty(u8),
+    /// La terminal del proceso (`Fd::Tty`).
+    Consola(Console),
     /// Fd cerrado o de un tipo que no se espera: cuenta como listo (como
     /// `POLLNVAL`), para que quien espera se entere en vez de dormir de más.
     Invalida,
@@ -45,6 +47,7 @@ pub fn resolver(p: &Process, entrada: u32) -> Fuente {
         Some(Fd::Udp { slot }) => Fuente::Udp(*slot),
         Some(Fd::PipeRead(id)) => Fuente::Tuberia(*id),
         Some(Fd::PtyMaster(slot)) => Fuente::Pty(*slot),
+        Some(Fd::Tty) => Fuente::Consola(p.console),
         _ => Fuente::Invalida,
     }
 }
@@ -66,6 +69,7 @@ pub fn lista(f: Fuente, procs: &[Process]) -> bool {
         Fuente::SiempreEscribible => true,
         Fuente::Tuberia(id) => super::pipe::has_data(id) || super::pipe::write_closed(id),
         Fuente::Pty(slot) => super::pty::master_legible(slot) || pty_colgado(procs, slot),
+        Fuente::Consola(c) => c.has_input(),
         Fuente::Invalida => true,
     }
 }

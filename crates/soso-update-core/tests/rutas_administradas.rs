@@ -39,6 +39,9 @@ fn la_configuracion_local_se_puede_seguir_editando() {
         "/etc/ssh_host_mldsa",
         "/etc/authorized_key",
         "/etc/authorized_mldsa",
+        "/etc/ssh_id",
+        "/etc/ssh_id.pub",
+        "/etc/ssh_conocidos",
         "/etc/soso-release",
         "/etc/actualiza.estado",
     ] {
