@@ -291,6 +291,20 @@ impl Channels {
         }
     }
 
+    pub(crate) fn rejected(&self, num: ChanNum) -> bool {
+        self.get_any(num).map_or(true, |c| c.rejected)
+    }
+
+    /// PARCHE soso: fin de datos en esta dirección, una sola vez.
+    pub(crate) fn eof(&mut self, num: ChanNum, s: &mut TrafSend) -> Result<()> {
+        let ch = self.get_mut(num)?;
+        if !ch.sent_eof && !ch.sent_close {
+            s.send(packets::ChannelEof { num: ch.send_num()? })?;
+            ch.sent_eof = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn term_break(
         &self,
         num: ChanNum,
@@ -446,6 +460,7 @@ impl Channels {
                     trace!("open failure late?");
                     return error::SSHProto.fail();
                 } else {
+                    self.get_any_mut(ChanNum(p.num))?.rejected = true;
                     self.remove(ChanNum(p.num))?;
                     // TODO event
                 }
@@ -510,8 +525,9 @@ impl Channels {
             Packet::ChannelSuccess(_p) => {
                 trace!("channel success, TODO");
             }
-            Packet::ChannelFailure(_p) => {
-                trace!("channel failure, TODO");
+            Packet::ChannelFailure(p) => {
+                // PARCHE soso: ver `rejected`.
+                self.get_mut(ChanNum(p.num))?.rejected = true;
             }
             _ => Error::bug_msg("unreachable")?,
         };
@@ -697,8 +713,13 @@ impl Req<'_> {
 
         let p = ChannelRequest {
             num: ch.send_num()?,
-            // we aren't handling responses for anything
-            want_reply: false,
+            // PARCHE soso: sólo interesa saber si han rechazado el programa.
+            want_reply: matches!(
+                req,
+                ChannelReqType::Shell
+                    | ChannelReqType::Exec(_)
+                    | ChannelReqType::Subsystem(_)
+            ),
             req,
         };
         let p: Packet = p.into();
@@ -766,6 +787,10 @@ pub(crate) struct Channel {
 
     full_window: usize,
 
+    /// PARCHE soso: el servidor no abrió el canal o no quiso lanzar el
+    /// programa pedido. Sin esto el cliente espera para siempre.
+    rejected: bool,
+
     /// Set when Open Confirmation is received.
     ///
     /// A subsequent `progress()` will emit a `SessionOpened` event
@@ -801,6 +826,7 @@ impl Channel {
             send: None,
             pending_adjust: 0,
             full_window: config::DEFAULT_WINDOW,
+            rejected: false,
             open_confirmed: false,
             app_done: false,
             read_waker: None,

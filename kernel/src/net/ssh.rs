@@ -50,10 +50,10 @@ pub const SSH_SESSIONS: usize = 4;
 static HOST_KEY: Once<SignKey> = Once::new();
 /// Host key ML-DSA-65: semilla en /etc/ssh_host_mldsa (32 bytes).
 static HOST_KEY_MLDSA: Once<SignKey> = Once::new();
-/// Clave pública ed25519 autorizada (32 bytes) de /etc/authorized_key.
-static AUTHORIZED: Once<Option<[u8; 32]>> = Once::new();
-/// Clave pública ML-DSA-65 autorizada (1952 bytes) de /etc/authorized_mldsa.
-static AUTHORIZED_MLDSA: Once<Option<[u8; 1952]>> = Once::new();
+/// Claves ed25519 autorizadas: /etc/authorized_key, 32 bytes cada una.
+static AUTHORIZED: Once<alloc::vec::Vec<u8>> = Once::new();
+/// Claves ML-DSA-65 autorizadas: /etc/authorized_mldsa, 1952 bytes cada una.
+static AUTHORIZED_MLDSA: Once<alloc::vec::Vec<u8>> = Once::new();
 
 const MLDSA65_PUBKEY_BYTES: usize = 1952;
 
@@ -77,6 +77,28 @@ fn boot_key(path:&str, size:usize)->Option<alloc::vec::Vec<u8>> {
     }
     #[cfg(not(feature="drv-virtio-blk"))]
     { let _=(path,size); None }
+}
+
+/// Las claves de un fichero, una detrás de otra y a lo sumo `SSH_MAX_AUTORIZADAS`.
+fn boot_authorized(path: &str, size: usize) -> alloc::vec::Vec<u8> {
+    use soso_abi::SSH_MAX_AUTORIZADAS as MAX;
+    let mut data = if !task::v12_io::root_candidate() {
+        leer_fichero(path).unwrap_or_default()
+    } else if !V12_BOOT_ALLOWED.load(Ordering::Acquire) {
+        return alloc::vec::Vec::new();
+    } else {
+        #[cfg(feature="drv-virtio-blk")]
+        {
+            let data = task::v12_io::boot_read_prefix(path, size * MAX + 1).unwrap_or_default();
+            // En v12 un fichero a medias o con basura no autoriza a nadie.
+            if data.len() % size != 0 { return alloc::vec::Vec::new(); }
+            data
+        }
+        #[cfg(not(feature="drv-virtio-blk"))]
+        { alloc::vec::Vec::new() }
+    };
+    data.truncate((data.len() / size).min(MAX) * size);
+    data
 }
 
 struct Colas {
@@ -197,31 +219,17 @@ pub fn init() {
     }
     HOST_KEY.call_once(|| key);
 
-    // Clave autorizada: 32 bytes de /etc/authorized_key.
-    let auth = match boot_key("/etc/authorized_key",32) {
-        Some(k) if k.len() >= 32 => {
-            let mut a = [0u8; 32];
-            a.copy_from_slice(&k[..32]);
-            crate::klogln!("ssh: auth por clave pública ed25519 (/etc/authorized_key)");
-            Some(a)
-        }
-        _ => {
-            crate::klogln!("ssh: sin /etc/authorized_key: se rechazarán todos los logins");
-            None
-        }
-    };
-    AUTHORIZED.call_once(|| auth);
-
-    let auth_mldsa = match boot_key("/etc/authorized_mldsa",MLDSA65_PUBKEY_BYTES) {
-        Some(k) if k.len() >= MLDSA65_PUBKEY_BYTES => {
-            let mut a = [0u8; MLDSA65_PUBKEY_BYTES];
-            a.copy_from_slice(&k[..MLDSA65_PUBKEY_BYTES]);
-            crate::klogln!("ssh: auth por clave pública ssh-mldsa-65 (/etc/authorized_mldsa)");
-            Some(a)
-        }
-        _ => None,
-    };
-    AUTHORIZED_MLDSA.call_once(|| auth_mldsa);
+    let ed = AUTHORIZED.call_once(|| boot_authorized("/etc/authorized_key", 32));
+    let pq = AUTHORIZED_MLDSA.call_once(|| boot_authorized("/etc/authorized_mldsa", MLDSA65_PUBKEY_BYTES));
+    if !ed.is_empty() {
+        crate::klogln!("ssh: auth por clave pública ed25519 (/etc/authorized_key)");
+    }
+    if !pq.is_empty() {
+        crate::klogln!("ssh: auth por clave pública ssh-mldsa-65 (/etc/authorized_mldsa)");
+    }
+    if ed.is_empty() && pq.is_empty() {
+        crate::klogln!("ssh: sin claves autorizadas en /etc: se rechazarán todos los logins");
+    }
     if task::v12_io::root_candidate() {
         *V12_MLDSA_SEED.lock()=boot_key("/etc/ssh_host_mldsa",32).and_then(|v|v.as_slice().try_into().ok());
         // Optional banner, bounded and read in the boot context, never
@@ -262,15 +270,11 @@ fn ensure_mldsa_host_key() {
 /// ¿Coincide `pk` con alguna clave autorizada?
 fn pubkey_autorizada(pk: &sunset::PubKey) -> bool {
     if task::v12_io::root_candidate() && !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return false; }
+    let esta = |claves: &Once<alloc::vec::Vec<u8>>, k: &[u8]|
+        claves.get().is_some_and(|c| c.chunks_exact(k.len()).any(|c| c == k));
     match pk {
-        sunset::PubKey::Ed25519(k) => AUTHORIZED
-            .get()
-            .and_then(|a| a.as_ref())
-            .is_some_and(|esperada| &k.key.0 == esperada),
-        sunset::PubKey::Mldsa65(k) => AUTHORIZED_MLDSA
-            .get()
-            .and_then(|a| a.as_ref())
-            .is_some_and(|esperada| k.key.0.as_slice() == esperada.as_slice()),
+        sunset::PubKey::Ed25519(k) => esta(&AUTHORIZED, &k.key.0),
+        sunset::PubKey::Mldsa65(k) => esta(&AUTHORIZED_MLDSA, k.key.0.as_slice()),
         _ => false,
     }
 }
@@ -382,6 +386,11 @@ pub fn elegir_listener(states: &[(usize, tcp::State)]) -> Option<usize> {
     None
 }
 
+/// Firmar el saludo y verificar al cliente con ML-DSA no cabe en la pila del
+/// kernel (ver `task::pila`), y lo primero lo elige cualquiera que conecte,
+/// antes de identificarse. `net::poll` es de uno en uno: basta con una.
+static PILA_SESION: task::pila::Guardada = task::pila::Guardada::new();
+
 /// Avanza la sesión SSH usando `socket` como transporte. Llamada desde
 /// `net::poll` con el socket TCP del puerto 22 ya poll-eado por la iface.
 pub fn poll(slot: usize, socket: &mut tcp::Socket, escuchar: bool) {
@@ -426,7 +435,7 @@ pub fn poll(slot: usize, socket: &mut tcp::Socket, escuchar: bool) {
     }
     let drive_err = {
         let sess = guard.as_mut().unwrap();
-        drive(sess, socket).err()
+        PILA_SESION.con(|| drive(sess, socket)).err()
     };
     if let Some(e) = drive_err {
         crate::klogln!("ssh[{slot}]: sesión terminada ({e:?})");

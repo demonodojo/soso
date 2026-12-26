@@ -213,8 +213,41 @@ compilar, o regenera la imagen con `cargo xtask mkfs`.
 > **Nota:** la primera conexión puede avisar de una host key desconocida. La host key
 > del servidor se guardan en `/etc/ssh_host_key` (ed25519) y `/etc/ssh_host_mldsa`
 > (ML-DSA-65) dentro del disco y persisten entre reconstrucciones de la imagen si
-> no borras el disco de datos. Login opcional con ML-DSA: clave pública cruda de
-> 1952 bytes en `/etc/authorized_mldsa` (OpenSSH aún no genera `ssh-mldsa-65`).
+> no borras el disco de datos. Las claves autorizadas van crudas y una detrás de
+> otra, hasta 8 de cada tipo: `/etc/authorized_key` (ed25519, 32 bytes cada una) y
+> `/etc/authorized_mldsa` (ML-DSA-65, 1952 bytes). Se leen al arrancar; para
+> añadir una, `ssh --autorizar` (abajo).
+
+**Entrar en otra máquina desde soso.** `ssh` es también una orden de soso:
+
+```sh
+ssh --crear-clave                    # una vez: la identidad de esta máquina
+ssh ana@192.168.1.20                 # una shell
+ssh -p 2222 ana@servidor 'ls /tmp'   # una orden; sale con su código
+cat datos | ssh ana@servidor 'wc -c'
+```
+
+Entre dos soso todo es postcuántico: el intercambio de claves, la firma del
+servidor (`ssh-mldsa-65`) y la tuya. Con un OpenSSH se usa lo mejor que los dos
+entiendan, normalmente intercambio híbrido con ML-KEM y claves `ssh-ed25519`.
+
+- **Tu clave.** `--crear-clave` guarda la secreta en `/etc/ssh_id` y las dos
+  públicas en `/etc/ssh_id.pub`; `--ver-clave` las vuelve a enseñar. Lleva el
+  `.pub` a la otra máquina. Si es un soso, `ssh --autorizar FICHERO` y reiniciar;
+  si no, la línea `ssh-ed25519` va en su `~/.ssh/authorized_keys`. Sin clave
+  autorizada pide contraseña, si el servidor la admite (soso no).
+- **La clave del otro.** La primera vez enseña su huella y pregunta si es la
+  suya; la apunta en `/etc/ssh_conocidos`. Si un día es otra, no entra. Cuando
+  sepas por qué ha cambiado, `ssh --olvidar MAQUINA -p PUERTO`. En un guion,
+  donde no hay quien conteste, `--aceptar-nueva` acepta una desconocida, nunca
+  una que haya cambiado.
+- **Dentro de una shell remota**, Ctrl-C y compañía son para el otro lado. Si se
+  queda muda, `~.` al principio de una línea la corta.
+- `-t` y `-T` fuerzan o quitan la terminal; `-i` usa otra identidad; `-v` dice con
+  qué claves se ha entrado. Si falla la conexión y no la orden, sale con 255.
+
+No hay reenvío de puertos, agente de claves ni `~/.ssh/config`. Las claves
+secretas de OpenSSH no sirven aquí: cada soso tiene la suya.
 
 ### 2b. Red en hardware real (ethernet Realtek y WiFi Intel)
 

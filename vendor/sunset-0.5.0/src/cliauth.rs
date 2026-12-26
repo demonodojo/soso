@@ -37,6 +37,10 @@ pub(crate) struct CliAuth {
     /// Not set false if the server rejects auth.
     try_password: bool,
 
+    /// PARCHE soso: si el servidor admite contraseña, según su última
+    /// negativa. Sin esto se pide una que no va a servir.
+    offers_password: bool,
+
     /// Set to false if hook.next_authkey() returns None.
     try_pubkey: bool,
 
@@ -50,6 +54,7 @@ impl Default for CliAuth {
             state: AuthState::Unstarted,
             username: String::new(),
             try_password: true,
+            offers_password: false,
             try_pubkey: true,
             allow_rsa_sha2: false,
         }
@@ -180,6 +185,8 @@ impl CliAuth {
         parse_ctx.cli_auth_type = None;
         // TODO: look at existing self.state, handle the failure.
         self.state = AuthState::Idle;
+        self.offers_password =
+            failure.methods.has_algo(SSH_AUTHMETHOD_PASSWORD)?;
 
         if self.try_pubkey && failure.methods.has_algo(SSH_AUTHMETHOD_PUBLICKEY)? {
             return Ok(DispatchEvent::CliEvent(event::CliEventId::Pubkey));
@@ -222,7 +229,7 @@ impl CliAuth {
     ) -> Result<DispatchEvent> {
         let Some(key) = key else {
             self.try_pubkey = false;
-            if self.try_password {
+            if self.try_password && self.offers_password {
                 return Ok(DispatchEvent::CliEvent(CliEventId::Password));
             }
             return error::NoAuthMethods.fail();

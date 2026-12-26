@@ -739,6 +739,20 @@ impl<'a, CS: CliServ> Runner<'a, CS> {
         Ok(())
     }
 
+    /// PARCHE soso: el servidor rechazó el canal o el programa pedido.
+    pub fn is_channel_rejected(&self, chan: &ChanHandle) -> bool {
+        self.conn.channels.rejected(chan.0)
+    }
+
+    /// PARCHE soso: anuncia que no se mandarán más datos por el canal
+    /// (RFC 4254 §5.3). Se sigue recibiendo. Repetirlo no hace nada.
+    pub fn channel_eof(&mut self, chan: &ChanHandle) -> Result<()> {
+        let mut s = self.traf_out.sender(&mut self.keys);
+        self.conn.channels.eof(chan.0, &mut s)?;
+        self.wake();
+        Ok(())
+    }
+
     /// Send a terminal window size change report.
     ///
     /// Only call on a client session with a pty
