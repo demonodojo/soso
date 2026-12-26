@@ -300,7 +300,7 @@ mod tests {
 
     fn fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
         let mut device=MemBlockDevice::new(18);
-        let key=DataKey::generate(DEVICE,1).unwrap();
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
         let geometry=Geometry::new(device.block_count()).unwrap().slots();
         let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[42;4096]);
         let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry,1).unwrap();
