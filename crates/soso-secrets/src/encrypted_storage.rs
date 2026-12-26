@@ -340,6 +340,43 @@ mod tests {
     }
 
     #[test]
+    fn multi_level_graph_rejects_aliasing_wrong_levels_and_duplicate_identity(){
+        for variant in 0..4 {
+            let mut device=MemBlockDevice::new(18);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let geometry=Geometry::new(18).unwrap().slots();
+            let a=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[1;4096]);
+            let b=initial_record(&mut device,&key,
+                context(Kind::Data,5,1,7,if variant==3{0}else{1}),&[2;4096]);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:a}],
+                geometry,1).unwrap();
+            let left=initial_record(&mut device,&key,context(Kind::Tree,6,1,0,1),&plain);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,
+                record:if variant==1{a}else{b}}],geometry,1).unwrap();
+            let right=initial_record(&mut device,&key,context(Kind::Tree,7,1,0,2),&plain);
+            let children=[Child{kind:Kind::Tree,owner:0,record:left},
+                Child{kind:Kind::Tree,owner:0,record:right}];
+            let plain=encode_node(Kind::Tree,if variant==2{2}else{1},&children,geometry,1).unwrap();
+            let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+            let plain=encode_bitmap_leaf(0,geometry,
+                &[if variant==1{0b11011111}else{0xff},0]).unwrap();
+            let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+            let root=RootCommitment{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+                geometry,previous:[0;32],tree,bitmap};
+            let bytes=root.encode().unwrap();
+            device.write_block(0,&wrap_root(&bytes)).unwrap();
+            let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let result=storage.verify_current(&key,10);
+            if variant==0 {
+                assert_eq!(result.unwrap().free_records(),2);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn exact_geometry_excludes_roots_and_prevents_overflow(){
         for n in [0,1,2,4,5,7,u64::MAX]{assert!(Geometry::new(n).is_err());}
         let g=Geometry::new(18).unwrap();
