@@ -835,6 +835,18 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
         Ok(mounted)
     }
+    /// Recover the externally authorized revision before exposing a
+    /// writable view. Never fall back to another slot or the ordinary
+    /// mount API if recovery fails. The caller must fence the filesystem
+    /// and journal against concurrent updates throughout this operation.
+    pub fn open_streaming_with_shared_journal(dev:D,limit:usize,
+        store:&mut impl crate::shared_policy::journal::PolicyJournal,
+        expected_volume:[u8;16])->Result<Self,FsError> {
+        let (_,policy)=crate::shared_policy::journal::recover(store,expected_volume)?;
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
+        Ok(mounted)
+    }
     /// Total and free 4 KiB blocks.
     pub fn space(&self) -> (u64, u64) { (self.0.block_count(), self.0.free_blocks()) }
     pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
