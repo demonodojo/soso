@@ -272,3 +272,209 @@ impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
     }
     fn flush_roots(&mut self)->Result<(),Error>{self.flush()}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{block::Kind,encrypted_graph::{encode_node,encode_bitmap_leaf}};
+    use block_dev::{BlockError,MemBlockDevice};
+
+    const DEVICE:[u8;16]=[3;16];
+    const BINDING:[u8;32]=[4;32];
+
+    fn context(kind:Kind,slot:u64,generation:u64,owner:u64,logical:u64)->BlockContext{
+        BlockContext{device:DEVICE,key_epoch:1,generation,physical:slot,owner,logical,kind}
+    }
+
+    fn initial_record(device:&mut MemBlockDevice,key:&DataKey,c:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->RecordRef
+    {
+        let bytes=block::seal_block(key,c,plain).unwrap();
+        let start=Geometry::new(device.block_count()).unwrap().record_start(c.physical).unwrap();
+        let mut tail=[0;BLOCK_SIZE];
+        tail[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+        device.write_block(start,bytes[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+        device.write_block(start+1,&tail).unwrap();
+        RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+    }
+
+    fn fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(18);
+        let key=DataKey::generate(DEVICE,1).unwrap();
+        let geometry=Geometry::new(device.block_count()).unwrap().slots();
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry,1).unwrap();
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry,&[0b00011111,0]).unwrap();
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+        let root=RootCommitment{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+            geometry,previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    struct Authority { pin:RootPin,fail:u8 }
+    impl RootAuthority for Authority {
+        fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if old!=self.pin || self.fail==1{return Err(Error::Authentication);}
+            self.pin=next;
+            if self.fail==2{return Err(Error::Authentication);}
+            Ok(())
+        }
+    }
+
+    fn stage_next<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,old:RootCommitment,
+        graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(graph,key,context(Kind::Data,5,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],
+            old.geometry,2).unwrap();
+        let tree=storage.stage(graph,key,context(Kind::Tree,6,2,0,0),&plain).unwrap();
+        // Exactly the new graph, including both reserved root slots.
+        let plain=encode_bitmap_leaf(0,old.geometry,&[0b11100011,0]).unwrap();
+        let bitmap=storage.stage(graph,key,context(Kind::Bitmap,7,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    #[test]
+    fn exact_geometry_excludes_roots_and_prevents_overflow(){
+        for n in [0,1,2,4,5,7,u64::MAX]{assert!(Geometry::new(n).is_err());}
+        let g=Geometry::new(18).unwrap();
+        assert_eq!(g.slots(),10);
+        assert_eq!(g.record_capacity(),8);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(9).unwrap(),16);
+        assert_eq!(g.physical_cost(8).unwrap(),16);
+        for n in [0,1,10,u64::MAX]{assert!(g.record_start(n).is_err());}
+        assert!(g.physical_cost(9).is_err());
+        let g=Geometry::new(u64::MAX-1).unwrap();
+        assert_eq!(g.record_start(g.slots()-1).unwrap(),u64::MAX-3);
+    }
+
+    #[test]
+    fn publish_and_recover_exact_graph_after_ambiguous_authority_result(){
+        for fail in [0,1,2]{
+            let (mut device,key,old,pin)=fixture();
+            let original=device.clone();
+            let mut authority=Authority{pin,fail};
+            let next;
+            {
+                let mut storage=Storage::attach(&mut device,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.free_records(),5);
+                next=stage_next(&mut storage,&key,old,&graph,pin);
+                let result=storage.publish(&mut authority,&key,&graph,pin,next,10);
+                assert_eq!(result.is_ok(),fail==0);
+                assert!(storage.stage(&graph,&key,context(Kind::Data,8,2,7,1),&[9;4096]).is_err());
+            }
+            // Root slot A and all old record pairs have not been touched.
+            assert_eq!(&device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
+            assert_eq!(&device.data()[2*BLOCK_SIZE..8*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..8*BLOCK_SIZE]);
+            let current=authority.pin;
+            {
+                let mut storage=Storage::attach(&mut device,current).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.root(),if fail==1{old}else{next});
+                assert_eq!(graph.is_occupied(4),fail==1);
+                assert_eq!(graph.is_occupied(5),fail!=1);
+            }
+            if fail!=1 {
+                let mut rollback=original.clone();
+                assert!(Storage::attach(&mut rollback,current).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn corrupted_records_wrong_geometry_and_legacy_are_rejected(){
+        let (device,key,_,pin)=fixture();
+        for offset in [2*BLOCK_SIZE,3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE-1,
+            3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE] {
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,10).is_err());
+        }
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(b"SOSOFS12");
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+        let mut resized=device.clone();
+        resized.grow_to_blocks(20);
+        assert!(Storage::attach(&mut resized,pin).is_err());
+        let mut limited=device.clone();
+        let mut storage=Storage::attach(&mut limited,pin).unwrap();
+        assert!(storage.verify_current(&key,9).is_err());
+        let mut occupied=device.clone();
+        let mut storage=Storage::attach(&mut occupied,pin).unwrap();
+        let graph=storage.verify_current(&key,10).unwrap();
+        assert!(storage.stage(&graph,&key,context(Kind::Data,4,2,7,0),&[0;4096]).is_err());
+        drop(storage);
+        assert_eq!(occupied.data(),device.data());
+    }
+
+    struct CutDevice { device:MemBlockDevice,fail_at:usize,writes:usize }
+    impl BlockDevice for CutDevice {
+        fn block_count(&self)->u64{self.device.block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{self.device.read_block(b,buf)}
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.writes+=1;
+            if self.writes==self.fail_at {
+                let mut old=[0;BLOCK_SIZE];
+                self.device.read_block(b,&mut old)?;
+                old[..BLOCK_SIZE/2].copy_from_slice(&buf[..BLOCK_SIZE/2]);
+                self.device.write_block(b,&old)?;
+                return Err(BlockError::Io);
+            }
+            self.device.write_block(b,buf)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    }
+
+    #[test]
+    fn partial_record_or_root_write_preserves_current_graph(){
+        for fail_at in [1,2,7]{
+            let (device,key,old,pin)=fixture();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut storage=Storage::attach(&mut cut,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                if fail_at<=2 {
+                    assert!(storage.stage(&graph,&key,context(Kind::Data,5,2,7,0),&[43;4096]).is_err());
+                    assert!(storage.verify_current(&key,10).is_err());
+                }else{
+                    let next=stage_next(&mut storage,&key,old,&graph,pin);
+                    assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+                }
+            }
+            assert_eq!(authority.pin,pin);
+            let mut recovered=Storage::attach(&mut cut,pin).unwrap();
+            assert_eq!(recovered.verify_current(&key,10).unwrap().root(),old);
+        }
+    }
+
+    #[test]
+    fn authenticated_but_incorrect_bitmap_or_orphan_stage_cannot_publish(){
+        for orphan in [false,true]{
+            let (mut device,key,old,pin)=fixture();
+            let mut authority=Authority{pin,fail:0};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            let next=if orphan {
+                let next=stage_next(&mut storage,&key,old,&graph,pin);
+                storage.stage(&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
+                next
+            } else {
+                let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00110111,0]).unwrap();
+                let bitmap=storage.stage(&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
+                RootCommitment{generation:2,previous:pin.digest,bitmap,..old}
+            };
+            assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+            assert_eq!(authority.pin,pin);
+        }
+    }
+}
