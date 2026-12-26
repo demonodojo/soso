@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+pub mod encrypted_storage;
 
 use aes_gcm::{Aes256Gcm,Nonce,Tag,aead::{AeadInPlace,KeyInit}};
 use hkdf::Hkdf;
@@ -1015,7 +1016,7 @@ pub mod block {
             Ok(out)
         }
 
-        fn decode(bytes:&[u8])->Result<Self,Error> {
+        pub(crate) fn decode(bytes:&[u8])->Result<Self,Error> {
             if bytes.len()!=ROOT_BYTES {return Err(Error::InvalidEnvelope);}
             let root=Self {
                 device:bytes[16..32].try_into().unwrap(),
