@@ -1142,6 +1142,31 @@ impl<D: BlockDevice> RestrictedV12<D> {
         })
     }
 
+    /// Actual physical availability for the global CoW allocator, not a
+    /// logical quota or the sum of per-root limits.
+    pub fn allocatable_blocks(&self)->Result<u64,FsError> {
+        self.0.allocatable_blocks()
+    }
+
+    /// Trusted experimental mount-local reservation of physical headroom.
+    /// All allocation paths must leave at least this many reusable blocks.
+    /// Explicit administrative release is required to spend the reserve.
+    /// It is not persisted, not a guarantee of contiguous extents, and
+    /// must not be exposed as a container option or production policy.
+    pub fn set_global_capacity_reserve(&mut self,blocks:Option<u64>)->Result<(),FsError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io);}
+        if blocks.is_some_and(|n|n>0) {
+            if self.0.conversion.is_some() {return Err(FsError::ReadOnly);}
+            if blocks.unwrap()>self.0.allocatable_blocks()? {return Err(FsError::NoSpace);}
+        }
+        self.0.global_capacity_reserve=blocks.filter(|&n|n>0);
+        Ok(())
+    }
+
+    pub fn global_capacity_reserve(&self)->Option<u64> {
+        self.0.global_capacity_reserve
+    }
+
     /// Trusted volume-wide work limit; never configurable by a container.
     /// Cumulative successful allocations are charged even if freed before
     /// commit, so repeated tree rewrites cannot evade this ceiling.
@@ -5608,6 +5633,47 @@ mod tests {
         fs.mounted_remove(11,id,"/a",true,0).unwrap();
         fs.mounted_create(11,id,"/b",None,0o755,0o022,0).unwrap();
         assert_eq!(fs.mounted_storage_usage(11,1024).unwrap().inode_items,2);
+    }
+
+    #[test]
+    fn v12_global_capacity_reserve_applies_to_all_writers() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/upper/file",b"old",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        for (namespace,path) in [(11,"/upper"),(12,"/other")] {
+            let root=fs.prepare_overlay_roots(id,path,&["/base"],0).unwrap();
+            let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+            assert!(fs.publish_overlay_spawn(namespace,id,candidate,&[]).unwrap());
+        }
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let fd=fs.open_mounted_mutating_descriptor(owner,id,"/file",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let available=fs.allocatable_blocks().unwrap();
+        fs.set_global_capacity_reserve(Some(available)).unwrap();
+        assert_eq!(fs.set_global_capacity_reserve(Some(available+1)),Err(FsError::NoSpace));
+        assert_eq!(fs.global_capacity_reserve(),Some(available));
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_create(11,id,"/blocked",None,0o755,0o022,0).is_err());
+        assert!(fs.mounted_create(12,id,"/blocked",None,0o755,0o022,0).is_err());
+        assert!(fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new",0).is_err());
+        assert!(fs.authorized(id,0o022).create("/host-blocked",b"new",0,0o600,false).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // Only the trusted administrator can release the protected floor.
+        fs.set_global_capacity_reserve(None).unwrap();
+        fs.mounted_create(12,id,"/allowed",None,0o755,0o022,0).unwrap();
+        fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new",0).unwrap();
+        fs.close_descriptor(owner,fd,id).unwrap();
     }
 
     #[test]
