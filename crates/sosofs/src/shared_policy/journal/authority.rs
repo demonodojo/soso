@@ -388,6 +388,61 @@ pub mod nv_extend {
             Ok(anchor)
         }
 
+        /// Calculate the exact initial commitment for independent offline
+        /// authorization. A trusted provisioning process must authenticate
+        /// the initial TPM digest and the resulting commitment separately
+        /// from disk. This operation does not read or modify the TPM.
+        pub fn prepare_initial(&self, initial: [u8;32], signed: &SignedAnchor)
+            -> Result<[u8;32], FsError>
+        {
+            let anchor = self.verify_anchor(signed)?;
+            if initial == [0;32] || anchor.revision != 1 || anchor.slot != 0 {
+                return Err(FsError::Corrupt);
+            }
+            Ok(Candidate { previous: initial, signed: signed.clone() }
+                .commitment(&self.binding, &self.hash))
+        }
+
+        /// Explicit first publication on an already provisioned, written
+        /// NV_EXTEND index. The unique nonzero initial digest and exact
+        /// commitment must be pinned in independent trusted provisioning;
+        /// never derive them from disk or use this as a recovery fallback.
+        /// This does not define/clear the index or set its authorization.
+        pub fn provision_initial(&mut self, initial: [u8;32],
+            authorized_commitment: [u8;32], signed: &SignedAnchor)
+            -> Result<(), FsError>
+        {
+            let result = (|| {
+                if self.fenced { return Err(FsError::ReadOnly); }
+                let commitment = self.prepare_initial(initial, signed)?;
+                if authorized_commitment == [0;32] || commitment != authorized_commitment
+                    || self.nv.read_authenticated()? != initial {
+                    return Err(FsError::Corrupt);
+                }
+                // A failed pre-extend attempt can stage the same exact
+                // independently authorized genesis again. Never overwrite
+                // a live anchor, even when both disk slots are missing.
+                let candidate = Candidate { previous: initial, signed: signed.clone() };
+                let bytes = candidate.encode();
+                self.disk.write_slot(0, &bytes)?;
+                self.disk.flush()?;
+                if self.disk.read_slot(0)?.as_deref() != Some(bytes.as_slice()) {
+                    return Err(FsError::Corrupt);
+                }
+                let expected = candidate.result(&self.binding, &self.hash);
+                if self.nv.extend_once(initial, commitment)? != expected {
+                    return Err(FsError::Corrupt);
+                }
+                let (confirmed, recovered) = self.recover()?;
+                if confirmed != expected || &recovered != signed {
+                    return Err(FsError::Corrupt);
+                }
+                Ok(())
+            })();
+            if result.is_err() { self.fenced = true; }
+            result
+        }
+
         fn recover(&mut self) -> Result<([u8;32], SignedAnchor), FsError> {
             if self.fenced { return Err(FsError::ReadOnly); }
             let current = self.nv.read_authenticated()?;
@@ -519,6 +574,51 @@ pub mod nv_extend {
             let current = candidate.result(&BINDING, &sha256);
             (Nv { current, fail: 0, writes: 0 },
                 Disk { slots: [Some(candidate.encode()), None], fail: 0 }, old)
+        }
+
+        #[test]
+        fn genesis_is_explicit_pinned_and_recovers_after_ambiguous_extend() {
+            let initial = [37;32];
+            let old = signed(1,0);
+            let mut nv = Nv { current: initial, fail: 0, writes: 0 };
+            let mut disk = Disk { slots: [None,None], fail: 0 };
+            let commitment;
+            {
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                commitment=store.prepare_initial(initial,&old).unwrap();
+                assert!(store.prepare_initial([0;32],&old).is_err());
+                assert!(store.prepare_initial(initial,&signed(2,1)).is_err());
+                // Normal recovery never provisions an empty region.
+                assert!(store.read_current().is_err());
+                assert!(store.provision_initial(initial,commitment,&old).is_err());
+            }
+            assert_eq!(nv.writes,0);
+            {
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                assert!(store.provision_initial(initial,[3;32],&old).is_err());
+            }
+            assert_eq!(nv.writes,0);
+            disk.fail=1;
+            {
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                assert!(store.provision_initial(initial,commitment,&old).is_err());
+            }
+            assert_eq!(nv.writes,0);
+            disk.fail=0;
+            nv.fail=2;
+            {
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                assert!(store.provision_initial(initial,commitment,&old).is_err());
+                assert!(store.provision_initial(initial,commitment,&old).is_err());
+            }
+            assert_eq!(nv.writes,1);
+            nv.fail=0;
+            {
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                assert_eq!(store.read_current().unwrap(),old);
+                assert!(store.provision_initial(initial,commitment,&old).is_err());
+            }
+            assert_eq!(nv.writes,1);
         }
 
         #[test]
