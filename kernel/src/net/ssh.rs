@@ -382,6 +382,11 @@ pub fn elegir_listener(states: &[(usize, tcp::State)]) -> Option<usize> {
     None
 }
 
+/// Firmar el saludo y verificar al cliente con ML-DSA no cabe en la pila del
+/// kernel (ver `task::pila`), y lo primero lo elige cualquiera que conecte,
+/// antes de identificarse. `net::poll` es de uno en uno: basta con una.
+static PILA_SESION: task::pila::Guardada = task::pila::Guardada::new();
+
 /// Avanza la sesión SSH usando `socket` como transporte. Llamada desde
 /// `net::poll` con el socket TCP del puerto 22 ya poll-eado por la iface.
 pub fn poll(slot: usize, socket: &mut tcp::Socket, escuchar: bool) {
@@ -426,7 +431,7 @@ pub fn poll(slot: usize, socket: &mut tcp::Socket, escuchar: bool) {
     }
     let drive_err = {
         let sess = guard.as_mut().unwrap();
-        drive(sess, socket).err()
+        PILA_SESION.con(|| drive(sess, socket)).err()
     };
     if let Some(e) = drive_err {
         crate::klogln!("ssh[{slot}]: sesión terminada ({e:?})");

@@ -745,6 +745,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// The kernel advances a session on a 1 MiB stack because the ML-DSA steps
+    /// do not fit in its own. They must leave a quarter of it free, built
+    /// without optimizing, as the kernel does (`cargo xtask check`).
+    #[test]
+    fn mldsa65_fits_in_the_stack_of_a_session() {
+        extern crate std;
+        fn on<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|s| std::thread::Builder::new().stack_size(768 * 1024)
+                .spawn_scoped(s, f).unwrap().join().unwrap())
+        }
+        let msg = Msg(b"kex-hash-bytes");
+        let key = on(|| SignKey::mldsa65_from_seed(&[7; 32]));
+        let pk = on(|| key.pubkey());
+        let sig = on(|| key.sign(&msg).expect("sign"));
+        on(|| SigType::Mldsa65.verify(&pk, &msg, &(&sig).into()).expect("verify"));
+    }
+
     #[test]
     fn mldsa65_sign_verify_roundtrip() {
         let key = SignKey::generate(KeyType::Mldsa65, None).expect("gen");
