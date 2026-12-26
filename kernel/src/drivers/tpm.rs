@@ -18,6 +18,12 @@ impl FifoIo for MmioFifo {
     fn pause(&mut self) {crate::arch::tsc::spin_us(50);}
 }
 
+impl tpm::crb::CrbIo for MmioFifo {
+    fn write32(&mut self,reg:u16,value:u32) {
+        unsafe {core::ptr::write_volatile((self.base+u64::from(reg)) as *mut u32,value)}
+    }
+}
+
 /// Boot BSP only, after ACPI discovery and TSC calibration. No driver
 /// instance or raw TPM access is published to userspace.
 pub(crate) fn probe() {
@@ -44,7 +50,24 @@ pub(crate) fn probe() {
                 Err(e)=>crate::klogln!("tpm: FIFO probe failed: {:?}",e),
             }
         }
-        Ok(Interface::Crb{control})=>crate::klogln!("tpm: CRB detected at {:#x}; transport pending",control),
+        Ok(Interface::Crb{control})=>{
+            // Only the fixed locality-zero PC Client MMIO profile.
+            // Never follow arbitrary firmware-provided buffer addresses.
+            let base=tpm::FIFO_FIXED_BASE;
+            if control!=base+0x40 || !crate::arch::tsc::ready() {
+                crate::klogln!("tpm: CRB probe unsupported resource or clock");
+                return;
+            }
+            crate::mm::ensure_mmio_mapped(base,tpm::LOCALITY_BYTES);
+            let mut io=MmioFifo{base:crate::mm::phys_to_virt(base).as_u64()};
+            let mut response=[0;64];
+            let result=tpm::crb::probe(&mut io,&mut response,2_000_000,50_000)
+                .and_then(|n|tpm::verify_family(&response[..n]));
+            match result {
+                Ok(())=>crate::klogln!("tpm: TPM 2.0 CRB GetCapability OK"),
+                Err(e)=>crate::klogln!("tpm: CRB probe failed: {:?}",e),
+            }
+        }
         Ok(Interface::Unsupported{method})=>crate::klogln!("tpm: unsupported ACPI start method {}",method),
         Err(e)=>crate::klogln!("tpm: invalid ACPI TPM2 table: {:?}",e),
     }
