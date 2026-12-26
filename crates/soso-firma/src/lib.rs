@@ -167,6 +167,34 @@ pub fn verify_quota_anchor(record: &[u8], signature: &[u8], keys: &[Vec<u8>]) ->
         keys.iter().any(|key| signed_by(key, &msg, signature)))
 }
 
+/// A secret envelope authorization is not a program or quota signature.
+/// The record includes the specific provisioning binding and envelope digest.
+pub const SECRET_MANIFEST_BYTES:usize=144;
+const SECRET_DOMAIN:&[u8]=b"soso: secret envelope authorization v1\0";
+
+pub fn secret_manifest_message(record:&[u8])->Option<Vec<u8>> {
+    if record.len()!=SECRET_MANIFEST_BYTES || &record[..8]!=b"SOSOSM01"
+        || record[8..10]!=[1,0] || record[10..16]!=[0;6]
+        || record[16..32]==[0;16] || record[32..64]==[0;32]
+        || record[64..72]==[0;8] || !matches!(&record[72..76],[1,0,0,0]|[2,0,0,0])
+        || record[76..80]!=[0;4] || record[80..112]==[0;32]
+        || record[112..144]==[0;32] {
+        return None;
+    }
+    let mut out=Vec::with_capacity(SECRET_DOMAIN.len()+SECRET_MANIFEST_BYTES);
+    out.extend_from_slice(SECRET_DOMAIN);
+    out.extend_from_slice(record);
+    Some(out)
+}
+
+/// A dedicated provisioning keyring is mandatory; neither signature alone
+/// authorizes a record. The caller must independently enforce freshness.
+/// The ML-DSA STACK contract applies here too.
+pub fn verify_secret_manifest(record:&[u8],signature:&[u8],keys:&[Vec<u8>])->bool {
+    secret_manifest_message(record).is_some_and(|msg|
+        keys.iter().any(|key|signed_by(key,&msg,signature)))
+}
+
 /// Public keys in hexadecimal, separated by commas. All of them or none.
 pub fn parse_keys(text: &str) -> Option<Vec<Vec<u8>>> {
     text.split(',').filter(|k| !k.is_empty()).map(|k| {
