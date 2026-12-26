@@ -127,6 +127,127 @@ mod tests {
         }
     }
     #[test]
+    fn bootstrap_publication_recovers_only_external_current_pin_after_cuts() {
+        use crate::custody::{self, Binding, BootstrapPin, Root, RECORD_BYTES,
+            publication::{CustodySlots, Manager, RootProvider, SignedEnvelope}};
+        struct Provider {
+            current: Option<(Zeroizing<[u8;32]>,BootstrapPin)>,
+            fail: u8,
+            commits: usize,
+        }
+        impl RootProvider for Provider {
+            fn current(&mut self)->Result<Option<(Root,BootstrapPin)>,Error> {
+                self.current.as_ref().map(|(root,pin)| {
+                    Ok((Root::import(Zeroizing::new(**root))?,*pin))
+                }).transpose()
+            }
+            fn compare_exchange(&mut self,old:Option<BootstrapPin>,root:Root,next:BootstrapPin)
+                ->Result<(),Error>
+            {
+                if self.current.as_ref().map(|(_,pin)|*pin)!=old || self.fail==1 {
+                    return Err(Error::Authentication);
+                }
+                self.current=Some((root.into_secret(),next));
+                self.commits+=1;
+                if self.fail==2 {return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        struct Slots { bytes:[[u8;RECORD_BYTES];2], fail:u8 }
+        impl CustodySlots for Slots {
+            fn read(&mut self,slot:u8)->Result<[u8;RECORD_BYTES],Error> {
+                let mut bytes=*self.bytes.get(slot as usize).ok_or(Error::InvalidEnvelope)?;
+                if self.fail==3 && slot==1 { bytes[0]^=1; }
+                Ok(bytes)
+            }
+            fn write(&mut self,slot:u8,record:&[u8;RECORD_BYTES])->Result<(),Error> {
+                let dst=self.bytes.get_mut(slot as usize).ok_or(Error::InvalidEnvelope)?;
+                if self.fail==1 {
+                    dst[..32].copy_from_slice(&record[..32]);
+                    return Err(Error::Authentication);
+                }
+                *dst=*record;
+                Ok(())
+            }
+            fn flush(&mut self)->Result<(),Error> {
+                if self.fail==2 {return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        let seed=[7;SEED_BYTES];
+        let public=crate::public_key(&seed).unwrap();
+        let context=Context{device:[9;16],recipient:digest(&public),
+            revision:1,purpose:Purpose::TpmNvAuth};
+        let binding=Binding{context,provisioning:[4;32],root_epoch:1};
+        let envelope=crate::seal(&public,context,&[42;SECRET_BYTES]).unwrap();
+        let manifest=Manifest::for_envelope(context,binding.provisioning,&envelope)
+            .unwrap().encode().unwrap();
+        let (key,sig)=sign(&manifest);
+        let keys=[key];
+        let bundle=SignedEnvelope{manifest:&manifest,signature:&sig,envelope:&envelope,keys:&keys};
+        for (disk_fail,provider_fail) in [(0,0),(1,0),(2,0),(3,0),(0,1),(0,2)] {
+            let root=Root::generate().unwrap();
+            let record=custody::seal_seed(&root,binding,&seed).unwrap();
+            let pin=BootstrapPin{binding,manifest_digest:digest(&manifest),custody_digest:digest(&record)};
+            let mut provider=Provider{current:None,fail:0,commits:0};
+            let mut slots=Slots{bytes:[[0;RECORD_BYTES];2],fail:0};
+            {
+                let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+                assert!(manager.recover(&bundle).is_err());
+                // Ordinary boot failure must not become implicit provisioning.
+                assert!(manager.provision(root,pin,&record,&bundle).is_err());
+            }
+            let root=Root::generate().unwrap();
+            let record=custody::seal_seed(&root,binding,&seed).unwrap();
+            let pin=BootstrapPin{custody_digest:digest(&record),..pin};
+            {
+                let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+                manager.provision(root,pin,&record,&bundle).unwrap();
+                assert_eq!(&manager.recover(&bundle).unwrap().1[..],&[42;SECRET_BYTES]);
+            }
+            let old_slots=slots.bytes;
+            provider.fail=provider_fail;
+            slots.fail=disk_fail;
+            {
+                let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+                let result=manager.rotate(pin,&bundle);
+                if disk_fail==0 && provider_fail==0 {
+                    assert_eq!(result.unwrap().binding.root_epoch,2);
+                } else {
+                    assert!(result.is_err());
+                    assert!(manager.recover(&bundle).is_err());
+                    assert!(manager.rotate(pin,&bundle).is_err());
+                }
+            }
+            assert_eq!(slots.bytes[0],old_slots[0]);
+            let committed=disk_fail==0 && provider_fail!=1;
+            assert_eq!(provider.commits,if committed {2} else {1});
+            provider.fail=0;
+            slots.fail=0;
+            let selected;
+            {
+                let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+                let (actual,auth)=manager.recover(&bundle).unwrap();
+                assert_eq!(&auth[..],&[42;SECRET_BYTES]);
+                assert_eq!(actual.binding.root_epoch,if committed {2} else {1});
+                selected=actual;
+            }
+            if committed {
+                let current_slots=slots.bytes;
+                slots.bytes=old_slots;
+                {
+                    let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+                    assert!(manager.recover(&bundle).is_err());
+                }
+                slots.bytes=current_slots;
+            }
+            let mut manager=Manager::new(&mut provider,&mut slots,context.device,binding.provisioning).unwrap();
+            assert_eq!(manager.rotate(selected,&bundle).unwrap().binding.root_epoch,
+                selected.binding.root_epoch+1);
+        }
+    }
+
+    #[test]
     fn nv_bootstrap_requires_exact_external_pin_and_both_signatures() {
         use crate::custody::{Binding, BootstrapPin, Root, recover_nv_auth, seal_seed};
         fn root() -> Root { Root::import(Zeroizing::new([12;32])).unwrap() }
