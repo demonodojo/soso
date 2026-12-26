@@ -1,6 +1,16 @@
 // TODO
+#[cfg(not(feature = "client-window"))]
 pub const DEFAULT_WINDOW: usize = 1000;
+#[cfg(not(feature = "client-window"))]
 pub const DEFAULT_MAX_PACKET: usize = 1000;
+
+// PARCHE soso: con 1000 bytes de ventana una descarga da un paquete por ida y
+// vuelta. Los búferes de `alloc` admiten paquetes de SSH_MAX_PACKET, y sólo hay
+// uno en memoria a la vez, así que la ventana no cuesta memoria.
+#[cfg(feature = "client-window")]
+pub const DEFAULT_WINDOW: usize = 1 << 20;
+#[cfg(feature = "client-window")]
+pub const DEFAULT_MAX_PACKET: usize = 32768;
 
 /// Maximum SSH packet size, from RFC4253.
 ///

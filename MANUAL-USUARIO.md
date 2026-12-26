@@ -213,8 +213,41 @@ compilar, o regenera la imagen con `cargo xtask mkfs`.
 > **Nota:** la primera conexión puede avisar de una host key desconocida. La host key
 > del servidor se guardan en `/etc/ssh_host_key` (ed25519) y `/etc/ssh_host_mldsa`
 > (ML-DSA-65) dentro del disco y persisten entre reconstrucciones de la imagen si
-> no borras el disco de datos. Login opcional con ML-DSA: clave pública cruda de
-> 1952 bytes en `/etc/authorized_mldsa` (OpenSSH aún no genera `ssh-mldsa-65`).
+> no borras el disco de datos. Las claves autorizadas van crudas y una detrás de
+> otra, hasta 8 de cada tipo: `/etc/authorized_key` (ed25519, 32 bytes cada una) y
+> `/etc/authorized_mldsa` (ML-DSA-65, 1952 bytes). Se leen al arrancar; para
+> añadir una, `ssh --autorizar` (abajo).
+
+**Entrar en otra máquina desde soso.** `ssh` es también una orden de soso:
+
+```sh
+ssh --crear-clave                    # una vez: la identidad de esta máquina
+ssh ana@192.168.1.20                 # una shell
+ssh -p 2222 ana@servidor 'ls /tmp'   # una orden; sale con su código
+cat datos | ssh ana@servidor 'wc -c'
+```
+
+Entre dos soso todo es postcuántico: el intercambio de claves, la firma del
+servidor (`ssh-mldsa-65`) y la tuya. Con un OpenSSH se usa lo mejor que los dos
+entiendan, normalmente intercambio híbrido con ML-KEM y claves `ssh-ed25519`.
+
+- **Tu clave.** `--crear-clave` guarda la secreta en `/etc/ssh_id` y las dos
+  públicas en `/etc/ssh_id.pub`; `--ver-clave` las vuelve a enseñar. Lleva el
+  `.pub` a la otra máquina. Si es un soso, `ssh --autorizar FICHERO` y reiniciar;
+  si no, la línea `ssh-ed25519` va en su `~/.ssh/authorized_keys`. Sin clave
+  autorizada pide contraseña, si el servidor la admite (soso no).
+- **La clave del otro.** La primera vez enseña su huella y pregunta si es la
+  suya; la apunta en `/etc/ssh_conocidos`. Si un día es otra, no entra. Cuando
+  sepas por qué ha cambiado, `ssh --olvidar MAQUINA -p PUERTO`. En un guion,
+  donde no hay quien conteste, `--aceptar-nueva` acepta una desconocida, nunca
+  una que haya cambiado.
+- **Dentro de una shell remota**, Ctrl-C y compañía son para el otro lado. Si se
+  queda muda, `~.` al principio de una línea la corta.
+- `-t` y `-T` fuerzan o quitan la terminal; `-i` usa otra identidad; `-v` dice con
+  qué claves se ha entrado. Si falla la conexión y no la orden, sale con 255.
+
+No hay reenvío de puertos, agente de claves ni `~/.ssh/config`. Las claves
+secretas de OpenSSH no sirven aquí: cada soso tiene la suya.
 
 ### 2b. Red en hardware real (ethernet Realtek y WiFi Intel)
 
@@ -1057,6 +1090,11 @@ su SHA-256, figura en la política que lleva compilada:
 | `halt`, `reboot` | `Shutdown` | la shell, sola |
 
 `SystemUpdate`, `ModelStore` y `Shutdown` sólo se conceden a root.
+
+`soso-update` se admite además si lleva la firma de soso, aunque el kernel no
+conozca ese binario: así se puede arreglar por el catálogo sin cambiar de
+kernel. Si `capa` lo deniega, `soso-pkg actualizar soso-update` instala uno
+firmado.
 
 En un disco con SosoFS v12, `soso-llm` lanzado a mano sin `capa` no ve la GPU
 y calcula en la CPU. Para usarla:
@@ -1974,6 +2012,12 @@ una instalación existente puedes incorporarlo al gestor con
 `soso-pkg actualizar soso-update`. Esto actualiza el cliente; las releases del
 sistema siguen aplicando kernel y rootfs mediante la transacción OTA recuperable.
 
+`comprobar` y `aplicar` miran antes si el catálogo tiene un `soso-update` más
+nuevo y te preguntan si quieres instalarlo; si aceptas, sigue la versión nueva
+con la misma orden. Sin nadie que conteste (un guion, o una orden suelta por
+SSH) sólo avisan; `--cliente-nuevo` lo acepta sin preguntar. Con `--local` no se
+mira, salvo que indiques un catálogo con `--catalogo DIR`.
+
 Sin `--forzar`, `aplicar` sólo instala una versión mayor, la misma release
 cuando algo instalado no coincide con ella (la repone) o la misma versión
 republicada con una fecha posterior a la tuya. Si la release es más antigua, o
@@ -2081,8 +2125,9 @@ dice en qué punto está y `soso-update convertir --cancelar` retira la petició
 si aún no has reiniciado.
 
 No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
-se puede volver a v11**, y por ahora v12 no tiene GPU, audio ni gestión de
-modelos. Hace falta además soso instalado en un NVMe. En las instalaciones
+se puede volver a v11**, y por ahora sólo se ha probado en QEMU, sin una GPU
+NVIDIA real. Con v12, algunas órdenes piden permiso con `capa` (GPU, modelos,
+audio y actualizaciones); cada apartado lo indica. Hace falta además soso instalado en un NVMe. En las instalaciones
 antiguas la partición del sistema no está alineada a 4 KiB: la máquina la alinea
 primero y reinicia una vez más. Para eso necesita tanto espacio libre como datos
 haya en el sistema (los modelos no cuentan); si no lo hay, lo dice en
@@ -2104,6 +2149,10 @@ reboot
 La máquina reinicia sola un par de veces mientras instala. Si la versión nueva
 no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla;
 `soso-update revertir` todavía no existe en v12.
+
+En v12 sólo se instala un kernel firmado por soso. Y antes de dar por buena una
+versión nueva, el arranque de prueba comprueba que con ella se podría volver a
+actualizar; si no, se deshace.
 
 **Mientras hay una actualización armada.** Desde que `aplicar` guarda la copia
 de vuelta atrás y hasta que reinicias, los programas y bibliotecas del sistema

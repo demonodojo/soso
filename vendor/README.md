@@ -64,3 +64,16 @@ variante `Req::ExitStatus` estaba comentada. Se añade esa variante,
 servidor; error `BadUsage` en un cliente). El `exec` del servidor SSH de soso
 lo manda antes de `channel_done`, así `ssh soso 'orden'` sale con el código de
 la orden y no con 255.
+
+### PARCHE soso: lo que le faltaba al cliente (2026-12-25)
+
+Para `/bin/ssh` (`user/soso-ssh`, `crates/soso-ssh-core`):
+
+- `Runner::channel_eof`: mandar el fin de la entrada (`orden | ssh …`).
+- `Runner::is_channel_rejected`: el servidor no abrió el canal o no quiso
+  lanzar el programa. Antes se ignoraba y el cliente esperaba para siempre;
+  para saberlo, `shell`/`exec`/`subsystem` piden respuesta (`want_reply`).
+- `cliauth`: tras agotar las claves sólo se pide contraseña si el servidor
+  la admite.
+- Feature `client-window`: ventana de 1 MiB y paquetes de 32 KiB en vez de
+  1000 bytes. El kernel no la activa.

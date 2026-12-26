@@ -210,6 +210,21 @@ pub(crate) fn host_test_batches() -> &'static [HostTestBatch] {
             std: true,
         },
         HostTestBatch {
+            label: "soso-firma",
+            pkgs: &["soso-firma"],
+            std: false,
+        },
+        HostTestBatch {
+            label: "espfat-core",
+            pkgs: &["espfat-core"],
+            std: true,
+        },
+        HostTestBatch {
+            label: "soso-ssh-core",
+            pkgs: &["soso-ssh-core"],
+            std: false,
+        },
+        HostTestBatch {
             label: "soso-pkg-core",
             pkgs: &["soso-pkg-core"],
             std: true,
@@ -295,6 +310,10 @@ fn run_host(root: &Path, fallos: &Arc<Mutex<u32>>) {
             *fallos.lock().unwrap() += 1;
         }
     }
+    if !sunset_stack_test(root) {
+        eprintln!("check: falló host (pila de ML-DSA en sunset)");
+        *fallos.lock().unwrap() += 1;
+    }
     // Keep local checks independent of Docker. The Linux Actions runner
     // must compare both profiles against Compose v2, even without a daemon.
     if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
@@ -309,6 +328,19 @@ fn run_host(root: &Path, fallos: &Arc<Mutex<u32>>) {
         }
     }
     aviso_transcripcion_4way(root);
+}
+
+/// The vendored SSH crate is outside the workspace, and its own profile
+/// optimizes: the kernel builds it at level 0, where ML-DSA takes the most stack.
+fn sunset_stack_test(root: &Path) -> bool {
+    Command::new("cargo")
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("target/sunset"))
+        .env("CARGO_PROFILE_DEV_OPT_LEVEL", "0")
+        .args(["test", "--locked", "--manifest-path", "vendor/sunset-0.5.0/Cargo.toml",
+            "--features", "std,mldsa,mlkem", "--lib", "mldsa65"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// `transcripcion_real` sale «ok» cuando se salta por falta de captura, así que

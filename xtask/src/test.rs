@@ -931,6 +931,18 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_exec_ordenes(key, port)
             });
         });
+        filter.if_step(sid, "ssh: cliente", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "ssh: cliente, crear y autorizar clave", || {
+                ssh_cliente_clave(key, port)
+            });
+            // Las claves autorizadas se leen al arrancar.
+            if let Err(e) = reiniciar_guest_sys(&mut qemu, slot) {
+                println!("      [{sid}] reinicio para «ssh: cliente»: {e}");
+            }
+            report.paso_ssh_sys(&mut qemu, slot, sid, "ssh: cliente, de soso a soso", || {
+                ssh_cliente_entra(key, port)
+            });
+        });
         filter.if_step(sid, "NET5: external TCP backlog", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "NET5: external TCP backlog", || {
                 let forwarded = slot.llm_host_port.ok_or("NET5 missing host forward")?;
@@ -2671,6 +2683,47 @@ pub(crate) fn ssh_exec(
     let _ = escritor.join();
     let salida = lector.join().map_err(|_| "lector de ssh paniqueó".to_string())?;
     Ok((estado.code().unwrap_or(-1), salida))
+}
+
+/// Lanza algo en el guest y mira cómo acaba y qué dice.
+fn guest_dice(key: &Path, port: u16, orden: &str, entrada: &[u8], codigo: i32, dice: &[&str]) -> Result<Vec<u8>, String> {
+    let (c, out) = ssh_exec(key, port, orden, entrada, Duration::from_secs(180))?;
+    let texto = String::from_utf8_lossy(&out);
+    match dice.iter().find(|d| !texto.contains(**d)) {
+        None if c == codigo => Ok(out),
+        falta => Err(format!("`{orden}`: código {c} (se esperaba {codigo}), falta {falta:?}, dijo {:?}",
+            texto.chars().take(1500).collect::<String>())),
+    }
+}
+
+fn ssh_cliente_clave(key: &Path, port: u16) -> Result<(), String> {
+    // Puede venir de un reintento con la clave ya creada.
+    let _ = ssh_exec(key, port, "ssh --crear-clave", b"", Duration::from_secs(120))?;
+    guest_dice(key, port, "ssh --ver-clave", b"", 0, &["ssh-mldsa-65 AAAA", "ssh-ed25519 AAAA", "SHA256:"])?;
+    guest_dice(key, port, "ssh --crear-clave", b"", 255, &["ya hay una clave"])?;
+    guest_dice(key, port, "ssh --autorizar /etc/ssh_id.pub", b"", 0, &["ssh-mldsa-65", "ssh-ed25519"])?;
+    guest_dice(key, port, "ssh --autorizar /etc/ssh_id.pub", b"", 0, &["Ya podía entrar"])?;
+    Ok(())
+}
+
+/// El guest entra en sí mismo dando la vuelta por el puerto que QEMU abre en
+/// el host: dos soso de verdad, con ML-DSA-65 en los dos sentidos.
+fn ssh_cliente_entra(key: &Path, port: u16) -> Result<(), String> {
+    let otro = format!("-p {port} soso@10.0.2.2");
+    let _ = ssh_exec(key, port, &format!("ssh --olvidar 10.0.2.2 -p {port}"), b"", Duration::from_secs(60))?;
+    // Nadie que conteste: no se fía ni lo apunta.
+    guest_dice(key, port, &format!("ssh {otro} 'echo hola'"), b"", 255, &["Primera vez", "no me fío"])?;
+    guest_dice(key, port, &format!("ssh -v --aceptar-nueva {otro} 'echo des; exit 5'"), b"", 5,
+        &["servidor comprobado con ssh-mldsa-65", "dentro con ssh-mldsa-65", "des\n"])?;
+    // Ya la conoce, y los datos van y vuelven enteros.
+    let datos: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let vuelta = guest_dice(key, port, &format!("ssh {otro} cat"), &datos, 0, &[])?;
+    if vuelta != datos { return Err(format!("cat: volvieron {} B de {}", vuelta.len(), datos.len())); }
+    // Una shell con terminal.
+    guest_dice(key, port, &format!("ssh -t {otro}"), b"echo la-shell\nexit\n", 0, &["la-shell"])?;
+    // Un puerto cerrado se dice, no se espera.
+    guest_dice(key, port, "ssh -p 1 soso@10.0.2.2 true", b"", 255, &["no contesta"])?;
+    Ok(())
 }
 
 fn ssh_exec_ordenes(key: &Path, ssh_port: u16) -> Result<(), String> {
@@ -7577,6 +7630,9 @@ fn run_usb_scenario(
         guest,
     };
 
+    // La primera orden de vaciado del guest es un fsync de esta imagen: recién
+    // escrita, el disco del CI tardó más de los 5 s que espera el driver.
+    std::fs::File::open(live).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", live.display()))?;
     let mut qemu = lanzar_qemu(&slot).map_err(|e| e.to_string())?;
 
     if let Err(e) = esperar_en_fichero(serial, "sosh —", Duration::from_secs(180)) {

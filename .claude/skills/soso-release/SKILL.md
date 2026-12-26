@@ -28,8 +28,20 @@ Ver docs/PLAN-SOSOFS-V12-ROG.md. Mantener el flujo normal v11.
 | Nueva versión, sin matiz | `cargo xtask release --bump --publish` (patch) |
 | Minor o major | `--bump minor` o `--bump major` |
 | Publicar el número que ya está en `VERSION` | `cargo xtask release --publish` |
+| Publicar el borrador que preparó CI | `cargo xtask release-firmar` |
 
 Desde la raíz del repo.
+
+## Firma
+
+El kernel y `soso-update` van firmados y la contraseña se escribe en una
+terminal: `pkg-publicar`, `release --publish` y `release-firmar` los lanza el
+usuario, no tú. CI no tiene la clave: al pasar `check` en `main` con una
+`VERSION` sin publicar deja un **borrador** sin firmar. No lo publiques a mano
+en GitHub. Las claves privadas y su contraseña no se piden, leen ni copian.
+
+Si la release se para por paquetes sin publicar: `cargo xtask pkg-publicar`,
+commit «paquetes: …» y repetir.
 
 ## Qué hace
 

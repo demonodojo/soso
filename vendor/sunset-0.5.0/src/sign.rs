@@ -62,7 +62,7 @@ use digest::Digest;
 // we assume a max 40 character username here.
 /// Auth and KEX messages fit here; ML-DSA signs the same SSH-serialized blob.
 #[cfg(feature = "mldsa")]
-const MAX_MLDSA65_SIG_MSG: usize = 512;
+const MAX_MLDSA65_SIG_MSG: usize = 4096;
 
 const MAX_ED25519_SIG_MSG: usize = 1
     + 4
@@ -212,7 +212,9 @@ impl SigType {
         let mut enc_pk = EncodedVerifyingKey::<MlDsa65>::default();
         enc_pk.copy_from_slice(&k.key.0);
         let vk = MlDsaVerifyingKey::decode(&enc_pk);
-        let mut buf = [0u8; MAX_MLDSA65_SIG_MSG];
+        // PARCHE soso: el mensaje de entrada lleva dentro la clave
+                // pública (1952 bytes); en el montón, no en la pila.
+                let mut buf = alloc::vec![0u8; MAX_MLDSA65_SIG_MSG];
         let l = sshwire::write_ssh(&mut buf, msg).map_err(|_| Error::BadSig)?;
         MlDsaVerifier::verify(&vk, &buf[..l], &sig).map_err(|_| Error::BadSig)
     }
@@ -579,7 +581,9 @@ impl SignKey {
         let sig: OwnedSig = match self {
             #[cfg(feature = "mldsa")]
             SignKey::Mldsa65(k) => {
-                let mut buf = [0u8; MAX_MLDSA65_SIG_MSG];
+                // PARCHE soso: el mensaje de entrada lleva dentro la clave
+                // pública (1952 bytes); en el montón, no en la pila.
+                let mut buf = alloc::vec![0u8; MAX_MLDSA65_SIG_MSG];
                 let l = sshwire::write_ssh(&mut buf, msg)?;
                 let sig = MlDsaSigner::try_sign(k, &buf[..l]).map_err(|_| Error::bug())?;
                 let enc = sig.encode();
@@ -743,6 +747,23 @@ pub(crate) mod tests {
         fn enc(&self, s: &mut dyn crate::sshwire::SSHSink) -> crate::sshwire::WireResult<()> {
             self.0.enc(s)
         }
+    }
+
+    /// The kernel advances a session on a 1 MiB stack because the ML-DSA steps
+    /// do not fit in its own. They must leave a quarter of it free, built
+    /// without optimizing, as the kernel does (`cargo xtask check`).
+    #[test]
+    fn mldsa65_fits_in_the_stack_of_a_session() {
+        extern crate std;
+        fn on<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|s| std::thread::Builder::new().stack_size(768 * 1024)
+                .spawn_scoped(s, f).unwrap().join().unwrap())
+        }
+        let msg = Msg(b"kex-hash-bytes");
+        let key = on(|| SignKey::mldsa65_from_seed(&[7; 32]));
+        let pk = on(|| key.pubkey());
+        let sig = on(|| key.sign(&msg).expect("sign"));
+        on(|| SigType::Mldsa65.verify(&pk, &msg, &(&sig).into()).expect("verify"));
     }
 
     #[test]

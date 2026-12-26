@@ -1249,6 +1249,17 @@ pub fn esperar(lista: &mut [u32], plazo_ms: u64) -> Result<u64, i64> {
     if r < 0 { Err(r) } else { Ok(r as u64) }
 }
 
+/// `write` con plazo en ms (`SYS_WRITE_TIMEOUT`): `EAGAIN` si en ese tiempo no
+/// cabe nada en el socket; con `0` no duerme.
+pub fn write_timeout(fd: u64, buf: &[u8], plazo_ms: u64) -> i64 {
+    syscall4(abi::SYS_WRITE_TIMEOUT, fd, buf.as_ptr() as u64, buf.len() as u64, plazo_ms)
+}
+
+/// Permisos de un fichero. En una raíz que no los guarda, `ENOSYS`.
+pub fn chmod(path: &str, modo: u32) -> i64 {
+    syscall4(abi::SYS_CHMOD, path.as_ptr() as u64, path.len() as u64, modo as u64, 0)
+}
+
 /// Direcciones `[local, remota]` de un socket TCP (`SYS_TCP_ADDRS`).
 pub fn tcp_addrs(fd: u64) -> Result<[abi::SockAddr; 2], i64> {
     let mut out = [abi::SockAddr { addr: [0; 4], port: 0, _pad: 0 }; 2];

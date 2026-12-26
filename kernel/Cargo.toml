@@ -110,6 +110,7 @@ gptdisk = { path = "../crates/gptdisk" }
 soso-resize-core = { path = "../crates/soso-resize-core" }
 soso-log-core = { path = "../crates/soso-log-core" }
 espfat-core = { path = "../crates/espfat-core" }
+soso-firma = { path = "../crates/soso-firma" }
 soso-update-core = { path = "../crates/soso-update-core", default-features = false, features = ["txn"] }
 # Sólo `identity` + `record`. El resto del crate (manifest, pack, transacción)
 # no hace falta aquí y el tamaño del kernel no es gratis: ver U2 en
@@ -192,6 +193,30 @@ opt-level = 3
 opt-level = 3
 # La pila TCP/IP: cada trama pasa por ella (checksums, reensamblado, copias).
 [profile.dev.package.smoltcp]
+opt-level = 3
+
+# Comprobar la firma de un programa o de un kernel: SHA-512 y SHAKE de megas,
+# ML-DSA-65 y Ed25519. Sin optimizar tarda unas cincuenta veces más, y un
+# `soso-update` de 2 MB paraba segundos una CPU emulada.
+[profile.dev.package.soso-firma]
+opt-level = 3
+[profile.dev.package.soso-update-core]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.sponge-cursor]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
 opt-level = 3
 
 [profile.release]

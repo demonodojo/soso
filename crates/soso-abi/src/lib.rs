@@ -144,13 +144,15 @@ pub const SYS_WAITPID: u64 = 112;
 pub const SYS_WRITE_TIMEOUT: u64 = 113;
 /// `(fd)` → `1` si el descriptor es una terminal (consola del proceso o
 /// maestro de PTY), `0` si no. Un fd cerrado o fuera de rango no es error:
-/// también devuelve `0`, como `isatty(3)`.
+/// también devuelve `0`, como `isatty(3)`. Tampoco es terminal la consola de una
+/// orden suelta por SSH sin pty: es un tubo.
 pub const SYS_ISATTY: u64 = 114;
 /// `(lista, n, plazo_ms)`: duerme hasta que alguna de las `n` entradas `u32` de
 /// `lista` esté lista o venza el plazo (`0` = sólo mirar; `u64::MAX` = sin
 /// plazo). Cada entrada es un fd o [`ESPERAR_ENTRADA`] (la cola de
 /// `input_poll`). Listo = leer no se bloquearía: datos, fin de flujo, conexión
-/// pendiente en un listener, o un PTY sin nadie vivo al otro lado. Al volver,
+/// pendiente en un listener, una tecla en la terminal del proceso, o un PTY sin
+/// nadie vivo al otro lado. Al volver,
 /// el kernel pone [`ESPERAR_LISTO`] en las entradas listas y devuelve cuántas
 /// hay (`0` = venció el plazo). Un fd que no sirve cuenta como listo. Syscall
 /// nuevo (no sube `ABI_VERSION`).
@@ -323,6 +325,10 @@ pub struct UdpRecv {
     /// Entrada: cuánto esperar, en ms.
     pub plazo_ms: u64,
 }
+/// Cuántas claves de cada tipo lee el servidor SSH de `/etc/authorized_key` y
+/// `/etc/authorized_mldsa` (una detrás de otra, al arrancar).
+pub const SSH_MAX_AUTORIZADAS: usize = 8;
+
 /// Entrada de `SYS_ESPERAR` que espera a la cola de entrada (teclado/ratón).
 pub const ESPERAR_ENTRADA: u32 = 0x7fff_ffff;
 /// Marca que el kernel pone en una entrada lista de `SYS_ESPERAR`.

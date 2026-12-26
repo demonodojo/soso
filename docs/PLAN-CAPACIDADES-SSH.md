@@ -111,6 +111,14 @@ lo contrario.
   (`ModelStore`), `soso-voz` (`Audio`, `Gpu`), `halt` y `reboot` (`Shutdown`).
   La shell pide `Shutdown` sólo al lanzar esos dos. `SystemUpdate`,
   `ModelStore` y `Shutdown` se deniegan si quien pide no es uid 0.
+- **Firma (2026-12-24):** atar `soso-update` a su kernel por digest impedía
+  arreglarlo por el catálogo. Ahora el kernel lo admite por digest o por firma
+  (`crates/soso-firma`: Ed25519 y ML-DSA-65, valen sólo las dos juntas), con
+  nombre, capacidades y versión dentro de lo firmado, y nunca más de lo que
+  `FIRMADOS` permite. Las claves públicas van compiladas en el kernel; quien
+  pudiera instalar cualquier kernel podría cambiarlas, así que `arm_a2` exige
+  que el siguiente también venga firmado y sea de la versión anunciada. No
+  protege de quien tenga la máquina delante: eso es Secure Boot.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle
