@@ -171,10 +171,129 @@ pub fn transmit(io:&mut impl FifoIo,command:&[u8],out:&mut [u8],timeout_us:u64,m
     io.write8(ACCESS,REQUEST_USE);
     let result=access(io,&mut b,ACCESS_VALID|ACTIVE)
         .and_then(|_|exchange(io,&mut b,command,out));
-    if io.read8(ACCESS)&(ACCESS_VALID|ACTIVE)==(ACCESS_VALID|ACTIVE){
+    let a=io.read8(ACCESS);
+    if a!=0xff && a&(ACCESS_VALID|ACTIVE)==(ACCESS_VALID|ACTIVE){
         // Abort/return ready and relinquish only our requested locality.
         io.write8(STS,READY);
         io.write8(ACCESS,ACTIVE);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const RESPONSE:[u8;27]=[
+        0x80,1,0,0,0,27,0,0,0,0,0,0,0,0,6,0,0,0,1,0,0,1,0,b'2',b'.',b'0',0,
+    ];
+    fn table(method:u32,base:u64)->[u8;52] {
+        let mut t=[0;52];
+        t[..4].copy_from_slice(b"TPM2");
+        t[4..8].copy_from_slice(&52u32.to_le_bytes());
+        t[40..48].copy_from_slice(&base.to_le_bytes());
+        t[48..52].copy_from_slice(&method.to_le_bytes());
+        t[9]=0u8.wrapping_sub(t.iter().fold(0u8,|s,&v|s.wrapping_add(v)));
+        t
+    }
+    #[test]
+    fn discovery_rejects_bad_tables_and_distinguishes_interfaces(){
+        assert_eq!(discover(&table(6,0)),Ok(Interface::Fifo{base:FIFO_FIXED_BASE}));
+        assert_eq!(discover(&table(6,0xfed5_0000)),Ok(Interface::Fifo{base:0xfed5_0000}));
+        assert_eq!(discover(&table(7,0xfed4_0040)),Ok(Interface::Crb{control:0xfed4_0040}));
+        assert_eq!(discover(&table(8,0xfed4_0040)),Ok(Interface::Unsupported{method:8}));
+        assert_eq!(discover(&table(6,3)),Err(Error::Malformed));
+        let mut bad=table(6,0);
+        bad[40]^=1;
+        assert_eq!(discover(&bad),Err(Error::Malformed));
+        assert_eq!(discover(&bad[..51]),Err(Error::Malformed));
+    }
+    struct Mock {
+        active:bool,ready:bool,go:bool,blocked:bool,
+        burst:u16,now:u64,command:[u8;22],written:usize,
+        response:[u8;27],read:usize,go_count:usize,released:usize,
+    }
+    impl Mock {
+        fn new()->Self{Self{active:false,ready:false,go:false,blocked:false,
+            burst:3,now:0,command:[0;22],written:0,response:RESPONSE,read:0,
+            go_count:0,released:0}}
+    }
+    impl FifoIo for Mock {
+        fn read8(&mut self,reg:u16)->u8{
+            match reg {
+                ACCESS=>ACCESS_VALID|if self.active{ACTIVE}else{0},
+                FIFO=>{assert!(self.go);let b=self.response[self.read];self.read+=1;b},
+                _=>panic!("unexpected byte read"),
+            }
+        }
+        fn read32(&mut self,reg:u16)->u32{
+            match reg {
+                DID_VID=>0x1234_5678,
+                STS=>{
+                    let s=VALID|if self.go {
+                        if !self.blocked && self.read<self.response.len(){DATA}else{0}
+                    }else{(if self.ready{READY}else{0})|
+                        (if self.written<self.command.len(){EXPECT}else{0})};
+                    u32::from(s)|(u32::from(self.burst)<<8)
+                }
+                _=>panic!("unexpected word read"),
+            }
+        }
+        fn write8(&mut self,reg:u16,value:u8){
+            match (reg,value) {
+                (ACCESS,REQUEST_USE)=>self.active=true,
+                (ACCESS,ACTIVE)=>{self.active=false;self.released+=1;}
+                (STS,READY)=>{self.ready=true;self.go=false;}
+                (STS,GO)=>{assert_eq!(self.command,GET_FAMILY);self.go=true;self.go_count+=1;}
+                (FIFO,b)=>{self.command[self.written]=b;self.written+=1;}
+                _=>panic!("unexpected write"),
+            }
+        }
+        fn now_us(&self)->u64{self.now}
+        fn pause(&mut self){self.now+=1;}
+    }
+    #[test]
+    fn fifo_probe_honors_bursts_and_releases_locality(){
+        let mut io=Mock::new();
+        let mut out=[0;64];
+        let len=transmit(&mut io,&GET_FAMILY,&mut out,100,100).unwrap();
+        assert_eq!(len,27);
+        assert_eq!(verify_family(&out[..len]),Ok(()));
+        assert_eq!(io.go_count,1);
+        assert_eq!(io.released,1);
+        assert!(!io.active);
+    }
+    #[test]
+    fn fifo_timeout_and_malformed_response_never_resend_go(){
+        let mut out=[0;64];
+        let mut io=Mock::new();
+        io.blocked=true;
+        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,10,100),Err(Error::Timeout));
+        assert_eq!(io.go_count,1);
+        assert_eq!(io.released,1);
+        let mut io=Mock::new();
+        io.burst=0;
+        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,100,5),Err(Error::Timeout));
+        assert_eq!(io.go_count,0);
+        assert_eq!(io.released,1);
+        let mut io=Mock::new();
+        io.response[5]=65;
+        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,100,100),Err(Error::ResponseTooLarge));
+        assert_eq!(io.go_count,1);
+        assert_eq!(io.released,1);
+        let mut io=Mock::new();
+        io.active=true;
+        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,100,100),Err(Error::Protocol));
+        assert_eq!(io.released,0);
+    }
+    #[test]
+    fn family_parser_refuses_wrong_family_and_malformed_results(){
+        assert_eq!(verify_family(&RESPONSE),Ok(()));
+        let mut r=RESPONSE;
+        r[23]=b'1';
+        assert_eq!(verify_family(&r),Err(Error::Unsupported));
+        let mut r=RESPONSE;
+        r[18]=2;
+        assert_eq!(verify_family(&r),Err(Error::Protocol));
+        assert_eq!(verify_family(&[0x80,1,0,0,0,10,0,0,1,0]),Err(Error::Tpm(0x100)));
+    }
 }
