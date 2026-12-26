@@ -1,0 +1,14 @@
+[package]
+name = "soso-secrets"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Experimental post-quantum secret envelopes for trusted offline provisioning"
+
+[dependencies]
+ml-kem = { version = "=0.3.3", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+hkdf = { version = "0.12.4", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false }
+getrandom = "0.2"
