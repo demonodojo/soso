@@ -847,6 +847,34 @@ impl<D: BlockDevice> RestrictedV12<D> {
         crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
         Ok(mounted)
     }
+    /// Offline policy maintenance, with no live namespaces or descriptors.
+    /// The caller must exclusively own the filesystem device and journal
+    /// and keep all other writers fenced until this call succeeds. On any
+    /// error no writable view is returned, even after an ambiguous CAS.
+    /// This first profile permits additions and limit changes, not removal
+    /// or ownership transfer of existing quota roots.
+    pub fn update_shared_journal_offline(dev:D,limit:usize,
+        store:&mut impl crate::shared_policy::journal::PolicyJournal,
+        expected_volume:[u8;16],expected_revision:u64,
+        next:&crate::shared_policy::SharedVolumePolicy)->Result<Self,FsError> {
+        use crate::shared_policy::journal;
+        let (old,current)=journal::recover(store,expected_volume)?;
+        if old.revision!=expected_revision {return Err(FsError::Corrupt);}
+        for entry in current.entries() {
+            let index=next.entries().binary_search_by_key(&entry.root_inode,|e|e.root_inode)
+                .map_err(|_|FsError::ReadOnly)?;
+            if next.entries()[index].owner_uid!=entry.owner_uid {return Err(FsError::ReadOnly);}
+        }
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,current)?;
+        journal::publish(store,expected_volume,expected_revision,next,|candidate| {
+            // Validate actual committed contents, not a caller-provided
+            // usage estimate. No handle escapes if validation or publish fails.
+            mounted.0.shared_policy=None;
+            crate::permissions::restore_shared_policy(&mut mounted.0,candidate.clone())
+        })?;
+        Ok(mounted)
+    }
     /// Total and free 4 KiB blocks.
     pub fn space(&self) -> (u64, u64) { (self.0.block_count(), self.0.free_blocks()) }
     pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
