@@ -1,7 +1,7 @@
 //! Experimental encrypted volume layout, deliberately incompatible with
 //! v11/v12. Never mount or format this through the existing SosoFS driver.
-//! One immutable encrypted record owns two exclusive 4 KiB device blocks.
-//! No shared tag sectors or read-modify-write of committed neighbours.
+//! E1 uses exclusive pairs; E2 uses immutable 29-record groups with a
+//! shared tag block. No writes to any group reachable from a live root.
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
@@ -20,7 +20,8 @@ const TAG_BYTES:usize=block::RECORD_BYTES-block::PLAINTEXT_BYTES;
 const ROOT_END: usize = 8 + block::ROOT_BYTES;
 
 /// Geometry is expressed in record-slot identifiers, not device LBAs:
-/// 0/1 are the root slots, and slot >= 2 occupies two consecutive blocks.
+/// 0/1 are root slots; the authenticated layout maps other slots to pairs
+/// or a packed group with one sidecar.
 /// All addresses are relative to an already isolated volume device.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Geometry {
@@ -143,8 +144,8 @@ fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
 /// Storage adapter for a single transaction. Reattach against a newly
 /// authenticated pin after publication; cannot overwrite either root again
 /// with the same instance. Requires exclusive ownership of an isolated
-/// volume; allocation, authenticated graph validation and authority CAS
-/// are external. Does not select a root from the disk itself.
+/// volume and independently authenticated authority CAS. The adapter
+/// verifies allocation and the full reference graph before publication. Does not select a root from the disk itself.
 pub struct Storage<'a,D> {
     device:&'a mut D,
     geometry:Geometry,
@@ -224,9 +225,8 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         Ok(bytes)
     }
 
-    /// The caller must prove this slot is unreachable from the currently
-    /// committed root and all retained snapshots, and exclusively reserve
-    /// it before calling. This adapter does not prove that condition.
+    /// Private helper called only by stage, after checking the current
+    /// authenticated graph and entire group ownership.
     /// Writes only complete encrypted records; partial errors fence it.
     fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
         ->Result<(),Error>
