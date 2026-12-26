@@ -5285,9 +5285,33 @@ mod tests {
         assert!(fs.live_overlay_reservations().unwrap().is_empty());
         assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
-        // Simulate reboot with the external registry reloaded.
-        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
-            fs.0.into_device(),512,&registry,volume_id,1).unwrap();
+        // Simulate reboot through the journal-aware mount, with the
+        // independently selected revision and its full SHA-256 digest.
+        use crate::shared_policy::journal::{BlockPolicyJournal,PolicyAnchor,
+            PolicyAuthority,JOURNAL_BLOCKS};
+        struct TestAuthority(PolicyAnchor);
+        impl PolicyAuthority for TestAuthority {
+            fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{Ok(self.0)}
+            fn compare_exchange_anchor(&mut self,_:PolicyAnchor,_:PolicyAnchor)->Result<(),FsError>{
+                Err(FsError::ReadOnly)
+            }
+            fn sha256(&self,bytes:&[u8])->[u8;32]{soso_update_core::sha256(bytes)}
+        }
+        let mut authority=TestAuthority(PolicyAnchor{volume_id,revision:1,slot:0,
+            digest:soso_update_core::sha256(&registry)});
+        let mut journal_device=MemBlockDevice::new(JOURNAL_BLOCKS);
+        journal_device.data_mut()[..registry.len()].copy_from_slice(&registry);
+        let device=fs.0.into_device();
+        authority.0.digest[0]^=1;
+        {
+            let mut store=BlockPolicyJournal::new(&mut journal_device,&mut authority).unwrap();
+            assert!(matches!(RestrictedV12::open_streaming_with_shared_journal(
+                device.clone(),512,&mut store,volume_id),Err(FsError::Corrupt)));
+        }
+        authority.0.digest[0]^=1;
+        let mut store=BlockPolicyJournal::new(&mut journal_device,&mut authority).unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_journal(
+            device,512,&mut store,volume_id).unwrap();
         assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
             Err(AuthorizationError::Filesystem(FsError::NoSpace)));
         fs.authorized(id,0o022).replace("/volume/one",b"",0).unwrap();
