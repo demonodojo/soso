@@ -156,7 +156,7 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
     root:RootCommitment,max_slots:u64)->Result<VerifiedGraph,Error>
 {
     root.encode()?;
-    if root.geometry!=storage.geometry().slots() || root.geometry>max_slots {
+    if !key.matches_root(root) || root.geometry!=storage.geometry().slots() || root.geometry>max_slots {
         return Err(Error::InvalidContext);
     }
     let mut occupied=BTreeSet::new();
