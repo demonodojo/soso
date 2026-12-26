@@ -680,13 +680,13 @@ fn finish(pc: &Machine, disk: &Path, cut: &Path, trial: &Path, step: &dyn Fn(&st
         .map_err(|e| format!("fsck v12: {e:?}"))?;
     println!("      fsck v12: {} ficheros y directorios, {} bloques sin dueño", report.inodes, report.unreferenced_blocks);
     std::fs::remove_file(disk).map_err(|e| e.to_string())?;
-    for (image, name, what) in [(cut, "corte", "corte durante la conversión: vuelve solo a v11"),
-        (trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes")] {
+    for (image, name, what, result) in [(cut, "corte", "corte durante la conversión: vuelve solo a v11", "preparación interrumpida"),
+        (trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes", "arranque de prueba no llegó a acreditarse")] {
         pc.until_restart(image, &format!("{name}-vuelta"), &["V12_CONVERSION_UNDONE"])?;
         expect(image, State::Legacy, name)?;
         pc.session(image, &format!("{name}-v11"), "sosh —",
             &format!("cat {KEEP}\nls /var\nsoso-update estado"),
-            &["conservado", "no llegó a acreditarse"])?;
+            &["conservado", result])?;
         expect(image, State::Legacy, name)?;
         std::fs::remove_file(image).map_err(|e| e.to_string())?;
         step(what);

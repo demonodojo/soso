@@ -48,6 +48,14 @@ pub fn resume(root: &mut LiveRootDev) {
     match convert::roll_back(&mut disk) {
         Ok(generation) => {
             crate::println!("V12_CONVERSION_UNDONE generation={generation}");
+            let result = if state == State::Trying {
+                abi::CONVERSION_UNDONE_TRIAL
+            } else {
+                abi::CONVERSION_UNDONE_INTERRUPTED
+            };
+            if let Err(e) = record(&mut disk, &String::from_utf8_lossy(result)) {
+                crate::println!("V12_CONVERSION_RESULT_WRITE_FAILED: {e:?}");
+            }
             crate::arch::power::solicitar(true);
         }
         // Nothing was written. A complete v12 root whose v11 side is damaged is
