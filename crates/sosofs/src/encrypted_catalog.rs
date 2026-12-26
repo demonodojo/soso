@@ -3,7 +3,7 @@
 //! A containing authenticated tree must verify each referenced record
 //! before interpreting this payload. No mount, allocator or I/O here.
 
-use alloc::vec::Vec;
+use alloc::{collections::{BTreeMap,BTreeSet},vec::Vec};
 use crate::layout::{Key,InodePermissions,ITEM_PAYLOAD,DiskKey,FT_DIR,FT_FILE,FT_SYMLINK,
     KIND_INODE,KIND_DIRENT,KIND_EXTENT,NAME_MAX,SYMLINK_MAX,ROOT_INODE};
 use block_dev::BLOCK_SIZE;
@@ -142,6 +142,82 @@ pub fn decode_leaf(bytes:&[u8;BLOCK_SIZE],geometry:u64,generation:u64)->Result<V
     Ok(out)
 }
 
+/// Audit the namespace represented by leaves supplied in authenticated
+/// B+ order. Local leaf validation alone cannot detect missing inodes,
+/// directory cycles, duplicate names or incorrect hard-link counts.
+/// This does not read the extents or prove the B+ index itself.
+pub fn validate_namespace(items:&[Item],geometry:u64,generation:u64,
+    next_inode:u64)->Result<(),Error>
+{
+    if next_inode<=ROOT_INODE || generation==0 || geometry<4{return Err(Error::Invalid);}
+    let mut inodes=BTreeMap::new();
+    let mut names=BTreeSet::new();
+    let mut children:BTreeMap<u64,Vec<u64>>=BTreeMap::new();
+    let mut incoming:BTreeMap<u64,u32>=BTreeMap::new();
+    let mut extents=BTreeSet::new();
+    let mut slots=BTreeSet::new();
+    let mut previous=None;
+    for item in items{
+        item.encode(geometry,generation)?;
+        if previous.is_some_and(|p|p>=item.key) || item.key.inode>=next_inode{
+            return Err(Error::Invalid);
+        }
+        previous=Some(item.key);
+        if let Value::Inode{file_type,size,nlink,..}=&item.value{
+            if inodes.insert(item.key.inode,(*file_type,*size,*nlink)).is_some(){
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    if !matches!(inodes.get(&ROOT_INODE),Some((FT_DIR,_,1))){
+        return Err(Error::Invalid);
+    }
+    for item in items{
+        let &(kind,size,_)=inodes.get(&item.key.inode).ok_or(Error::Invalid)?;
+        match &item.value{
+            Value::Inode{..}=>{},
+            Value::Dirent{child,name}=>{
+                if kind!=FT_DIR || !inodes.contains_key(child)
+                    || !names.insert((item.key.inode,name.as_slice()))
+                {return Err(Error::Invalid);}
+                children.entry(item.key.inode).or_default().push(*child);
+                let n=incoming.entry(*child).or_default();
+                *n=n.checked_add(1).ok_or(Error::Invalid)?;
+            },
+            Value::Extent(r)=>{
+                if !matches!(kind,FT_FILE|FT_SYMLINK) || item.key.offset>=size
+                    || !slots.insert(r.slot) || !extents.insert((item.key.inode,item.key.offset))
+                {return Err(Error::Invalid);}
+            },
+        }
+    }
+    for (&ino,&(kind,_,nlink)) in &inodes{
+        let count=incoming.get(&ino).copied().unwrap_or(0);
+        if ino==ROOT_INODE{
+            if count!=0{return Err(Error::Invalid);}
+        }else if count!=nlink{
+            return Err(Error::Invalid);
+        }
+        if kind==FT_SYMLINK && !extents.contains(&(ino,0)){
+            return Err(Error::Invalid);
+        }
+    }
+
+    // Only directories can have children. Each non-root directory has
+    // exactly one parent, so reachability also rules out disconnected
+    // cycles. Regular files may have multiple links; sparse file holes
+    // are valid and no contiguous physical allocation is assumed.
+    let mut reached=BTreeSet::new();
+    let mut pending=Vec::new();
+    pending.push(ROOT_INODE);
+    while let Some(ino)=pending.pop(){
+        if !reached.insert(ino){continue;}
+        if let Some(list)=children.get(&ino){pending.extend(list.iter().copied());}
+    }
+    if reached.len()!=inodes.len(){return Err(Error::Invalid);}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +260,41 @@ mod tests {
         let mut changed=items.clone();
         changed[3].key.offset=1;
         assert!(encode_leaf(&changed,32,2).is_err());
+    }
+
+    #[test]
+    fn encrypted_catalog_checks_cross_leaf_namespace_and_allocation_identity(){
+        let items=fixture();
+        assert!(validate_namespace(&items,32,2,3).is_ok());
+        assert!(validate_namespace(&items,32,2,2).is_err());
+        let mut missing=items.clone();
+        missing.remove(2);
+        assert!(validate_namespace(&missing,32,2,3).is_err());
+        let mut wrong=items.clone();
+        if let Value::Inode{nlink,..}=&mut wrong[2].value{*nlink=2;}
+        assert!(validate_namespace(&wrong,32,2,3).is_err());
+        let mut duplicate=items.clone();
+        let mut alias=duplicate[1].clone();
+        alias.key.offset+=1;
+        duplicate.insert(2,alias);
+        assert!(validate_namespace(&duplicate,32,2,3).is_err());
+        let mut unreachable=items.clone();
+        unreachable.remove(1);
+        assert!(validate_namespace(&unreachable,32,2,3).is_err());
+        let mut out_of_file=items.clone();
+        out_of_file[3].key.offset=4096;
+        assert!(validate_namespace(&out_of_file,32,2,3).is_err());
+
+        // Valid hard link to a regular file, using the same inode and
+        // extent, rather than a second alias of its physical block.
+        let mut hardlink=items.clone();
+        let mut alias=hardlink[1].clone();
+        alias.key.offset=crate::layout::name_hash(b"other");
+        alias.value=Value::Dirent{child:2,name:b"other".to_vec()};
+        hardlink.push(alias);
+        if let Value::Inode{nlink,..}=&mut hardlink[2].value{*nlink=2;}
+        hardlink.sort_by_key(|i|i.key);
+        assert!(validate_namespace(&hardlink,32,2,3).is_ok());
     }
 
     #[test]
