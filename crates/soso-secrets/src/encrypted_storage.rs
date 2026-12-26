@@ -75,6 +75,7 @@ pub struct Storage<'a,D> {
     geometry:Geometry,
     fenced:bool,
     active:RootCommitment,
+    active_pin:RootPin,
     root_staged:bool,
     staged:BTreeMap<u64,Child>,
 }
@@ -83,7 +84,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     /// Attach only an already provisioned encrypted volume. The selected
     /// root must match the independent pin and exact current geometry.
     /// No legacy fallback and no implicit formatting.
-    pub fn attach(device:&'a mut D,pin:RootPin)->Result<Self,Error> {
+    pub fn attach_current(device:&'a mut D,authority:&mut impl RootAuthority)
+        ->Result<Self,Error>
+    {
+        Self::attach(device,authority.current()?)
+    }
+
+    /// Internal read-only selection helper. The caller must acquire the
+    /// external exclusive volume lease before reading the current pin.
+    fn attach(device:&'a mut D,pin:RootPin)->Result<Self,Error> {
         let geometry=Geometry::new(device.block_count())?;
         if pin.generation==0 {return Err(Error::InvalidContext);}
         let slot=(pin.generation-1)&1;
@@ -98,7 +107,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),root_staged:false,staged:BTreeMap::new()})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new()})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -166,13 +175,16 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
 
     /// Stage a new record in a verified free slot. Keep the current
     /// generation intact even when encryption or either write fails.
-    /// No slot may be staged twice in a transaction.
-    pub fn stage(&mut self,graph:&VerifiedGraph,key:&DataKey,context:BlockContext,
+    /// No slot may be staged twice in a transaction. The authority must
+    /// hold the same exclusive maintenance lease throughout attach,
+    /// stage, flush and publication, not just during individual CAS.
+    pub fn stage(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,
         plain:&[u8;block::PLAINTEXT_BYTES])->Result<RecordRef,Error>
     {
         let result=(|| {
             self.check()?;
-            if self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
+            if authority.current()?!=self.active_pin || self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
                 || graph.is_occupied(context.physical)
                 || self.staged.contains_key(&context.physical)
                 || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
@@ -201,7 +213,8 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     {
         let result=(|| {
             self.check()?;
-            if previous.root()!=self.active || self.root_staged {
+            if expected!=self.active_pin || authority.current()?!=self.active_pin
+                || previous.root()!=self.active || self.root_staged {
                 return Err(Error::Authentication);
             }
             // Reverify current ownership at the publication boundary.
@@ -326,16 +339,17 @@ mod tests {
         }
     }
 
-    fn stage_next<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,old:RootCommitment,
+    fn stage_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,
         graph:&VerifiedGraph,pin:RootPin)->RootCommitment
     {
-        let data=storage.stage(graph,key,context(Kind::Data,5,2,7,0),&[43;4096]).unwrap();
+        let data=storage.stage(authority,graph,key,context(Kind::Data,5,2,7,0),&[43;4096]).unwrap();
         let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],
             old.geometry,2).unwrap();
-        let tree=storage.stage(graph,key,context(Kind::Tree,6,2,0,0),&plain).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,6,2,0,0),&plain).unwrap();
         // Exactly the new graph, including both reserved root slots.
         let plain=encode_bitmap_leaf(0,old.geometry,&[0b11100011,0]).unwrap();
-        let bitmap=storage.stage(graph,key,context(Kind::Bitmap,7,2,0,0),&plain).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,7,2,0,0),&plain).unwrap();
         RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
     }
 
@@ -402,10 +416,10 @@ mod tests {
                 let mut storage=Storage::attach(&mut device,pin).unwrap();
                 let graph=storage.verify_current(&key,10).unwrap();
                 assert_eq!(graph.free_records(),5);
-                next=stage_next(&mut storage,&key,old,&graph,pin);
+                next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
                 let result=storage.publish(&mut authority,&key,&graph,pin,next,10);
                 assert_eq!(result.is_ok(),fail==0);
-                assert!(storage.stage(&graph,&key,context(Kind::Data,8,2,7,1),&[9;4096]).is_err());
+                assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[9;4096]).is_err());
             }
             // Root slot A and all old record pairs have not been touched.
             assert_eq!(&device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
@@ -424,6 +438,23 @@ mod tests {
                 assert!(Storage::attach(&mut rollback,current).is_err());
             }
         }
+    }
+
+    #[test]
+    fn stale_pin_cannot_stage_even_if_its_old_root_and_graph_authenticate(){
+        let (mut device,key,_,pin)=fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            // The caller lost freshness: no write is allowed with the
+            // still-authentic historical allocation bitmap.
+            authority.pin=RootPin{generation:2,digest:[9;32],..pin};
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,0),&[3;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
     }
 
     #[test]
@@ -446,9 +477,10 @@ mod tests {
         let mut storage=Storage::attach(&mut limited,pin).unwrap();
         assert!(storage.verify_current(&key,9).is_err());
         let mut occupied=device.clone();
-        let mut storage=Storage::attach(&mut occupied,pin).unwrap();
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut occupied,&mut authority).unwrap();
         let graph=storage.verify_current(&key,10).unwrap();
-        assert!(storage.stage(&graph,&key,context(Kind::Data,4,2,7,0),&[0;4096]).is_err());
+        assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,4,2,7,0),&[0;4096]).is_err());
         drop(storage);
         assert_eq!(occupied.data(),device.data());
     }
@@ -481,10 +513,10 @@ mod tests {
                 let mut storage=Storage::attach(&mut cut,pin).unwrap();
                 let graph=storage.verify_current(&key,10).unwrap();
                 if fail_at<=2 {
-                    assert!(storage.stage(&graph,&key,context(Kind::Data,5,2,7,0),&[43;4096]).is_err());
+                    assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,5,2,7,0),&[43;4096]).is_err());
                     assert!(storage.verify_current(&key,10).is_err());
                 }else{
-                    let next=stage_next(&mut storage,&key,old,&graph,pin);
+                    let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
                     assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
                 }
             }
@@ -502,12 +534,12 @@ mod tests {
             let mut storage=Storage::attach(&mut device,pin).unwrap();
             let graph=storage.verify_current(&key,10).unwrap();
             let next=if orphan {
-                let next=stage_next(&mut storage,&key,old,&graph,pin);
-                storage.stage(&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
+                let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
                 next
             } else {
                 let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00111111,0]).unwrap();
-                let bitmap=storage.stage(&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
+                let bitmap=storage.stage(&mut authority,&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
                 RootCommitment{generation:2,previous:pin.digest,bitmap,..old}
             };
             assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
