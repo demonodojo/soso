@@ -821,6 +821,20 @@ impl<D: BlockDevice> RestrictedV12<D> {
         })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
+
+    /// Experimental policy-aware mount. The trusted caller must load an
+    /// authenticated external registry and independently verify the real
+    /// device identity and policy revision. No writable view is returned
+    /// until all roots, owners and existing usage have been checked.
+    /// Never fall back to open_streaming if a required registry fails.
+    pub fn open_streaming_with_shared_policy(dev:D,limit:usize,registry:&[u8],
+        expected_volume:[u8;16],expected_revision:u64)->Result<Self,FsError> {
+        let policy=crate::shared_policy::SharedVolumePolicy::decode(
+            registry,expected_volume,expected_revision)?;
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
+        Ok(mounted)
+    }
     /// Total and free 4 KiB blocks.
     pub fn space(&self) -> (u64, u64) { (self.0.block_count(), self.0.free_blocks()) }
     pub fn verify_integrity(&mut self, limit: usize) -> Result<IntegrityReport, FsError> {
@@ -5142,6 +5156,60 @@ mod tests {
         fs.close_descriptor(reader,r,id).unwrap();
         fs.retire_overlay_namespace(1).unwrap();
         fs.retire_overlay_namespace(2).unwrap();
+    }
+
+    #[test]
+    fn v12_restored_shared_policy_survives_last_lease_and_reopen() {
+        use crate::permissions::{Identity,OverlayMountTable,SharedVolumeLimits,
+            AuthorizationError};
+        use crate::shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/upper","/volume"] {
+                view.create(p,b"",0,0o755,true).unwrap();
+            }
+            view.create("/volume/one",b"a",0,0o600,false).unwrap();
+            view.create("/volume/two",b"",0,0o600,false).unwrap();
+        }
+        let ino=editor.fs().resolve("/volume").unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let volume_id=[9;16];
+        let registry=SharedVolumePolicy::new(volume_id,1,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,limits}
+        ]).unwrap().encode().unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
+            editor.into_device(),512,&registry,volume_id,1).unwrap();
+        // No namespace has been created yet. A host mutation must still
+        // respect the policy and leave the committed tree unchanged.
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let mut bad=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        bad.add("/data",fs.prepare_shared_volume(id,"/volume",true).unwrap()
+            .with_shared_volume_limits(SharedVolumeLimits{data_blocks:2,..limits}).unwrap()).unwrap();
+        assert!(fs.admit_overlay_mounts(1,id,bad,&[]).is_err());
+        let mut table=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        table.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        // Simulate reboot with the external registry reloaded.
+        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
+            fs.0.into_device(),512,&registry,volume_id,1).unwrap();
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        fs.authorized(id,0o022).replace("/volume/one",b"",0).unwrap();
+        fs.authorized(id,0o022).replace("/volume/two",b"b",0).unwrap();
+        fs.verify_integrity(1024).unwrap();
     }
 
     #[test]
