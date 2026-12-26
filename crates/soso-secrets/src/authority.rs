@@ -99,3 +99,73 @@ pub fn open_authorized(selection:CurrentSelection,record:&[u8],signature:&[u8],
     let seed=custody.unlock_seed(m.context,m.binding)?;
     crate::open(&seed,m.context,m.envelope_digest,envelope)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::Signer as _;
+    use ml_dsa::{Keypair,KeyExport,MlDsa65,Seed};
+    fn sign(record:&[u8])->(Vec<u8>,Vec<u8>){
+        let msg=soso_firma::secret_manifest_message(record).unwrap();
+        let ed=ed25519_dalek::SigningKey::from_bytes(&[1;32]);
+        let mut seed=Seed::default();
+        seed.fill(2);
+        let pq=ml_dsa::SigningKey::<MlDsa65>::from_seed(&seed);
+        let sig:ml_dsa::Signature<MlDsa65>=signature::Signer::sign(&pq,&msg);
+        let mut public=Vec::from(ed.verifying_key().to_bytes());
+        public.extend_from_slice(pq.verifying_key().to_bytes().as_slice());
+        let mut out=Vec::from(ed.sign(&msg).to_bytes());
+        out.extend_from_slice(sig.encode().as_slice());
+        (public,out)
+    }
+    struct Custodian{calls:usize,fail:bool}
+    impl SeedCustody for Custodian{
+        fn unlock_seed(&mut self,_:Context,_:[u8;32])->Result<Zeroizing<[u8;SEED_BYTES]>,Error>{
+            self.calls+=1;
+            if self.fail{return Err(Error::Authentication);}
+            Ok(Zeroizing::new([7;SEED_BYTES]))
+        }
+    }
+    #[test]
+    fn verify_before_unlock_and_reject_historical_or_substituted_envelopes(){
+        let public=crate::public_key(&[7;SEED_BYTES]).unwrap();
+        let context=Context{device:[9;16],recipient:digest(&public),
+            revision:1,purpose:Purpose::TpmNvAuth};
+        let binding=[4;32];
+        let envelope=crate::seal(&public,context,&[42;SECRET_BYTES]).unwrap();
+        let m=Manifest::for_envelope(context,binding,&envelope).unwrap();
+        let record=m.encode().unwrap();
+        assert_eq!(Manifest::decode(&record).unwrap(),m);
+        let selection=CurrentSelection{context,binding,manifest_digest:digest(&record)};
+        let (key,sig)=sign(&record);
+        let keys=[key];
+        let mut custody=Custodian{calls:0,fail:false};
+        // Every rejection below occurs before touching private material.
+        let substitute=crate::seal(&public,context,&[3;SECRET_BYTES]).unwrap();
+        assert!(open_authorized(selection,&record,&sig,&substitute,&keys,&mut custody).is_err());
+        assert!(open_authorized(CurrentSelection{context:Context{revision:2,..context},..selection},
+            &record,&sig,&envelope,&keys,&mut custody).is_err());
+        assert!(open_authorized(CurrentSelection{binding:[5;32],..selection},
+            &record,&sig,&envelope,&keys,&mut custody).is_err());
+        assert!(open_authorized(CurrentSelection{manifest_digest:[8;32],..selection},
+            &record,&sig,&envelope,&keys,&mut custody).is_err());
+        assert!(open_authorized(selection,&record,&sig[..64],&envelope,&keys,&mut custody).is_err());
+        assert!(open_authorized(selection,&record,&sig,&envelope,&[],&mut custody).is_err());
+        let mut changed=sig.clone();
+        changed[64]^=1;
+        assert!(open_authorized(selection,&record,&changed,&envelope,&keys,&mut custody).is_err());
+        assert_eq!(custody.calls,0);
+        // A second fully valid signed record of the same revision cannot
+        // replace the precise digest selected by the trusted authority.
+        let replacement=Manifest::for_envelope(context,binding,&substitute).unwrap().encode().unwrap();
+        let (key2,sig2)=sign(&replacement);
+        assert!(open_authorized(selection,&replacement,&sig2,&substitute,&[key2],&mut custody).is_err());
+        assert_eq!(custody.calls,0);
+        assert_eq!(&open_authorized(selection,&record,&sig,&envelope,&keys,&mut custody).unwrap()[..],
+            &[42;SECRET_BYTES]);
+        assert_eq!(custody.calls,1);
+        custody.fail=true;
+        assert!(open_authorized(selection,&record,&sig,&envelope,&keys,&mut custody).is_err());
+        assert_eq!(custody.calls,2);
+    }
+}
