@@ -277,6 +277,36 @@ mod tests {
     }
 
     #[test]
+    fn secret_manifest_requires_both_signatures_and_its_own_domain() {
+        let mut r=[0;SECRET_MANIFEST_BYTES];
+        r[..8].copy_from_slice(b"SOSOSM01");
+        r[8]=1;
+        r[16..32].fill(7);
+        r[32..64].fill(8);
+        r[64]=1;
+        r[72]=1;
+        r[80..112].fill(9);
+        r[112..144].fill(10);
+        let keys=[public(1),public(2)];
+        let msg=secret_manifest_message(&r).unwrap();
+        let sig=signature(&msg,1,1);
+        assert!(verify_secret_manifest(&r,&sig,&keys));
+        assert!(!verify_secret_manifest(&r,&sig,&[public(3)]));
+        assert!(!verify_secret_manifest(&r,&signature(&msg,1,2),&keys));
+        assert!(!verify_secret_manifest(&r,&signature(&message(&r,&claim()),1,1),&keys));
+        for offset in [16,32,64,72,80,112,143] {
+            let mut changed=r;
+            changed[offset]^=1;
+            assert!(!verify_secret_manifest(&changed,&sig,&keys));
+        }
+        let mut bad=r;
+        bad[10]=1;
+        assert!(secret_manifest_message(&bad).is_none());
+        assert!(secret_manifest_message(&r[..143]).is_none());
+        assert!(!verify_secret_manifest(&r,&sig[..SIGNATURE-1],&keys));
+    }
+
+    #[test]
     fn one_algorithm_is_never_enough() {
         for (e, p) in [(1, 3), (3, 1), (1, 2), (2, 1)] {
             assert_eq!(verify(&sign(b"x", &claim(), e, p), &[public(1), public(2)]), None);
