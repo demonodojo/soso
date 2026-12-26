@@ -140,6 +140,27 @@ pub fn recover(store:&mut impl PolicyJournal,expected_volume:[u8;16])
     Ok((anchor,policy))
 }
 
+fn successor_for(store:&impl PolicyJournal,old:PolicyAnchor,next:&SharedVolumePolicy)
+    ->Result<(PolicyAnchor,Vec<u8>),FsError> {
+    if next.volume_id!=old.volume_id || old.revision.checked_add(1)!=Some(next.revision) {
+        return Err(FsError::Corrupt);
+    }
+    let bytes=next.encode()?;
+    let new=PolicyAnchor{volume_id:old.volume_id,revision:next.revision,
+        slot:1-old.slot,digest:store.sha256(&bytes)};
+    Ok((new,bytes))
+}
+
+/// Plan the exact canonical successor for external signing, without
+/// writing a slot or the authority. Publication later revalidates the
+/// current revision and filesystem; a plan is not a reservation.
+pub fn prepare_successor(store:&mut impl PolicyJournal,expected_volume:[u8;16],
+    expected_revision:u64,next:&SharedVolumePolicy)->Result<PolicyAnchor,FsError> {
+    let (old,_)=recover(store,expected_volume)?;
+    if old.revision!=expected_revision {return Err(FsError::Corrupt);}
+    successor_for(store,old,next).map(|(anchor,_)|anchor)
+}
+
 /// Stage the next revision in the inactive slot, flush and verify it, then
 /// publish via the independent authority. No writes to the active slot.
 /// The validation callback must check candidate ownership, root identity,
@@ -151,15 +172,9 @@ pub fn publish(store:&mut impl PolicyJournal,expected_volume:[u8;16],
     validate:impl FnOnce(&SharedVolumePolicy)->Result<(),FsError>)
     ->Result<PolicyAnchor,FsError> {
     let (old,_)=recover(store,expected_volume)?;
-    if old.revision!=expected_revision ||
-        next.volume_id!=expected_volume ||
-        old.revision.checked_add(1)!=Some(next.revision) {
-        return Err(FsError::Corrupt);
-    }
+    if old.revision!=expected_revision {return Err(FsError::Corrupt);}
+    let (new,bytes)=successor_for(store,old,next)?;
     validate(next)?;
-    let bytes=next.encode()?;
-    let new=PolicyAnchor{volume_id:expected_volume,revision:next.revision,
-        slot:1-old.slot,digest:store.sha256(&bytes)};
     store.write_slot(new.slot,&bytes)?;
     store.flush_slots()?;
     let readback=read_record(store,new.slot)?;
@@ -344,7 +359,12 @@ mod tests {
         assert_eq!(disk.anchor,initial);
         assert_eq!(disk.stable,original);
         assert!(disk.pending.is_none());
+        let planned=prepare_successor(&mut disk,ID,1,&policy(2)).unwrap();
+        assert_eq!(disk.anchor,initial);
+        assert_eq!(disk.stable,original);
+        assert!(disk.pending.is_none());
         let next=publish(&mut disk,ID,1,&policy(2),|_|Ok(())).unwrap();
+        assert_eq!(next,planned);
         assert_eq!(next.slot,1);
         assert_eq!(publish(&mut disk,ID,1,&policy(2),|_|Ok(())),Err(FsError::Corrupt));
         let next=publish(&mut disk,ID,2,&policy(3),|_|Ok(())).unwrap();
