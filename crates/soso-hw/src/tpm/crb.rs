@@ -42,8 +42,10 @@ fn wait(io:&mut impl CrbIo,b:&mut Budget,reg:u16,mask:u32,value:u32)->Result<(),
 fn local(io:&mut impl CrbIo)->Result<(),Error>{
     let s=io.read32(LOC_STATE);
     if s==u32::MAX{return Err(Error::Absent);}
+    let grant=io.read32(LOC_STS);
+    if grant==u32::MAX{return Err(Error::Absent);}
     if s&(LOC_VALID|LOC_ASSIGNED|LOC_NUMBER)!=(LOC_VALID|LOC_ASSIGNED) ||
-        io.read32(LOC_STS)&GRANTED==0 {return Err(Error::Protocol);}
+        grant&GRANTED==0 {return Err(Error::Protocol);}
     Ok(())
 }
 fn buffer(io:&mut impl CrbIo,size_reg:u16,addr_reg:u16)->Result<(u16,usize),Error>{
@@ -58,7 +60,8 @@ fn buffer(io:&mut impl CrbIo,size_reg:u16,addr_reg:u16)->Result<(u16,usize),Erro
     }
     Ok((offset as u16,size as usize))
 }
-fn run(io:&mut impl CrbIo,b:&mut Budget,command:&[u8],out:&mut [u8])->Result<usize,Error>{
+fn run(io:&mut impl CrbIo,b:&mut Budget,command:&[u8],out:&mut [u8],
+    issued:&mut bool)->Result<usize,Error>{
     local(io)?;
     if io.read32(START)&INVOKE!=0{return Err(Error::Protocol);}
     io.write32(REQ,READY);
@@ -71,6 +74,7 @@ fn run(io:&mut impl CrbIo,b:&mut Budget,command:&[u8],out:&mut [u8])->Result<usi
     // The full buffer must remain within the reserved locality MMIO page.
     for (i,&byte) in command.iter().enumerate(){io.write8(cmd+i as u16,byte);}
     local(io)?;
+    *issued=true;
     io.write32(START,INVOKE);
     wait(io,b,START,INVOKE,0)?;
     local(io)?;
@@ -98,11 +102,15 @@ pub fn probe(io:&mut impl CrbIo,out:&mut [u8],timeout_us:u64,max_polls:u32)
     wait(io,&mut budget,LOC_STATE,LOC_VALID,LOC_VALID)?;
     if io.read32(LOC_STATE)&LOC_ASSIGNED!=0{return Err(Error::Protocol);}
     io.write32(LOC_CTRL,REQUEST);
+    let mut issued=false;
     let result=wait(io,&mut budget,LOC_STS,GRANTED,GRANTED)
-        .and_then(|_|run(io,&mut budget,&GET_FAMILY,out));
+        .and_then(|_|run(io,&mut budget,&GET_FAMILY,out,&mut issued));
     if local(io).is_ok(){
         let mut cleanup=Budget{deadline:io.now_us().saturating_add(100_000),polls:10_000};
         if io.read32(START)&INVOKE!=0{
+            // A command already active before our START is not ours to
+            // cancel. Leave this exceptional interface fenced.
+            if !issued {return Err(Error::Protocol);}
             io.write32(CANCEL,INVOKE);
             wait(io,&mut cleanup,START,INVOKE,0)?;
             io.write32(CANCEL,0);
