@@ -88,12 +88,18 @@ fn run(io:&mut impl CrbIo,b:&mut Budget,command:&[u8],out:&mut [u8],
     Ok(n)
 }
 
-/// Diagnostic command only. Do not retry START on error. If cancellation
-/// cannot complete, keep this interface fenced; no subsequent command
-/// should use it until trusted recovery.
+/// Diagnostic probe never changes TPM state persistently.
 pub fn probe(io:&mut impl CrbIo,out:&mut [u8],timeout_us:u64,max_polls:u32)
     ->Result<usize,Error>{
-    if out.len()<HEADER{return Err(Error::Malformed);}
+    transmit(io,&GET_FAMILY,out,timeout_us,max_polls)
+}
+
+/// Single command, exclusively owned locality 0. No automatic retry.
+/// A caller must fence further mutating commands after an ambiguous error.
+/// The transport does not authorize commands or expose raw user access.
+pub fn transmit(io:&mut impl CrbIo,command:&[u8],out:&mut [u8],timeout_us:u64,max_polls:u32)
+    ->Result<usize,Error>{
+    if message_len(command)?!=command.len() || out.len()<HEADER{return Err(Error::Malformed);}
     let id=io.read32(INTF_ID);
     if id==u32::MAX{return Err(Error::Absent);}
     // InterfaceType[3:0] == 1 indicates CRB.
@@ -104,7 +110,7 @@ pub fn probe(io:&mut impl CrbIo,out:&mut [u8],timeout_us:u64,max_polls:u32)
     io.write32(LOC_CTRL,REQUEST);
     let mut issued=false;
     let result=wait(io,&mut budget,LOC_STS,GRANTED,GRANTED)
-        .and_then(|_|run(io,&mut budget,&GET_FAMILY,out,&mut issued));
+        .and_then(|_|run(io,&mut budget,command,out,&mut issued));
     if local(io).is_ok(){
         let mut cleanup=Budget{deadline:io.now_us().saturating_add(100_000),polls:10_000};
         if io.read32(START)&INVOKE!=0{
@@ -187,6 +193,9 @@ mod tests {
         assert_eq!(super::super::verify_family(&out[..n]),Ok(()));
         assert_eq!(io.starts,1);
         assert_eq!(io.released,1);
+        let mut io=Mock::new();
+        assert_eq!(transmit(&mut io,&GET_FAMILY[..10],&mut out,100,100),Err(Error::Malformed));
+        assert_eq!(io.starts,0);
         let mut io=Mock::new();
         io.blocked=true;
         assert_eq!(probe(&mut io,&mut out,10,100),Err(Error::Timeout));
