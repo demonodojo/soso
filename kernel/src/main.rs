@@ -7,8 +7,12 @@ extern crate alloc;
 mod arch;
 mod drivers;
 mod entropy;
-#[cfg(feature = "legacy-qemu-entropy")]
+#[cfg(any(feature = "legacy-jitter-probe", feature = "legacy-jitter-qemu-boot"))]
+mod jitter_probe;
+#[cfg(any(feature = "legacy-qemu-entropy", feature = "legacy-jitter-qemu-boot"))]
 mod entropy_drbg;
+#[cfg(feature = "legacy-jitter-qemu-boot")]
+mod entropy_seed;
 mod fs;
 mod fs_resize;
 mod vfs;
@@ -53,7 +57,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
-    #[cfg(feature = "legacy-qemu-boot")]
+    #[cfg(any(feature = "legacy-qemu-boot", feature = "legacy-jitter-qemu-boot"))]
     if !qemu::bajo_hypervisor() {
         // This kernel is for a disposable VM only, never touch hardware.
         x86_64::instructions::interrupts::disable();
@@ -121,6 +125,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     #[cfg(feature = "legacy-hardware-probe")]
     legacy_hardware_inventory(rsdp);
+    #[cfg(feature = "legacy-jitter-probe")]
+    jitter_probe::run();
     drivers::scanout::boot_log();
 
     // En placa sin COM1 la consola es sólo el framebuffer y el teclado PS/2.
@@ -188,7 +194,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::pci::init();
     #[cfg(feature = "legacy-qemu-entropy")]
     entropy::init_virtual();
-    #[cfg(feature = "legacy-qemu-boot")]
+    #[cfg(feature = "legacy-jitter-qemu-boot")]
+    entropy::init_jitter_qemu();
+    #[cfg(any(feature = "legacy-qemu-boot", feature = "legacy-jitter-qemu-boot"))]
     {
         if entropy::word().is_err() {
             println!("LEGACY_QEMU_ENTROPY_REQUIRED");
@@ -342,7 +350,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::fatlog::flush_checkpoint();
     task::init();
 
-    #[cfg(feature = "legacy-qemu-boot")]
+    #[cfg(any(feature = "legacy-qemu-boot", feature = "legacy-jitter-qemu-boot"))]
     {
         // The isolated fixture must have been constructed for this profile.
         // Never start ordinary init, the installer or an OTA trial.
@@ -491,6 +499,10 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[cfg(all(feature = "legacy-hardware-probe", any(feature = "legacy-qemu-boot", feature = "legacy-fpu-probe", feature = "v12-ota")))]
 compile_error!("legacy hardware inventory must be built independently");
+#[cfg(all(feature = "legacy-jitter-probe", any(feature = "legacy-hardware-probe", feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-fpu-probe", feature = "v12-ota", feature = "drv-all")))]
+compile_error!("legacy jitter probe must be built independently");
+#[cfg(all(feature = "legacy-jitter-qemu-boot", any(feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-jitter-probe", feature = "legacy-hardware-probe", feature = "legacy-fpu-probe", feature = "v12-ota", feature = "drv-all")))]
+compile_error!("legacy jitter QEMU fixture must be built independently");
 
 /// Stop before SMP, IOMMU, PCI BAR sizing, disk/USB drivers, entropy and
 /// networking. The physical report remains visible after the final HLT.
@@ -509,6 +521,22 @@ fn legacy_hardware_inventory(rsdp: Option<u64>) -> ! {
         false
     };
     if let Some(r) = rsdp { arch::acpi::init(r); }
+    // Table presence is only a firmware hint: it does not prove that a TPM
+    // is enabled, usable, or provides trusted entropy. Do not touch it here.
+    let tcpa = arch::acpi::tabla_bytes(b"TCPA").is_some();
+    let tpm2 = arch::acpi::tabla_bytes(b"TPM2").is_some();
+    println!("LEGACY_HW_TPM_TABLES TCPA={} TPM2={}", tcpa as u8, tpm2 as u8);
+    // AML byte matches are leads only, not evaluated ACPI device objects.
+    let mut pnp = false;
+    let mut msft = false;
+    for sig in [b"DSDT", b"SSDT"] {
+        arch::acpi::each_table(sig, |aml| {
+            pnp |= aml.windows(7).any(|s| s == b"PNP0C31")
+                || aml.windows(5).any(|s| s == [0x0c, 0x41, 0xd0, 0x0c, 0x31]);
+            msft |= aml.windows(8).any(|s| s == b"MSFT0101");
+        });
+    }
+    println!("LEGACY_HW_TPM_AML PNP0C31={} MSFT0101={}", pnp as u8, msft as u8);
     let (storage, usb, gpu) = drivers::pci::legacy_readonly_inventory();
     println!("LEGACY_HW_COUNTS storage={storage} usb={usb} gpu={gpu}");
     let ok = fb_ok && storage != 0 && gpu != 0;

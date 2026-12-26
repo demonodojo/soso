@@ -11,6 +11,13 @@ default = ["drv-all"]
 legacy-fpu-probe = ["drv-virtio-blk"]
 # Standalone physical inventory, never starts storage or userspace.
 legacy-hardware-probe = ["drv-virtio-blk"]
+# Standalone hardware diagnostic; never seeds the kernel RNG or mounts disks.
+legacy-jitter-probe = ["drv-virtio-blk"]
+# Jitter-seeded legacy fixture, restricted to QEMU and a disposable rootfs.
+legacy-jitter-qemu-boot = ["drv-virtio-blk"]
+# Fault injection for the disposable QEMU fixture only.
+legacy-jitter-qemu-fail = ["legacy-jitter-qemu-boot"]
+legacy-jitter-qemu-fail-reseed = ["legacy-jitter-qemu-boot"]
 # Trusted virtual RNG only; never included in a production image.
 legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.

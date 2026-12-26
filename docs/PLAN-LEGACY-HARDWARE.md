@@ -2,7 +2,101 @@
 
 Estado: abierto; no apto aún para hardware real. Base: db203cb95af210a17abb4eb42e2015d9a1f51609.
 Dell XPS L501X, PhoenixBIOS A04, i7-740QM Nehalem, 4C/8T, SATA 500 GB.
-El USB termina en PXE-E61: no hay evidencia de entrada al kernel.
+El intento anterior con el live normal terminó en PXE-E61; la sonda BIOS
+posterior sí llegó al kernel, como se registra abajo.
+
+## Diagnóstico físico del 26 de diciembre de 2026
+
+En el Dell, la imagen independiente `probe-bios.img` construida desde
+`7574886b04eb0983ea86a83b3d89242ad75248e7` arrancó por BIOS desde USB y
+mostró `LEGACY_HW_PROBE_COMPLETE`. SHA-256 de la imagen:
+`45397eee7539c5539d5e0b60db5969911f8815daa48d17065f2a8c3867247ce2`.
+Antes de grabarla, `cargo xtask test-legacy-hardware
+target/legacy-hw-dell-20261226` terminó con cinco casos QEMU correctos.
+La evidencia física es la fotografía de pantalla facilitada por el usuario.
+
+La sonda mostró SSE4.2, ausencia de RDRAND y AVX, framebuffer 800×600,
+dos controladoras EHCI Intel (8086:3b3c y 8086:3b34), SATA/AHCI Intel
+(8086:3b2f), GPU NVIDIA (10de:0df2) y xHCI NEC (1033:0194). La sonda
+terminó sin montar ni escribir discos. Esto sustituye el diagnóstico previo
+de ausencia de entrada al kernel para esta imagen concreta: no acredita el
+live completo, el acceso al USB, una fuente de entropía física ni la shell.
+
+En el mismo host y revisión, `cargo xtask test-legacy-boot
+target/legacy-boot-dell-20261226` terminó con código 0: 12 arranques
+positivos (Nehalem con 1/2/4 CPU, SandyBridge, Haswell y max, BIOS y
+UEFI) y rechazo sin fuente de entropía en Nehalem/UEFI. Los registros y
+artefactos están en `target/legacy-boot-dell-20261226/`. Es un fixture
+aislado con virtio-blk y virtio-rng de QEMU, no una imagen para el Dell.
+Siguiente paso: disponer de una fuente de entropía física acreditada y
+una ruta de almacenamiento USB compatible, y después integrar y probar
+el perfil legacy y el medio BIOS; no habilitar el perfil virtual en placa.
+
+Para determinar si el firmware anuncia una posible fuente TPM, la sonda
+ahora muestra la presencia de las tablas ACPI `TCPA` y `TPM2`, sin acceder
+al TPM. `cargo xtask test-legacy-hardware target/legacy-hw-tpm-20261226`
+pasó 5/5 en QEMU y mostró el marcador en cada caso. La nueva imagen BIOS
+SHA-256 `f2d3e84641f41c751a13f22c92f592de0447ae79e64b186077428bbdc38e1a23`
+se probó en el Dell: la fotografía muestra `TCPA=0 TPM2=0` y el marcador
+`LEGACY_HW_PROBE_COMPLETE`. La presencia de una tabla no acredita
+el dispositivo ni su entropía; la ausencia de ambas no descarta un TPM
+anunciado por otros medios. El resultado orientará el siguiente diagnóstico.
+
+La búsqueda de identificadores en AML añade las pistas `PNP0C31` (cadena o
+EISAID) y `MSFT0101` en DSDT/SSDT; son coincidencias de bytes, no evaluación
+de dispositivos ACPI. `cargo xtask test-legacy-hardware
+target/legacy-hw-tpm-aml-20261226` pasó 5/5; imagen BIOS SHA-256
+`cc19d2c9b9ca105e9d040d84d658cb451edc8dd99cd43d5e87f4ead517ec5caa`.
+En la prueba física en el Dell, la fotografía muestra `PNP0C31=0` y
+`MSFT0101=0`, además de `LEGACY_HW_PROBE_COMPLETE`. Esto no descarta otros
+identificadores ni dispositivos ocultos. Una ficha comercial del L501X indica ausencia de
+TPM, sin acreditar todas las configuraciones:
+https://www.videotesty.pl/produkt/8158/.
+
+Alternativa a investigar: integrar la implementación existente de CPU Jitter
+RNG con sus pruebas de arranque y salud, sin dar por supuesto que este Dell
+proporciona entropía suficiente. La documentación exige rechazar su uso si
+fallan las pruebas: https://manpages.ubuntu.com/manpages/tenacious/man3/jent_entropy_init.3.html.
+Se incorpora una sonda independiente de la versión upstream fijada en
+`vendor/jitterentropy/SOSO.md`, sin usar su salida como entropía del kernel.
+`cargo xtask build-legacy-jitter-probe target/legacy-jitter-20261226-c`
+construyó la imagen BIOS (SHA-256
+`37ab1dd8d561abadd24e704b614573921234ec068d36c2e82068f145c816bbcf`).
+En QEMU TCG, máquina pc, Nehalem, 1 CPU y BIOS: salida 33, inicio 0,
+lectura de 48 bytes y `LEGACY_JITTER_PROBE_PASS`; los bytes se borran y no
+se muestran. El registro está en `target/legacy-jitter-20261226-c/qemu-serial.log`.
+Faltan pruebas de fallo, validación física y una integración que mantenga los
+tests de salud y rechazo seguro; todavía no hay una fuente habilitada.
+
+La fotografía de la prueba física en el Dell con esa imagen muestra
+`LEGACY_JITTER_STARTUP=0`, `LEGACY_JITTER_READ=48` y
+`LEGACY_JITTER_PROBE_PASS`. Es una ejecución satisfactoria de la sonda,
+no una certificación de la entropía ni de la integración del kernel. Quedan
+pendientes la ejecución continuada y repetida en placa, la política de
+resembrado y la integración segura con consumidores físicos.
+
+Integración experimental solo QEMU: `legacy-jitter-qemu-boot` rechaza placa
+física, usa Jitter para sembrar el DRBG ya existente, borra la semilla y
+conserva el límite de peticiones; si falla la adquisición no inicia init.
+`TMPDIR=/tmp cargo xtask test-legacy-jitter-boot
+target/legacy-jitter-integration-20261226-b` terminó con 7/7: seis arranques
+Nehalem BIOS/UEFI con 1/2/4 CPU hasta la shell y un rechazo con fallo
+inyectado antes de init. `cargo test -p xtask entropy_seed::tests` y
+`cargo test -p xtask entropy_drbg::tests` pasaron. Logs y comandos completos
+están en el directorio de prueba. La prueba virtual no valida entropía física;
+esa revisión del fixture aún no resembraba ni mantenía el colector y sus
+pruebas de salud. No habilitarlo en el live físico hasta resolver el ciclo de
+vida completo y probarlo.
+
+Avance posterior: el fixture conserva el mismo colector durante dos lecturas
+en el arranque y usa la segunda para resembrar el DRBG antes de publicarlo.
+Un fallo en cualquiera de las dos lecturas impide publicar el estado. El
+resembrado rechaza semillas triviales, conserva el límite anterior ante fallo
+y borra el buffer temporal. Las pruebas host incluyen vector de referencia y
+fallos de fuente; la matriz QEMU comprueba por separado fallos inyectados de
+semilla inicial y resembrado. Esto aún no mantiene el colector después del
+arranque: falta un ejecutor fuera de IRQ que realice comprobaciones de salud
+y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
 
 ## Bloqueos comprobados
 

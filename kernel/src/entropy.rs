@@ -6,7 +6,7 @@ use core::arch::x86_64::{__cpuid, _rdrand64_step};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error { Unavailable, Failed }
 
-#[cfg(feature = "legacy-qemu-entropy")]
+#[cfg(any(feature = "legacy-qemu-entropy", feature = "legacy-jitter-qemu-boot"))]
 static VIRTUAL: spin::Mutex<Option<crate::entropy_drbg::Drbg>> = spin::Mutex::new(None);
 
 fn cpu_has_rdrand() -> bool { __cpuid(1).ecx & (1 << 30) != 0 }
@@ -37,7 +37,7 @@ fn fill_inner(dst: &mut [u8]) -> Result<(), Error> {
         }
         return Ok(());
     }
-    #[cfg(feature = "legacy-qemu-entropy")]
+    #[cfg(any(feature = "legacy-qemu-entropy", feature = "legacy-jitter-qemu-boot"))]
     {
         // Also called from networking/IRQ paths. Never hold the lock with
         // local interrupts enabled; no DMA or allocation while generating.
@@ -50,8 +50,32 @@ fn fill_inner(dst: &mut [u8]) -> Result<(), Error> {
             Ok(())
         });
     }
-    #[cfg(not(feature = "legacy-qemu-entropy"))]
+    #[cfg(not(any(feature = "legacy-qemu-entropy", feature = "legacy-jitter-qemu-boot")))]
     Err(Error::Unavailable)
+}
+
+/// Disposable virtual fixture only. No fallback on startup or health failure.
+/// A virtual-machine timing source does not establish physical entropy quality.
+#[cfg(feature = "legacy-jitter-qemu-boot")]
+pub(crate) fn init_jitter_qemu() {
+    if !crate::qemu::bajo_hypervisor() || cpu_has_rdrand() { return; }
+    let candidate = if cfg!(feature = "legacy-jitter-qemu-fail") { None } else {
+        crate::jitter_probe::BootCollector::new().ok().and_then(|mut source| {
+            let mut drbg = crate::entropy_seed::from_source(|out| source.read(out))?;
+            crate::println!("LEGACY_JITTER_QEMU_INITIALIZED");
+            crate::entropy_seed::reseed_from_source(&mut drbg, |out| {
+                if cfg!(feature = "legacy-jitter-qemu-fail-reseed") { Err(()) }
+                else { source.read(out) }
+            }).ok()?;
+            Some(drbg)
+        })
+    };
+    if let Some(drbg) = candidate {
+        x86_64::instructions::interrupts::without_interrupts(|| *VIRTUAL.lock() = Some(drbg));
+        crate::println!("LEGACY_JITTER_QEMU_SEEDED");
+    } else {
+        crate::println!("LEGACY_JITTER_QEMU_REJECTED");
+    }
 }
 
 pub(crate) fn word() -> Result<u64, Error> {

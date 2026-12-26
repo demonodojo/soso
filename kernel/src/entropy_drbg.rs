@@ -40,6 +40,14 @@ impl Drbg {
             self.value = mac(&self.key, &[&self.value]);
         }
     }
+    /// Apply a fresh seed supplied by a separately validated entropy source.
+    /// On rejection, preserve both state and the previous request limit.
+    pub(crate) fn reseed(&mut self, seed: &[u8; SEED_LEN]) -> Result<(), ()> {
+        if seed.iter().all(|&b| b == seed[0]) { return Err(()); }
+        self.update(seed);
+        self.requests = 0;
+        Ok(())
+    }
     pub(crate) fn generate(&mut self, dst: &mut [u8]) -> Result<(), ()> {
         if dst.is_empty() { return Ok(()); }
         if dst.len() > MAX_REQUEST || self.requests >= MAX_REQUESTS { return Err(()); }
@@ -82,5 +90,19 @@ mod tests {
         let mut dst = [0x55; 32];
         assert!(d.generate(&mut dst).is_err());
         assert_eq!(dst, [0x55; 32]);
+    }
+    #[test]
+    fn reseed_resets_limit_only_after_valid_seed() {
+        let mut d = Drbg::new(&seed()).unwrap();
+        d.requests = MAX_REQUESTS;
+        assert!(d.reseed(&[0; SEED_LEN]).is_err());
+        assert_eq!(d.requests, MAX_REQUESTS);
+        let next = core::array::from_fn(|i| (i + SEED_LEN) as u8);
+        d.reseed(&next).unwrap();
+        assert_eq!(d.requests, 0);
+        let mut bytes = [0; 32];
+        d.generate(&mut bytes).unwrap();
+        let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+        assert_eq!(hex, "0cbf5aa4b86d4f228f8fce2ab033a70c2414f78daa4e9b993ed13f4fd8ec0188");
     }
 }

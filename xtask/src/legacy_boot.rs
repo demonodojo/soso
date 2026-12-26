@@ -40,6 +40,14 @@ fn refused(log: &str, code: Option<i32>) -> bool {
 }
 
 pub fn run(output: &Path) -> Result<()> {
+    run_inner(output, false)
+}
+
+pub fn run_jitter(output: &Path) -> Result<()> {
+    run_inner(output, true)
+}
+
+fn run_inner(output: &Path, jitter: bool) -> Result<()> {
     let root = super::project_root();
     let _as_user = crate::as_user::as_invoking_user_for_build(&root);
     let (ovmf_code, ovmf_vars) = super::ovmf_paths().ok_or("OVMF code/vars not found")?;
@@ -68,7 +76,7 @@ pub fn run(output: &Path) -> Result<()> {
     let mut cargo = Command::new("cargo");
     crate::as_user::apply_invoking_user(&mut cargo);
     cargo.current_dir(root.join("kernel"))
-        .args(["build", "--release", "--locked", "--no-default-features", "--features", "legacy-qemu-boot"])
+        .args(["build", "--release", "--locked", "--no-default-features", "--features", if jitter { "legacy-jitter-qemu-boot" } else { "legacy-qemu-boot" }])
         .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
         .arg("--target-dir").arg(&target_dir)
         .env("SOSO_VERSION", "legacy-qemu-test")
@@ -85,6 +93,7 @@ pub fn run(output: &Path) -> Result<()> {
     let mut failures = Vec::new();
     let mut count = 0;
     for cpu in ["Nehalem", "SandyBridge", "Haswell", "max"] {
+        if jitter && cpu != "Nehalem" { continue; }
         for (fw, image) in [("bios", &bios), ("uefi", &uefi)] {
             // 1/2/4 CPUs on Nehalem; other models exercise the same baseline
             // profile (FX forced) at 2 CPUs. Modern XSAVE has its own suites.
@@ -92,7 +101,7 @@ pub fn run(output: &Path) -> Result<()> {
             for &cpus in counts {
                 count += 1;
                 let name = format!("{cpu}-{fw}-smp{cpus}");
-                let result = run_one(&output.join(&name), cpu, fw, cpus, true, image, &data, &ovmf_code, &ovmf_vars);
+                let result = run_one(&output.join(&name), cpu, fw, cpus, true, jitter, image, &data, &ovmf_code, &ovmf_vars);
                 match result {
                     Ok(()) => println!("PASS {name}"),
                     Err(e) => { eprintln!("FAIL {name}: {e}"); failures.push(format!("{name}: {e}")); }
@@ -101,18 +110,43 @@ pub fn run(output: &Path) -> Result<()> {
         }
     }
     // Must fail before starting init if no entropy source exists.
-    count += 1;
-    let name = "Nehalem-uefi-no-entropy";
-    match run_one(&output.join(name), "Nehalem", "uefi", 1, false, &uefi, &data, &ovmf_code, &ovmf_vars) {
-        Ok(()) => println!("PASS {name}"),
-        Err(e) => failures.push(format!("{name}: {e}")),
+    if !jitter {
+        count += 1;
+        let name = "Nehalem-uefi-no-entropy";
+        match run_one(&output.join(name), "Nehalem", "uefi", 1, false, false, &uefi, &data, &ovmf_code, &ovmf_vars) {
+            Ok(()) => println!("PASS {name}"),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    } else {
+        // Separate builds inject a failure at initial seeding and reseeding.
+        for (feature, name) in [("legacy-jitter-qemu-fail", "Nehalem-bios-jitter-failed"),
+            ("legacy-jitter-qemu-fail-reseed", "Nehalem-bios-jitter-reseed-failed")] {
+            let mut cargo = Command::new("cargo");
+            crate::as_user::apply_invoking_user(&mut cargo);
+            cargo.current_dir(root.join("kernel"))
+                .args(["build", "--release", "--locked", "--no-default-features", "--features", feature])
+                .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
+                .arg("--target-dir").arg(&target_dir)
+                .env("SOSO_VERSION", "legacy-qemu-test")
+                .env("SOSO_BUILD", super::version::git_build(&root))
+                .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+            command(cargo, &output, &format!("kernel-{name}"))?;
+            let builder = bootloader::DiskImageBuilder::new(target_dir.join("x86_64-soso/release/kernel"));
+            let failure_bios = output.join(format!("{name}.img"));
+            builder.create_bios_image(&failure_bios).map_err(err)?;
+            count += 1;
+            match run_one(&output.join(name), "Nehalem", "bios", 1, false, true, &failure_bios, &data, &ovmf_code, &ovmf_vars) {
+                Ok(()) => println!("PASS {name}"),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+        }
     }
     fs::write(output.join("result.txt"),
         format!("PASS {}/{}\n{}\n", count - failures.len(), count, failures.join("\n"))).map_err(err)?;
     if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
 }
 
-fn run_one(dir: &Path, cpu: &str, fw: &str, cpus: u32, rng: bool, boot: &Path, data: &Path,
+fn run_one(dir: &Path, cpu: &str, fw: &str, cpus: u32, rng: bool, jitter: bool, boot: &Path, data: &Path,
     ovmf_code: &Path, ovmf_vars: &Path) -> Result<()> {
     fs::create_dir(dir).map_err(err)?;
     let serial = dir.join("serial.log");
@@ -133,7 +167,7 @@ fn run_one(dir: &Path, cpu: &str, fw: &str, cpus: u32, rng: bool, boot: &Path, d
         "-drive", &format!("if=none,id=root,format=raw,file={},snapshot=on", qpath(data)?),
         "-device", "virtio-blk-pci,drive=root",
         "-serial", &format!("file:{}", serial.display())]);
-    if rng {
+    if rng && !jitter {
         qemu.args(["-object", "rng-random,id=rng0,filename=/dev/urandom",
             "-device", "virtio-rng-pci,rng=rng0"]);
     }
@@ -146,10 +180,15 @@ fn run_one(dir: &Path, cpu: &str, fw: &str, cpus: u32, rng: bool, boot: &Path, d
         let end = Instant::now() + Duration::from_secs(240);
         loop {
             let log = fs::read(&serial).map(|s| String::from_utf8_lossy(&s).into_owned()).unwrap_or_default();
-            if rng && accepted(&log, cpus) { return Ok(()); }
+            if rng && accepted(&log, cpus) && (!jitter || line(&log, "LEGACY_JITTER_QEMU_SEEDED")) { return Ok(()); }
             if let Some(status) = child.try_wait().map_err(err)? {
                 let log = fs::read(&serial).map(|s| String::from_utf8_lossy(&s).into_owned()).unwrap_or_default();
-                if !rng && refused(&log, status.code()) { return Ok(()); }
+                if !rng && refused(&log, status.code()) {
+                    // This case must have reached reseeding; an unrelated
+                    // startup failure must not make its negative test pass.
+                    let reseed_case = dir.file_name().is_some_and(|s| s == "Nehalem-bios-jitter-reseed-failed");
+                    if !reseed_case || line(&log, "LEGACY_JITTER_QEMU_INITIALIZED") { return Ok(()); }
+                }
                 return Err(format!("QEMU exited before expected result: {status}"));
             }
             if Instant::now() >= end { return Err("timeout before required evidence".into()); }

@@ -24,6 +24,35 @@ pub fn run_hardware(output: &Path) -> Result<()> {
     run_probe(output, true)
 }
 
+/// Build-only diagnostic. It does not expose a seed or initialize kernel RNG.
+pub fn build_jitter(output: &Path) -> Result<()> {
+    let root = super::project_root();
+    let _as_user = crate::as_user::as_invoking_user_for_build(&root);
+    fs::create_dir(output).map_err(err)?;
+    let output = output.canonicalize().map_err(err)?;
+    let target_dir = output.join("kernel-build");
+    let mut cargo = Command::new("cargo");
+    crate::as_user::apply_invoking_user(&mut cargo);
+    cargo.current_dir(root.join("kernel"))
+        .args(["build", "--release", "--locked", "--no-default-features", "--features", "legacy-jitter-probe"])
+        .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
+        .arg("--target-dir").arg(&target_dir)
+        .env("SOSO_VERSION", super::version::read_version(&root))
+        .env("SOSO_BUILD", super::version::git_build(&root))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(output.join("build.stdout")).map_err(err)?))
+        .stderr(Stdio::from(File::create(output.join("build.stderr")).map_err(err)?));
+    fs::write(output.join("build.command"), format!("{cargo:?}\n")).map_err(err)?;
+    if !cargo.status().map_err(err)?.success() {
+        return Err(format!("kernel build failed; see {}/build.stderr", output.display()));
+    }
+    let elf = target_dir.join("x86_64-soso/release/kernel");
+    let builder = bootloader::DiskImageBuilder::new(elf);
+    builder.create_bios_image(&output.join("probe-bios.img")).map_err(err)?;
+    println!("Standalone diagnostic: {}", output.join("probe-bios.img").display());
+    Ok(())
+}
+
 fn hardware_ok(code: Option<i32>, serial: &str) -> bool {
     code == Some(33)
         && serial.lines().any(|line| line.trim() == "LEGACY_HW_PROBE_COMPLETE")

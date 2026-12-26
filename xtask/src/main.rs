@@ -26,6 +26,9 @@ mod fpu_layout;
 #[cfg(test)]
 #[path = "../../kernel/src/entropy_drbg.rs"]
 mod entropy_drbg;
+#[cfg(test)]
+#[path = "../../kernel/src/entropy_seed.rs"]
+mod entropy_seed;
 
 mod sal;
 mod pkg_pack;
@@ -118,6 +121,26 @@ fn main() {
         }
         "package-usb-live" => {
             package_live::run();
+        }
+        "build-legacy-jitter-probe" => {
+            let Some(dir) = std::env::args().nth(2) else {
+                eprintln!("uso: cargo xtask build-legacy-jitter-probe DIRECTORIO_NUEVO");
+                std::process::exit(2);
+            };
+            if let Err(e) = legacy_fpu_probe::build_jitter(std::path::Path::new(&dir)) {
+                eprintln!("legacy jitter: {e}");
+                std::process::exit(1);
+            }
+        }
+        "test-legacy-jitter-boot" => {
+            let Some(dir) = std::env::args().nth(2) else {
+                eprintln!("uso: cargo xtask test-legacy-jitter-boot DIRECTORIO_NUEVO");
+                std::process::exit(2);
+            };
+            if let Err(e) = legacy_boot::run_jitter(std::path::Path::new(&dir)) {
+                eprintln!("legacy jitter: {e}");
+                std::process::exit(1);
+            }
         }
         "prepare-legacy-hybrid" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
