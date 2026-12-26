@@ -786,16 +786,21 @@ pub mod block {
     /// or custody root. No Debug/Clone; the key is zeroized on drop.
     pub struct DataKey {
         device: [u8;16],
+        binding: [u8;32],
         epoch: u64,
         secret: Zeroizing<[u8;SECRET_BYTES]>,
     }
 
     impl DataKey {
-        pub fn generate(device: [u8;16], epoch: u64) -> Result<Self,Error> {
-            if device == [0;16] || epoch == 0 { return Err(Error::InvalidContext); }
+        pub fn generate(device: [u8;16], binding: [u8;32], epoch: u64) -> Result<Self,Error> {
+            if device == [0;16] || binding == [0;32] || epoch == 0 { return Err(Error::InvalidContext); }
             let mut secret = Zeroizing::new([0;SECRET_BYTES]);
             random(&mut secret[..])?;
-            Ok(Self { device, epoch, secret })
+            Ok(Self { device, binding, epoch, secret })
+        }
+
+        pub(crate) fn matches_root(&self,root:RootCommitment)->bool {
+            self.device==root.device && self.binding==root.binding && self.epoch==root.key_epoch
         }
 
         /// Transfer for ML-KEM envelope provisioning only. Never persist
@@ -816,7 +821,7 @@ pub mod block {
             let secret = crate::authority::open_authorized(selection,manifest,signature,
                 envelope,keys,custody)?;
             Ok(Self { device: selection.context.device,
-                epoch: selection.context.revision, secret })
+                binding: selection.binding, epoch: selection.context.revision, secret })
         }
     }
 
@@ -867,7 +872,7 @@ pub mod block {
         let mut derived = Zeroizing::new([0;32]);
         let context_hash = digest(aad);
         Hkdf::<Sha256>::new(Some(&aad[HEADER_BYTES..SALT_END]), &key.secret[..])
-            .expand_multi_info(&[DOMAIN,&context_hash], &mut derived[..])
+            .expand_multi_info(&[DOMAIN,&key.binding,&context_hash], &mut derived[..])
             .map_err(|_|Error::Authentication)?;
         Ok(derived)
     }
@@ -1073,6 +1078,7 @@ pub mod block {
             ->Result<Zeroizing<[u8;PLAINTEXT_BYTES]>,Error>
         {
             let root=self.0;
+            if !key.matches_root(root){return Err(Error::Authentication);}
             r.validate(root.geometry,root.generation)?;
             let context=BlockContext {
                 device:root.device,key_epoch:root.key_epoch,generation:r.generation,
@@ -1209,7 +1215,7 @@ pub mod block {
 
         fn fixture() -> (DataKey,BlockContext) {
             let device=[3;16];
-            let key=DataKey::generate(device,1).unwrap();
+            let key=DataKey::generate(device,[6;32],1).unwrap();
             let context=BlockContext{device,key_epoch:1,generation:7,physical:42,
                 owner:9,logical:0,kind:Kind::Data};
             (key,context)
@@ -1406,8 +1412,14 @@ pub mod block {
             ] {
                 assert!(open_block(&key,wrong,expected,&bytes).is_err());
             }
-            let other=DataKey::generate(context.device,context.key_epoch).unwrap();
+            let other=DataKey::generate(context.device,key.binding,context.key_epoch).unwrap();
             assert!(open_block(&other,context,expected,&bytes).is_err());
+            // Even deliberately reusing the same master secret and
+            // device UUID under another provisioning identity cannot
+            // authenticate a record from this volume.
+            let wrong_binding=DataKey{device:key.device,epoch:key.epoch,
+                binding:[99;32],secret:Zeroizing::new(*key.secret)};
+            assert!(open_block(&wrong_binding,context,expected,&bytes).is_err());
             for i in [0,8,10,11,72,HEADER_BYTES,SALT_END,NONCE_END,TAG_START,RECORD_BYTES-1] {
                 let mut changed=bytes;
                 changed[i]^=1;
