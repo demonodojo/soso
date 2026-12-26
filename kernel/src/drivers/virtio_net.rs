@@ -45,7 +45,7 @@ pub fn init() -> Option<[u8; 6]> {
 static SONDA: Once<Option<[u8; 6]>> = Once::new();
 
 fn probe() -> Option<[u8; 6]> {
-    let (ecam_base, ecam_size) = pci::ecam_mmio();
+    let (ecam_base, ecam_size) = pci::ecam_mmio()?;
     crate::mm::ensure_mmio_mapped(ecam_base, ecam_size);
     let ecam_ptr = crate::mm::phys_to_virt(ecam_base).as_mut_ptr();
     let mut root = PciRoot::new(unsafe { MmioCam::new(ecam_ptr, Cam::Ecam) });

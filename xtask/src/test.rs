@@ -1693,8 +1693,10 @@ pub(crate) fn lanzar_qemu(slot: &QemuSlot) -> std::io::Result<Child> {
     limpiar_huérfanos_shard(slot);
     let mem = slot.mem.clone().unwrap_or_else(super::qemu_mem);
     let smp = slot.smp.clone().unwrap_or_else(super::qemu_smp);
+    let cpu = super::qemu_cpu();
     let mut qemu = Command::new("qemu-system-x86_64");
-    qemu.args(["-machine", "q35", "-cpu", "max"])
+    eprintln!("xtask: QEMU shard {} CPU {cpu}", slot.id);
+    qemu.args(["-machine", "q35", "-cpu", &cpu])
         .args(["-m", &mem])
         .args(["-smp", &smp]);
     super::apply_qemu_accel(&mut qemu);

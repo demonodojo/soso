@@ -20,8 +20,19 @@ mod rtl_xid;
 #[cfg(test)]
 mod heap_hueco;
 
+#[cfg(test)]
+#[path = "../../kernel/src/arch/fpu_layout.rs"]
+mod fpu_layout;
+#[cfg(test)]
+#[path = "../../kernel/src/entropy_drbg.rs"]
+mod entropy_drbg;
+
 mod sal;
 mod pkg_pack;
+mod legacy_hybrid;
+mod legacy_fpu_probe;
+mod legacy_user;
+mod legacy_boot;
 
 fn main() {
     as_user::restore_invoking_env();
@@ -35,6 +46,7 @@ fn main() {
     }
     match cmd.as_str() {
         "sal-build" => sal::build(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "sal-build-legacy-sdk" => sal::build_legacy_sdk(&std::env::args().skip(2).collect::<Vec<_>>()),
         "sal-paquete" => sal::paquete(&std::env::args().skip(2).collect::<Vec<_>>()),
         // Antes bajaba un toolchain empaquetado por pin; ahora sal-build ya
         // usa la versión publicada de config/sal-version.
@@ -106,6 +118,87 @@ fn main() {
         }
         "package-usb-live" => {
             package_live::run();
+        }
+        "prepare-legacy-hybrid" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [bios, live, output, confirmation] = args.as_slice() else {
+                eprintln!("uso: cargo xtask prepare-legacy-hybrid BIOS.img LIVE.img OUTPUT.img --qemu-only");
+                exit(2);
+            };
+            if confirmation != "--qemu-only" {
+                eprintln!("prepare-legacy-hybrid: requiere --qemu-only");
+                exit(2);
+            }
+            if let Err(e) = legacy_hybrid::prepare(Path::new(bios), Path::new(live), Path::new(output)) {
+                eprintln!("prepare-legacy-hybrid: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-hybrid-probe" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [probes, output] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hybrid-probe PROBE_DIR OUTPUT");
+                exit(2);
+            };
+            if let Err(e) = legacy_hybrid::test_probe(Path::new(probes), Path::new(output)) {
+                eprintln!("test-legacy-hybrid-probe: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-boot" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [output] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-boot OUTPUT");
+                exit(2);
+            };
+            if let Err(e) = legacy_boot::run(Path::new(output)) {
+                eprintln!("test-legacy-boot: {e}");
+                exit(1);
+            }
+        }
+        "build-legacy-user" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [output] = args.as_slice() else {
+                eprintln!("uso: cargo xtask build-legacy-user OUTPUT");
+                exit(2);
+            };
+            if let Err(e) = legacy_user::build(Path::new(output)) {
+                eprintln!("build-legacy-user: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-hardware" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hardware LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_fpu_probe::run_hardware(Path::new(logdir)) {
+                eprintln!("test-legacy-hardware: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-fpu" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-fpu LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_fpu_probe::run(Path::new(logdir)) {
+                eprintln!("test-legacy-fpu: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-hybrid" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [image, logdir, firmware, transport] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-hybrid IMAGE.img LOGDIR bios|uefi virtio|usb");
+                exit(2);
+            };
+            if let Err(e) = legacy_hybrid::test_boot(Path::new(image), Path::new(logdir), firmware, transport) {
+                eprintln!("test-legacy-hybrid: {e}");
+                exit(1);
+            }
         }
         "install-disk" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -1916,6 +2009,47 @@ pub(crate) fn qemu_smp() -> String {
     std::env::var("SOSO_QEMU_SMP").unwrap_or_else(|_| "1".into())
 }
 
+/// Modelo explícito; max sigue siendo el valor de las suites existentes.
+fn qemu_cpu_model(value: Option<&str>) -> &str {
+    match value {
+        None => "max",
+        Some(value) => {
+            assert!(!value.trim().is_empty(), "SOSO_QEMU_CPU vacío");
+            value.trim()
+        }
+    }
+}
+
+pub(crate) fn qemu_cpu() -> String {
+    let value = std::env::var("SOSO_QEMU_CPU").ok();
+    qemu_cpu_model(value.as_deref()).to_owned()
+}
+
+#[cfg(test)]
+mod qemu_cpu_tests {
+    use super::qemu_cpu_model;
+
+    #[test]
+    fn default_preserves_existing_suites() {
+        assert_eq!(qemu_cpu_model(None), "max");
+    }
+
+    #[test]
+    fn old_cpu_models_do_not_gain_unsupported_features() {
+        for model in ["Nehalem", "SandyBridge", "Haswell", "max"] {
+            assert_eq!(qemu_cpu_model(Some(model)), model);
+        }
+        assert_eq!(qemu_cpu_model(Some(" Nehalem ")), "Nehalem");
+        assert_eq!(qemu_cpu_model(Some("Haswell,-avx2")), "Haswell,-avx2");
+    }
+
+    #[test]
+    #[should_panic(expected = "SOSO_QEMU_CPU vacío")]
+    fn empty_model_is_rejected() {
+        qemu_cpu_model(Some(" "));
+    }
+}
+
 /// Backend gráfico de QEMU (`-display`). Default `none` (CI y consola serie).
 /// Escritorio / `soso-wm`: `SOSO_QEMU_DISPLAY=gtk` o `sdl` (requiere `qemu-system-gui`
 /// y sesión gráfica con `DISPLAY` o `WAYLAND_DISPLAY`).
@@ -2576,10 +2710,10 @@ pub(crate) fn run_qemu(img: &Path, gdb: bool) {
     };
     let display = qemu_display();
     let mut qemu = Command::new("qemu-system-x86_64");
+    let cpu = qemu_cpu();
+    println!("xtask: QEMU CPU {cpu}");
     qemu.args(["-machine", "q35"])
-        // -cpu max: expone RDRAND, que la cripto de sunset (getrandom con
-        // backend rdrand) necesita; la CPU por defecto de QEMU no lo trae.
-        .args(["-cpu", "max"])
+        .args(["-cpu", &cpu])
         .args(["-m", &qemu_mem()])
         .args(["-smp", &qemu_smp()]);
     apply_qemu_accel(&mut qemu);

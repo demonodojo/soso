@@ -7,6 +7,14 @@ build = "build.rs"
 
 [features]
 default = ["drv-all"]
+# Dedicated early-stop QEMU probe; no disk, network or userspace.
+legacy-fpu-probe = ["drv-virtio-blk"]
+# Standalone physical inventory, never starts storage or userspace.
+legacy-hardware-probe = ["drv-virtio-blk"]
+# Trusted virtual RNG only; never included in a production image.
+legacy-qemu-entropy = []
+# Disposable test kernel; never use for hardware or release. Only virtio root.
+legacy-qemu-boot = ["legacy-qemu-entropy", "drv-virtio-blk"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
 # Only for the disposable secondary-image QEMU migration test.
@@ -138,9 +146,9 @@ log = { version = "0.4", default-features = false }
 # construir una sunset::SignKey::Ed25519 desde una semilla de 32 bytes
 # (la host key persistente de /etc/ssh_host_key) sin la feature openssh-key.
 ed25519-dalek = { version = "2.1", default-features = false }
-# Aleatoriedad en bare-metal: backend RDRAND (instrucción del x86, QEMU la
-# soporta). Sin esto getrandom no compila para el target del kernel.
-getrandom = { version = "0.2", features = ["rdrand"] }
+# Central kernel backend; CPU instructions are guarded by CPUID.
+getrandom = { version = "0.2", features = ["custom"] }
+sha2 = { version = "0.10", default-features = false }
 sha1 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }

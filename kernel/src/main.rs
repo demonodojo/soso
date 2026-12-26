@@ -6,6 +6,9 @@ extern crate alloc;
 
 mod arch;
 mod drivers;
+mod entropy;
+#[cfg(feature = "legacy-qemu-entropy")]
+mod entropy_drbg;
 mod fs;
 mod fs_resize;
 mod vfs;
@@ -50,6 +53,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // +sse2 (lo exige la cripto de sunset) y el bootloader lo deja
     // deshabilitado; cualquier instrucción XMM antes de esto falla.
     arch::sse::enable();
+    #[cfg(feature = "legacy-qemu-boot")]
+    if !qemu::bajo_hypervisor() {
+        // This kernel is for a disposable VM only, never touch hardware.
+        x86_64::instructions::interrupts::disable();
+        loop { x86_64::instructions::hlt(); }
+    }
+    if cfg!(feature = "legacy-fpu-probe") {
+        #[cfg(feature = "legacy-fpu-probe")]
+        {
+            x86_64::instructions::interrupts::disable();
+            // The test image must never continue into modern userspace,
+            // disk initialization or entropy-consuming services.
+            if !qemu::bajo_hypervisor() {
+                loop { x86_64::instructions::hlt(); }
+            }
+            arch::fpu::probe_fx();
+            println!("LEGACY_FPU_PROBE_FXSAVE_OK");
+            qemu::exit(qemu::ExitCode::Success);
+        }
+    }
     #[cfg(feature = "v12-ota")]
     ota_boot_identity::capture(boot_info);
 
@@ -96,6 +119,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             None => {}
         }
     }
+    #[cfg(feature = "legacy-hardware-probe")]
+    legacy_hardware_inventory(rsdp);
     drivers::scanout::boot_log();
 
     // En placa sin COM1 la consola es sólo el framebuffer y el teclado PS/2.
@@ -161,6 +186,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("boot: pci");
     drivers::pci::init_ecam();
     drivers::pci::init();
+    #[cfg(feature = "legacy-qemu-entropy")]
+    entropy::init_virtual();
+    #[cfg(feature = "legacy-qemu-boot")]
+    {
+        if entropy::word().is_err() {
+            println!("LEGACY_QEMU_ENTROPY_REQUIRED");
+            qemu::exit(qemu::ExitCode::Failed);
+        }
+        println!("LEGACY_QEMU_ENTROPY_READY");
+        println!("LEGACY_QEMU_CPUS={}", arch::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::Acquire));
+    }
     #[cfg(feature = "drv-nvme")]
     {
         println!("boot: nvme");
@@ -306,6 +342,28 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::fatlog::flush_checkpoint();
     task::init();
 
+    #[cfg(feature = "legacy-qemu-boot")]
+    {
+        // The isolated fixture must have been constructed for this profile.
+        // Never start ordinary init, the installer or an OTA trial.
+        let marker = vfs::resolve("/etc/legacy-qemu-fixture").ok()
+            .and_then(|ino| vfs::read_file(ino).ok());
+        if marker.as_deref() != Some(b"legacy-qemu-fixture-v1\n") || !pareja_coherente {
+            println!("LEGACY_QEMU_FIXTURE_REJECTED");
+            qemu::exit(qemu::ExitCode::Failed);
+        }
+        match task::spawn("/bin/init", "legacy-acceptance", 0) {
+            Ok(pid) => {
+                println!("LEGACY_QEMU_INIT={pid}");
+                task::schedule();
+            }
+            Err(e) => {
+                println!("LEGACY_QEMU_INIT_FAILED {e}");
+                qemu::exit(qemu::ExitCode::Failed);
+            }
+        }
+    }
+
     #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
     if task::v12_io::root_test() {
         if !pareja_coherente {
@@ -428,4 +486,37 @@ fn panic(info: &PanicInfo) -> ! {
     // Un solo intento, y sólo si nadie tiene el FS tomado: ver `logfs`.
     drivers::logfs::drenar_si_seguro();
     qemu::exit(qemu::ExitCode::Failed);
+}
+
+
+#[cfg(all(feature = "legacy-hardware-probe", any(feature = "legacy-qemu-boot", feature = "legacy-fpu-probe", feature = "v12-ota")))]
+compile_error!("legacy hardware inventory must be built independently");
+
+/// Stop before SMP, IOMMU, PCI BAR sizing, disk/USB drivers, entropy and
+/// networking. The physical report remains visible after the final HLT.
+#[cfg(feature = "legacy-hardware-probe")]
+fn legacy_hardware_inventory(rsdp: Option<u64>) -> ! {
+    x86_64::instructions::interrupts::disable();
+    let f = core::arch::x86_64::__cpuid(1);
+    println!("LEGACY_HW_PROBE: read-only inventory; no disks mounted");
+    println!("LEGACY_HW_CPU eax={:08x} sse42={} rdrand={} avx={}",
+        f.eax, (f.ecx >> 20) & 1, (f.ecx >> 30) & 1, (f.ecx >> 28) & 1);
+    let fb_ok = if let Some((w, h, mapped_h, stride, bpp, _)) = drivers::fb::info_log() {
+        println!("LEGACY_HW_FRAMEBUFFER={w}x{h} stride={stride} bpp={bpp}");
+        w > 0 && h > 0 && mapped_h > 0 && stride >= w && bpp > 0
+    } else {
+        println!("LEGACY_HW_FRAMEBUFFER=absent");
+        false
+    };
+    if let Some(r) = rsdp { arch::acpi::init(r); }
+    let (storage, usb, gpu) = drivers::pci::legacy_readonly_inventory();
+    println!("LEGACY_HW_COUNTS storage={storage} usb={usb} gpu={gpu}");
+    let ok = fb_ok && storage != 0 && gpu != 0;
+    if ok { println!("LEGACY_HW_PROBE_COMPLETE"); }
+    else { println!("LEGACY_HW_PROBE_INCOMPLETE"); }
+    println!("No disk writes. Power off to finish.");
+    if qemu::bajo_hypervisor() {
+        qemu::exit(if ok { qemu::ExitCode::Success } else { qemu::ExitCode::Failed });
+    }
+    loop { x86_64::instructions::hlt(); }
 }

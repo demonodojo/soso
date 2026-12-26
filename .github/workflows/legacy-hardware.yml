@@ -1,0 +1,172 @@
+name: Legacy hardware validation
+
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'user/**'
+      - 'xtask/**'
+      - 'crates/**'
+      - 'scripts/sal-*.sh'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/legacy-hardware.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Host contract tests
+        run: |
+          cargo test --locked -p xtask legacy_
+          cargo test --locked -p xtask fpu_layout::tests
+          cargo test --locked -p xtask entropy_drbg::tests
+          cargo test --locked -p xtask qemu_cpu_tests
+      - name: Scalar inference dispatch
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-fma,-f16c"
+        run: cargo test --locked -p soso-llm-core --features std legacy_dispatch_uses_scalar_matvec
+
+  legacy-fpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: FXSAVE probe (four firmware and CPU cases)
+        run: cargo xtask test-legacy-fpu target/legacy-ci-fpu
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-fpu-logs
+          path: |
+            target/legacy-ci-fpu/build.stdout
+            target/legacy-ci-fpu/build.stderr
+            target/legacy-ci-fpu/build.command
+            target/legacy-ci-fpu/result.txt
+            target/legacy-ci-fpu/*/serial.log
+            target/legacy-ci-fpu/*/qemu.stdout
+            target/legacy-ci-fpu/*/qemu.stderr
+            target/legacy-ci-fpu/*/command.txt
+          if-no-files-found: warn
+
+  legacy-boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: Legacy ring 3, FPU, signals, entropy and SMP
+        run: cargo xtask test-legacy-boot target/legacy-ci-boot
+      - name: Preserve evidence (never upload disk images or entropy)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-boot-logs
+          path: |
+            target/legacy-ci-boot/*.stdout
+            target/legacy-ci-boot/*.stderr
+            target/legacy-ci-boot/*.command
+            target/legacy-ci-boot/result.txt
+            target/legacy-ci-boot/user/build.stdout
+            target/legacy-ci-boot/user/build.stderr
+            target/legacy-ci-boot/user/build.command
+            target/legacy-ci-boot/user/manifest.txt
+            target/legacy-ci-boot/*/serial.log
+            target/legacy-ci-boot/*/qemu.stdout
+            target/legacy-ci-boot/*/qemu.stderr
+            target/legacy-ci-boot/*/command.txt
+          if-no-files-found: warn
+
+  legacy-hardware-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc ovmf
+      - name: Hybrid image dependencies
+        run: sudo apt-get install -y mtools
+      - name: BIOS/UEFI read-only framebuffer and classic PCI inventory
+        run: cargo xtask test-legacy-hardware target/legacy-ci-hw
+      - name: Preserve diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hardware-probe-logs
+          path: |
+            target/legacy-ci-hw/build.stdout
+            target/legacy-ci-hw/build.stderr
+            target/legacy-ci-hw/build.command
+            target/legacy-ci-hw/result.txt
+            target/legacy-ci-hw/*/serial.log
+            target/legacy-ci-hw/*/qemu.stdout
+            target/legacy-ci-hw/*/qemu.stderr
+            target/legacy-ci-hw/*/command.txt
+          if-no-files-found: warn
+      - name: Preserve standalone diagnostic images only after success
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hardware-probe-images
+          path: |
+            target/legacy-ci-hw/probe-bios.img
+            target/legacy-ci-hw/probe-uefi.img
+          if-no-files-found: error
+      - name: Same hybrid diagnostic image via BIOS/UEFI and virtio/USB
+        run: cargo xtask test-legacy-hybrid-probe target/legacy-ci-hw target/legacy-ci-hybrid
+      - name: Preserve hybrid diagnostic evidence (no disk images)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-hybrid-probe-logs
+          path: |
+            target/legacy-ci-hybrid/result.txt
+            target/legacy-ci-hybrid/*/serial.log
+            target/legacy-ci-hybrid/*/qemu.stdout
+            target/legacy-ci-hybrid/*/qemu.stderr
+            target/legacy-ci-hybrid/*/command.txt
+          if-no-files-found: warn
+
+  legacy-sal-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang binutils
+      - name: Build isolated SDK from pinned SAL version
+        run: cargo xtask sal-build-legacy-sdk ci-sdk
+      - name: Reject reuse and invalid output names
+        run: |
+          if cargo xtask sal-build-legacy-sdk ci-sdk; then exit 1; fi
+          if cargo xtask sal-build-legacy-sdk ../sal; then exit 1; fi
+          test ! -e target/sal/sdk/manifest.txt
+          grep -Fx 'cpu-profile=legacy-nehalem' target/sal-legacy/ci-sdk/sdk/manifest.txt
+      - name: Preserve build manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-sal-sdk-evidence
+          path: |
+            target/sal-legacy/ci-sdk/sdk/manifest.txt
+            target/sal-legacy/ci-sdk/archive-headers.txt
+          if-no-files-found: warn

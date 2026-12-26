@@ -82,12 +82,7 @@ pub fn spawn(space:&AddrSpace,data:&[u8],argv:&[String],env:&str,credentials:cra
         vars.push(push(&bytes)?);
     }
     let mut entropy=[0u8;16];
-    if (unsafe{core::arch::x86_64::__cpuid(1)}).ecx & (1<<30)==0 {return Err("Linux AT_RANDOM unavailable")}
-    for chunk in entropy.chunks_mut(8) {
-        let mut value=0u64;
-        if !(0..16).any(|_|unsafe{core::arch::x86_64::_rdrand64_step(&mut value)}==1) {return Err("Linux AT_RANDOM unavailable")}
-        chunk.copy_from_slice(&value.to_le_bytes());
-    }
+    crate::entropy::fill(&mut entropy).map_err(|_| "Linux AT_RANDOM unavailable")?;
     let random=push(&entropy)?;
     let platform=push(b"x86_64\0")?;
     let execfn=args.first().copied().unwrap_or(platform);
