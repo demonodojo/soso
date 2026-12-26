@@ -135,7 +135,7 @@ mod tests {
         let context=Context{device:[9;16],recipient:digest(&public),
             revision:1,purpose:Purpose::DataKey};
         let binding=Binding{context,provisioning:[4;32],root_epoch:1};
-        let key=DataKey::generate(context.device,context.revision).unwrap();
+        let key=DataKey::generate(context.device,binding.provisioning,context.revision).unwrap();
         let block_context=BlockContext{device:context.device,key_epoch:context.revision,
             generation:1,physical:2,owner:9,logical:0,kind:Kind::Data};
         let bytes=block::seal_block(&key,block_context,&[42;PLAINTEXT_BYTES]).unwrap();
