@@ -5449,7 +5449,7 @@ mod tests {
         let id=Identity{uid:1000,gid:100,groups:&[]};
         {
             let mut v=editor.authorized(id,0o022);
-            for p in ["/base","/base/data","/upper","/dataupper","/database"] {
+            for p in ["/base","/base/data","/upper","/dataupper","/database","/extra","/shared","/readonly"] {
                 v.create(p,b"",0,0o755,true).unwrap();
             }
         }
@@ -5460,8 +5460,34 @@ mod tests {
         table.add("/data",data).unwrap();
         assert!(table.partition_logical_quota(1).is_err());
         assert_eq!(table.logical_quota().unwrap(),None);
+        // A shared writable volume cannot be partitioned into per-root
+        // shares; rejection must preserve the whole original candidate.
+        let mut shared=table.clone();
+        shared.add("/shared",fs.prepare_shared_volume(id,"/shared",false).unwrap()).unwrap();
+        let before=shared.clone();
+        assert!(shared.partition_logical_quota(9).is_err());
+        assert_eq!(shared,before);
+
         table.partition_logical_quota(9).unwrap();
         assert_eq!(table.logical_quota().unwrap(),Some(9));
+        let before=table.clone();
+        for quota in [0,1] {
+            let late=fs.prepare_direct_mount(id,"/extra",quota).unwrap();
+            assert!(table.add("/extra",late).is_err());
+            assert_eq!(table,before);
+        }
+        let late_shared=fs.prepare_shared_volume(id,"/shared",false).unwrap();
+        assert!(table.add("/shared",late_shared).is_err());
+        assert_eq!(table,before);
+        assert!(table.partition_logical_quota(1).is_err());
+        assert_eq!(table,before);
+        // Read-only mounts do not consume a share. Test separately to
+        // retain the original two-mount end-to-end usage assertions.
+        let mut readonly=table.clone();
+        readonly.add("/readonly",fs.prepare_readonly_mount(id,"/readonly").unwrap()).unwrap();
+        assert_eq!(readonly.logical_quota().unwrap(),Some(9));
+        assert!(fs.revalidate_overlay_mounts(id,&readonly,&[]).unwrap());
+
         let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
         assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
         let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
