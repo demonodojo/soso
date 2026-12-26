@@ -5320,8 +5320,13 @@ mod tests {
         struct TestAuthority(PolicyAnchor);
         impl PolicyAuthority for TestAuthority {
             fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{Ok(self.0)}
-            fn compare_exchange_anchor(&mut self,_:PolicyAnchor,_:PolicyAnchor)->Result<(),FsError>{
-                Err(FsError::ReadOnly)
+            fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>{
+                if self.0!=old || old.revision.checked_add(1)!=Some(new.revision)
+                    || old.volume_id!=new.volume_id || old.slot==new.slot {
+                    return Err(FsError::Corrupt);
+                }
+                self.0=new;
+                Ok(())
             }
             fn sha256(&self,bytes:&[u8])->[u8;32]{soso_update_core::sha256(bytes)}
         }
@@ -5345,6 +5350,43 @@ mod tests {
         fs.authorized(id,0o022).replace("/volume/one",b"",0).unwrap();
         fs.authorized(id,0o022).replace("/volume/two",b"b",0).unwrap();
         fs.verify_integrity(1024).unwrap();
+
+        // Offline maintenance must validate the actual used block before
+        // committing a tightened ceiling, and cannot remove a root or
+        // transfer ownership in this experimental profile.
+        let device=fs.0.into_device();
+        let lower=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,
+                limits:SharedVolumeLimits{data_blocks:0,..limits}}
+        ]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&lower),Err(FsError::NoSpace)));
+        let remove=SharedVolumePolicy::new(volume_id,2,alloc::vec![]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&remove),Err(FsError::ReadOnly)));
+        let transfer=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid+1,limits}
+        ]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&transfer),Err(FsError::ReadOnly)));
+        assert_eq!(crate::shared_policy::journal::recover(&mut store,volume_id).unwrap().0.revision,1);
+
+        let higher=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,
+                limits:SharedVolumeLimits{data_blocks:2,..limits}}
+        ]).unwrap();
+        let mut fs=RestrictedV12::update_shared_journal_offline(
+            device,512,&mut store,volume_id,1,&higher).unwrap();
+        assert_eq!(crate::shared_policy::journal::recover(&mut store,volume_id).unwrap().1,higher);
+        fs.authorized(id,0o022).replace("/volume/one",b"a",0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.authorized(id,0o022).create("/volume/three",b"c",0,0o600,false),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let mut fs=RestrictedV12::open_streaming_with_shared_journal(
+            fs.0.into_device(),512,&mut store,volume_id).unwrap();
+        assert_eq!(fs.authorized(id,0o022).create("/volume/three",b"c",0,0o600,false),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
     }
 
     #[test]
