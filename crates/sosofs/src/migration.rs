@@ -5023,7 +5023,13 @@ mod tests {
         assert_eq!(table.route("/data/log/file").unwrap(),(&nested,"/file"));
         assert_eq!(table.route("/data").unwrap(),(&data,"/"));
         assert_eq!(table.route("/database").unwrap(),(&root,"/database"));
-        assert!(table.route("/data/../file").is_err());
+        assert_eq!(table.mount_path("/data/log/file").unwrap(),"/data/log");
+        assert_eq!(table.mount_path("/data/logbook").unwrap(),"/data");
+        assert_eq!(table.mount_path("/database").unwrap(),"/");
+        for bad in ["/data/../file","/data//file","/data/.socker-ocultos/file","data/file","/data/"] {
+            assert!(table.route(bad).is_err());
+            assert!(table.mount_path(bad).is_err());
+        }
         assert!(table.add("/data",root.clone()).is_err());
         assert!(table.add("/bad//path",root.clone()).is_err());
         assert!(fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
