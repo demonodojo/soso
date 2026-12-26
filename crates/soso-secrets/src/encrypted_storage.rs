@@ -29,6 +29,19 @@ pub struct Geometry {
     layout:Layout,
 }
 
+/// Capacity accounting in physical blocks, with roots and stranded group
+/// holes reported separately. Logical free slots are not a promise of
+/// allocatable space, and committed groups cannot fund a CoW transaction.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Capacity {
+    pub root_blocks:u64,
+    pub live_records:u64,
+    pub occupied_physical_blocks:u64,
+    pub stranded_records:u64,
+    pub allocatable_records:u64,
+    pub allocatable_physical_blocks:u64,
+}
+
 impl Geometry {
     pub fn new(blocks:u64)->Result<Self,Error> {Self::with_layout(blocks,Layout::Pairs)}
     pub fn with_layout(blocks:u64,layout:Layout)->Result<Self,Error>{
@@ -76,14 +89,26 @@ impl Geometry {
             Layout::Packed=>Ok(records.div_ceil(RECORDS_PER_GROUP)*GROUP_BLOCKS),
         }
     }
-    pub fn available_records(self,graph:&VerifiedGraph)->Result<u64,Error>{
+    pub fn capacity(self,graph:&VerifiedGraph)->Result<Capacity,Error>{
         if graph.root().geometry!=self.slots || graph.root().layout!=self.layout {
             return Err(Error::InvalidContext);
         }
         let mut live=alloc::collections::BTreeSet::new();
         for &slot in graph.references().keys(){live.insert(self.group(slot)?);}
-        let per=match self.layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP};
-        Ok(self.record_capacity()-(live.len() as u64)*per)
+        let groups=live.len() as u64;
+        let (per,physical)=match self.layout{Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)};
+        let live_records=graph.references().len() as u64;
+        let occupied_records=groups*per;
+        let occupied_physical_blocks=groups*physical;
+        Ok(Capacity {
+            root_blocks:2,live_records,occupied_physical_blocks,
+            stranded_records:occupied_records-live_records,
+            allocatable_records:self.record_capacity()-occupied_records,
+            allocatable_physical_blocks:self.blocks-2-occupied_physical_blocks,
+        })
+    }
+    pub fn available_records(self,graph:&VerifiedGraph)->Result<u64,Error>{
+        Ok(self.capacity(graph)?.allocatable_records)
     }
 
 }
@@ -526,6 +551,9 @@ mod tests {
             let graph=storage.verify_current(&key,60).unwrap();
             assert_eq!(graph.free_records(),55);
             assert_eq!(g.available_records(&graph).unwrap(),29);
+            assert_eq!(g.capacity(&graph).unwrap(),Capacity{root_blocks:2,
+                live_records:3,occupied_physical_blocks:30,stranded_records:26,
+                allocatable_records:29,allocatable_physical_blocks:30});
             // Hole 5 is logically free but shares a live sidecar.
             assert!(storage.stage(&mut authority,&graph,&key,
                 context(Kind::Data,5,2,7,1),&[9;4096]).is_err());
