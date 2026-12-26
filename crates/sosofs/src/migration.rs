@@ -5159,6 +5159,77 @@ mod tests {
     }
 
     #[test]
+    fn v12_shared_policy_rejects_cross_root_links_and_nested_roots() {
+        use crate::permissions::{Identity,SharedVolumeLimits,AuthorizationError};
+        use crate::shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            for p in ["/a","/b","/outside","/empty"] {
+                view.create(p,b"",0,0o755,true).unwrap();
+            }
+            view.create("/a/file",b"a",0,0o600,false).unwrap();
+            view.create("/outside/file",b"x",0,0o600,false).unwrap();
+            view.link_file("/a/file","/a/inside").unwrap();
+        }
+        let a=editor.fs().resolve("/a").unwrap();
+        let b=editor.fs().resolve("/b").unwrap();
+        let empty=editor.fs().resolve("/empty").unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let volume_id=[11;16];
+        let registry=SharedVolumePolicy::new(volume_id,1,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:a,owner_uid:id.uid,limits},
+            SharedVolumePolicyEntry{root_inode:b,owner_uid:id.uid,limits},
+            SharedVolumePolicyEntry{root_inode:empty,owner_uid:id.uid,limits},
+        ]).unwrap().encode().unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
+            editor.into_device(),512,&registry,volume_id,1).unwrap();
+        // Internal aliases are not a second data charge.
+        let (root,_)=fs.namespace_root(id,"/a",false).unwrap();
+        let mut budget=1024;
+        let usage=crate::permissions::root_storage_usage(&mut fs.0,root,&mut budget).unwrap();
+        assert_eq!(usage.logical_bytes,1);
+        assert_eq!(usage.data_blocks,1);
+        assert_eq!(usage.inode_items,2);
+        assert_eq!(usage.dirent_items,2);
+        let before=fs.verify_integrity(1024).unwrap();
+        for (old,new) in [("/a/file","/outside/escape"),("/a/file","/b/escape"),
+                          ("/outside/file","/b/import")] {
+            assert_eq!(fs.authorized(id,0o022).link_file(old,new),
+                Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+            assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        }
+        // Moving just one name of an internally linked file also creates
+        // a cross-root alias and must roll back.
+        assert_eq!(fs.authorized(id,0o022).rename_file("/a/inside","/outside/escape",0),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert!(fs.authorized(id,0o022).rename_directory("/b","/a/nested",0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert!(fs.authorized(id,0o022).remove_directory("/empty").is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Positive control: an entire root may be renamed without changing
+        // identity or its charge. An internal link may be removed.
+        fs.authorized(id,0o022).rename_directory("/a","/renamed",0).unwrap();
+        fs.authorized(id,0o022).unlink_file("/renamed/inside").unwrap();
+        assert_eq!(fs.authorized(id,0o022).link_file("/renamed/file","/outside/escape"),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        fs.verify_integrity(1024).unwrap();
+
+        // A preexisting cross-root link created on an unprotected offline
+        // image is also rejected at restoration, before a writer exists.
+        let mut offline=OfflineV12::open(fs.0.into_device(),512).unwrap();
+        offline.authorized(id,0o022).link_file("/renamed/file","/outside/escape").unwrap();
+        assert!(matches!(RestrictedV12::open_streaming_with_shared_policy(
+            offline.into_device(),512,&registry,volume_id,1),Err(FsError::ReadOnly)));
+    }
+
+    #[test]
     fn v12_restored_shared_policy_survives_last_lease_and_reopen() {
         use crate::permissions::{Identity,OverlayMountTable,SharedVolumeLimits,
             AuthorizationError};
