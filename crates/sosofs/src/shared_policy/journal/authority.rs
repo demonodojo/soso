@@ -213,3 +213,299 @@ mod tests {
         assert!(SignedAnchor::new(bytes,alloc::vec![0;HYBRID_SIGNATURE_BYTES-1]).is_err());
     }
 }
+
+
+/// Experimental NV_Extend-backed selection protocol. The TPM authenticates
+/// a chain digest, not a writable disk record. The two slots contain
+/// untrusted candidates; neither revision order nor signature alone
+/// selects the current candidate.
+pub mod nv_extend {
+    use super::*;
+
+    const MAGIC: &[u8; 8] = b"SOSONV01";
+    const DOMAIN: &[u8] = b"soso: quota nv extend v1\0";
+    pub const RECORD_BYTES: usize = 8 + 32 + ANCHOR_BYTES + HYBRID_SIGNATURE_BYTES;
+
+    /// A provisioned, authenticated NV_EXTEND index, not a disk emulation.
+    /// The caller must exclusively own the transport and index during
+    /// recovery/publication. No automatic retry of an ambiguous extend.
+    pub trait NvDigest {
+        fn read_authenticated(&mut self) -> Result<[u8; 32], FsError>;
+        fn extend_once(&mut self, expected: [u8; 32], commitment: [u8; 32])
+            -> Result<[u8; 32], FsError>;
+    }
+
+    /// Two dedicated external durable slots, independent of the quota
+    /// journal's slots. A missing/torn record is None or malformed bytes;
+    /// actual I/O failures must be errors. Reads after flush must bypass
+    /// stale caches. This trait does not itself provide freshness.
+    pub trait AnchorSlots {
+        fn read_slot(&mut self, slot: u8) -> Result<Option<Vec<u8>>, FsError>;
+        fn write_slot(&mut self, slot: u8, record: &[u8]) -> Result<(), FsError>;
+        fn flush(&mut self) -> Result<(), FsError>;
+    }
+
+    struct Candidate {
+        previous: [u8; 32],
+        signed: SignedAnchor,
+    }
+
+    impl Candidate {
+        fn encode(&self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(RECORD_BYTES);
+            out.extend_from_slice(MAGIC);
+            out.extend_from_slice(&self.previous);
+            out.extend_from_slice(self.signed.record());
+            out.extend_from_slice(self.signed.signature());
+            out
+        }
+
+        fn decode(bytes: &[u8]) -> Result<Self, FsError> {
+            if bytes.len() != RECORD_BYTES || &bytes[..8] != MAGIC {
+                return Err(FsError::Corrupt);
+            }
+            Ok(Self {
+                previous: bytes[8..40].try_into().unwrap(),
+                signed: SignedAnchor::new(
+                    bytes[40..40+ANCHOR_BYTES].try_into().unwrap(),
+                    bytes[40+ANCHOR_BYTES..].to_vec(),
+                )?,
+            })
+        }
+
+        fn commitment(&self, binding: &[u8; 32], hash: &impl Fn(&[u8]) -> [u8;32])
+            -> [u8;32]
+        {
+            let mut bytes = Vec::with_capacity(DOMAIN.len()+32+RECORD_BYTES);
+            bytes.extend_from_slice(DOMAIN);
+            bytes.extend_from_slice(binding);
+            bytes.extend_from_slice(&self.encode());
+            hash(&bytes)
+        }
+
+        fn result(&self, binding: &[u8;32], hash: &impl Fn(&[u8]) -> [u8;32])
+            -> [u8;32]
+        {
+            let mut input = [0;64];
+            input[..32].copy_from_slice(&self.previous);
+            input[32..].copy_from_slice(&self.commitment(binding, hash));
+            hash(&input)
+        }
+    }
+
+    /// The binding must pin the physical volume, provisioned TPM identity
+    /// and exact NV definition, independently of the untrusted disk.
+    /// A successful authenticated read and unique matching candidate are
+    /// mandatory. An empty index or lost active slot is not auto-provisioned.
+    pub struct NvAnchorStore<'a, N, D, V, H> {
+        nv: &'a mut N,
+        disk: &'a mut D,
+        volume: [u8;16],
+        binding: [u8;32],
+        verify: V,
+        hash: H,
+        fenced: bool,
+    }
+
+    impl<'a, N: NvDigest, D: AnchorSlots, V: Fn(&[u8], &[u8]) -> bool,
+        H: Fn(&[u8]) -> [u8;32]> NvAnchorStore<'a,N,D,V,H>
+    {
+        pub fn new(nv: &'a mut N, disk: &'a mut D, volume: [u8;16],
+            binding: [u8;32], verify: V, hash: H) -> Result<Self, FsError>
+        {
+            if volume == [0;16] || binding == [0;32] { return Err(FsError::Corrupt); }
+            Ok(Self { nv, disk, volume, binding, verify, hash, fenced: false })
+        }
+
+        fn verify_anchor(&self, signed: &SignedAnchor) -> Result<PolicyAnchor, FsError> {
+            let anchor = signed.anchor()?;
+            if anchor.volume_id != self.volume || anchor.digest == [0;32]
+                || !(self.verify)(signed.record(), signed.signature())
+            {
+                return Err(FsError::Corrupt);
+            }
+            Ok(anchor)
+        }
+
+        fn recover(&mut self) -> Result<([u8;32], SignedAnchor), FsError> {
+            if self.fenced { return Err(FsError::ReadOnly); }
+            let current = self.nv.read_authenticated()?;
+            if current == [0;32] { return Err(FsError::Corrupt); }
+            let mut selected = None;
+            for slot in 0..=1 {
+                let Some(raw) = self.disk.read_slot(slot)? else { continue; };
+                let Ok(candidate) = Candidate::decode(&raw) else { continue; };
+                if candidate.result(&self.binding, &self.hash) != current { continue; }
+                let anchor = self.verify_anchor(&candidate.signed)?;
+                if anchor.slot != slot || selected.is_some() { return Err(FsError::Corrupt); }
+                selected = Some(candidate.signed);
+            }
+            Ok((current, selected.ok_or(FsError::Corrupt)?))
+        }
+
+        fn publish(&mut self, old: &SignedAnchor, new: &SignedAnchor)
+            -> Result<(), FsError>
+        {
+            let (previous, current) = self.recover()?;
+            if &current != old { return Err(FsError::Corrupt); }
+            let old_anchor = self.verify_anchor(old)?;
+            let next_anchor = self.verify_anchor(new)?;
+            if old_anchor.revision.checked_add(1) != Some(next_anchor.revision)
+                || old_anchor.slot == next_anchor.slot
+            {
+                return Err(FsError::Corrupt);
+            }
+            let candidate = Candidate { previous, signed: new.clone() };
+            let encoded = candidate.encode();
+            // The currently selected slot is never overwritten.
+            self.disk.write_slot(next_anchor.slot, &encoded)?;
+            self.disk.flush()?;
+            if self.disk.read_slot(next_anchor.slot)?.as_deref() != Some(encoded.as_slice()) {
+                return Err(FsError::Corrupt);
+            }
+            // Never commit a new TPM digest until the candidate is durable.
+            let expected = candidate.result(&self.binding, &self.hash);
+            let actual = self.nv.extend_once(previous,
+                candidate.commitment(&self.binding, &self.hash))?;
+            if actual != expected { return Err(FsError::Corrupt); }
+            let (confirmed, signed) = self.recover()?;
+            if confirmed != expected || &signed != new { return Err(FsError::Corrupt); }
+            Ok(())
+        }
+    }
+
+    impl<N: NvDigest, D: AnchorSlots, V: Fn(&[u8], &[u8]) -> bool,
+        H: Fn(&[u8]) -> [u8;32]> TrustedAnchorStore for NvAnchorStore<'_,N,D,V,H>
+    {
+        fn read_current(&mut self) -> Result<SignedAnchor, FsError> {
+            let result = self.recover().map(|(_, signed)| signed);
+            if result.is_err() { self.fenced = true; }
+            result
+        }
+
+        fn compare_exchange(&mut self, old: &SignedAnchor, new: &SignedAnchor)
+            -> Result<(), FsError>
+        {
+            let result = self.publish(old, new);
+            if result.is_err() { self.fenced = true; }
+            result
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use soso_update_core::sha256;
+        const ID: [u8;16] = [7;16];
+        const BINDING: [u8;32] = [8;32];
+
+        fn verify(bytes: &[u8], sig: &[u8]) -> bool {
+            sig.len() == HYBRID_SIGNATURE_BYTES && sig[..32] == sha256(bytes)
+                && sig[32..].iter().all(|&b| b == 0)
+        }
+
+        fn signed(revision: u64, slot: u8) -> SignedAnchor {
+            let record = PolicyAnchor { volume_id: ID, revision, slot,
+                digest: [revision as u8;32] }.encode().unwrap();
+            let mut sig = alloc::vec![0; HYBRID_SIGNATURE_BYTES];
+            sig[..32].copy_from_slice(&sha256(&record));
+            SignedAnchor::new(record, sig).unwrap()
+        }
+
+        struct Nv { current: [u8;32], fail: u8, writes: usize }
+        impl NvDigest for Nv {
+            fn read_authenticated(&mut self) -> Result<[u8;32], FsError> {
+                Ok(self.current)
+            }
+            fn extend_once(&mut self, old: [u8;32], commitment: [u8;32])
+                -> Result<[u8;32], FsError>
+            {
+                if self.current != old || self.fail == 1 { return Err(FsError::Io); }
+                let mut bytes = [0;64];
+                bytes[..32].copy_from_slice(&old);
+                bytes[32..].copy_from_slice(&commitment);
+                self.current = sha256(&bytes);
+                self.writes += 1;
+                if self.fail == 2 { return Err(FsError::Io); }
+                Ok(self.current)
+            }
+        }
+
+        struct Disk { slots: [Option<Vec<u8>>;2], fail: u8 }
+        impl AnchorSlots for Disk {
+            fn read_slot(&mut self, slot: u8) -> Result<Option<Vec<u8>>, FsError> {
+                Ok(self.slots[slot as usize].clone())
+            }
+            fn write_slot(&mut self, slot: u8, record: &[u8]) -> Result<(), FsError> {
+                if self.fail == 1 {
+                    self.slots[slot as usize] = Some(record[..40].to_vec());
+                    return Err(FsError::Io);
+                }
+                self.slots[slot as usize] = Some(record.to_vec());
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), FsError> {
+                if self.fail == 2 { return Err(FsError::Io); }
+                Ok(())
+            }
+        }
+
+        fn fixture() -> (Nv, Disk, SignedAnchor) {
+            // Simulated explicitly provisioned initial candidate. This is
+            // not a real TPM provisioning or a production recovery path.
+            let old = signed(1,0);
+            let candidate = Candidate { previous: [0;32], signed: old.clone() };
+            let current = candidate.result(&BINDING, &sha256);
+            (Nv { current, fail: 0, writes: 0 },
+                Disk { slots: [Some(candidate.encode()), None], fail: 0 }, old)
+        }
+
+        #[test]
+        fn nv_selects_only_exact_committed_slot_and_rejects_rollback() {
+            let (mut nv, mut disk, old) = fixture();
+            let saved = disk.slots.clone();
+            let new = signed(2,1);
+            {
+                let mut store = NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                let mut authority = SignedPolicyAuthority::new(&mut store,ID,
+                    Some(new.clone()),verify,sha256).unwrap();
+                assert_eq!(authority.read_anchor().unwrap(),old.anchor().unwrap());
+                authority.compare_exchange_anchor(old.anchor().unwrap(),new.anchor().unwrap()).unwrap();
+                assert_eq!(authority.read_anchor().unwrap(),new.anchor().unwrap());
+            }
+            assert_eq!(nv.writes,1);
+            let mut store = NvAnchorStore::new(&mut nv,&mut disk,ID,[9;32],verify,sha256).unwrap();
+            assert!(store.read_current().is_err());
+            drop(store);
+            disk.slots = saved;
+            let mut store = NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+            assert!(store.read_current().is_err());
+        }
+
+        #[test]
+        fn nv_ambiguous_cut_requires_recovery_not_retry() {
+            for (disk_fail,nv_fail) in [(1,0),(2,0),(0,1),(0,2)] {
+                let (mut nv,mut disk,old) = fixture();
+                let new = signed(2,1);
+                disk.fail=disk_fail;
+                nv.fail=nv_fail;
+                {
+                    let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                    assert!(store.compare_exchange(&old,&new).is_err());
+                    assert!(store.read_current().is_err());
+                    assert!(store.compare_exchange(&old,&new).is_err());
+                }
+                assert_eq!(nv.writes,if nv_fail==2 {1} else {0});
+                nv.fail=0;
+                disk.fail=0;
+                let mut store=NvAnchorStore::new(&mut nv,&mut disk,ID,BINDING,verify,sha256).unwrap();
+                let recovered=store.read_current().unwrap();
+                assert_eq!(recovered,if nv_fail==2 {new.clone()} else {old.clone()});
+                let successor=signed(recovered.anchor().unwrap().revision+1,
+                    1-recovered.anchor().unwrap().slot);
+                store.compare_exchange(&recovered,&successor).unwrap();
+                assert_eq!(store.read_current().unwrap(),successor);
+            }
+        }
+    }
+}
