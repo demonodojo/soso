@@ -3,6 +3,9 @@
 //! It never provisions, clears, writes NV, extends PCRs or runs Startup.
 use soso_hw::tpm::{self,FifoIo,Interface};
 
+#[cfg(feature = "tpm-nv")]
+mod nv;
+
 struct MmioFifo { base:u64 }
 impl FifoIo for MmioFifo {
     fn read8(&mut self,reg:u16)->u8 {
