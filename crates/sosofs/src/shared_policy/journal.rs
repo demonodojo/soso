@@ -94,3 +94,138 @@ pub fn publish(store:&mut impl PolicyJournal,expected_volume:[u8;16],
     if confirmed!=new || &policy!=next {return Err(FsError::Corrupt);}
     Ok(new)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{permissions::SharedVolumeLimits,shared_policy::SharedVolumePolicyEntry};
+    use soso_update_core::sha256;
+
+    const ID:[u8;16]=[7;16];
+    fn policy(rev:u64)->SharedVolumePolicy {
+        SharedVolumePolicy::new(ID,rev,alloc::vec![SharedVolumePolicyEntry{
+            root_inode:2,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:rev,data_blocks:1,metadata_items:8,
+            },
+        }]).unwrap()
+    }
+
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum Cut { None, TornWrite, BeforeFlush, AfterFlush, BeforeAnchor, AfterAnchor, BadReadback }
+
+    struct Disk {
+        anchor:PolicyAnchor,
+        stable:[Vec<u8>;2],
+        pending:Option<(u8,Vec<u8>)>,
+        cut:Cut,
+    }
+    impl Disk {
+        fn new()->Self {
+            let bytes=policy(1).encode().unwrap();
+            Self{anchor:PolicyAnchor{volume_id:ID,revision:1,slot:0,digest:sha256(&bytes)},
+                stable:[bytes,Vec::new()],pending:None,cut:Cut::None}
+        }
+        fn reboot(&mut self) {
+            self.pending=None;
+            self.cut=Cut::None;
+        }
+    }
+    impl PolicyJournal for Disk {
+        fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{Ok(self.anchor)}
+        fn read_slot(&mut self,slot:u8,out:&mut [u8])->Result<usize,FsError>{
+            let bytes=&self.stable[usize::from(slot)];
+            if bytes.len()>out.len(){return Err(FsError::Corrupt);}
+            out[..bytes.len()].copy_from_slice(bytes);
+            if self.cut==Cut::BadReadback && slot!=self.anchor.slot && !bytes.is_empty(){
+                out[0]^=1;
+            }
+            Ok(bytes.len())
+        }
+        fn write_slot(&mut self,slot:u8,bytes:&[u8])->Result<(),FsError>{
+            assert_ne!(slot,self.anchor.slot);
+            if self.cut==Cut::TornWrite {
+                self.stable[usize::from(slot)]=bytes[..bytes.len()/2].to_vec();
+                return Err(FsError::Io);
+            }
+            self.pending=Some((slot,bytes.to_vec()));
+            Ok(())
+        }
+        fn flush_slots(&mut self)->Result<(),FsError>{
+            if self.cut==Cut::BeforeFlush {return Err(FsError::Io);}
+            if let Some((slot,bytes))=self.pending.take(){self.stable[usize::from(slot)]=bytes;}
+            if self.cut==Cut::AfterFlush {return Err(FsError::Io);}
+            Ok(())
+        }
+        fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>{
+            if self.cut==Cut::BeforeAnchor {return Err(FsError::Io);}
+            if self.anchor!=old || old.revision.checked_add(1)!=Some(new.revision)
+                || old.slot==new.slot || old.volume_id!=new.volume_id {
+                return Err(FsError::Corrupt);
+            }
+            assert_eq!(sha256(&self.stable[usize::from(new.slot)]),new.digest);
+            self.anchor=new;
+            if self.cut==Cut::AfterAnchor {return Err(FsError::Io);}
+            Ok(())
+        }
+        fn sha256(&self,bytes:&[u8])->[u8;32]{sha256(bytes)}
+    }
+
+    #[test]
+    fn journal_cut_recovers_only_the_authorized_revision() {
+        for cut in [Cut::TornWrite,Cut::BeforeFlush,Cut::AfterFlush,Cut::BeforeAnchor,
+                    Cut::AfterAnchor,Cut::BadReadback] {
+            let mut disk=Disk::new();
+            let original=disk.stable[0].clone();
+            disk.cut=cut;
+            assert!(publish(&mut disk,ID,1,&policy(2),|_|Ok(())).is_err());
+            assert_eq!(disk.stable[0],original);
+            disk.reboot();
+            let revision=if cut==Cut::AfterAnchor {2} else {1};
+            let (anchor,restored)=recover(&mut disk,ID).unwrap();
+            assert_eq!(anchor.revision,revision);
+            assert_eq!(restored,policy(revision));
+            // Recovery, not the failed call's return value, determines
+            // which revision may be used for the next update.
+            publish(&mut disk,ID,revision,&policy(revision+1),|_|Ok(())).unwrap();
+            assert_eq!(recover(&mut disk,ID).unwrap().1,policy(revision+1));
+        }
+    }
+
+    #[test]
+    fn journal_never_falls_back_or_accepts_unanchored_revision() {
+        let mut disk=Disk::new();
+        disk.stable[1]=policy(99).encode().unwrap();
+        assert_eq!(recover(&mut disk,ID).unwrap().1,policy(1));
+        publish(&mut disk,ID,1,&policy(2),|_|Ok(())).unwrap();
+        // Substitute a valid CRC and matching revision, but different
+        // contents. Only the authenticated SHA-256 anchor is authoritative.
+        let mut substitute=policy(2);
+        substitute.entries[0].limits.logical_bytes=99;
+        disk.stable[1]=substitute.encode().unwrap();
+        assert_eq!(recover(&mut disk,ID),Err(FsError::Corrupt));
+        // Even a perfectly valid old slot must not be used.
+        assert_eq!(disk.stable[0],policy(1).encode().unwrap());
+        disk.stable[1].clear();
+        assert_eq!(recover(&mut disk,ID),Err(FsError::Corrupt));
+    }
+
+    #[test]
+    fn journal_rejects_stale_wrong_device_and_invalid_candidate_without_writes() {
+        let mut disk=Disk::new();
+        let initial=disk.anchor;
+        let original=disk.stable.clone();
+        assert_eq!(publish(&mut disk,ID,0,&policy(2),|_|Ok(())),Err(FsError::Corrupt));
+        assert_eq!(publish(&mut disk,ID,1,&policy(3),|_|Ok(())),Err(FsError::Corrupt));
+        assert_eq!(publish(&mut disk,[8;16],1,&policy(2),|_|Ok(())),Err(FsError::Corrupt));
+        assert_eq!(publish(&mut disk,ID,1,&policy(2),|_|Err(FsError::NoSpace)),Err(FsError::NoSpace));
+        assert_eq!(disk.anchor,initial);
+        assert_eq!(disk.stable,original);
+        assert!(disk.pending.is_none());
+        let next=publish(&mut disk,ID,1,&policy(2),|_|Ok(())).unwrap();
+        assert_eq!(next.slot,1);
+        assert_eq!(publish(&mut disk,ID,1,&policy(2),|_|Ok(())),Err(FsError::Corrupt));
+        let next=publish(&mut disk,ID,2,&policy(3),|_|Ok(())).unwrap();
+        assert_eq!(next.slot,0);
+        assert_eq!(recover(&mut disk,ID).unwrap().1,policy(3));
+    }
+}
