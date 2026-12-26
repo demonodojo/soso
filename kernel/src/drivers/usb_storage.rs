@@ -387,7 +387,8 @@ pub fn supports_durable_flush() -> bool {
     HOSTS
         .lock()
         .iter()
-        .any(|h| h.ms.as_ref().is_some_and(|m| m.sync_cache))
+        .find_map(|h| h.ms.as_ref())
+        .is_some_and(|m| m.sync_cache.is_verified())
 }
 
 pub fn flush() -> Result<(), &'static str> {
@@ -398,13 +399,9 @@ pub fn flush() -> Result<(), &'static str> {
         .find(|h| h.ms.is_some())
         .ok_or("sin usb")?;
     let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    /* Linux sd_sync_cache: ILLEGAL_REQUEST / asc 0x20 → éxito; sin WCE no
-     * emite flushes. Write-through asumido (sd.c:2974-2979 asc 0x24). */
-    if !ms.sync_cache {
-        return Ok(());
-    }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.synchronize_cache10(ms) {
+    // Only an explicit unsupported-command response retains the legacy
+    // write-through assumption. An uncertain probe must attempt the barrier.
+    if ms.sync_cache.flush_with(|| host.ctrl.lock().synchronize_cache10(ms)) {
         Ok(())
     } else {
         Err("usb flush")
@@ -747,7 +744,7 @@ pub fn datos_escribir(id: u32, lba: u64, buf: &[u8]) -> bool {
 /// SYNCHRONIZE CACHE, si el pendrive lo admite.
 pub fn datos_flush(id: u32) -> bool {
     let _pausa = crate::drivers::fb::pausar_vigilante();
-    con_datos(id, |ctrl, ms| !ms.sync_cache || ctrl.synchronize_cache10(ms)).unwrap_or(false)
+    con_datos(id, |ctrl, ms| ms.sync_cache.flush_with(|| ctrl.synchronize_cache10(ms))).unwrap_or(false)
 }
 
 /// Huella del disco: LBA 0 (MBR protector) y 1 (cabecera GPT con el GUID).

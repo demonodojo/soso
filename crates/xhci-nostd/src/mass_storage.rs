@@ -95,16 +95,34 @@ enum Vaciado {
     SinRespuesta,
 }
 
-impl Vaciado {
-    /// ¿Se le puede seguir pidiendo? Un error de medio o de unidad no lista
-    /// dice que falló, no que el comando falte: hay que volver a pedirlo y
-    /// contar el fallo. Sin sense que lo explique, o con ILLEGAL REQUEST (5),
-    /// no lo admite; y a quien no contesta dos veces no se le espera más.
-    fn admitido(self) -> bool {
+/// Result of the initial cache flush probe. Only a successful command proves
+/// that a durable flush is available; transport and sense failures are unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCache {
+    Verified,
+    Unsupported,
+    Unknown,
+}
+
+impl SyncCache {
+    pub fn is_verified(self) -> bool { self == Self::Verified }
+
+    /// Preserve the existing unsupported-device policy, but never turn an
+    /// unanswered or unexplained probe into a successful no-op.
+    pub fn flush_with(self, send: impl FnOnce() -> bool) -> bool {
         match self {
-            Vaciado::Hecho => true,
-            Vaciado::Rechazado(clave) => !matches!(clave, None | Some(0 | 5)),
-            Vaciado::SinRespuesta => false,
+            Self::Unsupported => true,
+            Self::Verified | Self::Unknown => send(),
+        }
+    }
+}
+
+impl Vaciado {
+    fn capability(self) -> SyncCache {
+        match self {
+            Self::Hecho => SyncCache::Verified,
+            Self::Rechazado(Some(5)) => SyncCache::Unsupported,
+            Self::Rechazado(_) | Self::SinRespuesta => SyncCache::Unknown,
         }
     }
 }
@@ -131,7 +149,7 @@ pub struct MassStorage {
     pub bulk_in_dci: u8,
     pub sectors: u64,
     /// Admite SYNCHRONIZE CACHE(10), según lo que contestó al enumerar.
-    pub sync_cache: bool,
+    pub sync_cache: SyncCache,
 }
 
 impl XhciController {
@@ -168,7 +186,7 @@ impl XhciController {
             bulk_out_dci: bulk_out.dci(),
             bulk_in_dci: bulk_in.dci(),
             sectors,
-            sync_cache: false,
+            sync_cache: SyncCache::Unknown,
         });
         if primero {
             self.mass_storage = Some(ms);
@@ -531,12 +549,12 @@ impl XhciController {
     /// Al enumerar: pide un vaciado y anota si el dispositivo lo admite.
     fn con_vaciado_sondeado(&mut self, mut ms: MassStorage) -> MassStorage {
         let vaciado = self.vaciar_cache(&ms);
-        ms.sync_cache = vaciado.admitido();
-        if !ms.sync_cache {
+        ms.sync_cache = vaciado.capability();
+        if !ms.sync_cache.is_verified() {
             log::info!("xhci: slot={} SYNCHRONIZE CACHE(10) no disponible: {vaciado:?}", ms.slot_id);
         }
         log::info!(
-            "xhci: mass storage slot={} iface={} sectors={} sync_cache={}",
+            "xhci: mass storage slot={} iface={} sectors={} sync_cache={:?}",
             ms.slot_id, ms.iface, ms.sectors, ms.sync_cache,
         );
         ms
@@ -614,7 +632,7 @@ impl XhciController {
             bulk_out_dci: bulk_out.dci(),
             bulk_in_dci: bulk_in.dci(),
             sectors,
-            sync_cache: false,
+            sync_cache: SyncCache::Unknown,
         }))
     }
 
@@ -832,7 +850,7 @@ mod tests {
             }
         });
         assert_eq!(result, Vaciado::Hecho);
-        assert!(result.admitido());
+        assert_eq!(result.capability(), SyncCache::Verified);
         assert_eq!(calls, 1, "a slow successful flush must not be retried");
     }
 
@@ -846,7 +864,7 @@ mod tests {
             if n == 1 { Vaciado::SinRespuesta } else { Vaciado::Hecho }
         });
         assert_eq!(result, Vaciado::Hecho);
-        assert!(result.admitido());
+        assert_eq!(result.capability(), SyncCache::Verified);
         assert_eq!(calls, 2);
 
         let mut calls = 0;
@@ -856,19 +874,26 @@ mod tests {
             Vaciado::SinRespuesta
         });
         assert_eq!(result, Vaciado::SinRespuesta);
-        assert!(!result.admitido());
+        assert_eq!(result.capability(), SyncCache::Unknown);
         assert_eq!(calls, 2, "the retries must remain bounded");
     }
 
     #[test]
-    fn a_failed_flush_is_not_a_missing_command() {
-        assert!(Vaciado::Hecho.admitido());
-        for clave in [2, 3, 4, 6, 0xB] {
-            assert!(Vaciado::Rechazado(Some(clave)).admitido(), "key {clave:#x}");
+    fn uncertain_probe_never_makes_flush_a_successful_noop() {
+        for result in [Vaciado::SinRespuesta, Vaciado::Rechazado(None),
+            Vaciado::Rechazado(Some(0)), Vaciado::Rechazado(Some(2)),
+            Vaciado::Rechazado(Some(3)), Vaciado::Rechazado(Some(6))] {
+            let capability = result.capability();
+            assert_eq!(capability, SyncCache::Unknown);
+            assert!(!capability.is_verified());
+            let mut called = false;
+            assert!(!capability.flush_with(|| { called = true; false }));
+            assert!(called);
+            assert!(capability.flush_with(|| true));
         }
-        for vaciado in [Vaciado::Rechazado(Some(5)), Vaciado::Rechazado(Some(0)),
-            Vaciado::Rechazado(None), Vaciado::SinRespuesta] {
-            assert!(!vaciado.admitido(), "{vaciado:?}");
-        }
+        assert_eq!(Vaciado::Hecho.capability(), SyncCache::Verified);
+        assert!(SyncCache::Verified.is_verified());
+        assert_eq!(Vaciado::Rechazado(Some(5)).capability(), SyncCache::Unsupported);
+        assert!(SyncCache::Unsupported.flush_with(|| panic!("unsupported flush sent")));
     }
 }
