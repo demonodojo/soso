@@ -2,8 +2,11 @@
 //! v11/v12. Never mount or format this through the existing SosoFS driver.
 //! One immutable encrypted record owns two exclusive 4 KiB device blocks.
 //! No shared tag sectors or read-modify-write of committed neighbours.
-use super::{block::{self, journal::RootStorage, RootCommitment, RootPin, SelectedRoot},
-    Error};
+extern crate alloc;
+use alloc::collections::BTreeMap;
+use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
+    DataKey, RecordRef, RootCommitment, RootPin, SelectedRoot},
+    encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
 use block_dev::{Block, BlockDevice, BLOCK_SIZE};
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
@@ -74,6 +77,7 @@ pub struct Storage<'a,D> {
     fenced:bool,
     active:RootCommitment,
     root_staged:bool,
+    staged:BTreeMap<u64,Child>,
 }
 
 impl<'a,D:BlockDevice> Storage<'a,D> {
@@ -95,7 +99,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),root_staged:false})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),root_staged:false,staged:BTreeMap::new()})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -146,6 +150,81 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             self.device.invalidate_block(start);
             self.device.invalidate_block(start+1);
             Ok(())
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Reconstruct authenticated ownership before using this adapter as
+    /// an allocator. This first format has no retained snapshots; only
+    /// the independently current root owns records.
+    pub fn verify_current(&mut self,key:&DataKey,max_slots:u64)->Result<VerifiedGraph,Error> {
+        let active=self.active;
+        let result=encrypted_graph::verify(self,key,active,max_slots);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Stage a new record in a verified free slot. Keep the current
+    /// generation intact even when encryption or either write fails.
+    /// No slot may be staged twice in a transaction.
+    pub fn stage(&mut self,graph:&VerifiedGraph,key:&DataKey,context:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->Result<RecordRef,Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if self.root_staged || graph.root()!=self.active
+                || graph.is_occupied(context.physical)
+                || self.staged.contains_key(&context.physical)
+                || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
+                || self.active.generation.checked_add(1)!=Some(context.generation)
+            {return Err(Error::Authentication);}
+            self.geometry.record_start(context.physical)?;
+            let bytes=block::seal_block(key,context,plain)?;
+            let record=RecordRef{physical:context.physical,logical:context.logical,
+                generation:context.generation,digest:digest(&bytes)};
+            self.stage_record(context.physical,&bytes)?;
+            self.staged.insert(context.physical,Child{kind:context.kind,owner:context.owner,record});
+            Ok(record)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Publish only a fully authenticated successor. Every previously
+    /// reachable record must be reused byte-for-byte and every newly
+    /// reachable record must have been staged by this transaction.
+    /// Reject orphan staged allocations. Use a fresh attach after every
+    /// publication or failure, with the current independent authority pin.
+    pub fn publish(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if previous.root()!=self.active || self.root_staged {
+                return Err(Error::Authentication);
+            }
+            // Reverify current ownership at the publication boundary.
+            let fresh=self.verify_current(key,max_slots)?;
+            if fresh.references()!=previous.references(){return Err(Error::Authentication);}
+            let mut journal=Journal::new(authority,self,expected.device,expected.binding)?;
+            journal.publish(expected,next,|storage,root|{
+                let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                let mut new_count=0usize;
+                for (&slot,child) in candidate.references() {
+                    if let Some(old)=fresh.references().get(&slot) {
+                        if old!=child {return Err(Error::Authentication);}
+                    } else {
+                        if storage.staged.get(&slot)!=Some(child) {
+                            return Err(Error::Authentication);
+                        }
+                        new_count+=1;
+                    }
+                }
+                if new_count!=storage.staged.len(){return Err(Error::Authentication);}
+                Ok(())
+            })
         })();
         if result.is_err(){self.fenced=true;}
         result
