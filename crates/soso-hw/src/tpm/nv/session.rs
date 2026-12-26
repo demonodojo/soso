@@ -298,6 +298,76 @@ mod tests {
         r[61..].fill(8);
         r
     }
+    fn extend_public()->NvPublic<'static>{
+        let mut p=public();
+        p.attributes|=AUTHWRITE|EXTEND;
+        p.data_size=32;
+        p
+    }
+    fn pending_extend()->PendingExtend{
+        let s=Session::from_start_response(&start_response(),[1;32]).unwrap();
+        let p=extend_public();
+        let (cmd,pending)=s.prepare_extend(&p,[0x42;32],[3;32],|cp|{
+            assert_eq!(cp.len(),106);
+            assert_eq!(&cp[..4],&NV_EXTEND.to_be_bytes());
+            assert_eq!(&cp[4..38],&p.name);
+            assert_eq!(&cp[38..72],&p.name);
+            assert_eq!(&cp[72..74],&[0,32]);
+            assert_eq!(&cp[74..],&[0x42;32]);
+            [6;32]
+        },|message|{
+            assert_eq!(&message[..32],&[6;32]);
+            assert_eq!(&message[32..64],&[3;32]);
+            assert_eq!(&message[64..96],&[2;32]);
+            assert_eq!(message[96],0);
+            [7;32]
+        }).unwrap();
+        assert_eq!(&cmd[..10],&[0x80,2,0,0,0,129,0,0,1,0x36]);
+        assert_eq!(&cmd[18..28],&[0,0,0,73,2,0,0,1,0,32]);
+        assert_eq!(&cmd[63..95],&[7;32]);
+        assert_eq!(&cmd[95..97],&[0,32]);
+        assert_eq!(&cmd[97..],&[0x42;32]);
+        pending
+    }
+    #[test]
+    fn nv_extend_checks_profile_and_authenticated_empty_response(){
+        for flag in [READLOCKED,WRITELOCKED,super::super::ORDERLY,super::super::CLEAR_STCLEAR] {
+            let mut p=extend_public();
+            p.attributes|=flag;
+            assert!(verify_extend_profile(&p).is_err());
+        }
+        let mut p=extend_public();
+        p.attributes&=!AUTHWRITE;
+        assert!(verify_extend_profile(&p).is_err());
+        assert!(verify_extend_profile(&public()).is_err());
+        let mut r=[0;83];
+        header(&mut r,0x8002,0);
+        r[14..16].copy_from_slice(&32u16.to_be_bytes());
+        r[16..48].fill(4);
+        r[49..51].copy_from_slice(&32u16.to_be_bytes());
+        r[51..].fill(8);
+        assert_eq!(pending_extend().finish(&r,|rp|{
+            assert_eq!(rp,&[0,0,0,0,0,0,1,0x36]);
+            [9;32]
+        },|message|{
+            assert_eq!(&message[..32],&[9;32]);
+            assert_eq!(&message[32..64],&[4;32]);
+            assert_eq!(&message[64..96],&[3;32]);
+            assert_eq!(message[96],0);
+            [8;32]
+        }),Ok(()));
+        for n in 0..r.len(){
+            assert!(pending_extend().finish(&r[..n],|_|[9;32],|_|[8;32]).is_err());
+        }
+        r[82]^=1;
+        assert!(pending_extend().finish(&r,|_|[9;32],|_|[8;32]).is_err());
+        assert_eq!(extended_digest([1;32],[2;32],|bytes|{
+            assert_eq!(&bytes[..32],&[1;32]);
+            assert_eq!(&bytes[32..],&[2;32]);
+            [3;32]
+        }),[3;32]);
+    }
+
     #[test]
     fn session_wire_and_nonce_checks(){
         let cmd=start_hmac_session_command([1;32]).unwrap();
