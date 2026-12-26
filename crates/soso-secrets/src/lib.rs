@@ -919,6 +919,179 @@ pub mod block {
         Ok(plain)
     }
 
+    /// Reference carried by an authenticated parent. The generation is
+    /// the generation that created this immutable record, not necessarily
+    /// the generation of its parent: CoW may reuse unchanged subtrees.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct RecordRef {
+        pub physical: u64,
+        pub logical: u64,
+        pub generation: u64,
+        pub digest: [u8;32],
+    }
+
+    const REF_BYTES: usize = 56;
+    impl RecordRef {
+        fn validate(self, geometry: u64, generation: u64) -> Result<(),Error> {
+            if self.physical < 2 || self.physical >= geometry || self.generation == 0
+                || self.generation > generation || self.digest == [0;32]
+            {
+                return Err(Error::InvalidContext);
+            }
+            Ok(())
+        }
+        fn encode(self) -> [u8;REF_BYTES] {
+            let mut out=[0;REF_BYTES];
+            out[..8].copy_from_slice(&self.physical.to_le_bytes());
+            out[8..16].copy_from_slice(&self.logical.to_le_bytes());
+            out[16..24].copy_from_slice(&self.generation.to_le_bytes());
+            out[24..].copy_from_slice(&self.digest);
+            out
+        }
+        fn decode(bytes: &[u8]) -> Self {
+            // Private helper called only with exactly REF_BYTES bytes.
+            Self {
+                physical:u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                logical:u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                generation:u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+                digest:bytes[24..].try_into().unwrap(),
+            }
+        }
+    }
+
+    pub const ROOT_BYTES: usize=120+2*REF_BYTES;
+
+    /// Experimental root commitment for one CoW generation. Bitmap refers
+    /// to the authenticated root of its descriptor tree, not an assumption
+    /// that all allocation bits fit in one record. The real tree/bitmap
+    /// layout and its mapping to physical sectors are not implemented.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct RootCommitment {
+        pub device:[u8;16],
+        pub binding:[u8;32],
+        pub key_epoch:u64,
+        pub generation:u64,
+        pub geometry:u64,
+        pub previous:[u8;32],
+        pub tree:RecordRef,
+        pub bitmap:RecordRef,
+    }
+
+    /// The current root's digest and identity must be authenticated and
+    /// freshness-protected outside the filesystem, e.g. by a trusted
+    /// checkpoint authority. Never construct this from an untrusted
+    /// superblock, even one containing a valid previous digest.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct RootPin {
+        pub device:[u8;16],
+        pub binding:[u8;32],
+        pub key_epoch:u64,
+        pub generation:u64,
+        pub digest:[u8;32],
+    }
+
+    impl RootCommitment {
+        pub fn encode(self)->Result<[u8;ROOT_BYTES],Error> {
+            if self.device==[0;16] || self.binding==[0;32] || self.key_epoch==0
+                || self.generation==0 || self.geometry<4
+                || (self.generation==1)!=(self.previous==[0;32])
+                || self.tree.physical==self.bitmap.physical
+            {
+                return Err(Error::InvalidContext);
+            }
+            self.tree.validate(self.geometry,self.generation)?;
+            self.bitmap.validate(self.geometry,self.generation)?;
+            let mut out=[0;ROOT_BYTES];
+            out[..8].copy_from_slice(b"SOSOER01");
+            out[8..10].copy_from_slice(&SUITE.to_le_bytes());
+            out[16..32].copy_from_slice(&self.device);
+            out[32..40].copy_from_slice(&self.key_epoch.to_le_bytes());
+            out[40..48].copy_from_slice(&self.generation.to_le_bytes());
+            out[48..56].copy_from_slice(&self.geometry.to_le_bytes());
+            out[56..88].copy_from_slice(&self.previous);
+            out[88..120].copy_from_slice(&self.binding);
+            out[120..120+REF_BYTES].copy_from_slice(&self.tree.encode());
+            out[120+REF_BYTES..].copy_from_slice(&self.bitmap.encode());
+            Ok(out)
+        }
+
+        fn decode(bytes:&[u8])->Result<Self,Error> {
+            if bytes.len()!=ROOT_BYTES {return Err(Error::InvalidEnvelope);}
+            let root=Self {
+                device:bytes[16..32].try_into().unwrap(),
+                key_epoch:u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+                generation:u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
+                geometry:u64::from_le_bytes(bytes[48..56].try_into().unwrap()),
+                previous:bytes[56..88].try_into().unwrap(),
+                binding:bytes[88..120].try_into().unwrap(),
+                tree:RecordRef::decode(&bytes[120..120+REF_BYTES]),
+                bitmap:RecordRef::decode(&bytes[120+REF_BYTES..]),
+            };
+            if root.encode()?.as_slice()!=bytes {return Err(Error::InvalidEnvelope);}
+            Ok(root)
+        }
+
+        /// Construct the next generation only for the same key epoch and
+        /// geometry. Offline grow/key migration require separate protocols.
+        /// This validates the link, but does not publish an authenticated pin.
+        pub fn successor(self, next:Self)->Result<[u8;ROOT_BYTES],Error> {
+            let old=self.encode()?;
+            if self.device!=next.device || self.binding!=next.binding
+                || self.key_epoch!=next.key_epoch || self.geometry!=next.geometry
+                || self.generation.checked_add(1)!=Some(next.generation)
+                || digest(&old)!=next.previous
+            {
+                return Err(Error::InvalidContext);
+            }
+            next.encode()
+        }
+    }
+
+    /// Only obtained by matching an independently trusted current pin.
+    /// No API selects the largest generation by scanning disk records.
+    pub struct SelectedRoot(RootCommitment);
+
+    impl SelectedRoot {
+        pub fn recover(pin:RootPin, bytes:&[u8])->Result<Self,Error> {
+            if pin.digest==[0;32] || digest(bytes)!=pin.digest {
+                return Err(Error::Authentication);
+            }
+            let root=RootCommitment::decode(bytes)?;
+            if root.device!=pin.device || root.binding!=pin.binding
+                || root.key_epoch!=pin.key_epoch || root.generation!=pin.generation
+            {
+                return Err(Error::Authentication);
+            }
+            Ok(Self(root))
+        }
+
+        pub fn commitment(&self)->RootCommitment {self.0}
+
+        fn open_metadata(&self,key:&DataKey,r:RecordRef,kind:Kind,bytes:&[u8])
+            ->Result<Zeroizing<[u8;PLAINTEXT_BYTES]>,Error>
+        {
+            let root=self.0;
+            r.validate(root.geometry,root.generation)?;
+            let context=BlockContext {
+                device:root.device,key_epoch:root.key_epoch,generation:r.generation,
+                physical:r.physical,owner:0,logical:r.logical,kind,
+            };
+            open_block(key,context,r.digest,bytes)
+        }
+
+        pub fn open_tree(&self,key:&DataKey,bytes:&[u8])
+            ->Result<Zeroizing<[u8;PLAINTEXT_BYTES]>,Error>
+        {
+            self.open_metadata(key,self.0.tree,Kind::Tree,bytes)
+        }
+
+        pub fn open_bitmap(&self,key:&DataKey,bytes:&[u8])
+            ->Result<Zeroizing<[u8;PLAINTEXT_BYTES]>,Error>
+        {
+            self.open_metadata(key,self.0.bitmap,Kind::Bitmap,bytes)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
