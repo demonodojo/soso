@@ -1765,10 +1765,14 @@ name = "soso-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "ed25519-dalek",
  "getrandom 0.2.17",
  "hkdf",
+ "ml-dsa",
  "ml-kem",
  "sha2",
+ "signature 3.0.0",
+ "soso-firma",
  "zeroize",
 ]
 
