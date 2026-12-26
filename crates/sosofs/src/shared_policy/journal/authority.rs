@@ -245,6 +245,67 @@ pub mod nv_extend {
         fn flush(&mut self) -> Result<(), FsError>;
     }
 
+    pub const SLOT_BLOCKS: u64 = RECORD_BYTES.div_ceil(block_dev::BLOCK_SIZE) as u64;
+    pub const ANCHOR_JOURNAL_BLOCKS: u64 = 2 * SLOT_BLOCKS;
+
+    /// A separately reserved region; it must not overlap the filesystem,
+    /// quota policy slots or another provisioned device. No implicit format.
+    pub struct BlockAnchorSlots<'a, D> {
+        device: &'a mut D,
+    }
+
+    impl<'a, D: block_dev::BlockDevice> BlockAnchorSlots<'a,D> {
+        pub fn new(device: &'a mut D) -> Result<Self, FsError> {
+            if device.block_count() != ANCHOR_JOURNAL_BLOCKS {
+                return Err(FsError::Corrupt);
+            }
+            Ok(Self { device })
+        }
+    }
+
+    impl<D: block_dev::BlockDevice> AnchorSlots for BlockAnchorSlots<'_,D> {
+        fn read_slot(&mut self, slot: u8) -> Result<Option<Vec<u8>>, FsError> {
+            use block_dev::BLOCK_SIZE;
+            if slot > 1 { return Err(FsError::Corrupt); }
+            let mut out = Vec::new();
+            out.try_reserve_exact(RECORD_BYTES).map_err(|_| FsError::NoSpace)?;
+            let mut block = [0; BLOCK_SIZE];
+            self.device.invalidate_all();
+            for i in 0..SLOT_BLOCKS {
+                self.device.read_block(u64::from(slot)*SLOT_BLOCKS+i, &mut block)
+                    .map_err(|_| FsError::Io)?;
+                let used = (RECORD_BYTES - out.len()).min(BLOCK_SIZE);
+                out.extend_from_slice(&block[..used]);
+                if block[used..].iter().any(|&b| b != 0) { return Ok(None); }
+            }
+            if out.iter().all(|&b| b == 0) { return Ok(None); }
+            Ok(Some(out))
+        }
+
+        fn write_slot(&mut self, slot: u8, record: &[u8]) -> Result<(), FsError> {
+            use block_dev::BLOCK_SIZE;
+            // Only NvAnchorStore may select the inactive slot. This
+            // low-level adapter cannot determine TPM selection itself.
+            if slot > 1 || Candidate::decode(record)?.signed.anchor()?.slot != slot {
+                return Err(FsError::Corrupt);
+            }
+            let mut block = [0; BLOCK_SIZE];
+            for i in 0..SLOT_BLOCKS {
+                block.fill(0);
+                let offset = i as usize * BLOCK_SIZE;
+                let used = (RECORD_BYTES - offset).min(BLOCK_SIZE);
+                block[..used].copy_from_slice(&record[offset..offset+used]);
+                self.device.write_block(u64::from(slot)*SLOT_BLOCKS+i, &block)
+                    .map_err(|_| FsError::Io)?;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), FsError> {
+            self.device.flush().map_err(|_| FsError::Io)
+        }
+    }
+
     struct Candidate {
         previous: [u8; 32],
         signed: SignedAnchor,
@@ -458,6 +519,36 @@ pub mod nv_extend {
             let current = candidate.result(&BINDING, &sha256);
             (Nv { current, fail: 0, writes: 0 },
                 Disk { slots: [Some(candidate.encode()), None], fail: 0 }, old)
+        }
+
+        #[test]
+        fn block_slots_are_separate_and_check_padding() {
+            use block_dev::{BlockDevice, MemBlockDevice, BLOCK_SIZE};
+            let mut device=MemBlockDevice::new(ANCHOR_JOURNAL_BLOCKS);
+            let old=Candidate{previous:[0;32],signed:signed(1,0)}.encode();
+            let next=Candidate{previous:[1;32],signed:signed(2,1)}.encode();
+            {
+                let mut disk=BlockAnchorSlots::new(&mut device).unwrap();
+                assert!(disk.read_slot(0).unwrap().is_none());
+                assert!(disk.write_slot(1,&old).is_err());
+                disk.write_slot(0,&old).unwrap();
+                disk.flush().unwrap();
+                disk.write_slot(1,&next).unwrap();
+                disk.flush().unwrap();
+                assert_eq!(disk.read_slot(0).unwrap(),Some(old.clone()));
+                assert_eq!(disk.read_slot(1).unwrap(),Some(next));
+            }
+            if RECORD_BYTES % BLOCK_SIZE != 0 {
+                let mut block=[0;BLOCK_SIZE];
+                device.read_block(ANCHOR_JOURNAL_BLOCKS-1,&mut block).unwrap();
+                block[BLOCK_SIZE-1]^=1;
+                device.write_block(ANCHOR_JOURNAL_BLOCKS-1,&block).unwrap();
+                device.flush().unwrap();
+                let mut disk=BlockAnchorSlots::new(&mut device).unwrap();
+                assert!(disk.read_slot(1).unwrap().is_none());
+                assert_eq!(disk.read_slot(0).unwrap(),Some(old));
+            }
+            assert!(BlockAnchorSlots::new(&mut MemBlockDevice::new(ANCHOR_JOURNAL_BLOCKS-1)).is_err());
         }
 
         #[test]
