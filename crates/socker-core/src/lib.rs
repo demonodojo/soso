@@ -520,15 +520,23 @@ pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
                 c.contains(['\0','\r','\n','\t']))) {
         return Err("montaje v12 inválido: DEST|UPPER|LOWER[|LOWER...]".into());
     }
+    // Mirror OverlayMountTable's reserved component and byte-length
+    // limits on virtual destinations. Physical root identity and DAC
+    // remain exclusively the kernel's responsibility.
+    if fields[0][1..].split('/').any(|c|c==".socker-ocultos" || c.len()>255) {
+        return Err("destino v12 reservado o demasiado largo".into());
+    }
     if mounts.iter().any(|m|m.split('|').next()==Some(fields[0])) {
         return Err("destino v12 repetido".into());
     }
     mounts.push(spec.into());
     Ok(())
 }
-fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(String,String)])->Result<(),String> {
-    if !mounts.is_empty() && (layers.is_empty() || quota!=0 || !volumes.is_empty()) {
-        return Err("montajes v12 requieren capas de raíz, sin cuota global ni volúmenes legacy".into());
+fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(String,String)],binds:&[(String,String,bool)])->Result<(),String> {
+    // Compose already excludes legacy exports with explicitly layered mounts.
+    // Keep that boundary independent of destination spelling and mutation order.
+    if !mounts.is_empty() && (layers.is_empty() || quota!=0 || !volumes.is_empty() || !binds.is_empty()) {
+        return Err("montajes v12 requieren capas de raíz, sin cuota global ni volúmenes o binds legacy".into());
     }
     Ok(())
 }
@@ -612,10 +620,19 @@ impl Manifiesto {
     /// Append a validated mount, preserving the existing unique-name and
     /// non-overlapping-target policy across writable and read-only mounts.
     pub fn agregar_montaje(&mut self, spec: &str, solo_lectura: bool) -> Result<(), String> {
-        agregar_volumen(&mut self.volumenes, spec)?;
+        // Validate the candidate before publishing any part of the change.
+        // Shared writable volumes are not yet accounted for by v12 quotas.
+        let mut volumes = self.volumenes.clone();
+        let mut ro = self.volumenes_ro.clone();
+        agregar_volumen(&mut volumes, spec)?;
         if solo_lectura {
-            self.volumenes_ro.push(self.volumenes.last().unwrap().0.clone());
+            ro.push(volumes.last().unwrap().0.clone());
         }
+        validar_binds(&self.binds, &volumes)?;
+        validar_v12_mounts(&self.v12_mounts, &self.capas, self.disco_mib, &volumes, &self.binds)?;
+        validar_v12_storage(self.v12_storage, &self.capas, &volumes, &ro, &self.binds)?;
+        self.volumenes = volumes;
+        self.volumenes_ro = ro;
         Ok(())
     }
 
@@ -624,6 +641,8 @@ impl Manifiesto {
         let mut checked=Vec::new();
         for (source,target,ro) in binds {agregar_bind(&mut checked,source,target,*ro)?;}
         validar_binds(&checked,&self.volumenes)?;
+        validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes,&checked)?;
+        validar_v12_storage(self.v12_storage,&self.capas,&self.volumenes,&self.volumenes_ro,&checked)?;
         self.binds=checked;
         Ok(())
     }
@@ -631,7 +650,7 @@ impl Manifiesto {
     pub fn set_v12_mounts(&mut self,specs:&[String])->Result<(),String> {
         let mut mounts=Vec::new();
         for spec in specs {agregar_v12_mount(&mut mounts,spec)?;}
-        validar_v12_mounts(&mounts,&self.capas,self.disco_mib,&self.volumenes)?;
+        validar_v12_mounts(&mounts,&self.capas,self.disco_mib,&self.volumenes,&self.binds)?;
         self.v12_mounts=mounts;
         Ok(())
     }
@@ -644,7 +663,7 @@ impl Manifiesto {
     pub fn validar_v12(&self)->Result<(),String> {
         validar_v12_storage(self.v12_storage,&self.capas,&self.volumenes,&self.volumenes_ro,&self.binds)?;
         validar_binds(&self.binds,&self.volumenes)?;
-        validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes)
+        validar_v12_mounts(&self.v12_mounts,&self.capas,self.disco_mib,&self.volumenes,&self.binds)
     }
 
     pub fn volumen_solo_lectura(&self, nombre: &str) -> bool {
@@ -780,7 +799,7 @@ impl Manifiesto {
         if env.is_empty() {
             env = ENTORNO_POR_DEFECTO.iter().map(|s| s.to_string()).collect();
         }
-        validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes)?;
+        validar_v12_mounts(&v12_mounts,&capas,disco_mib,&volumenes,&binds)?;
         validar_binds(&binds,&volumenes)?;
         validar_v12_storage(v12_storage,&capas,&volumenes,&volumenes_ro,&binds)?;
         Ok(Manifiesto {
@@ -1001,6 +1020,88 @@ mod tests {
         for v in ["/host:/app:ro", "data:/app:shared", "data:/app:ro:rw", "data:/a|b"] {
             assert!(modo_volumen(v).is_err());
         }
+    }
+
+    #[test]
+    fn phase_b_storage_admission_is_order_independent_and_atomic() {
+        let limits = Some((Some(8), Some(32), Some(16), Some(2)));
+        let mut m = Manifiesto::nuevo("demo", Base::Vacia);
+        m.capas.push("/images/base".into());
+        m.set_v12_storage(limits).unwrap();
+        let before = m.clone();
+        assert!(m.agregar_montaje("data:/data", false).is_err());
+        assert_eq!(m, before);
+        assert!(m.set_binds(&[("/host/data".into(), "/data".into(), false)]).is_err());
+        assert_eq!(m, before);
+        // Positive controls: existing read-only paths retain their mode.
+        m.agregar_montaje("config:/config", true).unwrap();
+        m.set_binds(&[("/host/config".into(), "/extra".into(), true)]).unwrap();
+        assert!(m.validar_v12().is_ok());
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap(), m);
+        let before = m.clone();
+        assert!(m.agregar_montaje("other:/extra/sub", true).is_err());
+        assert_eq!(m, before);
+
+        let mut reverse = Manifiesto::nuevo("demo", Base::Vacia);
+        reverse.capas.push("/images/base".into());
+        reverse.agregar_montaje("data:/data", false).unwrap();
+        let before = reverse.clone();
+        assert!(reverse.set_v12_storage(limits).is_err());
+        assert_eq!(reverse, before);
+        let mut reverse = Manifiesto::nuevo("demo", Base::Vacia);
+        reverse.capas.push("/images/base".into());
+        reverse.set_binds(&[("/host/data".into(), "/data".into(), false)]).unwrap();
+        let before = reverse.clone();
+        assert!(reverse.set_v12_storage(limits).is_err());
+        assert_eq!(reverse, before);
+    }
+
+    #[test]
+    fn phase_b_layered_mounts_and_legacy_binds_fail_closed_in_both_orders() {
+        let specs=["/data|/upper|/lower".into()];
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        m.capas.push("/images/base".into());
+        m.set_v12_mounts(&specs).unwrap();
+        let before=m.clone();
+        for ro in [false,true] {
+            for target in ["/data","/data/nested","/unrelated"] {
+                assert!(m.set_binds(&[("/host/data".into(),target.into(),ro)]).is_err());
+                assert_eq!(m,before);
+            }
+        }
+        let text=m.a_texto();
+        assert!(Manifiesto::parse(&(text.clone()+"bind_ro=/host/data|/unrelated\n")).is_err());
+        assert!(Manifiesto::parse(&(text+"bind=/host/data|/data\n")).is_err());
+        m.set_v12_mounts(&[]).unwrap();
+        m.set_binds(&[("/host/data".into(),"/unrelated".into(),true)]).unwrap();
+        let before=m.clone();
+        assert!(m.set_v12_mounts(&specs).is_err());
+        assert_eq!(m,before);
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap(),m);
+        m.set_binds(&[]).unwrap();
+        // Nested explicit mounts are supported, and names are matched on
+        // component boundaries, not simple prefixes.
+        m.set_v12_mounts(&["/data|/u|/l".into(),"/data/log|/u2|/l2".into(),
+            "/database|/u3|/l3".into()]).unwrap();
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap(),m);
+        let before=m.clone();
+        for bad in ["/data/.socker-ocultos|/u|/l".into(),
+            format!("/{}|/u|/l","a".repeat(256))] {
+            assert!(m.set_v12_mounts(&[bad]).is_err());
+            assert_eq!(m,before);
+        }
+    }
+
+    #[test]
+    fn phase_b_layered_mounts_cannot_gain_legacy_volumes_after_admission() {
+        let mut m = Manifiesto::nuevo("demo", Base::Vacia);
+        m.capas.push("/images/base".into());
+        m.set_v12_mounts(&["/data|/upper|/lower".into()]).unwrap();
+        let before = m.clone();
+        assert!(m.agregar_montaje("legacy:/other", true).is_err());
+        assert!(m.agregar_montaje("legacy:/other", false).is_err());
+        assert_eq!(m, before);
+        assert_eq!(Manifiesto::parse(&m.a_texto()).unwrap(), m);
     }
 
     #[test]

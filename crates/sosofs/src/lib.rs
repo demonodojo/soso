@@ -19,7 +19,9 @@
 extern crate alloc;
 
 pub mod layout;
+pub mod encrypted_catalog;
 pub mod permissions;
+pub mod shared_policy;
 pub mod migration;
 pub mod convert;
 pub mod realign;

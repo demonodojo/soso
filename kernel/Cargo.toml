@@ -6,6 +6,10 @@ license = "GPL-2.0-only"
 build = "build.rs"
 
 [features]
+# Experimental read-only TPM 2.0 discovery; never enabled by drv-all.
+tpm-probe = []
+# Explicit experimental authenticated NV path; no default boot writes.
+tpm-nv = ["tpm-probe", "dep:sha2"]
 default = ["drv-all"]
 # Dedicated early-stop QEMU probe; no disk, network or userspace.
 legacy-fpu-probe = ["drv-virtio-blk"]
@@ -151,6 +155,7 @@ getrandom = { version = "0.2", features = ["custom"] }
 sha2 = { version = "0.10", default-features = false }
 sha1 = { version = "0.10", default-features = false }
 hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false, optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 # Fuente 8×8 VGA (public domain) para la consola GOP en placa.
 font8x8 = { version = "0.3", default-features = false }

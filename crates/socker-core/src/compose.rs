@@ -460,6 +460,7 @@ fn servicio(
     let mut cpu_definida = false;
     let mut disk_opt=None;
     let mut storage_opt_seen=false;
+    let mut v12_mounts_seen=false;
     let mut deploy = (None, None, None);
     let mut archivos_env = Vec::new();
     for campo in c.mapa()? {
@@ -604,7 +605,8 @@ fn servicio(
                 s.disco_mib=disk_opt.unwrap();
             }
             "x-soso-v12-mounts" => {
-                if !s.v12_mounts.is_empty() {return Err("x-soso-v12-mounts repetido".into());}
+                if v12_mounts_seen {return Err("x-soso-v12-mounts repetido".into());}
+                v12_mounts_seen=true;
                 for spec in campo.lista()? {crate::agregar_v12_mount(&mut s.v12_mounts,&spec)?;}
             }
             "storage_opt" => {
@@ -1427,6 +1429,13 @@ mod v12_compose_mount_tests {
         assert_eq!(p.servicios[0].v12_mounts.len(),2);
         assert!(parsear(&yaml.replace("/cache|","/data|"),"demo",None).is_err());
         assert!(parsear(&yaml.replace("/cache|","/../cache|"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("/cache|","/.socker-ocultos|"),"demo",None).is_err());
+        assert!(parsear(&yaml.replace("/cache|","/data/log|"),"demo",None).is_ok());
+        // A second declaration is invalid even when the first is empty.
+        let empty="services:\n  app:\n    image: alpine\n    x-soso-v12-mounts: []\n";
+        assert!(parsear(empty,"demo",None).is_ok());
+        assert!(parsear(&(String::from(empty)+"    x-soso-v12-mounts:\n      - '/data|/u|/l'\n"),"demo",None).is_err());
+        assert!(parsear(&(String::from(yaml)+"    x-soso-v12-mounts: []\n"),"demo",None).is_err());
         assert!(parsear(&yaml.replace("alpine","minima"),"demo",None).is_err());
         assert!(parsear(&(String::from(yaml)+"    x-soso-disco-mib: 1\n"),"demo",None).is_err());
     }

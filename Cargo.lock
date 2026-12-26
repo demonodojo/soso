@@ -1761,6 +1761,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "soso-secrets"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "block-dev",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "hkdf",
+ "ml-dsa",
+ "ml-kem",
+ "sha2",
+ "signature 3.0.0",
+ "soso-firma",
+ "zeroize",
+]
+
+[[package]]
 name = "soso-ssh-core"
 version = "0.1.0"
 dependencies = [

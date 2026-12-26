@@ -1,0 +1,809 @@
+//! Experimental encrypted volume layout, deliberately incompatible with
+//! v11/v12. Never mount or format this through the existing SosoFS driver.
+//! E1 uses exclusive pairs; E2 uses immutable 29-record groups with a
+//! shared tag block. No writes to any group reachable from a live root.
+extern crate alloc;
+use alloc::collections::BTreeMap;
+use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
+    DataKey, Layout, RecordRef, RootCommitment, RootPin, SelectedRoot},
+    encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
+use block_dev::{Block, BlockDevice, BLOCK_SIZE};
+
+pub const MAGIC: &[u8;8] = b"SOSOFSE1";
+pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
+pub const BLOCKS_PER_RECORD: u64 = 2;
+pub const RECORDS_PER_GROUP:u64=29;
+pub const GROUP_BLOCKS:u64=30;
+const TAG_MAGIC:&[u8;8]=b"SOSOET02";
+const TAG_HEADER:usize=16;
+const TAG_BYTES:usize=block::RECORD_BYTES-block::PLAINTEXT_BYTES;
+const ROOT_END: usize = 8 + block::ROOT_BYTES;
+
+/// Geometry is expressed in record-slot identifiers, not device LBAs:
+/// 0/1 are root slots; the authenticated layout maps other slots to pairs
+/// or a packed group with one sidecar.
+/// All addresses are relative to an already isolated volume device.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Geometry {
+    blocks: u64,
+    slots: u64,
+    layout:Layout,
+}
+
+/// Capacity accounting in physical blocks, with roots and stranded group
+/// holes reported separately. Logical free slots are not a promise of
+/// allocatable space, and committed groups cannot fund a CoW transaction.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Capacity {
+    pub root_blocks:u64,
+    pub live_records:u64,
+    pub occupied_physical_blocks:u64,
+    pub stranded_records:u64,
+    pub allocatable_records:u64,
+    pub allocatable_physical_blocks:u64,
+}
+
+impl Geometry {
+    pub fn new(blocks:u64)->Result<Self,Error> {Self::with_layout(blocks,Layout::Pairs)}
+    pub fn with_layout(blocks:u64,layout:Layout)->Result<Self,Error>{
+        let slots=match layout {
+            Layout::Pairs=>{
+                if blocks<6 || blocks%2!=0{return Err(Error::InvalidContext);}
+                2+(blocks-2)/2
+            },
+            Layout::Packed=>{
+                if blocks<2+GROUP_BLOCKS || (blocks-2)%GROUP_BLOCKS!=0 {
+                    return Err(Error::InvalidContext);
+                }
+                2+((blocks-2)/GROUP_BLOCKS)*RECORDS_PER_GROUP
+            }
+        };
+        Ok(Self{blocks,slots,layout})
+    }
+    pub fn layout(self)->Layout{self.layout}
+    pub fn physical_blocks(self)->u64 {self.blocks}
+    pub fn slots(self)->u64 {self.slots}
+    pub fn record_capacity(self)->u64 {self.slots-2}
+    pub fn group(self,slot:u64)->Result<u64,Error>{
+        if slot<2 || slot>=self.slots{return Err(Error::InvalidContext);}
+        Ok((slot-2)/match self.layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP})
+    }
+    pub fn record_start(self,slot:u64)->Result<u64,Error>{
+        let group=self.group(slot)?;
+        match self.layout{
+            Layout::Pairs=>Ok(2+2*group),
+            Layout::Packed=>Ok(2+GROUP_BLOCKS*group+(slot-2)%RECORDS_PER_GROUP),
+        }
+    }
+    fn sidecar(self,group:u64)->Result<u64,Error>{
+        if self.layout!=Layout::Packed || group>=(self.blocks-2)/GROUP_BLOCKS{
+            return Err(Error::InvalidContext);
+        }
+        Ok(2+GROUP_BLOCKS*group+RECORDS_PER_GROUP)
+    }
+    pub fn physical_cost(self,records:u64)->Result<u64,Error>{
+        if records>self.record_capacity(){return Err(Error::InvalidContext);}
+        // Minimum physical cost for densely packed *new* groups. Existing
+        // live groups with holes are not available to the allocator.
+        match self.layout {
+            Layout::Pairs=>Ok(records*2),
+            Layout::Packed=>Ok(records.div_ceil(RECORDS_PER_GROUP)*GROUP_BLOCKS),
+        }
+    }
+    pub fn capacity(self,graph:&VerifiedGraph)->Result<Capacity,Error>{
+        if graph.root().geometry!=self.slots || graph.root().layout!=self.layout {
+            return Err(Error::InvalidContext);
+        }
+        let mut live=alloc::collections::BTreeSet::new();
+        for &slot in graph.references().keys(){live.insert(self.group(slot)?);}
+        let groups=live.len() as u64;
+        let (per,physical)=match self.layout{Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)};
+        let live_records=graph.references().len() as u64;
+        let occupied_records=groups*per;
+        let occupied_physical_blocks=groups*physical;
+        Ok(Capacity {
+            root_blocks:2,live_records,occupied_physical_blocks,
+            stranded_records:occupied_records-live_records,
+            allocatable_records:self.record_capacity()-occupied_records,
+            allocatable_physical_blocks:self.blocks-2-occupied_physical_blocks,
+        })
+    }
+    pub fn available_records(self,graph:&VerifiedGraph)->Result<u64,Error>{
+        Ok(self.capacity(graph)?.allocatable_records)
+    }
+
+}
+
+fn read_fresh(device:&mut impl BlockDevice, block:u64)->Result<Block,Error> {
+    device.invalidate_block(block);
+    let mut bytes=[0;BLOCK_SIZE];
+    device.read_block(block,&mut bytes).map_err(|_|Error::InvalidEnvelope)?;
+    // A caching device must actually honour invalidation.
+    if device.last_read_cached() {return Err(Error::Authentication);}
+    Ok(bytes)
+}
+
+fn magic(layout:Layout)->&'static [u8;8]{
+    match layout{Layout::Pairs=>MAGIC,Layout::Packed=>PACKED_MAGIC}
+}
+fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
+    let layout=Layout::decode(bytes[18])?;
+    if &bytes[..8]!=magic(layout) || bytes[ROOT_END..].iter().any(|&v|v!=0) {
+        return Err(Error::InvalidEnvelope);
+    }
+    Ok(bytes[8..ROOT_END].try_into().unwrap())
+}
+
+fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
+    let mut out=[0;BLOCK_SIZE];
+    out[..8].copy_from_slice(magic(Layout::decode(bytes[10]).expect("canonical root")));
+    out[8..ROOT_END].copy_from_slice(bytes);
+    out
+}
+
+/// Storage adapter for a single transaction. Reattach against a newly
+/// authenticated pin after publication; cannot overwrite either root again
+/// with the same instance. Requires exclusive ownership of an isolated
+/// volume and independently authenticated authority CAS. The adapter
+/// verifies allocation and the full reference graph before publication. Does not select a root from the disk itself.
+pub struct Storage<'a,D> {
+    device:&'a mut D,
+    geometry:Geometry,
+    fenced:bool,
+    active:RootCommitment,
+    active_pin:RootPin,
+    root_staged:bool,
+    staged:BTreeMap<u64,Child>,
+    sidecars:BTreeMap<u64,Block>,
+}
+
+impl<'a,D:BlockDevice> Storage<'a,D> {
+    /// Attach only an already provisioned encrypted volume. The selected
+    /// root must match the independent pin and exact current geometry.
+    /// No legacy fallback and no implicit formatting.
+    pub fn attach_current(device:&'a mut D,authority:&mut impl RootAuthority)
+        ->Result<Self,Error>
+    {
+        Self::attach(device,authority.current()?)
+    }
+
+    /// Internal read-only selection helper. The caller must acquire the
+    /// external exclusive volume lease before reading the current pin.
+    fn attach(device:&'a mut D,pin:RootPin)->Result<Self,Error> {
+        if pin.generation==0 {return Err(Error::InvalidContext);}
+        let slot=(pin.generation-1)&1;
+        let active=read_fresh(device,slot)?;
+        let other=read_fresh(device,1-slot)?;
+        let bytes=root_bytes(&active)?;
+        let selected=SelectedRoot::recover(pin,&bytes)?;
+        let layout=selected.commitment().layout;
+        let geometry=Geometry::with_layout(device.block_count(),layout)?;
+        // A mixed layout or legacy/encrypted image is never writable.
+        if other.starts_with(b"SOSOFS") && !other.starts_with(magic(layout)) {
+            return Err(Error::InvalidEnvelope);
+        }
+        if selected.commitment().geometry!=geometry.slots() {
+            return Err(Error::InvalidContext);
+        }
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
+    }
+
+    pub fn geometry(&self)->Geometry {self.geometry}
+
+    fn check(&self)->Result<(),Error> {
+        if self.fenced || self.device.block_count()!=self.geometry.physical_blocks() {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    pub fn read_record(&mut self,slot:u64)->Result<[u8;block::RECORD_BYTES],Error> {
+        self.check()?;
+        let start=self.geometry.record_start(slot)?;
+        let first=read_fresh(self.device,start)?;
+        let mut bytes=[0;block::RECORD_BYTES];
+        match self.geometry.layout(){
+            Layout::Pairs=>{
+                let second=read_fresh(self.device,start+1)?;
+                let remainder=block::RECORD_BYTES-BLOCK_SIZE;
+                if second[remainder..].iter().any(|&v|v!=0){return Err(Error::InvalidEnvelope);}
+                bytes[..BLOCK_SIZE].copy_from_slice(&first);
+                bytes[BLOCK_SIZE..].copy_from_slice(&second[..remainder]);
+            },
+            Layout::Packed=>{
+                let group=self.geometry.group(slot)?;
+                let sidecar=read_fresh(self.device,self.geometry.sidecar(group)?)?;
+                if &sidecar[..8]!=TAG_MAGIC || sidecar[8..16]!=group.to_le_bytes()
+                    || sidecar[TAG_HEADER+RECORDS_PER_GROUP as usize*TAG_BYTES..].iter().any(|&v|v!=0)
+                {return Err(Error::InvalidEnvelope);}
+                let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                bytes[..block::NONCE_END].copy_from_slice(&sidecar[offset..offset+block::NONCE_END]);
+                bytes[block::NONCE_END..block::TAG_START].copy_from_slice(&first);
+                bytes[block::TAG_START..].copy_from_slice(&sidecar[offset+block::NONCE_END..offset+TAG_BYTES]);
+            },
+        }
+        Ok(bytes)
+    }
+
+    /// Private helper called only by stage, after checking the current
+    /// authenticated graph and entire group ownership.
+    /// Writes only complete encrypted records; partial errors fence it.
+    fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
+        ->Result<(),Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if self.root_staged {return Err(Error::Authentication);}
+            let start=self.geometry.record_start(slot)?;
+            // Reject record copies to another slot before any I/O. The
+            // caller must also authenticate it with the expected key.
+            if &bytes[..8]!=b"SOSOEB01"
+                || u64::from_le_bytes(bytes[48..56].try_into().unwrap())!=slot
+            {return Err(Error::InvalidEnvelope);}
+            match self.geometry.layout(){
+                Layout::Pairs=>{
+                    let first:&Block=bytes[..BLOCK_SIZE].try_into().unwrap();
+                    let mut second=[0;BLOCK_SIZE];
+                    second[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                    self.device.write_block(start+1,&second).map_err(|_|Error::Authentication)?;
+                    self.device.invalidate_block(start);
+                    self.device.invalidate_block(start+1);
+                },
+                Layout::Packed=>{
+                    let group=self.geometry.group(slot)?;
+                    let first:&Block=bytes[block::NONCE_END..block::TAG_START].try_into().unwrap();
+                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                    self.device.invalidate_block(start);
+                    let sidecar=self.sidecars.entry(group).or_insert_with(||{
+                        let mut b=[0;BLOCK_SIZE];
+                        b[..8].copy_from_slice(TAG_MAGIC);
+                        b[8..16].copy_from_slice(&group.to_le_bytes());
+                        b
+                    });
+                    let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                    sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+                    sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+                },
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Reconstruct authenticated ownership before using this adapter as
+    /// an allocator. This first format has no retained snapshots; only
+    /// the independently current root owns records.
+    pub fn verify_current(&mut self,key:&DataKey,max_slots:u64)->Result<VerifiedGraph,Error> {
+        let active=self.active;
+        let result=encrypted_graph::verify(self,key,active,max_slots);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Stage a new record in a verified free slot. Keep the current
+    /// generation intact even when encryption or either write fails.
+    /// No slot may be staged twice in a transaction. The authority must
+    /// hold the same exclusive maintenance lease throughout attach,
+    /// stage, flush and publication, not just during individual CAS.
+    pub fn stage(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->Result<RecordRef,Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if authority.current()?!=self.active_pin || self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
+                || graph.is_occupied(context.physical)
+                || self.staged.contains_key(&context.physical)
+                || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
+                || self.active.generation.checked_add(1)!=Some(context.generation)
+            {return Err(Error::Authentication);}
+            let group=self.geometry.group(context.physical)?;
+            if self.geometry.layout()==Layout::Packed {
+                // Even a hole in a live group is unavailable: rewriting
+                // its shared sidecar could damage the committed generation.
+                for &slot in graph.references().keys(){
+                    if self.geometry.group(slot)?==group{return Err(Error::Authentication);}
+                }
+            }
+            let bytes=block::seal_block(key,context,plain)?;
+            let record=RecordRef{physical:context.physical,logical:context.logical,
+                generation:context.generation,digest:digest(&bytes)};
+            self.stage_record(context.physical,&bytes)?;
+            self.staged.insert(context.physical,Child{kind:context.kind,owner:context.owner,record});
+            Ok(record)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Publish only a fully authenticated successor. Every previously
+    /// reachable record must be reused byte-for-byte and every newly
+    /// reachable record must have been staged by this transaction.
+    /// Reject orphan staged allocations. Use a fresh attach after every
+    /// publication or failure, with the current independent authority pin.
+    pub fn publish(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if expected!=self.active_pin || authority.current()?!=self.active_pin
+                || previous.root()!=self.active || self.root_staged {
+                return Err(Error::Authentication);
+            }
+            // Reverify current ownership at the publication boundary.
+            let fresh=self.verify_current(key,max_slots)?;
+            if fresh.references()!=previous.references(){return Err(Error::Authentication);}
+            let mut io=JournalStorage(&mut *self);
+            let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
+            journal.publish(expected,next,|io,root|{
+                let storage=&mut *io.0;
+                let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                let mut new_count=0usize;
+                for (&slot,child) in candidate.references() {
+                    if let Some(old)=fresh.references().get(&slot) {
+                        if old!=child {return Err(Error::Authentication);}
+                    } else {
+                        if storage.staged.get(&slot)!=Some(child) {
+                            return Err(Error::Authentication);
+                        }
+                        new_count+=1;
+                    }
+                }
+                if new_count!=storage.staged.len(){return Err(Error::Authentication);}
+                Ok(())
+            })
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn flush_records(&mut self)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if self.root_staged{return Err(Error::Authentication);}
+            for (&group,sidecar) in &self.sidecars{
+                let location=self.geometry.sidecar(group)?;
+                self.device.write_block(location,sidecar).map_err(|_|Error::Authentication)?;
+                self.device.invalidate_block(location);
+            }
+            self.device.flush().map_err(|_|Error::Authentication)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn flush_root(&mut self)->Result<(),Error>{
+        self.check()?;
+        let result=self.device.flush().map_err(|_|Error::Authentication);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+}
+
+// Keep raw root publication private: callers use Storage::publish,
+// which cannot replace authenticated graph validation with a no-op.
+struct JournalStorage<'a,'d,D>(&'a mut Storage<'d,D>);
+
+impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
+    fn flush_records(&mut self)->Result<(),Error>{self.0.flush_records()}
+    fn read_root(&mut self,slot:u8)->Result<[u8;block::ROOT_BYTES],Error>{
+        self.0.check()?;
+        if slot>1{return Err(Error::InvalidContext);}
+        root_bytes(&read_fresh(self.0.device,u64::from(slot))?)
+    }
+    fn write_root(&mut self,slot:u8,bytes:&[u8;block::ROOT_BYTES])->Result<(),Error>{
+        let result=(|| {
+            self.0.check()?;
+            if slot>1 || self.0.root_staged || u64::from(slot)==((self.0.active.generation-1)&1) {
+                return Err(Error::InvalidContext);
+            }
+            let root=RootCommitment::decode(bytes)?;
+            self.0.active.successor(root)?;
+            if root.geometry!=self.0.geometry.slots() || ((root.generation-1)&1)!=u64::from(slot) {
+                return Err(Error::InvalidContext);
+            }
+            self.0.device.write_block(u64::from(slot),&wrap_root(bytes))
+                .map_err(|_|Error::Authentication)?;
+            self.0.device.invalidate_block(u64::from(slot));
+            self.0.root_staged=true;
+            Ok(())
+        })();
+        if result.is_err(){self.0.fenced=true;}
+        result
+    }
+    fn flush_roots(&mut self)->Result<(),Error>{self.flush()}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{block::Kind,encrypted_graph::{encode_node,encode_bitmap_leaf}};
+    use block_dev::{BlockError,MemBlockDevice};
+
+    const DEVICE:[u8;16]=[3;16];
+    const BINDING:[u8;32]=[4;32];
+
+    fn context(kind:Kind,slot:u64,generation:u64,owner:u64,logical:u64)->BlockContext{
+        BlockContext{device:DEVICE,key_epoch:1,generation,physical:slot,owner,logical,kind}
+    }
+
+    fn initial_record(device:&mut MemBlockDevice,key:&DataKey,c:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->RecordRef
+    {
+        let bytes=block::seal_block(key,c,plain).unwrap();
+        let start=Geometry::new(device.block_count()).unwrap().record_start(c.physical).unwrap();
+        let mut tail=[0;BLOCK_SIZE];
+        tail[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+        device.write_block(start,bytes[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+        device.write_block(start+1,&tail).unwrap();
+        RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+    }
+
+    fn fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(18);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(device.block_count()).unwrap().slots();
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry,1).unwrap();
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry,&[0b00011111,0]).unwrap();
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+        let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+            geometry,previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    struct Authority { pin:RootPin,fail:u8 }
+    impl RootAuthority for Authority {
+        fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if old!=self.pin || self.fail==1{return Err(Error::Authentication);}
+            self.pin=next;
+            if self.fail==2{return Err(Error::Authentication);}
+            Ok(())
+        }
+    }
+
+    fn stage_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,
+        graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(authority,graph,key,context(Kind::Data,5,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],
+            old.geometry,2).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,6,2,0,0),&plain).unwrap();
+        // Exactly the new graph, including both reserved root slots.
+        let plain=encode_bitmap_leaf(0,old.geometry,&[0b11100011,0]).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,7,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    fn packed_fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(62);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::with_layout(62,Layout::Packed).unwrap();
+        let mut sidecar=[0;BLOCK_SIZE];
+        sidecar[..8].copy_from_slice(TAG_MAGIC);
+        let mut put=|c:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES]|{
+            let bytes=block::seal_block(&key,c,plain).unwrap();
+            let start=geometry.record_start(c.physical).unwrap();
+            let offset=TAG_HEADER+((c.physical-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+            sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+            sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+            device.write_block(start,bytes[block::NONCE_END..block::TAG_START].try_into().unwrap()).unwrap();
+            RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+        };
+        let data=put(context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry.slots(),1).unwrap();
+        let tree=put(context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry.slots(),&[31,0,0,0,0,0,0,0]).unwrap();
+        let bitmap=put(context(Kind::Bitmap,3,1,0,0),&plain);
+        drop(put);
+        device.write_block(geometry.sidecar(0).unwrap(),&sidecar).unwrap();
+        let root=RootCommitment{layout:Layout::Packed,device:DEVICE,binding:BINDING,
+            key_epoch:1,generation:1,geometry:geometry.slots(),previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    fn packed_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(authority,graph,key,context(Kind::Data,31,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],old.geometry,2).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,32,2,0,0),&plain).unwrap();
+        let plain=encode_bitmap_leaf(0,old.geometry,&[3,0,0,128,3,0,0,0]).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,33,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    #[test]
+    fn packed_geometry_counts_groups_not_free_holes(){
+        for n in [0,2,30,31,33,61,u64::MAX]{
+            assert!(Geometry::with_layout(n,Layout::Packed).is_err());
+        }
+        let g=Geometry::with_layout(62,Layout::Packed).unwrap();
+        assert_eq!(g.slots(),60);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(30).unwrap(),30);
+        assert_eq!(g.sidecar(0).unwrap(),31);
+        assert_eq!(g.record_start(31).unwrap(),32);
+        assert_eq!(g.record_start(59).unwrap(),60);
+        assert_eq!(g.sidecar(1).unwrap(),61);
+        assert_eq!(g.physical_cost(0).unwrap(),0);
+        assert_eq!(g.physical_cost(1).unwrap(),30);
+        assert_eq!(g.physical_cost(29).unwrap(),30);
+        assert_eq!(g.physical_cost(30).unwrap(),60);
+        assert!(g.physical_cost(59).is_err());
+        let (mut device,key,_,pin)=packed_fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(graph.free_records(),55);
+            assert_eq!(g.available_records(&graph).unwrap(),29);
+            assert_eq!(g.capacity(&graph).unwrap(),Capacity{root_blocks:2,
+                live_records:3,occupied_physical_blocks:30,stranded_records:26,
+                allocatable_records:29,allocatable_physical_blocks:30});
+            // Hole 5 is logically free but shares a live sidecar.
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,1),&[9;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+    }
+
+    #[test]
+    fn packed_group_cut_and_authority_failure_preserve_live_sidecar(){
+        for (fail_at,authority_fail) in [(0,0),(1,0),(4,0),(5,0),(0,1),(0,2)]{
+            let (device,key,old,pin)=packed_fixture();
+            let original=device.clone();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:authority_fail};
+            {
+                let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                if fail_at==1{
+                    assert!(storage.stage(&mut authority,&graph,&key,
+                        context(Kind::Data,31,2,7,0),&[43;4096]).is_err());
+                }else{
+                    let next=packed_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                    let result=storage.publish(&mut authority,&key,&graph,pin,next,60);
+                    assert_eq!(result.is_ok(),fail_at==0 && authority_fail==0);
+                }
+            }
+            // Group 0, including its shared sidecar, was untouched.
+            assert_eq!(&cut.device.data()[2*BLOCK_SIZE..32*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..32*BLOCK_SIZE]);
+            let current=authority.pin;
+            let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(current.generation,if fail_at==0 && authority_fail!=1{2}else{1});
+            assert_eq!(graph.root().generation,current.generation);
+            assert_eq!(storage.geometry().available_records(&graph).unwrap(),29);
+        }
+    }
+
+    #[test]
+    fn packed_marker_layout_and_sidecar_corruption_fail_closed(){
+        let (device,key,old,pin)=packed_fixture();
+        for offset in [0,18]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            assert!(Storage::attach(&mut corrupt,pin).is_err());
+        }
+        for offset in [31*BLOCK_SIZE,31*BLOCK_SIZE+TAG_HEADER,32*BLOCK_SIZE-1,2*BLOCK_SIZE]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,60).is_err());
+        }
+        let next=RootCommitment{layout:Layout::Pairs,generation:2,previous:pin.digest,..old};
+        assert!(old.successor(next).is_err());
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(MAGIC);
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+    }
+
+    #[test]
+    fn multi_level_graph_rejects_aliasing_wrong_levels_and_duplicate_identity(){
+        for variant in 0..4 {
+            let mut device=MemBlockDevice::new(18);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let geometry=Geometry::new(18).unwrap().slots();
+            let a=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[1;4096]);
+            let b=initial_record(&mut device,&key,
+                context(Kind::Data,5,1,7,if variant==3{0}else{1}),&[2;4096]);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:a}],
+                geometry,1).unwrap();
+            let left=initial_record(&mut device,&key,context(Kind::Tree,6,1,0,1),&plain);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,
+                record:if variant==1{a}else{b}}],geometry,1).unwrap();
+            let right=initial_record(&mut device,&key,context(Kind::Tree,7,1,0,2),&plain);
+            let children=[Child{kind:Kind::Tree,owner:0,record:left},
+                Child{kind:Kind::Tree,owner:0,record:right}];
+            let plain=encode_node(Kind::Tree,if variant==2{2}else{1},&children,geometry,1).unwrap();
+            let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+            let plain=encode_bitmap_leaf(0,geometry,
+                &[if variant==1{0b11011111}else{0xff},0]).unwrap();
+            let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+            let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+                geometry,previous:[0;32],tree,bitmap};
+            let bytes=root.encode().unwrap();
+            device.write_block(0,&wrap_root(&bytes)).unwrap();
+            let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let result=storage.verify_current(&key,10);
+            if variant==0 {
+                assert_eq!(result.unwrap().free_records(),2);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_geometry_excludes_roots_and_prevents_overflow(){
+        for n in [0,1,2,4,5,7,u64::MAX]{assert!(Geometry::new(n).is_err());}
+        let g=Geometry::new(18).unwrap();
+        assert_eq!(g.slots(),10);
+        assert_eq!(g.record_capacity(),8);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(9).unwrap(),16);
+        assert_eq!(g.physical_cost(8).unwrap(),16);
+        for n in [0,1,10,u64::MAX]{assert!(g.record_start(n).is_err());}
+        assert!(g.physical_cost(9).is_err());
+        let g=Geometry::new(u64::MAX-1).unwrap();
+        assert_eq!(g.record_start(g.slots()-1).unwrap(),u64::MAX-3);
+    }
+
+    #[test]
+    fn publish_and_recover_exact_graph_after_ambiguous_authority_result(){
+        for fail in [0,1,2]{
+            let (mut device,key,old,pin)=fixture();
+            let original=device.clone();
+            let mut authority=Authority{pin,fail};
+            let next;
+            {
+                let mut storage=Storage::attach(&mut device,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.free_records(),5);
+                next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                let result=storage.publish(&mut authority,&key,&graph,pin,next,10);
+                assert_eq!(result.is_ok(),fail==0);
+                assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[9;4096]).is_err());
+            }
+            // Root slot A and all old record pairs have not been touched.
+            assert_eq!(&device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
+            assert_eq!(&device.data()[2*BLOCK_SIZE..8*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..8*BLOCK_SIZE]);
+            let current=authority.pin;
+            {
+                let mut storage=Storage::attach(&mut device,current).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.root(),if fail==1{old}else{next});
+                assert_eq!(graph.is_occupied(4),fail==1);
+                assert_eq!(graph.is_occupied(5),fail!=1);
+            }
+            if fail!=1 {
+                let mut rollback=original.clone();
+                assert!(Storage::attach(&mut rollback,current).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn stale_pin_cannot_stage_even_if_its_old_root_and_graph_authenticate(){
+        let (mut device,key,_,pin)=fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            // The caller lost freshness: no write is allowed with the
+            // still-authentic historical allocation bitmap.
+            authority.pin=RootPin{generation:2,digest:[9;32],..pin};
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,0),&[3;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+    }
+
+    #[test]
+    fn corrupted_records_wrong_geometry_and_legacy_are_rejected(){
+        let (device,key,_,pin)=fixture();
+        for offset in [2*BLOCK_SIZE,3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE-1,
+            3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE] {
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,10).is_err());
+        }
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(b"SOSOFS12");
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+        let mut resized=device.clone();
+        resized.grow_to_blocks(20);
+        assert!(Storage::attach(&mut resized,pin).is_err());
+        let mut limited=device.clone();
+        let mut storage=Storage::attach(&mut limited,pin).unwrap();
+        assert!(storage.verify_current(&key,9).is_err());
+        let mut occupied=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut occupied,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,10).unwrap();
+        assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,4,2,7,0),&[0;4096]).is_err());
+        drop(storage);
+        assert_eq!(occupied.data(),device.data());
+    }
+
+    struct CutDevice { device:MemBlockDevice,fail_at:usize,writes:usize }
+    impl BlockDevice for CutDevice {
+        fn block_count(&self)->u64{self.device.block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{self.device.read_block(b,buf)}
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.writes+=1;
+            if self.writes==self.fail_at {
+                let mut old=[0;BLOCK_SIZE];
+                self.device.read_block(b,&mut old)?;
+                old[..BLOCK_SIZE/2].copy_from_slice(&buf[..BLOCK_SIZE/2]);
+                self.device.write_block(b,&old)?;
+                return Err(BlockError::Io);
+            }
+            self.device.write_block(b,buf)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    }
+
+    #[test]
+    fn partial_record_or_root_write_preserves_current_graph(){
+        for fail_at in [1,2,7]{
+            let (device,key,old,pin)=fixture();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut storage=Storage::attach(&mut cut,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                if fail_at<=2 {
+                    assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,5,2,7,0),&[43;4096]).is_err());
+                    assert!(storage.verify_current(&key,10).is_err());
+                }else{
+                    let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                    assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+                }
+            }
+            assert_eq!(authority.pin,pin);
+            let mut recovered=Storage::attach(&mut cut,pin).unwrap();
+            assert_eq!(recovered.verify_current(&key,10).unwrap().root(),old);
+        }
+    }
+
+    #[test]
+    fn authenticated_but_incorrect_bitmap_or_orphan_stage_cannot_publish(){
+        for orphan in [false,true]{
+            let (mut device,key,old,pin)=fixture();
+            let mut authority=Authority{pin,fail:0};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            let next=if orphan {
+                let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
+                next
+            } else {
+                let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00111111,0]).unwrap();
+                let bitmap=storage.stage(&mut authority,&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
+                RootCommitment{generation:2,previous:pin.digest,bitmap,..old}
+            };
+            assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+            assert_eq!(authority.pin,pin);
+        }
+    }
+}

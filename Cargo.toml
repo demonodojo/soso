@@ -8,6 +8,7 @@ members = [
     "crates/sosomfs",
     "crates/soso-abi",
     "crates/soso-firma",
+    "crates/soso-secrets",
     "crates/soso-ssh-core",
     "crates/gptdisk",
     "crates/sosomodel",

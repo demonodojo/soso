@@ -7,3 +7,5 @@
 
 pub mod fbrot;
 pub mod ivrs;
+
+pub mod tpm;
