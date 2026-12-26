@@ -4,6 +4,8 @@
 //! must pin the expected definition and device separately.
 use super::{Error,HEADER,message_len};
 
+pub mod session;
+
 pub const SHA256:u16=0x000b;
 pub const AUTHREAD:u32=1<<18;
 pub const WRITTEN:u32=1<<29;
