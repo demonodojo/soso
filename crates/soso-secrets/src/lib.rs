@@ -1092,6 +1092,111 @@ pub mod block {
         }
     }
 
+    /// Protocol for publication of an encrypted root. Requires a separate
+    /// freshness authority; neither AEAD nor a chain of on-disk hashes
+    /// alone can establish that a root is current.
+    pub mod journal {
+        use super::*;
+
+        /// Must authenticate the current pin and implement durable,
+        /// atomic CAS under an exclusive volume maintenance lease.
+        /// Not implemented by a plain superblock or rollbackable file.
+        pub trait RootAuthority {
+            fn current(&mut self) -> Result<RootPin,Error>;
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin) -> Result<(),Error>;
+        }
+
+        /// Reserved root slots and the storage backing the staged graph.
+        /// Flush must cover all staged data/metadata writes, and readback
+        /// must bypass stale caches. Unreachable records must not be
+        /// reclaimed or overwritten while the old root is authoritative.
+        pub trait RootStorage {
+            fn flush_records(&mut self) -> Result<(),Error>;
+            fn read_root(&mut self,slot:u8) -> Result<[u8;ROOT_BYTES],Error>;
+            fn write_root(&mut self,slot:u8,record:&[u8;ROOT_BYTES]) -> Result<(),Error>;
+            fn flush_roots(&mut self) -> Result<(),Error>;
+        }
+
+        fn slot(generation:u64) -> Result<u8,Error> {
+            if generation==0 {return Err(Error::InvalidContext);}
+            Ok(((generation-1)&1) as u8)
+        }
+
+        /// Prototype only: exclusive ownership of authority, root slots,
+        /// staged graph and allocator is required. The actual filesystem
+        /// transaction implementation must supply this ownership.
+        pub struct Journal<'a,A,S> {
+            authority:&'a mut A,
+            storage:&'a mut S,
+            device:[u8;16],
+            binding:[u8;32],
+            fenced:bool,
+        }
+
+        impl<'a,A:RootAuthority,S:RootStorage> Journal<'a,A,S> {
+            pub fn new(authority:&'a mut A,storage:&'a mut S,
+                device:[u8;16],binding:[u8;32])->Result<Self,Error>
+            {
+                if device==[0;16] || binding==[0;32] {return Err(Error::InvalidContext);}
+                Ok(Self{authority,storage,device,binding,fenced:false})
+            }
+
+            fn recover_inner(&mut self)->Result<(RootPin,SelectedRoot),Error> {
+                if self.fenced {return Err(Error::Authentication);}
+                let pin=self.authority.current()?;
+                if pin.device!=self.device || pin.binding!=self.binding {
+                    return Err(Error::Authentication);
+                }
+                let bytes=self.storage.read_root(slot(pin.generation)?)?;
+                let selected=SelectedRoot::recover(pin,&bytes)?;
+                Ok((pin,selected))
+            }
+
+            pub fn recover(&mut self)->Result<(RootPin,SelectedRoot),Error> {
+                let result=self.recover_inner();
+                if result.is_err() {self.fenced=true;}
+                result
+            }
+
+            /// Publish exactly the successor of the currently pinned root.
+            /// The validator MUST authenticate the entire durable staged
+            /// graph using the data key, check allocator ownership,
+            /// bounds/aliasing and reachability, and preserve the old root
+            /// until CAS confirmation. A successful callback is a trusted
+            /// filesystem contract, not evidence supplied by this codec.
+            /// On ambiguous error discard this journal and recover first.
+            pub fn publish(&mut self,expected:RootPin,next:RootCommitment,
+                validate:impl FnOnce(&mut S,&RootCommitment)->Result<(),Error>)
+                ->Result<RootPin,Error>
+            {
+                let result=(|| {
+                    let (old,selected)=self.recover_inner()?;
+                    if old!=expected {return Err(Error::Authentication);}
+                    let bytes=selected.commitment().successor(next)?;
+                    let pin=RootPin{device:next.device,binding:next.binding,
+                        key_epoch:next.key_epoch,generation:next.generation,digest:digest(&bytes)};
+                    let inactive=slot(pin.generation)?;
+                    if inactive==slot(old.generation)? {return Err(Error::InvalidContext);}
+                    self.storage.flush_records()?;
+                    validate(self.storage,&next)?;
+                    self.storage.write_root(inactive,&bytes)?;
+                    self.storage.flush_roots()?;
+                    if self.storage.read_root(inactive)?!=bytes {
+                        return Err(Error::Authentication);
+                    }
+                    self.authority.compare_exchange(old,pin)?;
+                    let (confirmed,root)=self.recover_inner()?;
+                    if confirmed!=pin || root.commitment()!=next {
+                        return Err(Error::Authentication);
+                    }
+                    Ok(pin)
+                })();
+                if result.is_err() {self.fenced=true;}
+                result
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
