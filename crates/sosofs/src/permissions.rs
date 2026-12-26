@@ -499,7 +499,9 @@ pub(crate) fn prepare_readonly_mount<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Iden
 /// belongs to the lease, not to the underlying data or image guards.
 pub(crate) fn prepare_shared_volume<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,path:&str,ro:bool)->Result<OverlayRoots> {
     let (upper,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,path,ro)?;
-    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true,shared_limits:None})
+    let shared_limits=fs.shared_policy.as_ref().and_then(|policy|policy.entries().iter()
+        .find(|entry|entry.root_inode==upper.ino).map(|entry|entry.limits));
+    Ok(OverlayRoots{upper,canonical_upper,lowers:Vec::new(),canonical_lowers:Vec::new(),shared_volume:true,shared_limits})
 }
 
 pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Identity<'_>,
@@ -509,9 +511,12 @@ pub(crate) fn revalidate_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:I
     let lower_names:Vec<&str>=prepared.canonical_lowers.iter().map(|s|s.as_str()).collect();
     let current=if prepared.shared_volume {
         let volume=prepare_shared_volume(fs,setup,&prepared.canonical_upper,prepared.upper.read_only)?;
-        match prepared.shared_limits {
-            Some(limits)=>volume.with_shared_volume_limits(limits)?,
-            None=>volume,
+        // Restored policy is authoritative. A prepared candidate cannot
+        // override it (including through a read-only alias).
+        match (volume.shared_limits,prepared.shared_limits) {
+            (Some(expected),requested) if requested!=Some(expected)=>return Err(AuthorizationError::Denied),
+            (_,Some(limits))=>volume.with_shared_volume_limits(limits)?,
+            (_,None)=>volume,
         }
     }else if prepared.upper.read_only {
         prepare_readonly_mount(fs,setup,&prepared.canonical_upper)?
@@ -1858,27 +1863,70 @@ pub(crate) fn with_transaction_limit<D:BlockDevice,T>(fs:&mut Sosofs<D>,limit:Op
     result
 }
 
+fn shared_usage_within<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,limits:SharedVolumeLimits)->Result<()> {
+    let mut budget=MAX_QUOTA_ENTRIES;
+    let usage=root_storage_usage(fs,root,&mut budget)?;
+    let items=usage.inode_items.checked_add(usage.dirent_items)
+        .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
+    if usage.logical_bytes>limits.logical_bytes || usage.data_blocks>limits.data_blocks ||
+        items>limits.metadata_items {
+        return Err(FsError::NoSpace.into());
+    }
+    Ok(())
+}
+
 /// Check each independently bounded shared root once, irrespective of how
-/// many namespaces or aliases hold it. RO leases also retain the policy.
+/// many namespaces or aliases hold it. Restored entries remain enforced
+/// even without leases. The root must remain an owned directory, and
+/// configured roots must never become ancestors of one another.
 fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayMountTable])->Result<()> {
     let mut roots=alloc::collections::BTreeMap::new();
+    let mut entries=Vec::new();
+    if let Some(policy)=&fs.shared_policy {
+        entries.try_reserve_exact(policy.entries().len()).map_err(|_|FsError::NoSpace)?;
+        entries.extend_from_slice(policy.entries());
+    }
+    let mut ancestry_budget=1usize<<20;
+    for entry in &entries {
+        let ino=entry.root_inode;
+        if fs.stat_inode(ino)?.file_type!=FT_DIR ||
+            fs.inode_permissions(ino)?.uid!=entry.owner_uid {
+            return Err(AuthorizationError::Denied);
+        }
+        let ancestors=directory_ancestors(fs,ino,&mut ancestry_budget)?;
+        if ancestors.iter().skip(1).any(|ancestor|
+            entries.binary_search_by_key(ancestor,|entry|entry.root_inode).is_ok()) {
+            return Err(AuthorizationError::Denied);
+        }
+        roots.insert(ino,entry.limits);
+        shared_usage_within(fs,NamespaceRoot{ino,read_only:false,quota_bytes:0},entry.limits)?;
+    }
     for table in tables {
         for (_,topology) in &table.mounts {
             let Some(limits)=topology.shared_limits else {continue;};
             if !topology.shared_volume {return Err(FsError::Corrupt.into());}
             if let Some(previous)=roots.insert(topology.upper.ino,limits) {
-                if previous!=limits {return Err(FsError::Corrupt.into());}
+                if previous!=limits {return Err(AuthorizationError::Denied);}
                 continue;
             }
-            let mut budget=MAX_QUOTA_ENTRIES;
-            let usage=root_storage_usage(fs,topology.upper,&mut budget)?;
-            let items=usage.inode_items.checked_add(usage.dirent_items)
-                .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
-            if usage.logical_bytes>limits.logical_bytes || usage.data_blocks>limits.data_blocks ||
-                items>limits.metadata_items {
-                return Err(FsError::NoSpace.into());
-            }
+            shared_usage_within(fs,topology.upper,limits)?;
         }
+    }
+    Ok(())
+}
+
+/// Install the trusted registry only on a fresh, committed mount. The
+/// caller must not expose the device if restoration fails.
+pub(crate) fn restore_shared_policy<D:BlockDevice>(fs:&mut Sosofs<D>,policy:crate::shared_policy::SharedVolumePolicy)
+    ->core::result::Result<(),FsError> {
+    if fs.dirty || fs.write_fenced || fs.conversion.is_some() ||
+        fs.shared_policy.is_some() || !fs.physical_limits.is_empty() {
+        return Err(FsError::Corrupt);
+    }
+    fs.shared_policy=Some(policy);
+    if let Err(e)=check_shared_volume_limits(fs,&[]) {
+        fs.shared_policy=None;
+        return Err(match e {AuthorizationError::Filesystem(e)=>e,_=>FsError::Corrupt});
     }
     Ok(())
 }
