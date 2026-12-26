@@ -8,6 +8,7 @@
 
 pub mod authority;
 pub mod encrypted_storage;
+pub mod encrypted_graph;
 
 use aes_gcm::{Aes256Gcm,Nonce,Tag,aead::{AeadInPlace,KeyInit}};
 use hkdf::Hkdf;
