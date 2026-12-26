@@ -24,14 +24,13 @@ pub struct Geometry {
 
 impl Geometry {
     pub fn new(blocks:u64)->Result<Self,Error> {
-        if blocks < 6 {return Err(Error::InvalidContext);}
+        if blocks < 6 || blocks%2!=0 {return Err(Error::InvalidContext);}
         let slots=2+(blocks-2)/BLOCKS_PER_RECORD;
         Ok(Self{blocks,slots})
     }
     pub fn physical_blocks(self)->u64 {self.blocks}
     pub fn slots(self)->u64 {self.slots}
     pub fn record_capacity(self)->u64 {self.slots-2}
-    pub fn unused_tail_blocks(self)->u64 {(self.blocks-2)%BLOCKS_PER_RECORD}
     pub fn record_start(self,slot:u64)->Result<u64,Error> {
         if slot<2 || slot>=self.slots {return Err(Error::InvalidContext);}
         2u64.checked_add((slot-2).checked_mul(BLOCKS_PER_RECORD)
@@ -130,7 +129,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     /// committed root and all retained snapshots, and exclusively reserve
     /// it before calling. This adapter does not prove that condition.
     /// Writes only complete encrypted records; partial errors fence it.
-    pub(crate) fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
+    fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
         ->Result<(),Error>
     {
         let result=(|| {
@@ -208,8 +207,10 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             // Reverify current ownership at the publication boundary.
             let fresh=self.verify_current(key,max_slots)?;
             if fresh.references()!=previous.references(){return Err(Error::Authentication);}
-            let mut journal=Journal::new(authority,self,expected.device,expected.binding)?;
-            journal.publish(expected,next,|storage,root|{
+            let mut io=JournalStorage(self);
+            let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
+            journal.publish(expected,next,|io,root|{
+                let storage=&mut *io.0;
                 let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
                 let mut new_count=0usize;
                 for (&slot,child) in candidate.references() {
@@ -238,31 +239,35 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     }
 }
 
-impl<D:BlockDevice> RootStorage for Storage<'_,D> {
-    fn flush_records(&mut self)->Result<(),Error>{self.flush()}
+// Keep raw root publication private: callers use Storage::publish,
+// which cannot replace authenticated graph validation with a no-op.
+struct JournalStorage<'a,'d,D>(&'a mut Storage<'d,D>);
+
+impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
+    fn flush_records(&mut self)->Result<(),Error>{self.0.flush()}
     fn read_root(&mut self,slot:u8)->Result<[u8;block::ROOT_BYTES],Error>{
-        self.check()?;
+        self.0.check()?;
         if slot>1{return Err(Error::InvalidContext);}
-        root_bytes(&read_fresh(self.device,u64::from(slot))?)
+        root_bytes(&read_fresh(self.0.device,u64::from(slot))?)
     }
     fn write_root(&mut self,slot:u8,bytes:&[u8;block::ROOT_BYTES])->Result<(),Error>{
         let result=(|| {
-            self.check()?;
-            if slot>1 || self.root_staged || u64::from(slot)==((self.active.generation-1)&1) {
+            self.0.check()?;
+            if slot>1 || self.0.root_staged || u64::from(slot)==((self.0.active.generation-1)&1) {
                 return Err(Error::InvalidContext);
             }
             let root=RootCommitment::decode(bytes)?;
-            self.active.successor(root)?;
-            if root.geometry!=self.geometry.slots() || ((root.generation-1)&1)!=u64::from(slot) {
+            self.0.active.successor(root)?;
+            if root.geometry!=self.0.geometry.slots() || ((root.generation-1)&1)!=u64::from(slot) {
                 return Err(Error::InvalidContext);
             }
-            self.device.write_block(u64::from(slot),&wrap_root(bytes))
+            self.0.device.write_block(u64::from(slot),&wrap_root(bytes))
                 .map_err(|_|Error::Authentication)?;
-            self.device.invalidate_block(u64::from(slot));
-            self.root_staged=true;
+            self.0.device.invalidate_block(u64::from(slot));
+            self.0.root_staged=true;
             Ok(())
         })();
-        if result.is_err(){self.fenced=true;}
+        if result.is_err(){self.0.fenced=true;}
         result
     }
     fn flush_roots(&mut self)->Result<(),Error>{self.flush()}
