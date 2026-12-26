@@ -127,6 +127,39 @@ mod tests {
         }
     }
     #[test]
+    fn encrypted_block_key_requires_hybrid_authorized_data_envelope() {
+        use crate::block::{self,BlockContext,DataKey,Kind,PLAINTEXT_BYTES};
+        use crate::custody::{Binding,OfflineCustody,Root,seal_seed};
+        let seed=[7;SEED_BYTES];
+        let public=crate::public_key(&seed).unwrap();
+        let context=Context{device:[9;16],recipient:digest(&public),
+            revision:1,purpose:Purpose::DataKey};
+        let binding=Binding{context,provisioning:[4;32],root_epoch:1};
+        let key=DataKey::generate(context.device,context.revision).unwrap();
+        let block_context=BlockContext{device:context.device,key_epoch:context.revision,
+            generation:1,physical:2,owner:9,logical:0,kind:Kind::Data};
+        let bytes=block::seal_block(&key,block_context,&[42;PLAINTEXT_BYTES]).unwrap();
+        let secret=key.into_secret();
+        let envelope=crate::seal(&public,context,&secret).unwrap();
+        let record=Manifest::for_envelope(context,binding.provisioning,&envelope)
+            .unwrap().encode().unwrap();
+        let (key,sig)=sign(&record);
+        let keys=[key];
+        let selection=CurrentSelection{context,binding:binding.provisioning,
+            manifest_digest:digest(&record)};
+        let root=Root::generate().unwrap();
+        let wrapped=seal_seed(&root,binding,&seed).unwrap();
+        let mut custody=OfflineCustody::new(root,binding,digest(&wrapped),&wrapped);
+        let wrong=CurrentSelection{context:Context{purpose:Purpose::TpmNvAuth,..context},..selection};
+        assert!(DataKey::from_authorized(wrong,&record,&sig,&envelope,&keys,&mut custody).is_err());
+        assert!(DataKey::from_authorized(selection,&record,&sig[..64],&envelope,&keys,&mut custody).is_err());
+        let recovered=DataKey::from_authorized(selection,&record,&sig,&envelope,&keys,&mut custody).unwrap();
+        assert_eq!(&block::open_block(&recovered,block_context,digest(&bytes),&bytes).unwrap()[..],
+            &[42;PLAINTEXT_BYTES]);
+        assert!(DataKey::from_authorized(selection,&record,&sig,&envelope,&keys,&mut custody).is_err());
+    }
+
+    #[test]
     fn bootstrap_publication_recovers_only_external_current_pin_after_cuts() {
         use crate::custody::{self, Binding, BootstrapPin, Root, RECORD_BYTES,
             publication::{CustodySlots, Manager, RootProvider, SignedEnvelope}};
