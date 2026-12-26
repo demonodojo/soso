@@ -58,6 +58,15 @@ impl<D: BlockDevice> Sosofs<D> {
             if next>limit {return Err(FsError::NoSpace);}
             next
         }else{0};
+        // This is a global physical floor, not a per-root logical quota.
+        // Count only blocks the CoW allocator can actually use. The check
+        // covers all allocation paths, including replacement bitmaps.
+        if let Some(reserve)=self.global_capacity_reserve.filter(|&n|n>0) {
+            let available=self.allocatable_blocks_with_geometry(total)?;
+            if available.checked_sub(n).is_none_or(|left|left<reserve) {
+                return Err(FsError::NoSpace);
+            }
+        }
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
             'candidato: while b.checked_add(n).is_some_and(|end| end <= total) {
@@ -1857,6 +1866,38 @@ mod tests {
             assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
             assert_eq!(fs.read_file(ino).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn global_physical_floor_counts_frozen_and_staged_blocks() {
+        let mut fs=vacio("global-reserve");
+        let available=fs.allocatable_blocks().unwrap();
+        assert_eq!(available,fs.free_blocks());
+        let allocated=fs.alloc_run(1).unwrap();
+        assert_eq!(fs.allocatable_blocks().unwrap(),available-1);
+        fs.free_block(allocated);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // The currently committed bitmap is still frozen even if its
+        // blocks have been released from the staged generation.
+        let old=fs.bitmap_start();
+        fs.free_block(old);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        assert_eq!(fs.free_blocks(),available+1);
+        fs.rollback();
+        fs.global_capacity_reserve=Some(available-1);
+        fs.alloc_run(1).unwrap();
+        assert_eq!(fs.alloc_run(1),Err(FsError::NoSpace));
+        fs.rollback();
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // Reserve also applies to the bitmap needed to publish a change.
+        fs.global_capacity_reserve=Some(available);
+        fs.dirty=true;
+        let generation=fs.generation();
+        assert_eq!(fs.commit(),Err(FsError::NoSpace));
+        assert_eq!(fs.generation(),generation);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        fs.global_capacity_reserve=None;
+        fs.create_file(ROOT_INODE,"after",b"ok",0).unwrap();
     }
 
     #[test]
