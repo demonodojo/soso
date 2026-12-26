@@ -142,6 +142,83 @@ pub fn decode_leaf(bytes:&[u8;BLOCK_SIZE],geometry:u64,generation:u64)->Result<V
     Ok(out)
 }
 
+const BRANCH_MAGIC:&[u8;8]=b"SOSOEI01";
+const BRANCH_ENTRY:usize=80;
+pub const BRANCH_CAPACITY:usize=(BLOCK_SIZE-HEADER)/BRANCH_ENTRY;
+
+/// Inclusive upper key bound and exact child record reference. Logical
+/// node identity is independent from the physical slot chosen by CoW.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct BranchChild {
+    pub upper:Key,
+    pub logical:u64,
+    pub record:DataRef,
+}
+
+pub fn encode_branch(level:u8,children:&[BranchChild],geometry:u64,generation:u64)
+    ->Result<[u8;BLOCK_SIZE],Error>
+{
+    if level==0 || level>32 || children.is_empty() || children.len()>BRANCH_CAPACITY
+        || geometry<4 || generation==0{return Err(Error::Invalid);}
+    let mut out=[0;BLOCK_SIZE];
+    out[..8].copy_from_slice(BRANCH_MAGIC);
+    out[8..10].copy_from_slice(&(children.len() as u16).to_le_bytes());
+    out[10]=level;
+    let mut previous=None;
+    let mut slots=BTreeSet::new();
+    let mut logical=BTreeSet::new();
+    for (i,c) in children.iter().enumerate(){
+        if c.upper.inode==0 || !matches!(c.upper.kind,KIND_INODE|KIND_DIRENT|KIND_EXTENT)
+            || previous.is_some_and(|p|p>=c.upper)
+            || c.record.slot<2 || c.record.slot>=geometry || c.record.generation==0
+            || c.record.generation>generation || c.record.digest==[0;32]
+            || !slots.insert(c.record.slot) || !logical.insert(c.logical)
+        {return Err(Error::Invalid);}
+        previous=Some(c.upper);
+        let start=HEADER+i*BRANCH_ENTRY;
+        let b=&mut out[start..start+BRANCH_ENTRY];
+        b[..8].copy_from_slice(&c.upper.inode.to_le_bytes());
+        b[8..16].copy_from_slice(&c.upper.offset.to_le_bytes());
+        b[16]=c.upper.kind;
+        b[24..32].copy_from_slice(&c.logical.to_le_bytes());
+        b[32..40].copy_from_slice(&c.record.slot.to_le_bytes());
+        b[40..48].copy_from_slice(&c.record.generation.to_le_bytes());
+        b[48..80].copy_from_slice(&c.record.digest);
+    }
+    Ok(out)
+}
+
+pub fn decode_branch(bytes:&[u8;BLOCK_SIZE],geometry:u64,generation:u64)
+    ->Result<(u8,Vec<BranchChild>),Error>
+{
+    if &bytes[..8]!=BRANCH_MAGIC{return Err(Error::Invalid);}
+    let count=u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize;
+    if count>BRANCH_CAPACITY{return Err(Error::Invalid);}
+    let level=bytes[10];
+    let mut children=Vec::with_capacity(count);
+    for i in 0..count {
+        let start=HEADER+i*BRANCH_ENTRY;
+        let b=&bytes[start..start+BRANCH_ENTRY];
+        children.push(BranchChild{
+            upper:Key{inode:u64::from_le_bytes(b[..8].try_into().unwrap()),
+                offset:u64::from_le_bytes(b[8..16].try_into().unwrap()),kind:b[16]},
+            logical:u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            record:DataRef{slot:u64::from_le_bytes(b[32..40].try_into().unwrap()),
+                generation:u64::from_le_bytes(b[40..48].try_into().unwrap()),
+                digest:b[48..80].try_into().unwrap()},
+        });
+    }
+    if &encode_branch(level,&children,geometry,generation)?!=bytes{return Err(Error::NonCanonical);}
+    Ok((level,children))
+}
+
+/// Lookup routing is valid only after authenticating the branch and
+/// validating that each child's actual maximum key equals its bound.
+/// The caller must enforce disjoint, ordered child ranges recursively.
+pub fn route_branch(children:&[BranchChild],key:Key)->Option<BranchChild>{
+    children.iter().find(|c|key<=c.upper).copied()
+}
+
 /// Audit the namespace represented by leaves supplied in authenticated
 /// B+ order. Local leaf validation alone cannot detect missing inodes,
 /// directory cycles, duplicate names or incorrect hard-link counts.
@@ -260,6 +337,31 @@ mod tests {
         let mut changed=items.clone();
         changed[3].key.offset=1;
         assert!(encode_leaf(&changed,32,2).is_err());
+    }
+
+    #[test]
+    fn encrypted_catalog_branch_binds_ordered_ranges_and_child_records(){
+        let children=[
+            BranchChild{upper:Key::inode(2),logical:1,
+                record:DataRef{slot:4,generation:1,digest:[3;32]}},
+            BranchChild{upper:Key{inode:2,kind:KIND_EXTENT,offset:4096},logical:2,
+                record:DataRef{slot:5,generation:2,digest:[4;32]}},
+        ];
+        let bytes=encode_branch(1,&children,32,2).unwrap();
+        let (level,decoded)=decode_branch(&bytes,32,2).unwrap();
+        assert_eq!(level,1);
+        assert_eq!(decoded.as_slice(),&children);
+        assert_eq!(route_branch(&decoded,Key::inode(1)),Some(children[0]));
+        assert_eq!(route_branch(&decoded,Key{inode:2,kind:KIND_EXTENT,offset:0}),Some(children[1]));
+        assert_eq!(route_branch(&decoded,Key::inode(3)),None);
+        assert!(encode_branch(0,&children,32,2).is_err());
+        assert!(encode_branch(1,&children,32,1).is_err());
+        assert!(encode_branch(1,&[children[1],children[0]],32,2).is_err());
+        let alias=BranchChild{record:children[0].record,..children[1]};
+        assert!(encode_branch(1,&[children[0],alias],32,2).is_err());
+        let mut bad=bytes;
+        bad[HEADER+17]=1;
+        assert!(decode_branch(&bad,32,2).is_err());
     }
 
     #[test]
