@@ -1210,6 +1210,107 @@ pub mod block {
         }
 
         #[test]
+        fn root_journal_never_selects_uncommitted_or_historical_generation() {
+            use super::journal::{Journal,RootAuthority,RootStorage};
+            struct Authority { pin:RootPin,fail:u8,writes:usize }
+            impl RootAuthority for Authority {
+                fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+                fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                    if old!=self.pin || self.fail==1 {return Err(Error::Authentication);}
+                    self.pin=next;
+                    self.writes+=1;
+                    if self.fail==2 {return Err(Error::Authentication);}
+                    Ok(())
+                }
+            }
+            struct Storage { slots:[[u8;ROOT_BYTES];2],fail:u8,events:u8 }
+            impl RootStorage for Storage {
+                fn flush_records(&mut self)->Result<(),Error>{
+                    if self.fail==1 {return Err(Error::Authentication);}
+                    self.events=1;
+                    Ok(())
+                }
+                fn read_root(&mut self,slot:u8)->Result<[u8;ROOT_BYTES],Error>{
+                    let mut bytes=*self.slots.get(slot as usize).ok_or(Error::InvalidEnvelope)?;
+                    if self.fail==4 && slot==1 {bytes[0]^=1;}
+                    Ok(bytes)
+                }
+                fn write_root(&mut self,slot:u8,record:&[u8;ROOT_BYTES])->Result<(),Error>{
+                    // The validation callback must run after record flush
+                    // and before the root record is staged.
+                    assert_eq!(self.events,2);
+                    let dst=self.slots.get_mut(slot as usize).ok_or(Error::InvalidEnvelope)?;
+                    if self.fail==2 {
+                        dst[..32].copy_from_slice(&record[..32]);
+                        return Err(Error::Authentication);
+                    }
+                    *dst=*record;
+                    self.events=3;
+                    Ok(())
+                }
+                fn flush_roots(&mut self)->Result<(),Error>{
+                    assert_eq!(self.events,3);
+                    if self.fail==3 {return Err(Error::Authentication);}
+                    self.events=4;
+                    Ok(())
+                }
+            }
+
+            let device=[3;16];
+            let binding=[4;32];
+            let old=RootCommitment{device,binding,key_epoch:1,generation:1,geometry:512,
+                previous:[0;32],tree:RecordRef{physical:2,logical:0,generation:1,digest:[5;32]},
+                bitmap:RecordRef{physical:3,logical:0,generation:1,digest:[6;32]}};
+            let old_bytes=old.encode().unwrap();
+            let pin=RootPin{device,binding,key_epoch:1,generation:1,digest:digest(&old_bytes)};
+            let next=RootCommitment{generation:2,previous:pin.digest,
+                tree:RecordRef{physical:4,generation:2,digest:[7;32],..old.tree},..old};
+            let next_bytes=old.successor(next).unwrap();
+            let next_pin=RootPin{generation:2,digest:digest(&next_bytes),..pin};
+            for (disk_fail,authority_fail,validation_fail) in [
+                (0,0,false),(1,0,false),(2,0,false),(3,0,false),(4,0,false),
+                (0,1,false),(0,2,false),(0,0,true),
+            ] {
+                let mut authority=Authority{pin,fail:authority_fail,writes:0};
+                let mut storage=Storage{slots:[old_bytes,[0;ROOT_BYTES]],fail:disk_fail,events:0};
+                {
+                    let mut journal=Journal::new(&mut authority,&mut storage,device,binding).unwrap();
+                    let result=journal.publish(pin,next,|storage,root|{
+                        assert_eq!(storage.events,1);
+                        assert_eq!(*root,next);
+                        if validation_fail {return Err(Error::Authentication);}
+                        storage.events=2;
+                        Ok(())
+                    });
+                    if disk_fail==0 && authority_fail==0 && !validation_fail {
+                        assert_eq!(result.unwrap(),next_pin);
+                    } else {
+                        assert!(result.is_err());
+                        assert!(journal.recover().is_err());
+                    }
+                }
+                assert_eq!(storage.slots[0],old_bytes);
+                let committed=disk_fail==0 && authority_fail!=1 && !validation_fail;
+                assert_eq!(authority.writes,usize::from(committed));
+                storage.fail=0;
+                authority.fail=0;
+                {
+                    let mut journal=Journal::new(&mut authority,&mut storage,device,binding).unwrap();
+                    let (actual,root)=journal.recover().unwrap();
+                    assert_eq!(actual,if committed {next_pin} else {pin});
+                    assert_eq!(root.commitment(),if committed {next} else {old});
+                }
+                if committed {
+                    storage.slots[1]=[0;ROOT_BYTES];
+                    let mut journal=Journal::new(&mut authority,&mut storage,device,binding).unwrap();
+                    // A valid historical root remains on disk but cannot
+                    // be selected after the independent commit.
+                    assert!(journal.recover().is_err());
+                }
+            }
+        }
+
+        #[test]
         fn current_root_binds_tree_bitmap_and_immutable_generation() {
             let (key,data)=fixture();
             let tree=BlockContext{kind:Kind::Tree,owner:0,logical:19,..data};
