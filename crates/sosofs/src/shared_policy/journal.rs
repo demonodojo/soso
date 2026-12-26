@@ -37,6 +37,82 @@ pub trait PolicyJournal {
     fn sha256(&self,bytes:&[u8])->[u8;32];
 }
 
+/// Trusted authority kept separately from the two untrusted data slots.
+/// Implementations must authenticate reads and make CAS atomic, durable
+/// and rollback-resistant. An ordinary file on the same rollbackable disk
+/// is insufficient for this contract.
+pub trait PolicyAuthority {
+    fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>;
+    fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>;
+    fn sha256(&self,bytes:&[u8])->[u8;32];
+}
+
+pub const SLOT_BLOCKS:u64=MAX_BYTES.div_ceil(block_dev::BLOCK_SIZE) as u64;
+pub const JOURNAL_BLOCKS:u64=2*SLOT_BLOCKS;
+
+/// Fixed-size external journal region; never use the SosoFS root device.
+/// A trusted caller supplies an exclusively reserved, non-overlapping
+/// block-device slice of exactly JOURNAL_BLOCKS blocks and a real authority.
+/// No allocation, partition edits or implicit formatting are performed.
+pub struct BlockPolicyJournal<'a,D,A> {
+    device:&'a mut D,
+    authority:&'a mut A,
+}
+
+impl<'a,D:block_dev::BlockDevice,A:PolicyAuthority> BlockPolicyJournal<'a,D,A> {
+    pub fn new(device:&'a mut D,authority:&'a mut A)->Result<Self,FsError> {
+        if device.block_count()!=JOURNAL_BLOCKS {return Err(FsError::Corrupt);}
+        Ok(Self{device,authority})
+    }
+}
+impl<D:block_dev::BlockDevice,A:PolicyAuthority> PolicyJournal for BlockPolicyJournal<'_,D,A> {
+    fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{self.authority.read_anchor()}
+    fn read_slot(&mut self,slot:u8,out:&mut [u8])->Result<usize,FsError>{
+        use block_dev::BLOCK_SIZE;
+        if slot>1 || out.len()<MAX_BYTES {return Err(FsError::Corrupt);}
+        let start=u64::from(slot)*SLOT_BLOCKS;
+        let mut block=[0;BLOCK_SIZE];
+        let mut len=0;
+        // Never "verify" a newly staged write by reading a stale RAM cache.
+        self.device.invalidate_all();
+        for i in 0..SLOT_BLOCKS {
+            self.device.read_block(start+i,&mut block).map_err(|_|FsError::Io)?;
+            if i==0 {
+                let count=u32::from_le_bytes(block[32..36].try_into().unwrap()) as usize;
+                if count>MAX_SHARED_POLICY_ENTRIES {return Err(FsError::Corrupt);}
+                len=HEADER+count*ENTRY+4;
+            }
+            let offset=i as usize*BLOCK_SIZE;
+            let used=len.saturating_sub(offset).min(BLOCK_SIZE);
+            if used!=0 {out[offset..offset+used].copy_from_slice(&block[..used]);}
+            if block[used..].iter().any(|&v|v!=0){return Err(FsError::Corrupt);}
+        }
+        Ok(len)
+    }
+    fn write_slot(&mut self,slot:u8,bytes:&[u8])->Result<(),FsError>{
+        use block_dev::BLOCK_SIZE;
+        if slot>1 || bytes.len()<HEADER+4 || bytes.len()>MAX_BYTES ||
+            self.authority.read_anchor()?.slot==slot {
+            return Err(FsError::Corrupt);
+        }
+        let start=u64::from(slot)*SLOT_BLOCKS;
+        let mut block=[0;BLOCK_SIZE];
+        for i in 0..SLOT_BLOCKS {
+            block.fill(0);
+            let offset=i as usize*BLOCK_SIZE;
+            let used=bytes.len().saturating_sub(offset).min(BLOCK_SIZE);
+            if used!=0 {block[..used].copy_from_slice(&bytes[offset..offset+used]);}
+            self.device.write_block(start+i,&block).map_err(|_|FsError::Io)?;
+        }
+        Ok(())
+    }
+    fn flush_slots(&mut self)->Result<(),FsError>{self.device.flush().map_err(|_|FsError::Io)}
+    fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>{
+        self.authority.compare_exchange_anchor(old,new)
+    }
+    fn sha256(&self,bytes:&[u8])->[u8;32]{self.authority.sha256(bytes)}
+}
+
 fn read_record(store:&mut impl PolicyJournal,slot:u8)->Result<Vec<u8>,FsError> {
     if slot>1 {return Err(FsError::Corrupt);}
     let mut bytes=Vec::new();
