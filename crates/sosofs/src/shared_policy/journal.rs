@@ -9,6 +9,8 @@ use super::{SharedVolumePolicy, HEADER, ENTRY, MAX_SHARED_POLICY_ENTRIES};
 
 const MAX_BYTES:usize=HEADER+ENTRY*MAX_SHARED_POLICY_ENTRIES+4;
 
+pub mod authority;
+
 /// This record must be authenticated and atomically persisted by the trusted
 /// authority. Digest is SHA-256 of the entire canonical registry, including CRC.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
