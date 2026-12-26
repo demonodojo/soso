@@ -5,12 +5,18 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
-    DataKey, RecordRef, RootCommitment, RootPin, SelectedRoot},
+    DataKey, Layout, RecordRef, RootCommitment, RootPin, SelectedRoot},
     encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
 use block_dev::{Block, BlockDevice, BLOCK_SIZE};
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
+pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
 pub const BLOCKS_PER_RECORD: u64 = 2;
+pub const RECORDS_PER_GROUP:u64=29;
+pub const GROUP_BLOCKS:u64=30;
+const TAG_MAGIC:&[u8;8]=b"SOSOET02";
+const TAG_HEADER:usize=16;
+const TAG_BYTES:usize=block::RECORD_BYTES-block::PLAINTEXT_BYTES;
 const ROOT_END: usize = 8 + block::ROOT_BYTES;
 
 /// Geometry is expressed in record-slot identifiers, not device LBAs:
@@ -20,26 +26,66 @@ const ROOT_END: usize = 8 + block::ROOT_BYTES;
 pub struct Geometry {
     blocks: u64,
     slots: u64,
+    layout:Layout,
 }
 
 impl Geometry {
-    pub fn new(blocks:u64)->Result<Self,Error> {
-        if blocks < 6 || blocks%2!=0 {return Err(Error::InvalidContext);}
-        let slots=2+(blocks-2)/BLOCKS_PER_RECORD;
-        Ok(Self{blocks,slots})
+    pub fn new(blocks:u64)->Result<Self,Error> {Self::with_layout(blocks,Layout::Pairs)}
+    pub fn with_layout(blocks:u64,layout:Layout)->Result<Self,Error>{
+        let slots=match layout {
+            Layout::Pairs=>{
+                if blocks<6 || blocks%2!=0{return Err(Error::InvalidContext);}
+                2+(blocks-2)/2
+            },
+            Layout::Packed=>{
+                if blocks<2+GROUP_BLOCKS || (blocks-2)%GROUP_BLOCKS!=0 {
+                    return Err(Error::InvalidContext);
+                }
+                2+((blocks-2)/GROUP_BLOCKS)*RECORDS_PER_GROUP
+            }
+        };
+        Ok(Self{blocks,slots,layout})
     }
+    pub fn layout(self)->Layout{self.layout}
     pub fn physical_blocks(self)->u64 {self.blocks}
     pub fn slots(self)->u64 {self.slots}
     pub fn record_capacity(self)->u64 {self.slots-2}
-    pub fn record_start(self,slot:u64)->Result<u64,Error> {
-        if slot<2 || slot>=self.slots {return Err(Error::InvalidContext);}
-        2u64.checked_add((slot-2).checked_mul(BLOCKS_PER_RECORD)
-            .ok_or(Error::InvalidContext)?).ok_or(Error::InvalidContext)
+    pub fn group(self,slot:u64)->Result<u64,Error>{
+        if slot<2 || slot>=self.slots{return Err(Error::InvalidContext);}
+        Ok((slot-2)/match self.layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP})
     }
-    pub fn physical_cost(self,records:u64)->Result<u64,Error> {
-        if records>self.record_capacity() {return Err(Error::InvalidContext);}
-        records.checked_mul(BLOCKS_PER_RECORD).ok_or(Error::InvalidContext)
+    pub fn record_start(self,slot:u64)->Result<u64,Error>{
+        let group=self.group(slot)?;
+        match self.layout{
+            Layout::Pairs=>Ok(2+2*group),
+            Layout::Packed=>Ok(2+GROUP_BLOCKS*group+(slot-2)%RECORDS_PER_GROUP),
+        }
     }
+    fn sidecar(self,group:u64)->Result<u64,Error>{
+        if self.layout!=Layout::Packed || group>=(self.blocks-2)/GROUP_BLOCKS{
+            return Err(Error::InvalidContext);
+        }
+        Ok(2+GROUP_BLOCKS*group+RECORDS_PER_GROUP)
+    }
+    pub fn physical_cost(self,records:u64)->Result<u64,Error>{
+        if records>self.record_capacity(){return Err(Error::InvalidContext);}
+        // Minimum physical cost for densely packed *new* groups. Existing
+        // live groups with holes are not available to the allocator.
+        match self.layout {
+            Layout::Pairs=>Ok(records*2),
+            Layout::Packed=>Ok(records.div_ceil(RECORDS_PER_GROUP)*GROUP_BLOCKS),
+        }
+    }
+    pub fn available_records(self,graph:&VerifiedGraph)->Result<u64,Error>{
+        if graph.root().geometry!=self.slots || graph.root().layout!=self.layout {
+            return Err(Error::InvalidContext);
+        }
+        let mut live=alloc::collections::BTreeSet::new();
+        for &slot in graph.references().keys(){live.insert(self.group(slot)?);}
+        let per=match self.layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP};
+        Ok(self.record_capacity()-(live.len() as u64)*per)
+    }
+
 }
 
 fn read_fresh(device:&mut impl BlockDevice, block:u64)->Result<Block,Error> {
@@ -51,8 +97,12 @@ fn read_fresh(device:&mut impl BlockDevice, block:u64)->Result<Block,Error> {
     Ok(bytes)
 }
 
+fn magic(layout:Layout)->&'static [u8;8]{
+    match layout{Layout::Pairs=>MAGIC,Layout::Packed=>PACKED_MAGIC}
+}
 fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
-    if &bytes[..8]!=MAGIC || bytes[ROOT_END..].iter().any(|&v|v!=0) {
+    let layout=Layout::decode(bytes[18])?;
+    if &bytes[..8]!=magic(layout) || bytes[ROOT_END..].iter().any(|&v|v!=0) {
         return Err(Error::InvalidEnvelope);
     }
     Ok(bytes[8..ROOT_END].try_into().unwrap())
@@ -60,7 +110,7 @@ fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
 
 fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
     let mut out=[0;BLOCK_SIZE];
-    out[..8].copy_from_slice(MAGIC);
+    out[..8].copy_from_slice(magic(Layout::decode(bytes[10]).expect("canonical root")));
     out[8..ROOT_END].copy_from_slice(bytes);
     out
 }
@@ -78,6 +128,7 @@ pub struct Storage<'a,D> {
     active_pin:RootPin,
     root_staged:bool,
     staged:BTreeMap<u64,Child>,
+    sidecars:BTreeMap<u64,Block>,
 }
 
 impl<'a,D:BlockDevice> Storage<'a,D> {
@@ -93,21 +144,22 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     /// Internal read-only selection helper. The caller must acquire the
     /// external exclusive volume lease before reading the current pin.
     fn attach(device:&'a mut D,pin:RootPin)->Result<Self,Error> {
-        let geometry=Geometry::new(device.block_count())?;
         if pin.generation==0 {return Err(Error::InvalidContext);}
         let slot=(pin.generation-1)&1;
         let active=read_fresh(device,slot)?;
         let other=read_fresh(device,1-slot)?;
-        // A mixed legacy/encrypted image is never writable.
-        if other.starts_with(b"SOSOFS") && !other.starts_with(MAGIC) {
-            return Err(Error::InvalidEnvelope);
-        }
         let bytes=root_bytes(&active)?;
         let selected=SelectedRoot::recover(pin,&bytes)?;
+        let layout=selected.commitment().layout;
+        let geometry=Geometry::with_layout(device.block_count(),layout)?;
+        // A mixed layout or legacy/encrypted image is never writable.
+        if other.starts_with(b"SOSOFS") && !other.starts_with(magic(layout)) {
+            return Err(Error::InvalidEnvelope);
+        }
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new()})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -123,14 +175,27 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         self.check()?;
         let start=self.geometry.record_start(slot)?;
         let first=read_fresh(self.device,start)?;
-        let second=read_fresh(self.device,start+1)?;
-        let remainder=block::RECORD_BYTES-BLOCK_SIZE;
-        if second[remainder..].iter().any(|&v|v!=0) {
-            return Err(Error::InvalidEnvelope);
-        }
         let mut bytes=[0;block::RECORD_BYTES];
-        bytes[..BLOCK_SIZE].copy_from_slice(&first);
-        bytes[BLOCK_SIZE..].copy_from_slice(&second[..remainder]);
+        match self.geometry.layout(){
+            Layout::Pairs=>{
+                let second=read_fresh(self.device,start+1)?;
+                let remainder=block::RECORD_BYTES-BLOCK_SIZE;
+                if second[remainder..].iter().any(|&v|v!=0){return Err(Error::InvalidEnvelope);}
+                bytes[..BLOCK_SIZE].copy_from_slice(&first);
+                bytes[BLOCK_SIZE..].copy_from_slice(&second[..remainder]);
+            },
+            Layout::Packed=>{
+                let group=self.geometry.group(slot)?;
+                let sidecar=read_fresh(self.device,self.geometry.sidecar(group)?)?;
+                if &sidecar[..8]!=TAG_MAGIC || sidecar[8..16]!=group.to_le_bytes()
+                    || sidecar[TAG_HEADER+RECORDS_PER_GROUP as usize*TAG_BYTES..].iter().any(|&v|v!=0)
+                {return Err(Error::InvalidEnvelope);}
+                let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                bytes[..block::NONCE_END].copy_from_slice(&sidecar[offset..offset+block::NONCE_END]);
+                bytes[block::NONCE_END..block::TAG_START].copy_from_slice(&first);
+                bytes[block::TAG_START..].copy_from_slice(&sidecar[offset+block::NONCE_END..offset+TAG_BYTES]);
+            },
+        }
         Ok(bytes)
     }
 
@@ -150,13 +215,32 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             if &bytes[..8]!=b"SOSOEB01"
                 || u64::from_le_bytes(bytes[48..56].try_into().unwrap())!=slot
             {return Err(Error::InvalidEnvelope);}
-            let first:&Block=bytes[..BLOCK_SIZE].try_into().unwrap();
-            let mut second=[0;BLOCK_SIZE];
-            second[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
-            self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
-            self.device.write_block(start+1,&second).map_err(|_|Error::Authentication)?;
-            self.device.invalidate_block(start);
-            self.device.invalidate_block(start+1);
+            match self.geometry.layout(){
+                Layout::Pairs=>{
+                    let first:&Block=bytes[..BLOCK_SIZE].try_into().unwrap();
+                    let mut second=[0;BLOCK_SIZE];
+                    second[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                    self.device.write_block(start+1,&second).map_err(|_|Error::Authentication)?;
+                    self.device.invalidate_block(start);
+                    self.device.invalidate_block(start+1);
+                },
+                Layout::Packed=>{
+                    let group=self.geometry.group(slot)?;
+                    let first:&Block=bytes[block::NONCE_END..block::TAG_START].try_into().unwrap();
+                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                    self.device.invalidate_block(start);
+                    let sidecar=self.sidecars.entry(group).or_insert_with(||{
+                        let mut b=[0;BLOCK_SIZE];
+                        b[..8].copy_from_slice(TAG_MAGIC);
+                        b[8..16].copy_from_slice(&group.to_le_bytes());
+                        b
+                    });
+                    let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                    sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+                    sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+                },
+            }
             Ok(())
         })();
         if result.is_err(){self.fenced=true;}
@@ -190,7 +274,14 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                 || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
                 || self.active.generation.checked_add(1)!=Some(context.generation)
             {return Err(Error::Authentication);}
-            self.geometry.record_start(context.physical)?;
+            let group=self.geometry.group(context.physical)?;
+            if self.geometry.layout()==Layout::Packed {
+                // Even a hole in a live group is unavailable: rewriting
+                // its shared sidecar could damage the committed generation.
+                for &slot in graph.references().keys(){
+                    if self.geometry.group(slot)?==group{return Err(Error::Authentication);}
+                }
+            }
             let bytes=block::seal_block(key,context,plain)?;
             let record=RecordRef{physical:context.physical,logical:context.logical,
                 generation:context.generation,digest:digest(&bytes)};
@@ -244,7 +335,22 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         result
     }
 
-    pub fn flush(&mut self)->Result<(),Error> {
+    fn flush_records(&mut self)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if self.root_staged{return Err(Error::Authentication);}
+            for (&group,sidecar) in &self.sidecars{
+                let location=self.geometry.sidecar(group)?;
+                self.device.write_block(location,sidecar).map_err(|_|Error::Authentication)?;
+                self.device.invalidate_block(location);
+            }
+            self.device.flush().map_err(|_|Error::Authentication)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn flush_root(&mut self)->Result<(),Error>{
         self.check()?;
         let result=self.device.flush().map_err(|_|Error::Authentication);
         if result.is_err(){self.fenced=true;}
@@ -257,7 +363,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
 struct JournalStorage<'a,'d,D>(&'a mut Storage<'d,D>);
 
 impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
-    fn flush_records(&mut self)->Result<(),Error>{self.0.flush()}
+    fn flush_records(&mut self)->Result<(),Error>{self.0.flush_records()}
     fn read_root(&mut self,slot:u8)->Result<[u8;block::ROOT_BYTES],Error>{
         self.0.check()?;
         if slot>1{return Err(Error::InvalidContext);}
@@ -320,7 +426,7 @@ mod tests {
         let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
         let plain=encode_bitmap_leaf(0,geometry,&[0b00011111,0]).unwrap();
         let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
-        let root=RootCommitment{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+        let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
             geometry,previous:[0;32],tree,bitmap};
         let bytes=root.encode().unwrap();
         device.write_block(0,&wrap_root(&bytes)).unwrap();
@@ -375,7 +481,7 @@ mod tests {
             let plain=encode_bitmap_leaf(0,geometry,
                 &[if variant==1{0b11011111}else{0xff},0]).unwrap();
             let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
-            let root=RootCommitment{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+            let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
                 geometry,previous:[0;32],tree,bitmap};
             let bytes=root.encode().unwrap();
             device.write_block(0,&wrap_root(&bytes)).unwrap();
