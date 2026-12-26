@@ -1152,6 +1152,9 @@ pub mod block {
                 Ok((pin,selected))
             }
 
+            /// Select the exact root only. Before exposing any writable
+            /// mount, the caller must authenticate and validate its
+            /// complete data/metadata graph against this commitment.
             pub fn recover(&mut self)->Result<(RootPin,SelectedRoot),Error> {
                 let result=self.recover_inner();
                 if result.is_err() {self.fenced=true;}
@@ -1161,7 +1164,8 @@ pub mod block {
             /// Publish exactly the successor of the currently pinned root.
             /// The validator MUST authenticate the entire durable staged
             /// graph using the data key, check allocator ownership,
-            /// bounds/aliasing and reachability, and preserve the old root
+            /// bounds/aliasing and reachability, perform no staged writes,
+            /// and preserve the old root
             /// until CAS confirmation. A successful callback is a trusted
             /// filesystem contract, not evidence supplied by this codec.
             /// On ambiguous error discard this journal and recover first.
@@ -1291,7 +1295,7 @@ pub mod block {
                 }
                 assert_eq!(storage.slots[0],old_bytes);
                 let committed=disk_fail==0 && authority_fail!=1 && !validation_fail;
-                assert_eq!(authority.writes,usize::from(committed));
+                assert_eq!(authority.writes,if committed {1} else {0});
                 storage.fail=0;
                 authority.fail=0;
                 {
