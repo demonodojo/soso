@@ -384,6 +384,53 @@ pub mod custody {
         pub custody_digest: [u8;32],
     }
 
+    /// Canonical public selection metadata for an independent provider.
+    /// This encoding is not authentication or freshness by itself.
+    pub const BOOTSTRAP_PIN_BYTES: usize = EPOCH_END + 64;
+
+    impl BootstrapPin {
+        pub fn encode(self) -> Result<[u8;BOOTSTRAP_PIN_BYTES], Error> {
+            if self.binding.context.purpose != Purpose::TpmNvAuth
+                || self.manifest_digest == [0;32] || self.custody_digest == [0;32]
+            {
+                return Err(Error::InvalidContext);
+            }
+            let mut out = [0;BOOTSTRAP_PIN_BYTES];
+            out[..EPOCH_END].copy_from_slice(&self.binding.prefix()?);
+            out[..8].copy_from_slice(b"SOSOBP01");
+            out[EPOCH_END..EPOCH_END+32].copy_from_slice(&self.manifest_digest);
+            out[EPOCH_END+32..].copy_from_slice(&self.custody_digest);
+            Ok(out)
+        }
+
+        pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+            if bytes.len() != BOOTSTRAP_PIN_BYTES { return Err(Error::InvalidEnvelope); }
+            let pin = Self {
+                binding: Binding {
+                    context: Context {
+                        device: bytes[16..32].try_into().unwrap(),
+                        recipient: bytes[32..64].try_into().unwrap(),
+                        revision: u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
+                        purpose: Purpose::TpmNvAuth,
+                    },
+                    provisioning: bytes[HEADER..BINDING_END].try_into().unwrap(),
+                    root_epoch: u64::from_le_bytes(bytes[BINDING_END..EPOCH_END].try_into().unwrap()),
+                },
+                manifest_digest: bytes[EPOCH_END..EPOCH_END+32].try_into().unwrap(),
+                custody_digest: bytes[EPOCH_END+32..].try_into().unwrap(),
+            };
+            // Re-encoding checks version, suite, purpose, reserved bytes,
+            // length, and every canonical binding field.
+            if pin.encode()?.as_slice() != bytes { return Err(Error::InvalidEnvelope); }
+            Ok(pin)
+        }
+
+        pub fn slot(self) -> Result<u8,Error> {
+            self.encode()?;
+            Ok(((self.binding.root_epoch - 1) & 1) as u8)
+        }
+    }
+
     /// Recover only the NV authValue selected by the independent bootstrap
     /// provider, with both signatures mandatory and no fallback. The root
     /// is moved into this function and dropped on every return path.
@@ -472,6 +519,24 @@ pub mod custody {
             }
             for n in 0..a.len() {
                 assert!(open_seed(&r, b, digest(&a), &a[..n]).is_err());
+            }
+        }
+
+        #[test]
+        fn bootstrap_pin_is_canonical_and_epoch_selects_slot() {
+            let pin=BootstrapPin{binding:binding(),manifest_digest:[3;32],custody_digest:[4;32]};
+            let bytes=pin.encode().unwrap();
+            assert_eq!(BootstrapPin::decode(&bytes).unwrap(),pin);
+            assert_eq!(pin.slot().unwrap(),0);
+            let next=BootstrapPin{binding:Binding{root_epoch:2,..pin.binding},..pin};
+            assert_eq!(next.slot().unwrap(),1);
+            let invalid=BootstrapPin{binding:Binding{root_epoch:0,..pin.binding},..pin};
+            assert!(invalid.slot().is_err());
+            for n in 0..bytes.len() { assert!(BootstrapPin::decode(&bytes[..n]).is_err()); }
+            for i in [0,8,10,72,76] {
+                let mut changed=bytes;
+                changed[i]^=1;
+                assert!(BootstrapPin::decode(&changed).is_err());
             }
         }
 
