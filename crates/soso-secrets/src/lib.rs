@@ -6,6 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod authority;
+
 use aes_gcm::{Aes256Gcm,Nonce,Tag,aead::{AeadInPlace,KeyInit}};
 use hkdf::Hkdf;
 use ml_kem::{B32,Ciphertext,DecapsulationKey,KeyExport,MlKem1024,Seed,
