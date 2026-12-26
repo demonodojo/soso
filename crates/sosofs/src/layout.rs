@@ -60,7 +60,7 @@ fn gpt_root_reservation_is_independent_of_mount_compatibility() {
 #[cfg(test)]
 #[test]
 fn encrypted_candidate_marker_is_not_a_legacy_or_permission_mount() {
-    let encrypted=b"SOSOFSE1";
+    for encrypted in [b"SOSOFSE1",b"SOSOFSE2"] {
     assert_eq!(format_marker(encrypted),FormatMarker::UnknownSosofs);
     assert!(incompatible_superblock_marker(encrypted));
     assert!(protects_against_reinitialization(encrypted));
@@ -68,6 +68,7 @@ fn encrypted_candidate_marker_is_not_a_legacy_or_permission_mount() {
     assert!(reserves_gpt_root(&[0;8],encrypted));
     assert!(reserves_gpt_root(&MAGIC,encrypted));
     assert!(!looks_like_sosofs(encrypted));
+    }
 }
 
 pub fn incompatible_superblock_marker(block: &[u8]) -> bool {
