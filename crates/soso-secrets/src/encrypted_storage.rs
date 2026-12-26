@@ -469,7 +469,7 @@ mod tests {
                 storage.stage(&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
                 next
             } else {
-                let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00110111,0]).unwrap();
+                let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00111111,0]).unwrap();
                 let bitmap=storage.stage(&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
                 RootCommitment{generation:2,previous:pin.digest,bitmap,..old}
             };
