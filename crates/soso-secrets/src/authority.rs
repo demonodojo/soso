@@ -127,6 +127,39 @@ mod tests {
         }
     }
     #[test]
+    fn nv_bootstrap_requires_exact_external_pin_and_both_signatures() {
+        use crate::custody::{Binding, BootstrapPin, Root, recover_nv_auth, seal_seed};
+        fn root() -> Root { Root::import(Zeroizing::new([12;32])).unwrap() }
+        let seed=[7;SEED_BYTES];
+        let public=crate::public_key(&seed).unwrap();
+        let context=Context{device:[9;16],recipient:digest(&public),
+            revision:1,purpose:Purpose::TpmNvAuth};
+        let binding=Binding{context,provisioning:[4;32],root_epoch:1};
+        let wrapped=seal_seed(&root(),binding,&seed).unwrap();
+        let envelope=crate::seal(&public,context,&[42;SECRET_BYTES]).unwrap();
+        let manifest=Manifest::for_envelope(context,binding.provisioning,&envelope)
+            .unwrap().encode().unwrap();
+        let (key,sig)=sign(&manifest);
+        let keys=[key];
+        let pin=BootstrapPin{binding,manifest_digest:digest(&manifest),custody_digest:digest(&wrapped)};
+        let other=seal_seed(&root(),binding,&seed).unwrap();
+        assert!(recover_nv_auth(root(),pin,&manifest,&sig,&envelope,&other,&keys).is_err());
+        assert!(recover_nv_auth(root(),pin,&manifest,&sig[..64],&envelope,&wrapped,&keys).is_err());
+        for bad in [
+            BootstrapPin{manifest_digest:[1;32],..pin},
+            BootstrapPin{custody_digest:[0;32],..pin},
+            BootstrapPin{binding:Binding{root_epoch:2,..binding},..pin},
+            BootstrapPin{binding:Binding{context:Context{purpose:Purpose::DataKey,..context},..binding},..pin},
+        ] {
+            assert!(recover_nv_auth(root(),bad,&manifest,&sig,&envelope,&wrapped,&keys).is_err());
+        }
+        let wrong=Root::import(Zeroizing::new([13;32])).unwrap();
+        assert!(recover_nv_auth(wrong,pin,&manifest,&sig,&envelope,&wrapped,&keys).is_err());
+        assert_eq!(&recover_nv_auth(root(),pin,&manifest,&sig,&envelope,&wrapped,&keys)
+            .unwrap()[..],&[42;SECRET_BYTES]);
+    }
+
+    #[test]
     fn hybrid_manifest_opens_with_independent_root_custody() {
         use crate::custody::{Binding, Root, OfflineCustody, seal_seed};
         let seed = [7; SEED_BYTES];
