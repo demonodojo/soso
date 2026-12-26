@@ -147,3 +147,73 @@ pub fn parse_public_data(response:&[u8],requested:u16)->Result<&[u8],Error>{
     }
     Ok(data)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const INDEX:u32=0x0150_1234;
+    // Known deterministic hash stub for wire tests, not cryptography.
+    fn hash(_:&[u8])->[u8;32]{[0x5a;32]}
+    fn public_response()->[u8;62]{
+        let mut r=[0;62];
+        header(&mut r,0x8001,0);
+        r[10..12].copy_from_slice(&14u16.to_be_bytes());
+        r[12..16].copy_from_slice(&INDEX.to_be_bytes());
+        r[16..18].copy_from_slice(&SHA256.to_be_bytes());
+        r[18..22].copy_from_slice(&(AUTHREAD|WRITTEN|COUNTER).to_be_bytes());
+        r[24..26].copy_from_slice(&8u16.to_be_bytes());
+        r[26..28].copy_from_slice(&34u16.to_be_bytes());
+        r[28..30].copy_from_slice(&SHA256.to_be_bytes());
+        r[30..].fill(0x5a);
+        r
+    }
+    #[test]
+    fn nv_public_checks_exact_wire_name_and_definition(){
+        assert_eq!(read_public_command(INDEX).unwrap(),
+            [0x80,1,0,0,0,14,0,0,1,0x69,1,0x50,0x12,0x34]);
+        assert!(read_public_command(0x40000001).is_err());
+        let response=public_response();
+        let p=parse_read_public(&response,INDEX,|raw|{
+            assert_eq!(raw,&response[12..26]);
+            hash(raw)
+        }).unwrap();
+        assert_eq!(p.index,INDEX);
+        assert_eq!(p.data_size,8);
+        assert_eq!(verify_definition(&p,&p.name,AUTHREAD|WRITTEN|COUNTER,8,&[]),Ok(()));
+        assert!(verify_definition(&p,&p.name,AUTHREAD|WRITTEN,8,&[]).is_err());
+        assert!(verify_definition(&p,&p.name,p.attributes,9,&[]).is_err());
+        assert!(parse_read_public(&response,INDEX+1,hash).is_err());
+        assert!(parse_read_public(&response,INDEX,|_|[0;32]).is_err());
+        for n in 0..response.len(){assert!(parse_read_public(&response[..n],INDEX,hash).is_err());}
+        let mut bad=response;
+        bad[11]=15;
+        assert!(parse_read_public(&bad,INDEX,hash).is_err());
+    }
+    #[test]
+    fn nv_public_read_command_and_response_are_bounded(){
+        let response=public_response();
+        let p=parse_read_public(&response,INDEX,hash).unwrap();
+        let c=read_public_data_command(&p,2,6).unwrap();
+        assert_eq!(c,[0x80,2,0,0,0,35,0,0,1,0x4e,
+            1,0x50,0x12,0x34,1,0x50,0x12,0x34,0,0,0,9,
+            0x40,0,0,9,0,0,0,0,0,0,6,0,2]);
+        assert!(read_public_data_command(&p,0,0).is_err());
+        assert!(read_public_data_command(&p,3,6).is_err());
+        assert!(read_public_data_command(&p,u16::MAX,2).is_err());
+        let mut locked=p;
+        locked.attributes|=READLOCKED;
+        assert!(read_public_data_command(&locked,0,8).is_err());
+        let mut r=[0;29];
+        header(&mut r,0x8002,0);
+        r[10..14].copy_from_slice(&10u32.to_be_bytes());
+        r[14..16].copy_from_slice(&8u16.to_be_bytes());
+        r[16..24].copy_from_slice(&7u64.to_be_bytes());
+        r[26]=1;
+        assert_eq!(parse_public_data(&r,8).unwrap(),&7u64.to_be_bytes());
+        assert!(parse_public_data(&r,7).is_err());
+        for n in 0..r.len(){assert!(parse_public_data(&r[..n],8).is_err());}
+        r[26]=0x20;
+        assert!(parse_public_data(&r,8).is_err());
+        assert_eq!(parse_public_data(&[0x80,1,0,0,0,10,0,0,1,0],8),Err(Error::Tpm(0x100)));
+    }
+}
