@@ -156,6 +156,9 @@ impl OverlayRoots {
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct OverlayMountTable {
     mounts:Vec<(String,OverlayRoots)>,
+    // Once divided, this budget is a property of the whole prepared table.
+    // A later writable mount must not acquire an uncharged root.
+    partitioned_logical_limit:Option<u64>,
     physical_data_limit:Option<u64>,
     metadata_item_limit:Option<u64>,
     metadata_leaf_limit:Option<u64>,
@@ -163,7 +166,7 @@ pub struct OverlayMountTable {
 }
 impl OverlayMountTable {
     pub fn new(root:OverlayRoots)->Self {
-        Self{mounts:alloc::vec![(String::from("/"),root)],physical_data_limit:None,metadata_item_limit:None,metadata_leaf_limit:None,transaction_block_limit:None}
+        Self{mounts:alloc::vec![(String::from("/"),root)],partitioned_logical_limit:None,physical_data_limit:None,metadata_item_limit:None,metadata_leaf_limit:None,transaction_block_limit:None}
     }
     pub fn root(&self)->&OverlayRoots {&self.mounts[0].1}
     /// Limit committed data blocks across exclusive writable roots.
@@ -233,6 +236,7 @@ impl OverlayMountTable {
                 t.upper=t.upper.with_quota(share+extra);
             }
         }
+        self.partitioned_logical_limit=Some(total);
         Ok(())
     }
     pub fn logical_quota(&self)->Result<Option<u64>> {
@@ -257,6 +261,14 @@ impl OverlayMountTable {
     pub fn add(&mut self,path:&str,topology:OverlayRoots)->Result<()> {
         if !Self::valid_path(path) || self.mounts.iter().any(|(p,_)|p==path) {
             return Err(AuthorizationError::InvalidPath);
+        }
+        // A finite partition is computed over the complete set of writable
+        // roots. Adding another one, even with its own limit, would change
+        // the sum and violate the advertised ceiling. Build a new candidate
+        // if the writable topology needs to change; read-only additions
+        // consume no share.
+        if self.partitioned_logical_limit.is_some() && !topology.upper.read_only {
+            return Err(AuthorizationError::Denied);
         }
         if self.has_storage_limits() && topology.shared_volume && !topology.upper.read_only {return Err(AuthorizationError::Denied);}
         if self.mounts.len()>=64 {return Err(FsError::NoSpace.into());}
@@ -290,6 +302,14 @@ impl OverlayMountTable {
     }
     pub(crate) fn revalidate<D:BlockDevice>(&self,fs:&mut Sosofs<D>,setup:Identity<'_>,
         external:&[RootReservation])->Result<bool> {
+        // Recheck the invariant at the authority boundary, before any
+        // reservation or descriptor is published.
+        if let Some(total)=self.partitioned_logical_limit {
+            if self.logical_quota()?!=Some(total) ||
+                self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
+                return Err(AuthorizationError::Denied);
+            }
+        }
         let mut live=Vec::new();
         live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
         live.extend_from_slice(external);
