@@ -87,6 +87,9 @@ pub struct Sosofs<D: BlockDevice> {
     pub(crate) frozen_image_inodes: Vec<u64>,
     pub(crate) pinned_image_ancestors: Vec<u64>,
     pub(crate) physical_limits: Vec<crate::permissions::OverlayMountTable>,
+    // Authenticated external policy, independent of namespace leases.
+    // Installed before a policy-aware mount exposes any writable view.
+    pub(crate) shared_policy: Option<crate::shared_policy::SharedVolumePolicy>,
     // Optional volume-wide cumulative allocation budget per transaction.
     // Includes data, tree rewrites and replacement bitmap blocks.
     pub(crate) transaction_block_limit: Option<u64>,
@@ -180,6 +183,7 @@ impl<D: BlockDevice> Sosofs<D> {
             frozen_image_inodes: Vec::new(),
             pinned_image_ancestors: Vec::new(),
             physical_limits: Vec::new(),
+            shared_policy: None,
             transaction_block_limit: None,
             transaction_allocated: 0,
             dev,
