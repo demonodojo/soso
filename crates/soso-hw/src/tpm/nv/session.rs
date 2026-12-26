@@ -89,6 +89,99 @@ impl Session {
     }
 }
 
+const NV_EXTEND:u32=0x136;
+const AUTHWRITE:u32=1<<2;
+const WRITELOCKED:u32=1<<11;
+const EXTEND:u32=0x40;
+
+/// Only an initialized, non-orderly SHA-256 extend index is eligible.
+/// This is a wire-level check, not proof of safe provisioning or ownership.
+pub fn verify_extend_profile(public:&NvPublic<'_>)->Result<(),Error>{
+    let required=AUTHREAD|AUTHWRITE|WRITTEN;
+    let forbidden=READLOCKED|WRITELOCKED|super::ORDERLY|super::CLEAR_STCLEAR;
+    if !index_ok(public.index) || public.name[..2]!=super::SHA256.to_be_bytes() ||
+        public.data_size!=32 || public.attributes&super::TYPE_MASK!=EXTEND ||
+        public.attributes&required!=required || public.attributes&forbidden!=0 {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+
+impl Session {
+    /// Prepare a single NV_Extend of a 32-byte transition commitment.
+    /// No generic NV_Write: the index must have the EXTEND type and the
+    /// caller must have verified its independently pinned definition.
+    /// The caller must fence the device after ANY ambiguous result.
+    pub fn prepare_extend(self,public:&NvPublic<'_>,commitment:[u8;32],
+        caller_nonce:[u8;32],sha256:impl FnOnce(&[u8])->[u8;32],
+        hmac:impl FnOnce(&[u8])->[u8;32])->Result<([u8;129],PendingExtend),Error>{
+        verify_extend_profile(public)?;
+        if caller_nonce==[0;32] || caller_nonce==self.start_nonce ||
+            caller_nonce==self.tpm_nonce {return Err(Error::Protocol);}
+        let mut params=[0;34];
+        params[..2].copy_from_slice(&32u16.to_be_bytes());
+        params[2..].copy_from_slice(&commitment);
+        let mut cp=[0;106];
+        cp[..4].copy_from_slice(&NV_EXTEND.to_be_bytes());
+        cp[4..38].copy_from_slice(&public.name);
+        cp[38..72].copy_from_slice(&public.name);
+        cp[72..].copy_from_slice(&params);
+        let mac=auth_mac(sha256(&cp),caller_nonce,self.tpm_nonce,hmac);
+        let mut cmd=[0;129];
+        header(&mut cmd,0x8002,NV_EXTEND);
+        cmd[10..14].copy_from_slice(&public.index.to_be_bytes());
+        cmd[14..18].copy_from_slice(&public.index.to_be_bytes());
+        cmd[18..22].copy_from_slice(&73u32.to_be_bytes());
+        cmd[22..26].copy_from_slice(&self.handle.to_be_bytes());
+        cmd[26..28].copy_from_slice(&32u16.to_be_bytes());
+        cmd[28..60].copy_from_slice(&caller_nonce);
+        cmd[61..63].copy_from_slice(&32u16.to_be_bytes());
+        cmd[63..95].copy_from_slice(&mac);
+        cmd[95..].copy_from_slice(&params);
+        Ok((cmd,PendingExtend{handle:self.handle,caller_nonce,old_tpm_nonce:self.tpm_nonce}))
+    }
+}
+
+pub struct PendingExtend {
+    handle:u32,
+    caller_nonce:[u8;32],
+    old_tpm_nonce:[u8;32],
+}
+impl PendingExtend {
+    pub fn handle(&self)->u32{self.handle}
+    /// Verify the success response, which has no response parameters.
+    /// A valid response is not a substitute for reading the new NV digest.
+    pub fn finish(self,response:&[u8],sha256:impl FnOnce(&[u8])->[u8;32],
+        hmac:impl FnOnce(&[u8])->[u8;32])->Result<(),Error>{
+        let mut body=success(response,0x8002)?;
+        if u32be(&mut body)?!=0{return Err(Error::Protocol);}
+        let nonce=blob(&mut body)?;
+        let attrs=take(&mut body,1)?[0];
+        let mac=blob(&mut body)?;
+        if nonce.len()!=32 || nonce==[0;32] || nonce==self.old_tpm_nonce ||
+            nonce==self.caller_nonce || attrs!=0 || mac.len()!=32 || !body.is_empty(){
+            return Err(Error::Protocol);
+        }
+        let mut rp=[0;8];
+        rp[4..].copy_from_slice(&NV_EXTEND.to_be_bytes());
+        let expected=auth_mac(sha256(&rp),nonce.try_into().unwrap(),self.caller_nonce,hmac);
+        if mac.iter().zip(expected).fold(0u8,|acc,(&a,b)|acc|(a^b))!=0{
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+}
+
+/// TPM extend semantics: H(old digest || data.buffer), without the TPM2B
+/// length. The caller must authenticate the old and new values separately.
+pub fn extended_digest(old:[u8;32],commitment:[u8;32],
+    sha256:impl FnOnce(&[u8])->[u8;32])->[u8;32]{
+    let mut input=[0;64];
+    input[..32].copy_from_slice(&old);
+    input[32..].copy_from_slice(&commitment);
+    sha256(&input)
+}
+
 fn auth_mac(hash:[u8;32],newer:[u8;32],older:[u8;32],
     hmac:impl FnOnce(&[u8])->[u8;32])->[u8;32]{
     let mut message=[0;97];
