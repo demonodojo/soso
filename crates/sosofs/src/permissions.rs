@@ -275,6 +275,7 @@ impl OverlayMountTable {
         Ok(Some(total))
     }
     pub fn mount_path<'a>(&'a self,path:&str)->Result<&'a str> {
+        if !Self::valid_path(path){return Err(AuthorizationError::InvalidPath);}
         self.mounts.iter().filter(|(p,_)|p=="/" || path==p.as_str() ||
             path.strip_prefix(p.as_str()).is_some_and(|tail|tail.starts_with('/')))
             .max_by_key(|(p,_)|p.len()).map(|(p,_)|p.as_str()).ok_or(AuthorizationError::Denied)
@@ -305,10 +306,9 @@ impl OverlayMountTable {
     /// Longest component-boundary match, not a string-prefix match.
     /// Returned path is relative to the selected overlay's virtual root.
     pub fn route<'a,'p>(&'a self,path:&'p str)->Result<(&'a OverlayRoots,&'p str)> {
-        if !Self::valid_path(path){return Err(AuthorizationError::InvalidPath);}
-        let (prefix,topology)=self.mounts.iter().filter(|(p,_)|
-            p=="/" || path==p.as_str() || path.strip_prefix(p.as_str()).is_some_and(|t|t.starts_with('/')))
-            .max_by_key(|(p,_)|p.len()).ok_or(AuthorizationError::Denied)?;
+        let prefix=self.mount_path(path)?;
+        let (_,topology)=self.mounts.iter().find(|(p,_)|p.as_str()==prefix)
+            .ok_or(AuthorizationError::Denied)?;
         let local=if prefix=="/" {path} else {&path[prefix.len()..]};
         Ok((topology,if local.is_empty(){"/"}else{local}))
     }
@@ -755,14 +755,15 @@ pub(crate) fn mounted_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,
     // the mount, never grants authority to a replacement inode.
     let (topology,local)=table.route(hint)?;
     let relative=overlay_directory_path_for_inode(fs,id,topology,ino,local)?;
-    let prefix=if hint==local {"/"} else if local=="/" {hint}
-        else {&hint[..hint.len()-local.len()]};
+    let prefix=table.mount_path(hint)?;
     let path=if prefix=="/" {relative}
         else if relative=="/" {String::from(prefix)}
         else {alloc::format!("{prefix}{relative}")};
     let canonical=mount_canonical(fs,id,table,&path,true,false)?;
     let (selected,local)=table.route(&canonical)?;
-    if canonical!=path || selected!=topology {return Err(AuthorizationError::Denied);}
+    if canonical!=path || table.mount_path(&canonical)?!=prefix || selected!=topology {
+        return Err(AuthorizationError::Denied);
+    }
     let rows=overlay_resolve(fs,id,selected.upper(),selected.lowers(),local)?;
     if !rows.iter().any(|&(_,i,kind)|i==ino && kind==FT_DIR) {
         return Err(AuthorizationError::Denied);
