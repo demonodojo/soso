@@ -220,6 +220,7 @@ mod tests {
 /// these records or from the TPM authValue being recovered. This module
 /// performs no I/O and provides no durable or monotonic storage.
 pub mod custody {
+    extern crate alloc;
     use super::*;
     use crate::authority::SeedCustody;
 
@@ -371,6 +372,43 @@ pub mod custody {
         }
     }
 
+    /// One independently authenticated and freshness-protected bootstrap
+    /// selection, obtained *before* attempting TPM NV authentication.
+    /// The external provider pins these fields together with the root.
+    /// Never reconstruct this pin from the disk records or read it from
+    /// the NV index whose authValue it is required to recover.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BootstrapPin {
+        pub binding: Binding,
+        pub manifest_digest: [u8;32],
+        pub custody_digest: [u8;32],
+    }
+
+    /// Recover only the NV authValue selected by the independent bootstrap
+    /// provider, with both signatures mandatory and no fallback. The root
+    /// is moved into this function and dropped on every return path.
+    /// A valid historic pin is not evidence that the external provider has
+    /// supplied the current selection.
+    pub fn recover_nv_auth(root: Root, pin: BootstrapPin, manifest: &[u8],
+        signature: &[u8], envelope: &[u8], custody_record: &[u8],
+        keys: &[alloc::vec::Vec<u8>])
+        -> Result<Zeroizing<[u8;SECRET_BYTES]>, Error>
+    {
+        if pin.binding.context.purpose != Purpose::TpmNvAuth
+            || pin.manifest_digest == [0;32] || pin.custody_digest == [0;32]
+        {
+            return Err(Error::InvalidContext);
+        }
+        pin.binding.prefix()?;
+        let selection = crate::authority::CurrentSelection {
+            context: pin.binding.context,
+            binding: pin.binding.provisioning,
+            manifest_digest: pin.manifest_digest,
+        };
+        let mut custody = OfflineCustody::new(root, pin.binding, pin.custody_digest, custody_record);
+        crate::authority::open_authorized(selection, manifest, signature, envelope, keys, &mut custody)
+    }
+
     /// Prepare a root rotation offline. The caller must supply a freshly
     /// generated independent new root and commit its epoch and record
     /// digest via an external crash-safe authority before retiring the old
@@ -382,6 +420,8 @@ pub mod custody {
         if binding.root_epoch.checked_add(1) != Some(next_epoch) {
             return Err(Error::InvalidContext);
         }
+        // A new epoch is not a rotation if the same root is supplied.
+        if old.0[..] == new.0[..] { return Err(Error::InvalidKey); }
         let seed = open_seed(old, binding, expected_digest, record)?;
         seal_seed(new, Binding { root_epoch: next_epoch, ..binding }, &seed)
     }
@@ -443,6 +483,7 @@ pub mod custody {
             let a = seal_seed(&old, b, &[7; SEED_BYTES]).unwrap();
             assert!(prepare_rotation(&old, &new, b, digest(&a), &a, 1).is_err());
             assert!(prepare_rotation(&old, &new, b, digest(&a), &a, 3).is_err());
+            assert!(prepare_rotation(&old, &old, b, digest(&a), &a, 2).is_err());
             let next = prepare_rotation(&old, &new, b, digest(&a), &a, 2).unwrap();
             let next_b = Binding { root_epoch: 2, ..b };
             assert!(open_seed(&old, next_b, digest(&next), &next).is_err());
