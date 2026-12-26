@@ -109,3 +109,34 @@ impl<'a> Client<'a>{
         result
     }
 }
+
+
+/// Bridge for the experimental quota anchor journal. The maintenance
+/// owner must exclusively hold the authenticated client, pinned definition,
+/// and separately recovered authValue for the whole transaction.
+pub(super) struct QuotaNv<'a,'io,'pin> {
+    client: &'a mut Client<'io>,
+    pin: &'a PinnedIndex<'pin>,
+    auth: &'a [u8;32],
+}
+
+impl<'a,'io,'pin> QuotaNv<'a,'io,'pin> {
+    pub(super) fn new(client: &'a mut Client<'io>, pin: &'a PinnedIndex<'pin>,
+        auth: &'a [u8;32]) -> Self
+    {
+        Self { client, pin, auth }
+    }
+}
+
+impl sosofs::shared_policy::journal::authority::nv_extend::NvDigest for QuotaNv<'_,'_,'_> {
+    fn read_authenticated(&mut self) -> Result<[u8;32], sosofs::FsError> {
+        self.client.read(self.pin, self.auth).map_err(|_|sosofs::FsError::Io)
+    }
+
+    fn extend_once(&mut self, expected: [u8;32], commitment: [u8;32])
+        -> Result<[u8;32], sosofs::FsError>
+    {
+        self.client.extend(self.pin, self.auth, expected, commitment)
+            .map_err(|_|sosofs::FsError::Io)
+    }
+}
