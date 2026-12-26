@@ -149,3 +149,65 @@ pub fn open(seed:&[u8;SEED_BYTES],ctx:Context,expected_digest:[u8;32],bytes:&[u8
     if plain[..]==[0;SECRET_BYTES]{return Err(Error::InvalidKey);}
     Ok(plain)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture()->([u8;64],[u8;1568],Context){
+        let seed=[7;64];
+        let public=public_key(&seed).unwrap();
+        let ctx=Context{device:[9;16],recipient:digest(&public),
+            revision:1,purpose:Purpose::TpmNvAuth};
+        (seed,public,ctx)
+    }
+    #[test]
+    fn envelope_roundtrip_uses_fresh_randomness(){
+        let (seed,public,ctx)=fixture();
+        let a=seal(&public,ctx,&[42;32]).unwrap();
+        let b=seal(&public,ctx,&[42;32]).unwrap();
+        assert_ne!(a,b);
+        assert_ne!(&a[NONCE_END..AAD_END],&b[NONCE_END..AAD_END]);
+        assert_eq!(&open(&seed,ctx,digest(&a),&a).unwrap()[..],&[42;32]);
+        assert_eq!(&open(&seed,ctx,digest(&b),&b).unwrap()[..],&[42;32]);
+        assert_ne!(&a[AAD_END..TAG_START],&[42;32]);
+    }
+    #[test]
+    fn refuses_wrong_recipient_context_revision_and_downgrade(){
+        let (seed,public,ctx)=fixture();
+        let a=seal(&public,ctx,&[42;32]).unwrap();
+        let authorized=digest(&a);
+        for changed in [Context{device:[8;16],..ctx},
+            Context{revision:2,..ctx},Context{purpose:Purpose::DataKey,..ctx},
+            Context{recipient:[3;32],..ctx}]{
+            assert!(open(&seed,changed,authorized,&a).is_err());
+        }
+        assert!(open(&[8;64],ctx,authorized,&a).is_err());
+        assert!(seal(&public,Context{revision:0,..ctx},&[42;32]).is_err());
+        assert!(seal(&public,Context{recipient:[3;32],..ctx},&[42;32]).is_err());
+        assert!(seal(&public,ctx,&[0;32]).is_err());
+        assert!(public_key(&[0;64]).is_err());
+        for i in [0,8,10,76]{
+            let mut changed=a;
+            changed[i]^=1;
+            assert!(open(&seed,ctx,digest(&changed),&changed).is_err());
+        }
+        for n in 0..a.len(){assert!(open(&seed,ctx,authorized,&a[..n]).is_err());}
+    }
+    #[test]
+    fn authenticated_digest_rejects_replacement_even_by_public_key_holder(){
+        let (seed,public,ctx)=fixture();
+        let a=seal(&public,ctx,&[42;32]).unwrap();
+        let substitute=seal(&public,ctx,&[3;32]).unwrap();
+        assert!(open(&seed,ctx,digest(&a),&substitute).is_err());
+        // Valid KEM/AEAD is not sender authorization. Only an independently
+        // trusted digest can authorize the substitute.
+        assert_eq!(&open(&seed,ctx,digest(&substitute),&substitute).unwrap()[..],&[3;32]);
+        // Even when the outer digest is recomputed, an altered nonce,
+        // KEM ciphertext, encrypted secret or GCM tag must not decrypt.
+        for i in [HEADER,NONCE_END,AAD_END,TAG_START,ENVELOPE_BYTES-1]{
+            let mut changed=a;
+            changed[i]^=1;
+            assert!(open(&seed,ctx,digest(&changed),&changed).is_err());
+        }
+    }
+}
