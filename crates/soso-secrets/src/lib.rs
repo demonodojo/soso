@@ -213,3 +213,242 @@ mod tests {
         }
     }
 }
+
+
+/// Experimental offline custody. The independent random root must be
+/// obtained through a trusted channel, never from the filesystem holding
+/// these records or from the TPM authValue being recovered. This module
+/// performs no I/O and provides no durable or monotonic storage.
+pub mod custody {
+    use super::*;
+    use crate::authority::SeedCustody;
+
+    const MAGIC: &[u8; 8] = b"SOSOSC01";
+    const DOMAIN: &[u8] = b"soso: seed custody v1 hkdf-sha256 aes-256-gcm";
+    const BINDING_END: usize = HEADER + 32;
+    const EPOCH_END: usize = BINDING_END + 8;
+    const SALT_END: usize = EPOCH_END + 32;
+    const NONCE_END: usize = SALT_END + 12;
+    const PAYLOAD_END: usize = NONCE_END + SEED_BYTES;
+    pub const RECORD_BYTES: usize = PAYLOAD_END + 16;
+
+    /// A 256-bit high-entropy secret, not a password. No Debug or Clone.
+    /// The caller is responsible for independently protecting its backup.
+    pub struct Root(Zeroizing<[u8; 32]>);
+
+    impl Root {
+        pub fn generate() -> Result<Self, Error> {
+            let mut secret = Zeroizing::new([0; 32]);
+            random(&mut secret[..])?;
+            Self::import(secret)
+        }
+
+        /// Import only a uniformly random root from trusted provisioning.
+        pub fn import(secret: Zeroizing<[u8; 32]>) -> Result<Self, Error> {
+            if secret[..] == [0; 32] { return Err(Error::InvalidKey); }
+            Ok(Self(secret))
+        }
+    }
+
+    /// The epoch must be pinned independently, not inferred from a record.
+    /// Revision, recipient, purpose and device are bound through Context.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Binding {
+        pub context: Context,
+        pub provisioning: [u8; 32],
+        pub root_epoch: u64,
+    }
+
+    impl Binding {
+        fn prefix(self) -> Result<[u8; EPOCH_END], Error> {
+            if self.provisioning == [0; 32] || self.root_epoch == 0 {
+                return Err(Error::InvalidContext);
+            }
+            let mut out = [0; EPOCH_END];
+            out[..HEADER].copy_from_slice(&self.context.header()?);
+            out[..8].copy_from_slice(MAGIC);
+            out[HEADER..BINDING_END].copy_from_slice(&self.provisioning);
+            out[BINDING_END..EPOCH_END].copy_from_slice(&self.root_epoch.to_le_bytes());
+            Ok(out)
+        }
+    }
+
+    fn derive(root: &Root, aad: &[u8]) -> Result<Zeroizing<[u8; 32]>, Error> {
+        let mut derived = Zeroizing::new([0; 32]);
+        let context_hash = digest(aad);
+        Hkdf::<Sha256>::new(Some(&aad[EPOCH_END..SALT_END]), &root.0[..])
+            .expand_multi_info(&[DOMAIN, &context_hash], &mut derived[..])
+            .map_err(|_| Error::Authentication)?;
+        Ok(derived)
+    }
+
+    /// New per-record 256-bit salt and 96-bit nonce from the OS CSPRNG.
+    /// The complete header, provisioning binding, epoch, salt and nonce
+    /// are authenticated. Never persist the input seed in plaintext.
+    pub fn seal_seed(root: &Root, binding: Binding, seed: &[u8; SEED_BYTES])
+        -> Result<[u8; RECORD_BYTES], Error>
+    {
+        let prefix = binding.prefix()?;
+        if digest(&public_key(seed)?) != binding.context.recipient {
+            return Err(Error::InvalidKey);
+        }
+        let mut out = [0; RECORD_BYTES];
+        out[..EPOCH_END].copy_from_slice(&prefix);
+        random(&mut out[EPOCH_END..SALT_END])?;
+        random(&mut out[SALT_END..NONCE_END])?;
+        let derived = derive(root, &out[..NONCE_END])?;
+        let cipher = Aes256Gcm::new_from_slice(&derived[..])
+            .map_err(|_| Error::Authentication)?;
+        let mut payload = Zeroizing::new(*seed);
+        let tag = cipher.encrypt_in_place_detached(
+            Nonce::from_slice(&out[SALT_END..NONCE_END]),
+            &out[..NONCE_END], &mut payload[..],
+        ).map_err(|_| Error::Authentication)?;
+        out[NONCE_END..PAYLOAD_END].copy_from_slice(&payload[..]);
+        out[PAYLOAD_END..].copy_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// Require the exact record digest from independently authenticated
+    /// provisioning. Do not select an old record or epoch from disk.
+    pub fn open_seed(root: &Root, binding: Binding, expected_digest: [u8; 32],
+        bytes: &[u8]) -> Result<Zeroizing<[u8; SEED_BYTES]>, Error>
+    {
+        let prefix = binding.prefix()?;
+        if bytes.len() != RECORD_BYTES || bytes[..EPOCH_END] != prefix {
+            return Err(Error::InvalidEnvelope);
+        }
+        if expected_digest == [0; 32] || digest(bytes) != expected_digest {
+            return Err(Error::Authentication);
+        }
+        let derived = derive(root, &bytes[..NONCE_END])?;
+        let cipher = Aes256Gcm::new_from_slice(&derived[..])
+            .map_err(|_| Error::Authentication)?;
+        let mut seed = Zeroizing::new([0; SEED_BYTES]);
+        seed.copy_from_slice(&bytes[NONCE_END..PAYLOAD_END]);
+        cipher.decrypt_in_place_detached(
+            Nonce::from_slice(&bytes[SALT_END..NONCE_END]),
+            &bytes[..NONCE_END], &mut seed[..],
+            Tag::from_slice(&bytes[PAYLOAD_END..]),
+        ).map_err(|_| Error::Authentication)?;
+        if digest(&public_key(&seed)?) != binding.context.recipient {
+            return Err(Error::InvalidKey);
+        }
+        Ok(seed)
+    }
+
+    /// One-use adapter for open_authorized. The digest and binding must
+    /// originate from trusted provisioning, independent of the disk.
+    /// Consumes the root even when the unlock fails; no automatic retry.
+    pub struct OfflineCustody<'a> {
+        root: Option<Root>,
+        binding: Binding,
+        expected_digest: [u8; 32],
+        record: &'a [u8],
+    }
+
+    impl<'a> OfflineCustody<'a> {
+        pub fn new(root: Root, binding: Binding, expected_digest: [u8; 32],
+            record: &'a [u8]) -> Self
+        {
+            Self { root: Some(root), binding, expected_digest, record }
+        }
+    }
+
+    impl SeedCustody for OfflineCustody<'_> {
+        fn unlock_seed(&mut self, context: Context, binding: [u8; 32])
+            -> Result<Zeroizing<[u8; SEED_BYTES]>, Error>
+        {
+            let root = self.root.take().ok_or(Error::Authentication)?;
+            if self.binding.context != context || self.binding.provisioning != binding {
+                return Err(Error::Authentication);
+            }
+            open_seed(&root, self.binding, self.expected_digest, self.record)
+        }
+    }
+
+    /// Prepare a root rotation offline. The caller must supply a freshly
+    /// generated independent new root and commit its epoch and record
+    /// digest via an external crash-safe authority before retiring the old
+    /// root. This function does not publish or revoke anything.
+    pub fn prepare_rotation(old: &Root, new: &Root, binding: Binding,
+        expected_digest: [u8; 32], record: &[u8], next_epoch: u64)
+        -> Result<[u8; RECORD_BYTES], Error>
+    {
+        if binding.root_epoch.checked_add(1) != Some(next_epoch) {
+            return Err(Error::InvalidContext);
+        }
+        let seed = open_seed(old, binding, expected_digest, record)?;
+        seal_seed(new, Binding { root_epoch: next_epoch, ..binding }, &seed)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn root(byte: u8) -> Root {
+            Root::import(Zeroizing::new([byte; 32])).unwrap()
+        }
+        fn binding() -> Binding {
+            Binding {
+                context: Context { device: [9; 16],
+                    recipient: digest(&public_key(&[7; SEED_BYTES]).unwrap()),
+                    revision: 1, purpose: Purpose::TpmNvAuth },
+                provisioning: [4; 32], root_epoch: 1,
+            }
+        }
+
+        #[test]
+        fn independent_root_roundtrip_and_authenticated_context() {
+            let r = root(11);
+            let b = binding();
+            let a = seal_seed(&r, b, &[7; SEED_BYTES]).unwrap();
+            let other = seal_seed(&r, b, &[7; SEED_BYTES]).unwrap();
+            assert_ne!(a, other);
+            assert_eq!(&open_seed(&r, b, digest(&a), &a).unwrap()[..], &[7; SEED_BYTES]);
+            assert!(open_seed(&root(12), b, digest(&a), &a).is_err());
+            assert!(open_seed(&r, b, digest(&a), &other).is_err());
+            assert!(seal_seed(&r, b, &[8; SEED_BYTES]).is_err());
+            assert!(Root::import(Zeroizing::new([0; 32])).is_err());
+            for wrong in [
+                Binding { root_epoch: 2, ..b },
+                Binding { provisioning: [5; 32], ..b },
+                Binding { context: Context { revision: 2, ..b.context }, ..b },
+                Binding { context: Context { purpose: Purpose::DataKey, ..b.context }, ..b },
+                Binding { context: Context { device: [8; 16], ..b.context }, ..b },
+                Binding { context: Context { recipient: [8; 32], ..b.context }, ..b },
+            ] {
+                assert!(open_seed(&r, wrong, digest(&a), &a).is_err());
+            }
+            for i in [0, 8, 10, 76, HEADER, BINDING_END, EPOCH_END,
+                SALT_END, NONCE_END, PAYLOAD_END, RECORD_BYTES - 1] {
+                let mut changed = a;
+                changed[i] ^= 1;
+                assert!(open_seed(&r, b, digest(&changed), &changed).is_err());
+            }
+            for n in 0..a.len() {
+                assert!(open_seed(&r, b, digest(&a), &a[..n]).is_err());
+            }
+        }
+
+        #[test]
+        fn rotation_and_one_use_custody() {
+            let old = root(11);
+            let new = root(12);
+            let b = binding();
+            let a = seal_seed(&old, b, &[7; SEED_BYTES]).unwrap();
+            assert!(prepare_rotation(&old, &new, b, digest(&a), &a, 1).is_err());
+            assert!(prepare_rotation(&old, &new, b, digest(&a), &a, 3).is_err());
+            let next = prepare_rotation(&old, &new, b, digest(&a), &a, 2).unwrap();
+            let next_b = Binding { root_epoch: 2, ..b };
+            assert!(open_seed(&old, next_b, digest(&next), &next).is_err());
+            assert!(open_seed(&new, next_b, digest(&a), &a).is_err());
+            let mut c = OfflineCustody::new(new, next_b, digest(&next), &next);
+            assert_eq!(&c.unlock_seed(b.context, b.provisioning).unwrap()[..], &[7; SEED_BYTES]);
+            assert!(c.unlock_seed(b.context, b.provisioning).is_err());
+            let mut c = OfflineCustody::new(root(12), next_b, digest(&next), &next);
+            assert!(c.unlock_seed(b.context, [3; 32]).is_err());
+            assert!(c.unlock_seed(b.context, b.provisioning).is_err());
+        }
+    }
+}
