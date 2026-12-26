@@ -109,6 +109,19 @@ impl Vaciado {
     }
 }
 
+/// Keep the timeout and retry policy independent of the xHCI transport, so a
+/// simulated CSW delay can exercise exactly the same policy as a real device.
+fn vaciar_con_reintento(mut intento: impl FnMut(u32, u32) -> Vaciado) -> Vaciado {
+    let mut fin = Vaciado::SinRespuesta;
+    for n in 1..=2 {
+        fin = intento(n, SYNC_CACHE_TIMEOUT_US);
+        if fin == Vaciado::Hecho {
+            return fin;
+        }
+    }
+    fin
+}
+
 /// Dispositivo mass-storage enumerado (bulk IN/OUT + capacidad).
 #[derive(Clone, Copy, Debug)]
 pub struct MassStorage {
@@ -532,9 +545,8 @@ impl XhciController {
     fn vaciar_cache(&mut self, ms: &MassStorage) -> Vaciado {
         let (slot_id, out_dci, in_dci) = (ms.slot_id, ms.bulk_out_dci, ms.bulk_in_dci);
         let cdb = sync_cache10_cdb();
-        let mut fin = Vaciado::SinRespuesta;
-        for intento in 1..=2 {
-            fin = match self.bot_in_plazo(slot_id, out_dci, in_dci, &cdb, None, SYNC_CACHE_TIMEOUT_US) {
+        vaciar_con_reintento(|intento, plazo_us| {
+            let fin = match self.bot_in_plazo(slot_id, out_dci, in_dci, &cdb, None, plazo_us) {
                 Bot::Ok(_) => return Vaciado::Hecho,
                 Bot::Failed => Vaciado::Rechazado(self.request_sense(slot_id, out_dci, in_dci)),
                 Bot::Error => {
@@ -545,8 +557,8 @@ impl XhciController {
                 }
             };
             log::warn!("xhci: SYNCHRONIZE CACHE(10) slot={slot_id} intento {intento}: {fin:?}");
-        }
-        fin
+            fin
+        })
     }
 
     fn setup_mass_storage(&mut self, slot_id: u8, path: DevPath, speed: UsbSpeed) -> Option<MassStorage> {
@@ -799,6 +811,53 @@ mod tests {
         assert_eq!(cdb[0], SCSI_SYNC_CACHE10);
         assert_eq!(cdb[1], 0, "IMMED debe estar apagado");
         assert_eq!(&cdb[2..], &[0; 8]);
+    }
+
+    #[test]
+    fn slow_cache_flush_csw_is_not_a_missing_command() {
+        // Model a CSW that arrives after the ordinary BOT timeout. No real
+        // sleeping: the mock reports success only if the actual policy gives
+        // the transport enough time.
+        let delay_us = 6_000_000;
+        assert!(delay_us > TRANSFER_TIMEOUT_US);
+        let mut calls = 0;
+        let result = vaciar_con_reintento(|n, timeout_us| {
+            calls += 1;
+            assert_eq!(n, calls);
+            assert_eq!(timeout_us, 30_000_000);
+            if delay_us <= timeout_us {
+                Vaciado::Hecho
+            } else {
+                Vaciado::SinRespuesta
+            }
+        });
+        assert_eq!(result, Vaciado::Hecho);
+        assert!(result.admitido());
+        assert_eq!(calls, 1, "a slow successful flush must not be retried");
+    }
+
+    #[test]
+    fn flush_timeout_retries_once_with_full_budget() {
+        let mut calls = 0;
+        let result = vaciar_con_reintento(|n, timeout_us| {
+            calls += 1;
+            assert_eq!(n, calls);
+            assert_eq!(timeout_us, 30_000_000);
+            if n == 1 { Vaciado::SinRespuesta } else { Vaciado::Hecho }
+        });
+        assert_eq!(result, Vaciado::Hecho);
+        assert!(result.admitido());
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let result = vaciar_con_reintento(|_, timeout_us| {
+            calls += 1;
+            assert_eq!(timeout_us, 30_000_000);
+            Vaciado::SinRespuesta
+        });
+        assert_eq!(result, Vaciado::SinRespuesta);
+        assert!(!result.admitido());
+        assert_eq!(calls, 2, "the retries must remain bounded");
     }
 
     #[test]
