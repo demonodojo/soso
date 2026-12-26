@@ -6,6 +6,8 @@ license = "GPL-2.0-only"
 build = "build.rs"
 
 [features]
+# Experimental read-only TPM 2.0 discovery; never enabled by drv-all.
+tpm-probe = []
 default = ["drv-all"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
