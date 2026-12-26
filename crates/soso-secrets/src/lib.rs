@@ -1105,6 +1105,65 @@ pub mod block {
         }
 
         #[test]
+        fn current_root_binds_tree_bitmap_and_immutable_generation() {
+            let (key,data)=fixture();
+            let tree=BlockContext{kind:Kind::Tree,owner:0,logical:19,..data};
+            let bitmap=BlockContext{kind:Kind::Bitmap,owner:0,logical:0,physical:43,..tree};
+            let tree_bytes=seal_block(&key,tree,&[11;PLAINTEXT_BYTES]).unwrap();
+            let bitmap_bytes=seal_block(&key,bitmap,&[22;PLAINTEXT_BYTES]).unwrap();
+            let root=RootCommitment{
+                device:data.device,binding:[6;32],key_epoch:1,generation:7,
+                geometry:512,previous:[8;32],
+                tree:RecordRef{physical:tree.physical,logical:tree.logical,
+                    generation:tree.generation,digest:digest(&tree_bytes)},
+                bitmap:RecordRef{physical:bitmap.physical,logical:bitmap.logical,
+                    generation:bitmap.generation,digest:digest(&bitmap_bytes)},
+            };
+            let bytes=root.encode().unwrap();
+            let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
+                generation:root.generation,digest:digest(&bytes)};
+            let selected=SelectedRoot::recover(pin,&bytes).unwrap();
+            assert_eq!(selected.commitment(),root);
+            assert_eq!(&selected.open_tree(&key,&tree_bytes).unwrap()[..],&[11;PLAINTEXT_BYTES]);
+            assert_eq!(&selected.open_bitmap(&key,&bitmap_bytes).unwrap()[..],&[22;PLAINTEXT_BYTES]);
+            assert!(selected.open_tree(&key,&bitmap_bytes).is_err());
+            assert!(selected.open_bitmap(&key,&tree_bytes).is_err());
+            let replacement=seal_block(&key,tree,&[11;PLAINTEXT_BYTES]).unwrap();
+            assert!(selected.open_tree(&key,&replacement).is_err());
+
+            // Unchanged immutable children remain valid in a newer
+            // generation. Their creation generation is not rewritten.
+            let next=RootCommitment{generation:8,previous:pin.digest,..root};
+            let next_bytes=root.successor(next).unwrap();
+            let next_pin=RootPin{generation:8,digest:digest(&next_bytes),..pin};
+            let selected=SelectedRoot::recover(next_pin,&next_bytes).unwrap();
+            assert_eq!(&selected.open_tree(&key,&tree_bytes).unwrap()[..],&[11;PLAINTEXT_BYTES]);
+            assert!(SelectedRoot::recover(next_pin,&bytes).is_err());
+            assert!(SelectedRoot::recover(pin,&next_bytes).is_err());
+            assert!(SelectedRoot::recover(RootPin{binding:[7;32],..next_pin},&next_bytes).is_err());
+            for wrong in [
+                RootCommitment{generation:9,..next},
+                RootCommitment{previous:[1;32],..next},
+                RootCommitment{key_epoch:2,..next},
+                RootCommitment{geometry:513,..next},
+                RootCommitment{binding:[7;32],..next},
+                RootCommitment{tree:RecordRef{generation:9,..root.tree},..next},
+                RootCommitment{bitmap:RecordRef{physical:root.tree.physical,..root.bitmap},..next},
+                RootCommitment{tree:RecordRef{physical:512,..root.tree},..next},
+            ] {
+                assert!(root.successor(wrong).is_err());
+            }
+            for n in 0..bytes.len() {
+                assert!(SelectedRoot::recover(pin,&bytes[..n]).is_err());
+            }
+            for i in [0,8,10,15] {
+                let mut changed=bytes;
+                changed[i]^=1;
+                assert!(SelectedRoot::recover(RootPin{digest:digest(&changed),..pin},&changed).is_err());
+            }
+        }
+
+        #[test]
         fn cow_retry_uses_fresh_keys_and_exact_record_selection() {
             let (key,context)=fixture();
             let plain=[42;PLAINTEXT_BYTES];
