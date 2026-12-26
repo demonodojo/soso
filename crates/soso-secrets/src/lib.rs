@@ -243,6 +243,10 @@ pub mod custody {
             Self::import(secret)
         }
 
+        /// Explicitly transfer ownership to an independent provisioning or
+        /// backup provider. Never write these bytes beside a custody record.
+        pub fn into_secret(self) -> Zeroizing<[u8; 32]> { self.0 }
+
         /// Import only a uniformly random root from trusted provisioning.
         pub fn import(secret: Zeroizing<[u8; 32]>) -> Result<Self, Error> {
             if secret[..] == [0; 32] { return Err(Error::InvalidKey); }
