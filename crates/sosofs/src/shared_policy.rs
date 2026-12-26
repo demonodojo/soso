@@ -10,6 +10,8 @@ const HEADER: usize = 40;
 const ENTRY: usize = 40;
 pub const MAX_SHARED_POLICY_ENTRIES: usize = 256;
 
+pub mod journal;
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct SharedVolumePolicyEntry {
     pub root_inode: u64,
