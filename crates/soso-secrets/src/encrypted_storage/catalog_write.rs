@@ -1,5 +1,5 @@
 //! Offline encrypted catalog transactions. This deliberately rebuilds the
-//! entire metadata index and multilevel bitmap; it is not a kernel
+//! metadata index shape but reuses identical nodes; not a kernel
 //! filesystem writer, an efficient incremental B+ update, or a DAC API.
 use super::*;
 
@@ -109,53 +109,67 @@ impl<D:BlockDevice> Storage<'_,D>{
         Ok(items)
     }
 
-    fn stage_tree_node(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
-        key:&DataKey,slots:&mut impl Iterator<Item=u64>,logical:u64,plain:&[u8;BLOCK_SIZE])
-        ->Result<RecordRef,Error>
-    {
-        let root=graph.root();
-        self.stage(authority,graph,key,BlockContext{device:root.device,key_epoch:root.key_epoch,
-            generation:root.generation.checked_add(1).ok_or(Error::InvalidContext)?,
-            physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,kind:block::Kind::Tree},plain)
-    }
-
-    fn rebuild_catalog_tree(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
-        key:&DataKey,items:&[Item],next_inode:u64,slots:&mut impl Iterator<Item=u64>)
-        ->Result<RecordRef,Error>
+    /// Construct the same deterministic B+ shape, retaining byte-identical
+    /// nodes at the same logical identity. Changed children force their
+    /// ancestors to be rewritten. Planning and execution share this code.
+    fn build_catalog_tree(&mut self,graph:&VerifiedGraph,key:&DataKey,
+        items:&[Item],next_inode:u64,
+        mut emit:impl FnMut(&mut Self,u64,&[u8;BLOCK_SIZE])->Result<RecordRef,Error>,
+        forbidden_groups:&BTreeSet<u64>)
+        ->Result<(RecordRef,BTreeSet<u64>),Error>
     {
         let root=graph.root();
         let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
-        if items.len()<=encrypted_catalog::CAPACITY{
+        let old_nodes:BTreeMap<u64,RecordRef>=graph.references().values()
+            .filter(|c|c.kind==block::Kind::Tree).map(|c|(c.record.logical,c.record)).collect();
+        let mut retained=BTreeSet::new();
+        let mut put=|storage:&mut Self,logical:u64,plain:&[u8;BLOCK_SIZE]|{
+            if let Some(&record)=old_nodes.get(&logical){
+                if !forbidden_groups.contains(&storage.geometry.group(record.physical)?){
+                    let old_plain=storage.open_verified_record(graph,key,
+                        Child{kind:block::Kind::Tree,owner:0,record})?;
+                    if &*old_plain==plain{
+                        retained.insert(record.physical);
+                        return Ok(record);
+                    }
+                }
+            }
+            emit(storage,logical,plain)
+        };
+        let tree=if items.len()<=encrypted_catalog::CAPACITY{
             let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_root_leaf(
                 items,root.geometry,generation,next_inode).map_err(|_|Error::InvalidEnvelope)?);
-            return self.stage_tree_node(authority,graph,key,slots,0,&plain);
-        }
-        let mut logical=1u64;
-        let mut children=Vec::new();
-        for leaf in items.chunks(encrypted_catalog::CAPACITY){
-            let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_leaf(
-                leaf,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
-            let record=self.stage_tree_node(authority,graph,key,slots,logical,&plain)?;
-            logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
-            children.push(branch_child(leaf.last().ok_or(Error::InvalidContext)?.key,record));
-        }
-        let mut level=1u8;
-        while children.len()>encrypted_catalog::ROOT_BRANCH_CAPACITY{
-            let mut parents=Vec::new();
-            for chunk in children.chunks(encrypted_catalog::BRANCH_CAPACITY){
-                let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_branch(
-                    level,chunk,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
-                let record=self.stage_tree_node(authority,graph,key,slots,logical,&plain)?;
+            put(self,0,&plain)?
+        }else{
+            let mut logical=1u64;
+            let mut children=Vec::new();
+            for leaf in items.chunks(encrypted_catalog::CAPACITY){
+                let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_leaf(
+                    leaf,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
+                let record=put(self,logical,&plain)?;
                 logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
-                parents.push(branch_child(chunk.last().ok_or(Error::InvalidContext)?.upper,record));
+                children.push(branch_child(leaf.last().ok_or(Error::InvalidContext)?.key,record));
             }
-            children=parents;
-            level=level.checked_add(1).ok_or(Error::InvalidContext)?;
-            if level>32{return Err(Error::InvalidContext);}
-        }
-        let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_root_branch(
-            level,&children,root.geometry,generation,next_inode).map_err(|_|Error::InvalidEnvelope)?);
-        self.stage_tree_node(authority,graph,key,slots,0,&plain)
+            let mut level=1u8;
+            while children.len()>encrypted_catalog::ROOT_BRANCH_CAPACITY{
+                let mut parents=Vec::new();
+                for chunk in children.chunks(encrypted_catalog::BRANCH_CAPACITY){
+                    let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_branch(
+                        level,chunk,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
+                    let record=put(self,logical,&plain)?;
+                    logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
+                    parents.push(branch_child(chunk.last().ok_or(Error::InvalidContext)?.upper,record));
+                }
+                children=parents;
+                level=level.checked_add(1).ok_or(Error::InvalidContext)?;
+                if level>32{return Err(Error::InvalidContext);}
+            }
+            let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_root_branch(
+                level,&children,root.geometry,generation,next_inode).map_err(|_|Error::InvalidEnvelope)?);
+            put(self,0,&plain)?
+        };
+        drop(put);
+        Ok((tree,retained))
     }
 
     /// The caller has updated the target inode and removed its old extent
@@ -170,14 +184,13 @@ impl<D:BlockDevice> Storage<'_,D>{
         let data_count=content.len().div_ceil(BLOCK_SIZE);
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
         let bitmap_count=bitmap_tree::node_count(old.geometry)?;
-        let count=data_count.checked_add(tree_nodes(item_count)?)
-            .and_then(|n|n.checked_add(bitmap_count)).ok_or(Error::InvalidContext)?;
-        let plan=self.plan_free_records(authority,graph,count,min_remaining_physical)?;
+        let _upper_bound=tree_nodes(item_count)?;
+        let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
         // and exact planned addresses before any writes. Each is replaced
         // with the actual authenticated digest before encoding the tree.
-        for (index,&slot) in plan.slots[..data_count].iter().enumerate(){
+        for (index,&slot) in data_plan.slots.iter().enumerate(){
             let offset=(index as u64).checked_mul(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
             items.push(Item{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset},
                 value:Value::Extent(encrypted_catalog::DataRef{slot,generation,digest:[1;32]})});
@@ -185,6 +198,27 @@ impl<D:BlockDevice> Storage<'_,D>{
         items.sort_by_key(|i|i.key);
         encrypted_catalog::validate_namespace(&items,old.geometry,generation,next_inode)
             .map_err(|_|Error::InvalidEnvelope)?;
+        // Plan only changed tree records. Synthetic references use the
+        // new generation and exact free slots, so a dirty child cannot
+        // compare equal to a committed reference. Allocation prefixes
+        // are deterministic under the exclusive lease.
+        let forbidden_groups=BTreeSet::new();
+        let mut tree_slots=Vec::new();
+        let (_,retained)=self.build_catalog_tree(graph,key,&items,next_inode,
+            |storage,logical,_plain|{
+                let count=data_count.checked_add(tree_slots.len()).and_then(|n|n.checked_add(1))
+                    .ok_or(Error::InvalidContext)?;
+                let plan=storage.plan_free_records(authority,graph,count,min_remaining_physical)?;
+                let physical=*plan.slots.last().ok_or(Error::InvalidContext)?;
+                tree_slots.push(physical);
+                Ok(RecordRef{physical,logical,generation,digest:[1;32]})
+            },&forbidden_groups)?;
+        let count=data_count.checked_add(tree_slots.len()).and_then(|n|n.checked_add(bitmap_count))
+            .ok_or(Error::InvalidContext)?;
+        let plan=self.plan_free_records(authority,graph,count,min_remaining_physical)?;
+        if plan.slots[..data_count]!=data_plan.slots
+            || plan.slots[data_count..data_count+tree_slots.len()]!=tree_slots
+        {return Err(Error::Authentication);}
         let mut occupied=BTreeSet::new();
         occupied.insert(0);
         occupied.insert(1);
@@ -192,6 +226,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             if let Value::Extent(r)=&item.value{occupied.insert(r.slot);}
         }
         occupied.extend(plan.slots.iter().copied());
+        occupied.extend(retained.iter().copied());
 
         for (index,chunk) in content.chunks(BLOCK_SIZE).enumerate(){
             let slot=plan.slots[index];
@@ -205,10 +240,14 @@ impl<D:BlockDevice> Storage<'_,D>{
             items[index].value=Value::Extent(encrypted_catalog::DataRef{
                 slot:record.physical,generation:record.generation,digest:record.digest});
         }
-        let mut slots=plan.slots.iter().copied().skip(data_count);
-        let tree=self.rebuild_catalog_tree(authority,graph,key,&items,next_inode,&mut slots)?;
+        let mut slots=tree_slots.iter().copied();
+        let (tree,actual_retained)=self.build_catalog_tree(graph,key,&items,next_inode,
+            |storage,logical,plain|storage.stage(authority,graph,key,BlockContext{
+                device:old.device,key_epoch:old.key_epoch,generation,
+                physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,
+                kind:block::Kind::Tree},plain),&forbidden_groups)?;
+        if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
         let bitmap_slots=&plan.slots[count-bitmap_count..];
-        if slots.ne(bitmap_slots.iter().copied()){return Err(Error::InvalidContext);}
         let bitmap=bitmap_tree::build(old.geometry,generation,&occupied,bitmap_slots,
             |physical,logical,plain|self.stage(authority,graph,key,BlockContext{
                 device:old.device,key_epoch:old.key_epoch,generation,physical,
