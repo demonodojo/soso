@@ -155,8 +155,10 @@ fn ciclos_por_us() -> u64 {
     if c != 0 {
         return c;
     }
-    let r = core::arch::x86_64::__cpuid(0x16);
-    let mhz = r.eax & 0xffff;
+    // Older CPUs may return aliased leaf data for an unsupported request.
+    let mhz = if core::arch::x86_64::__cpuid(0).eax >= 0x16 {
+        core::arch::x86_64::__cpuid(0x16).eax & 0xffff
+    } else { 0 };
     if mhz >= 100 {
         mhz as u64
     } else {

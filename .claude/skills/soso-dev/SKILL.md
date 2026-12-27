@@ -70,6 +70,8 @@ Estado y matriz hardware: [`docs/ESTADO.md`](../../docs/ESTADO.md), [`docs/HW-MA
 | Command | Action |
 |---------|--------|
 | `cargo xtask build` | Compile kernel → `target/soso-bios.img` |
+| `cargo xtask build-legacy-jitter-probe target/DIRECTORIO_NUEVO` | Genera sonda BIOS aislada de Jitter RNG; no habilita entropía del kernel ni monta discos. Estado y validación: `docs/PLAN-LEGACY-HARDWARE.md` |
+| `cargo xtask test-legacy-jitter-boot target/DIRECTORIO_NUEVO` | Prueba el kernel legacy con semilla Jitter solo en QEMU, incluyendo rechazo con fallo inyectado; no habilita hardware físico. |
 | `cargo xtask check` | Pre-commit/CI: host tests, builds, iwl/GSP hostchecks, hw-matrix parser |
 | `cargo xtask memcheck [pkg…]` | Mismos tests de host que `check` con ASan+LSan (`x86_64-unknown-linux-gnuasan`); sin args incluye `-p xtask`. Opt-in, no CI |
 | `SOSO_HEAP_DEBUG=1 cargo xtask build` | Kernel: sonda `talc` al arranque y `heap audit` en kshell; userspace: redzones en el allocator + `libsoso::heap_audit()` en `init test`. Opt-in, no CI |

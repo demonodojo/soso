@@ -2405,6 +2405,7 @@ dependencies = [
  "chrono",
  "espfat-core",
  "gptdisk",
+ "hmac",
  "serde",
  "serde_json",
  "sha2",

@@ -89,7 +89,7 @@ pub fn init(rsdp_phys: u64) {
     });
     MCFG.call_once(|| {
         let Some(mcfg) = find_table(rsdp_phys, b"MCFG") else {
-            crate::println!("acpi: MCFG no encontrado; ECAM por fallback");
+            crate::println!("acpi: MCFG no encontrado; PCI seleccionará acceso alternativo");
             return None;
         };
         parse_mcfg(mcfg)

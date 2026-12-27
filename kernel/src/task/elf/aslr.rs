@@ -2,15 +2,7 @@
 use super::*;
 
 fn random() -> Result<u64, &'static str> {
-    // CPUID leaf 1 ECX bit 30: RDRAND.
-    if (unsafe { core::arch::x86_64::__cpuid(1) }).ecx & (1 << 30) == 0 {
-        return Err("ASLR: RDRAND unavailable");
-    }
-    for _ in 0..16 {
-        let mut v=0;
-        if unsafe { core::arch::x86_64::_rdrand64_step(&mut v) } == 1 {return Ok(v)}
-    }
-    Err("ASLR: entropy unavailable")
+    crate::entropy::word().map_err(|_| "ASLR: entropy unavailable")
 }
 
 /// Select an aligned base in [start,end), leaving room for span.

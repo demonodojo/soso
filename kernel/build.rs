@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_LEGACY_JITTER_PROBE").is_some() || std::env::var_os("CARGO_FEATURE_LEGACY_JITTER_QEMU_BOOT").is_some() {
+        build_jitter_probe();
+    }
     // Rotación de la consola fijada en el build (la Steam Deck la deduce sola;
     // esto es para corregir el sentido sin tocar código).
     println!("cargo:rerun-if-env-changed=SOSO_FB_ROT");
@@ -27,6 +30,31 @@ fn main() {
             );
         }
     }
+}
+
+fn build_jitter_probe() {
+    use std::{fs, path::PathBuf, process::Command};
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../vendor/jitterentropy");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut objects = Vec::new();
+    for subdir in ["src", "arch"] {
+        let mut files: Vec<_> = fs::read_dir(root.join(subdir)).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|s| s == "c")).collect();
+        files.sort();
+        for src in files {
+            let obj = out.join(src.file_stem().unwrap()).with_extension("o");
+            let status = Command::new("cc").args(["-c", "-O0", "-std=c11", "-ffreestanding", "-fno-stack-protector", "-fno-strict-aliasing", "-fPIC", "-mno-red-zone", "-march=nehalem", "-DJENT_STATIC_LIB", "-Dmalloc=soso_jent_malloc", "-Dfree=soso_jent_free"])
+                .arg("-I").arg(&root).arg("-I").arg(root.join("src"))
+                .arg(&src).arg("-o").arg(&obj).status().expect("compile jitterentropy");
+            assert!(status.success(), "jitterentropy compile failed: {}", src.display());
+            objects.push(obj);
+        }
+    }
+    let lib = out.join("libjitter_probe.a");
+    assert!(Command::new("ar").arg("crs").arg(&lib).args(&objects).status().expect("archive jitterentropy").success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=jitter_probe");
 }
 
 /// Terminus 6×12 expandido a 12×12 (doble ancho) en compile-time.

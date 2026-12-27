@@ -42,6 +42,10 @@ fn main(args: &[String]) -> u8 {
     if cmd == "test" {
         return suite();
     }
+    #[cfg(not(target_feature = "avx2"))]
+    if cmd == "legacy-acceptance" {
+        return legacy_acceptance();
+    }
     if cmd == "cache-exit-write" {
         let fd = sys::open("/tmp/init-cache-exit", abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC);
         if fd < 0 || sys::write(fd as u64, b"exit-writeback") != 14 {
@@ -504,6 +508,7 @@ fn leer_mxcsr() -> u32 {
     v
 }
 
+#[cfg(target_feature = "avx2")]
 fn fpu_stress(seed: u8) -> u8 {
     let pat = [seed as f32 * 1.5 + 0.25; 8];
     let mut fallos: u64;
@@ -532,6 +537,40 @@ fn fpu_stress(seed: u8) -> u8 {
         0
     } else {
         println!("fpu {}: {fallos} corrupciones de YMM", seed as char);
+        1
+    }
+}
+
+#[cfg(not(target_feature = "avx2"))]
+fn fpu_stress(seed: u8) -> u8 {
+    let pat = [seed as f32 * 1.5 + 0.25; 4];
+    let mut fallos: u64;
+    unsafe {
+        core::arch::asm!(
+            "movups xmm3, [{pat}]",
+            "xor {fallos}, {fallos}",
+            "2:",
+            "movups xmm4, [{pat}]",
+            "pcmpeqd xmm4, xmm3",
+            "pmovmskb {t:e}, xmm4",
+            "cmp {t:e}, 65535",
+            "je 3f",
+            "inc {fallos}",
+            "3:",
+            "dec {i}",
+            "jnz 2b",
+            pat = in(reg) pat.as_ptr(),
+            fallos = out(reg) fallos,
+            i = inout(reg) 4_000_000u64 => _,
+            t = out(reg) _,
+            out("xmm3") _,
+            out("xmm4") _,
+        );
+    }
+    if fallos == 0 {
+        0
+    } else {
+        println!("fpu {}: {fallos} corrupciones de XMM", seed as char);
         1
     }
 }
@@ -760,13 +799,19 @@ fn suite_senales_casos() -> u8 {
             // El hijo sale solo si ve un YMM o un registro cambiados tras un
             // manejador: su código (1 = YMM, 2 = registro) dice cuál.
             let c = esperar(h, 0);
+            #[cfg(target_feature = "avx2")]
             check!(false, "sig-ymm salió tras el USR1 #{i}: {c:?} (1 = YMM pisado, 2 = registro pisado)");
+            #[cfg(not(target_feature = "avx2"))]
+            check!(false, "sig-xmm salió tras el USR1 #{i}: {c:?} (1 = XMM pisado, 2 = registro pisado)");
         }
         let _ = sys::sleep_ms(20);
     }
     let _ = sys::kill(h, abi::SIGUSR2);
     let r = esperar(h, 0);
+    #[cfg(target_feature = "avx2")]
     check!(r == salida(0), "YMM y registros intactos tras manejadores que los pisan ({r:?})");
+    #[cfg(not(target_feature = "avx2"))]
+    check!(r == salida(0), "XMM y registros intactos tras manejadores que los pisan ({r:?})");
 
     // 6. Un sigreturn con un marco manipulado mata al proceso, no al kernel.
     for modo in ["sig-malo-rip", "sig-malo-xstate", "sig-malo-mxcsr"] {
@@ -839,6 +884,7 @@ static CUENTA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 
 /// Manejador que pisa YMM y registros de uso general: si el kernel no los
 /// restaura en `sigreturn`, el bucle de `sig-ymm` lo nota.
+#[cfg(target_feature = "avx2")]
 extern "C" fn ensuciar(_sig: u64) {
     CUENTA.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
     unsafe {
@@ -855,6 +901,29 @@ extern "C" fn ensuciar(_sig: u64) {
             "mov r10, -1",
             "mov r11, -1",
             out("ymm3") _, out("ymm4") _,
+            out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+    }
+}
+
+#[cfg(not(target_feature = "avx2"))]
+extern "C" fn ensuciar(_sig: u64) {
+    CUENTA.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        core::arch::asm!(
+            "pcmpeqd xmm3, xmm3",
+            "pxor xmm4, xmm4",
+            "mov rax, -1",
+            "mov rcx, -1",
+            "mov rdx, -1",
+            "mov rsi, -1",
+            "mov rdi, -1",
+            "mov r8, -1",
+            "mov r9, -1",
+            "mov r10, -1",
+            "mov r11, -1",
+            out("xmm3") _, out("xmm4") _,
             out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _,
             out("r8") _, out("r9") _, out("r10") _, out("r11") _,
         );
@@ -879,6 +948,7 @@ fn sigreturn_con(marco: &abi::SigFrame) -> ! {
 
 fn marco_valido() -> abi::SigFrame {
     let mut fpu = [0u8; 1024];
+    fpu[..2].copy_from_slice(&0x037fu16.to_le_bytes());
     fpu[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
     let mut regs = [0u64; 18];
     regs[abi::SIGFRAME_RIP] = busy as *const () as u64;
@@ -939,6 +1009,7 @@ fn modo_senal(modo: &str, padre: Option<i64>) -> u8 {
             }
             0
         }
+        #[cfg(target_feature = "avx2")]
         "ymm" => {
             let _ = senal::accion(abi::SIGUSR1, senal::Accion::Manejar(ensuciar));
             let _ = senal::capturar(abi::SIGUSR2);
@@ -985,6 +1056,60 @@ fn modo_senal(modo: &str, padre: Option<i64>) -> u8 {
                         return 0;
                     }
                     println!("sig-ymm: sólo {n} manejadores");
+                    return 100 + n as u8;
+                }
+            }
+            // Sin USR2: el código lleva cuántos USR1 llegaron (diagnóstico).
+            200 + CUENTA.load(core::sync::atomic::Ordering::SeqCst).min(50) as u8
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        "ymm" => {
+            let _ = senal::accion(abi::SIGUSR1, senal::Accion::Manejar(ensuciar));
+            let _ = senal::capturar(abi::SIGUSR2);
+            avisar(padre);
+            let pat = [7.25f32; 4];
+            let fin = sys::uptime_ms() + 30_000;
+            while sys::uptime_ms() < fin {
+                let fallos: u64;
+                let marca: u64;
+                unsafe {
+                    core::arch::asm!(
+                        "movups xmm3, [{pat}]",
+                        "mov {m}, 0x5050505050505050",
+                        "xor {fallos}, {fallos}",
+                        "2:",
+                        "movups xmm4, [{pat}]",
+                        "pcmpeqd xmm4, xmm3",
+                        "pmovmskb {t:e}, xmm4",
+                        "cmp {t:e}, 65535",
+                        "je 3f",
+                        "inc {fallos}",
+                        "3:",
+                        "dec {i}",
+                        "jnz 2b",
+                        pat = in(reg) pat.as_ptr(),
+                        fallos = out(reg) fallos,
+                        m = out(reg) marca,
+                        i = inout(reg) 200_000u64 => _,
+                        t = out(reg) _,
+                        out("xmm3") _,
+                        out("xmm4") _,
+                    );
+                }
+                if fallos != 0 {
+                    println!("sig-xmm: {fallos} corrupciones de XMM");
+                    return 1;
+                }
+                if marca != 0x5050_5050_5050_5050 {
+                    println!("sig-xmm: registro pisado ({marca:#x})");
+                    return 2;
+                }
+                if senal::tomar(abi::SIGUSR2) {
+                    let n = CUENTA.load(core::sync::atomic::Ordering::SeqCst);
+                    if n >= 10 {
+                        return 0;
+                    }
+                    println!("sig-xmm: sólo {n} manejadores");
                     return 100 + n as u8;
                 }
             }
@@ -1332,6 +1457,35 @@ fn wait_pid(want: u64) -> Result<(u64, u8), i64> {
             Err(e) => return Err(e),
         }
     }
+}
+
+
+/// Test fixture only. Keep the existing full init suite untouched. No
+/// installers, OTA, services or external binaries required by this path.
+#[cfg(not(target_feature = "avx2"))]
+fn legacy_acceptance() -> u8 {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    check!(sys::getrandom(&mut a) == 32 && sys::getrandom(&mut b) == 32,
+        "legacy: getrandom two successful requests");
+    check!(a != b && a.iter().any(|&v| v != 0) && b.iter().any(|&v| v != 0),
+        "legacy: distinct nonzero output (smoke only)");
+    let f1 = sys::spawn("/bin/init", "fpu 3");
+    let f2 = sys::spawn("/bin/init", "fpu 5");
+    check!(f1 > 0 && f2 > 0, "legacy: two CPU-bound XMM children");
+    let ra = esperar(f1, 0);
+    let rb = esperar(f2, 0);
+    check!(ra == Some((abi::WAIT_EXIT, 0)) && rb == Some((abi::WAIT_EXIT, 0)),
+        "legacy: XMM survived preemption ({ra:?}, {rb:?})");
+    check!(leer_mxcsr() & 0x1f80 == 0x1f80, "legacy: MXCSR exception masks");
+    check!(suite_senales() == 0, "legacy: signals and context preservation");
+    println!("LEGACY_USER_FPU_SIGNALS_ENTROPY_OK");
+    let _ = sys::unlink("/tmp/sosh-ready");
+    let shell = sys::spawn("/bin/sosh", "");
+    check!(shell > 0, "legacy: start shell");
+    check!(esperar_sosh_lista(shell), "legacy: shell readiness marker");
+    println!("LEGACY_USER_SOSH_READY");
+    loop { let _ = sys::sleep_ms(1000); }
 }
 
 fn suite() -> u8 {
@@ -1827,7 +1981,10 @@ fn suite() -> u8 {
     let ra = sys::wait();
     let rb = sys::wait();
     let fpu_ok = matches!(ra, Ok((_, 0))) && matches!(rb, Ok((_, 0)));
+    #[cfg(target_feature = "avx2")]
     check!(fpu_ok, "los YMM sobreviven a los desalojos");
+    #[cfg(not(target_feature = "avx2"))]
+    check!(fpu_ok, "los XMM sobreviven a los desalojos");
 
     // MXCSR del proceso recién nacido: las seis excepciones SIMD ENMASCARADAS.
     //

@@ -237,13 +237,8 @@ fn net_backend() -> Option<([u8; 6], NicDev, BackendKind)> {
     None
 }
 
-fn random_seed() -> u64 {
-    let mut buf = [0u8; 8];
-    if getrandom::getrandom(&mut buf).is_ok() {
-        u64::from_le_bytes(buf)
-    } else {
-        pit::uptime_ms() as u64
-    }
+fn random_seed() -> Option<u64> {
+    crate::entropy::word().ok()
 }
 
 /// Registra el alias (C5) o la subred virtual (C7) de una semilla.
@@ -476,8 +471,12 @@ fn close_tcp_services(
 }
 
 fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: bool) {
+    let Some(seed) = random_seed() else {
+        klogln!("net: no trusted entropy; refusing to attach network stack");
+        return;
+    };
     let mut config = Config::new(EthernetAddress(mac).into());
-    config.random_seed = random_seed();
+    config.random_seed = seed;
     let iface = Interface::new(config, &mut dev, now());
     informar_rafaga(&dev);
 
@@ -508,7 +507,7 @@ fn attach_stack(mac: [u8; 6], mut dev: NicDev, backend: BackendKind, dhcp_now: b
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
         );
     }
-    ssh::init();
+    if !ssh::init() { return; }
     let estatica = ESTATICA_ARRANQUE.get().copied().flatten();
     let dhcp_started = if dhcp_now { now() } else { Instant::from_millis(0) };
     NET.call_once(|| {
@@ -688,8 +687,12 @@ fn informar_rafaga(dev: &NicDev) {
 /// dispositivo, conservando direcciones y rutas. Los sockets viven en el
 /// `SocketSet` y no se tocan; sólo se pierde la caché ARP.
 fn rehacer_interfaz(n: &mut NetStack) {
+    let Some(seed) = random_seed() else {
+        klogln!("net: no trusted entropy; retaining current interface");
+        return;
+    };
     let mut config = Config::new(n.iface.hardware_addr());
-    config.random_seed = random_seed();
+    config.random_seed = seed;
     // Los alias de contenedor (C5) no se copian como parte de la configuración
     // del host: se quitan antes de copiar y se reaplican al final.
     quitar_alias_contenedores(n);

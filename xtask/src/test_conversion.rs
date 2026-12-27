@@ -527,6 +527,13 @@ fn ask_for_conversion(pc: &Machine, installed: &Path, disk: &Path, newer: Option
 
 pub(super) fn run(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Path,
     newer: Option<&Path>, other: Option<PathBuf>) -> Result<(), String> {
+    // check_gpu_grants requires the actual compositor to start and present
+    // a frame after the v12 trial. Do not spend the conversion matrix on an
+    // incomplete rootfs or silently skip the desktop evidence.
+    let wm = crate::project_root().join("rootfs/bin/soso-wm");
+    if !std::fs::metadata(&wm).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err("conversion acceptance requires rootfs/bin/soso-wm (cargo xtask sal-build before packaging)".into());
+    }
     let start = Instant::now();
     let step = |what: &str| println!("test-conversion: [OK] {what} ({} s)", start.elapsed().as_secs());
     // Its own NVRAM: the entries of the installed disk, without touching those
@@ -673,13 +680,13 @@ fn finish(pc: &Machine, disk: &Path, cut: &Path, trial: &Path, step: &dyn Fn(&st
         .map_err(|e| format!("fsck v12: {e:?}"))?;
     println!("      fsck v12: {} ficheros y directorios, {} bloques sin dueño", report.inodes, report.unreferenced_blocks);
     std::fs::remove_file(disk).map_err(|e| e.to_string())?;
-    for (image, name, what) in [(cut, "corte", "corte durante la conversión: vuelve solo a v11"),
-        (trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes")] {
+    for (image, name, what, result) in [(cut, "corte", "corte durante la conversión: vuelve solo a v11", "preparación interrumpida"),
+        (trial, "sin-acreditar", "v12 sin acreditar: vuelve solo a v11 con los datos de antes", "arranque de prueba no llegó a acreditarse")] {
         pc.until_restart(image, &format!("{name}-vuelta"), &["V12_CONVERSION_UNDONE"])?;
         expect(image, State::Legacy, name)?;
         pc.session(image, &format!("{name}-v11"), "sosh —",
             &format!("cat {KEEP}\nls /var\nsoso-update estado"),
-            &["conservado", "no llegó a acreditarse"])?;
+            &["conservado", result])?;
         expect(image, State::Legacy, name)?;
         std::fs::remove_file(image).map_err(|e| e.to_string())?;
         step(what);

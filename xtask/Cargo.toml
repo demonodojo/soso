@@ -27,3 +27,6 @@ soso-llm-api = { path = "../crates/soso-llm-api", features = ["std"] }
 # Para leer el código de salida de `evaluar` de su fuente y no copiarlo: un
 # número duplicado deja de coincidir sin que nadie lo note.
 soso-improve-core = { path = "../crates/soso-improve-core", features = ["std"] }
+
+[dev-dependencies]
+hmac = "0.12"

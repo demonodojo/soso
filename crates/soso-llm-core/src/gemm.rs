@@ -1252,6 +1252,34 @@ mod tests {
         (rows, cols, bytes, x)
     }
 
+    /// Exercise the public dispatch, not just direct calls to the scalar
+    /// helpers. A Nehalem build must select these paths for actual inference.
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
+    #[test]
+    fn legacy_dispatch_uses_scalar_matvec() {
+        assert!(!AVX2);
+        let (rows, cols, m, x) = fixture_f32();
+        let mut actual = vec![0.0; rows];
+        let mut expected = vec![0.0; rows];
+        matvec_f32(&m, rows, cols, &x, &mut actual);
+        matvec_f32_scalar(&m, rows, cols, &x, &mut expected);
+        assert_eq!(actual, expected);
+
+        let (rows, cols, bytes, x) = fixture_q8();
+        let mut actual = vec![0.0; rows];
+        let mut expected = vec![0.0; rows];
+        matvec_q8_0(&bytes, rows, cols, &x, &mut actual);
+        matvec_q8_0_scalar(&bytes, rows, cols, &x, &mut expected);
+        assert_eq!(actual, expected);
+
+        let (rows, cols, bytes, x) = fixture_q4_k();
+        let mut actual = vec![0.0; rows];
+        let mut expected = vec![0.0; rows];
+        matvec_q4_k(&bytes, rows, cols, &x, &mut actual);
+        matvec_q4_k_scalar(&bytes, rows, cols, &x, &mut expected);
+        assert_eq!(actual, expected);
+    }
+
     /// Camino escalar: corre en cualquier host sin RUSTFLAGS AVX2.
     #[test]
     fn matvec_f32_escalar_ejecuta_producto() {

@@ -3,6 +3,7 @@ pub mod acpi_hid_i2c;
 pub mod apic;
 pub mod cpu_hardening;
 pub mod fpu;
+mod fpu_layout;
 pub mod gdt;
 pub mod hwbp;
 pub mod interrupts;

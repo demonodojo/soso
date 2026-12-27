@@ -516,6 +516,9 @@ pub const CONVERSION_REQUEST: &[u8] = b"pedida\n";
 /// already is on one, it is a request; anywhere else, a move that was cut.
 pub const CONVERSION_REALIGNING: &[u8] = b"alineando\n";
 pub const CONVERSION_STARTED: &[u8] = b"en-curso\n";
+/// A completed rollback identifies the phase that failed to finish.
+pub const CONVERSION_UNDONE_INTERRUPTED: &[u8] = b"revertida: preparacion interrumpida\n";
+pub const CONVERSION_UNDONE_TRIAL: &[u8] = b"revertida: arranque de prueba sin acreditar\n";
 pub const CONVERSION_REFUSED: &str = "rechazada: ";
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";

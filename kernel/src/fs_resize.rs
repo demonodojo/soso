@@ -3,6 +3,7 @@
 //! Solo en layout GPT live/instalado (`drv-live-disk`). QEMU virtio sin GPT
 //! crece sosofs al montar vía `ftruncate` + `grow_to`.
 
+#[cfg(feature = "drv-live-disk")]
 use crate::drivers::live_disk::{self, GPT_MODELS, GPT_ROOT};
 use crate::fs;
 use crate::println;
@@ -34,8 +35,10 @@ impl Drop for ResizeGuard {
     }
 }
 
+#[cfg(feature = "drv-live-disk")]
 struct LiveDisk512;
 
+#[cfg(feature = "drv-live-disk")]
 impl Disk512 for LiveDisk512 {
     fn read_sector(&self, lba: u64, buf: &mut [u8; SECTOR]) -> Result<(), ResizeError> {
         live_disk::disk_read_sector(lba, buf).map_err(|_| ResizeError::Io)

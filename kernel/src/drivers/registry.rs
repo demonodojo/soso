@@ -252,13 +252,24 @@ fn format_bdf(dev: &PciDevice) -> String {
 /// Nombre corto de la clase PCI, para leer el informe sin tabla delante.
 fn clase_texto(dev: &PciDevice) -> &'static str {
     match (dev.class, dev.subclass) {
+        (0x01, 0x01) => "IDE",
+        (0x01, 0x04) => "RAID",
+        (0x01, 0x06) if dev.prog_if == 0x01 => "SATA-AHCI",
+        (0x01, 0x06) => "SATA",
+        (0x01, 0x08) => "NVMe",
         (0x01, _) => "almacenamiento",
         (0x02, 0x00) => "ethernet",
         (0x02, 0x80) => "red-otra",
         (0x03, _) => "gráfica",
         (0x04, _) => "multimedia",
         (0x06, _) => "puente",
-        (0x0c, 0x03) => "usb",
+        (0x0c, 0x03) => match dev.prog_if {
+            0x00 => "USB-UHCI",
+            0x10 => "USB-OHCI",
+            0x20 => "USB-EHCI",
+            0x30 => "USB-xHCI",
+            _ => "USB-otro",
+        },
         (0x0c, _) => "bus-serie",
         _ => "otro",
     }

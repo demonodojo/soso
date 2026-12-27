@@ -346,6 +346,10 @@ fn mostrar_conversion() {
         println!("conversión a v12: sin terminar; continúa en el próximo arranque");
     } else if texto.as_bytes()==soso_abi::CONVERSION_STARTED {
         println!("conversión a v12: se intentó y no llegó a acreditarse; el sistema sigue en v11");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_INTERRUPTED {
+        println!("conversión a v12: preparación interrumpida; se restauró v11");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_TRIAL {
+        println!("conversión a v12: el arranque de prueba no llegó a acreditarse; se restauró v11");
     } else if let Some(motivo)=texto.strip_prefix(soso_abi::CONVERSION_REFUSED) {
         println!("conversión a v12: rechazada, {}",motivo.trim());
     }

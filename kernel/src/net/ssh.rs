@@ -196,7 +196,7 @@ fn leer_fichero(path: &str) -> Option<alloc::vec::Vec<u8>> {
     crate::vfs::read_file(ino).ok()
 }
 
-pub fn init() {
+pub fn init() -> bool {
     // Host key: semilla de 32 bytes de /etc/ssh_host_key; si no, generar.
     let key = match boot_key("/etc/ssh_host_key",32) {
         Some(seed) if seed.len() >= 32 => {
@@ -206,8 +206,13 @@ pub fn init() {
         }
         _ => {
             crate::klogln!("ssh: /etc/ssh_host_key ausente, generando host key efímera");
-            SignKey::generate(sunset::KeyType::Ed25519, None)
-                .expect("no se pudo generar la host key ed25519")
+            match SignKey::generate(sunset::KeyType::Ed25519, None) {
+                Ok(key) => key,
+                Err(_) => {
+                    crate::klogln!("ssh: host key generation failed; refusing to start");
+                    return false;
+                }
+            }
         }
     };
     if let sunset::PubKey::Ed25519(pk) = key.pubkey() {
@@ -241,6 +246,7 @@ pub fn init() {
             (bytes.len()<=4096).then_some(bytes)
         });
     }
+    true
 }
 
 /// `MlDsaSigningKey::from_seed` usa mucha pila; en `net::init` aún estamos en
