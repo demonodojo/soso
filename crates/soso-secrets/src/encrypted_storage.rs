@@ -1492,6 +1492,35 @@ mod tests {
     }
 
     #[test]
+    fn catalog_incremental_insertion_preserves_unrelated_leaf_boundaries(){
+        let mut device=MemBlockDevice::new(258);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:258};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,130,root_permissions()).unwrap();
+        let large={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let data=alloc::vec![3u8;32*BLOCK_SIZE];
+            s.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,130,0).unwrap().0
+        };
+        let old_leaf;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,130).unwrap();
+            old_leaf=g.references().values().find(|c|c.kind==block::Kind::Tree && c.record.logical==2)
+                .unwrap().record;
+            s.create_catalog_file(&mut authority,&key,1,"small",root_permissions(),2,b"new",130,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,130).unwrap();
+        assert_eq!(g.references().get(&old_leaf.physical).unwrap().record,old_leaf);
+        let mut out=[0;3];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,large,16*BLOCK_SIZE as u64,&mut out).unwrap(),3);
+        assert_eq!(out,[3;3]);
+    }
+
+    #[test]
     fn catalog_compaction_reclaims_groups_without_overwriting_active_records(){
         let blocks=92;
         let mut device=MemBlockDevice::new(blocks);
