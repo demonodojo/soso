@@ -3,7 +3,7 @@
 //! E1 uses exclusive pairs; E2 uses immutable 29-record groups with a
 //! shared tag block. No writes to any group reachable from a live root.
 extern crate alloc;
-use alloc::collections::BTreeMap;
+use alloc::{collections::{BTreeMap,BTreeSet},vec::Vec};
 use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
     DataKey, Layout, Profile, RecordRef, RootCommitment, RootPin, SelectedRoot},
     encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
@@ -44,6 +44,15 @@ pub struct Capacity {
     pub stranded_records:u64,
     pub allocatable_records:u64,
     pub allocatable_physical_blocks:u64,
+}
+
+/// A transaction-local allocation plan, not a persistent capacity
+/// reservation. All counts are physical 4 KiB blocks, including tags.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AllocationPlan {
+    pub slots:Vec<u64>,
+    pub new_physical_blocks:u64,
+    pub remaining_physical_blocks:u64,
 }
 
 impl Geometry {
@@ -507,6 +516,61 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             self.fenced=true;
         }
         result
+    }
+
+    /// Plan free record slots without writing or reserving them.
+    /// The caller must retain the exclusive authority lease. Existing
+    /// staged groups are charged in full; their remaining slots can be
+    /// used without consuming another group. A local floor is not a
+    /// durable reservation or a guarantee against fragmentation.
+    pub fn plan_free_records(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,count:usize,min_remaining_physical:u64)
+        ->Result<AllocationPlan,Error>
+    {
+        self.check()?;
+        if self.root_staged || authority.current()?!=self.active_pin || graph.root()!=self.active{
+            self.fenced=true;
+            return Err(Error::Authentication);
+        }
+        let geometry=self.geometry;
+        let (per,physical)=match geometry.layout(){
+            Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)
+        };
+        let groups=geometry.record_capacity()/per;
+        let mut live=BTreeSet::new();
+        let mut staged=BTreeSet::new();
+        for &slot in graph.references().keys(){live.insert(geometry.group(slot)?);}
+        for &slot in self.staged.keys(){staged.insert(geometry.group(slot)?);}
+        if !live.is_disjoint(&staged){self.fenced=true;return Err(Error::Authentication);}
+        let mut remaining=(groups-live.len() as u64-staged.len() as u64)*physical;
+        if remaining<min_remaining_physical || count as u64>geometry.record_capacity(){
+            return Err(Error::InvalidContext);
+        }
+        let mut slots=Vec::new();
+        slots.try_reserve_exact(count).map_err(|_|Error::InvalidContext)?;
+        let append=|group:u64,slots:&mut Vec<u64>|{
+            let first=2+group*per;
+            for slot in first..first+per{
+                if slots.len()==count{break;}
+                if !self.staged.contains_key(&slot){slots.push(slot);}
+            }
+        };
+        for &group in &staged{
+            if slots.len()==count{break;}
+            append(group,&mut slots);
+        }
+        let mut new_physical_blocks=0;
+        for group in 0..groups{
+            if slots.len()==count{break;}
+            if live.contains(&group) || staged.contains(&group){continue;}
+            if remaining.checked_sub(physical).is_none_or(|n|n<min_remaining_physical){break;}
+            remaining-=physical;
+            new_physical_blocks+=physical;
+            append(group,&mut slots);
+        }
+        if slots.len()!=count{return Err(Error::InvalidContext);}
+        if authority.current()?!=self.active_pin{self.fenced=true;return Err(Error::Authentication);}
+        Ok(AllocationPlan{slots,new_physical_blocks,remaining_physical_blocks:remaining})
     }
 
     /// Stage a new record in a verified free slot. Keep the current
