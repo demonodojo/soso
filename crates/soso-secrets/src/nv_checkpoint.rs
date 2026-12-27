@@ -106,6 +106,7 @@ impl<'a,N:NvDigest,S:Slots> Journal<'a,N,S>{
     }
 
     pub fn domain(&self)->Domain{self.domain}
+    pub fn binding(&self)->[u8;32]{self.binding}
 
     fn nv_current(&mut self)->Result<[u8;32],Error>{
         if self.fenced{return Err(Error::Authentication);}
