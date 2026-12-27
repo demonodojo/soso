@@ -150,6 +150,104 @@ fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
     out
 }
 
+/// Independently provisioned identity and geometry for a brand new
+/// encrypted catalog volume. Never derive this request from a disk scan.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct GenesisRequest {
+    pub device:[u8;16],
+    pub binding:[u8;32],
+    pub key_epoch:u64,
+    pub layout:Layout,
+    pub physical_blocks:u64,
+}
+
+/// An independently authenticated authority must distinguish a
+/// preauthorized unused identity from a missing/lost/corrupt state.
+/// Both methods require the same exclusive maintenance lease as normal
+/// CAS. A successful initialize consumes the authorization durably.
+/// Errors may be ambiguous: recover the authoritative state, never retry
+/// based on disk contents or infer that a missing pin means "new volume".
+pub trait GenesisAuthority:RootAuthority {
+    fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>;
+    fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>;
+}
+
+/// Explicit offline genesis on a completely zeroed, exclusively owned
+/// volume. The independent provider, not the disk, authorizes creation.
+/// This first implementation supports one bitmap leaf; larger devices
+/// require a multi-level bitmap builder. No implicit formatting or retry.
+/// A partial creation with no committed authority requires separate,
+/// explicitly authorized recovery; this function rejects nonzero media.
+pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
+    device:&mut D,authority:&mut A,key:&DataKey,request:GenesisRequest,
+    max_slots:u64,permissions:layout::InodePermissions,
+)->Result<RootPin,Error>{
+    let geometry=Geometry::with_layout(request.physical_blocks,request.layout)?;
+    if device.block_count()!=request.physical_blocks || geometry.slots()>max_slots
+        || geometry.slots()>encrypted_graph::BITS_PER_LEAF
+        || geometry.physical_cost(2)?.checked_mul(2).and_then(|n|n.checked_add(2))
+            .is_none_or(|n|n>geometry.physical_blocks())
+    {return Err(Error::InvalidContext);}
+    let root_item=Item{key:Key::inode(layout::ROOT_INODE),value:Value::Inode{
+        file_type:layout::FT_DIR,size:0,mtime:0,nlink:1,permissions}};
+    let tree_plain=encrypted_catalog::encode_root_leaf(&[root_item],geometry.slots(),1,2)
+        .map_err(|_|Error::InvalidContext)?;
+    let mut bits=alloc::vec![0u8;geometry.slots().div_ceil(8) as usize];
+    bits[0]=15; // roots 0/1, tree 2, bitmap 3
+    let bitmap_plain=encrypted_graph::encode_bitmap_leaf(0,geometry.slots(),&bits)?;
+    let context=|kind,physical|BlockContext{device:request.device,key_epoch:request.key_epoch,
+        generation:1,physical,owner:0,logical:0,kind};
+    let tree_bytes=block::seal_block(key,context(block::Kind::Tree,2),&tree_plain)?;
+    let bitmap_bytes=block::seal_block(key,context(block::Kind::Bitmap,3),&bitmap_plain)?;
+    let root=RootCommitment{layout:request.layout,profile:Profile::Catalog,
+        device:request.device,binding:request.binding,key_epoch:request.key_epoch,
+        generation:1,geometry:geometry.slots(),previous:[0;32],
+        tree:RecordRef{physical:2,logical:0,generation:1,digest:digest(&tree_bytes)},
+        bitmap:RecordRef{physical:3,logical:0,generation:1,digest:digest(&bitmap_bytes)}};
+    if !key.matches_root(root){return Err(Error::Authentication);}
+    let bytes=root.encode()?;
+    let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
+        generation:1,digest:digest(&bytes)};
+    authority.authorize_empty(request)?;
+
+    // No writes until every block is known zero; a zero superblock alone
+    // is not evidence that the volume is safe to initialize.
+    for physical in 0..geometry.physical_blocks(){
+        if read_fresh(device,physical)?.iter().any(|&v|v!=0){
+            return Err(Error::Authentication);
+        }
+    }
+    authority.authorize_empty(request)?;
+    if device.block_count()!=geometry.physical_blocks(){return Err(Error::Authentication);}
+    // First persist an incompatible marker in the inactive root slot.
+    // Even an interrupted genesis must not invite legacy auto-format.
+    let mut fence=[0;BLOCK_SIZE];
+    fence[..8].copy_from_slice(magic(request.layout,Profile::Catalog));
+    device.write_block(1,&fence).map_err(|_|Error::Authentication)?;
+    device.flush().map_err(|_|Error::Authentication)?;
+    if read_fresh(device,1)?!=fence{return Err(Error::Authentication);}
+
+    // A provisional adapter never escapes this function. Stage only the
+    // two planned records in the verified blank geometry.
+    let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
+        root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+    storage.stage_record(2,&tree_bytes)?;
+    storage.stage_record(3,&bitmap_bytes)?;
+    storage.flush_records()?;
+    encrypted_graph::verify(&mut storage,key,root,max_slots)?;
+    let wrapped=wrap_root(&bytes);
+    storage.device.write_block(0,&wrapped).map_err(|_|Error::Authentication)?;
+    storage.device.flush().map_err(|_|Error::Authentication)?;
+    if read_fresh(storage.device,0)?!=wrapped{return Err(Error::Authentication);}
+    // The disk candidate is complete before the one-shot external commit.
+    // No recovery chooses it solely because it is present on disk.
+    authority.initialize(request,pin)?;
+    if authority.current()?!=pin{return Err(Error::Authentication);}
+    let mut reopened=Storage::attach_current(storage.device,authority)?;
+    reopened.verify_current(key,max_slots)?;
+    Ok(pin)
+}
+
 /// Storage adapter for a single transaction. Reattach against a newly
 /// authenticated pin after publication; cannot overwrite either root again
 /// with the same instance. Requires exclusive ownership of an isolated
