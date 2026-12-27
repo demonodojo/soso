@@ -1563,6 +1563,108 @@ mod tests {
         assert_eq!(view.read("/mnt/nested/../file",0,&mut out),Err(ViewError::InvalidPath));
     }
 
+    fn namespace_fixture(id:u8,layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>122};
+        let request=GenesisRequest{device:[id;16],binding:[id+16;32],key_epoch:1,
+            layout,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,128,root_permissions()).unwrap();
+        (device,key,authority)
+    }
+
+    struct Revocable<'a>{inner:FreshAuthority,revoked:&'a core::cell::Cell<bool>}
+    impl RootAuthority for Revocable<'_>{
+        fn current(&mut self)->Result<RootPin,Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.current()
+        }
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.compare_exchange(old,next)
+        }
+        fn physical_floor(&mut self,r:RootCommitment,b:u64)->Result<u64,Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.physical_floor(r,b)
+        }
+    }
+
+    #[test]
+    fn catalog_multi_volume_namespace_routes_nested_mounts_and_fences_revocation(){
+        use super::read_view::{ReadView,ViewError,namespace::Namespace};
+        use sosofs::permissions::Identity;
+        let (mut base,base_key,mut base_auth)=namespace_fixture(1,Layout::Pairs);
+        let (mut data,data_key,mut data_auth)=namespace_fixture(2,Layout::Packed);
+        let (mut cache,cache_key,mut cache_auth)=namespace_fixture(3,Layout::Pairs);
+        let (mut denied,denied_key,mut denied_auth)=namespace_fixture(4,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let mountpoint={
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"data",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,mountpoint,"covered",p,1,b"hidden",128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,1,"data2",p,1,b"sibling",128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"denied",
+                layout::InodePermissions{mode:0o700,..p},1,128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+            s.create_catalog_directory(&mut data_auth,&data_key,1,"cache",p,1,128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+            s.create_catalog_file(&mut data_auth,&data_key,1,"file",p,1,b"data",128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
+            s.create_catalog_file(&mut cache_auth,&cache_key,1,"file",p,1,b"cache",128,0).unwrap();
+        }
+        let revoked=core::cell::Cell::new(false);
+        let mut cache_auth=Revocable{inner:cache_auth,revoked:&revoked};
+        let mut bs=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+        let mut ds=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+        let mut cs=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
+        let mut xs=Storage::attach_current(&mut denied,&mut denied_auth).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,128).unwrap();
+        let mut namespace=Namespace::new(root).unwrap();
+        let mut out=[9;16];
+        assert_eq!(namespace.read("/data2",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        let bad=ReadView::open(&mut xs,&mut denied_auth,&denied_key,id,1,128).unwrap();
+        assert_eq!(namespace.mount("/denied",bad),Err(ViewError::Denied));
+        let v=ReadView::open(&mut ds,&mut data_auth,&data_key,id,1,128).unwrap();
+        namespace.mount("/data",v).unwrap();
+        let v=ReadView::open(&mut cs,&mut cache_auth,&cache_key,id,1,128).unwrap();
+        namespace.mount("/data/cache",v).unwrap();
+        namespace.seal().unwrap();
+        assert_eq!(namespace.read("/data/file",0,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"data");
+        assert_eq!(namespace.read("/data/cache/file",0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"cache");
+        assert_eq!(namespace.read("/data2",0,&mut out).unwrap(),7);
+        assert_eq!(&out[..7],b"sibling");
+        assert_eq!(namespace.read("/data/covered",0,&mut out),Err(ViewError::NotFound));
+        assert_eq!(out,[0;16]);
+        assert_eq!(namespace.read("/data/../data2",0,&mut out),Err(ViewError::InvalidPath));
+        assert_eq!(namespace.list("/data",2).unwrap(),alloc::vec![
+            alloc::string::String::from("cache"),alloc::string::String::from("file")]);
+        revoked.set(true);
+        assert!(matches!(namespace.read("/data2",0,&mut out),Err(ViewError::Storage(_))));
+        assert_eq!(out,[0;16]);
+        revoked.set(false);
+        assert!(matches!(namespace.stat("/"),Err(ViewError::Storage(_))));
+    }
+
     #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
