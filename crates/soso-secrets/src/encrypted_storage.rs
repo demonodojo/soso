@@ -1178,6 +1178,97 @@ mod tests {
     }
 
     #[test]
+    fn catalog_namespace_transactions_move_link_and_unlink_without_reusing_inode(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>122};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let limit=Geometry::with_layout(blocks,layout).unwrap().slots();
+            provision_empty_catalog(&mut device,&mut authority,&key,request,limit,root_permissions()).unwrap();
+            let dir={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_directory(&mut authority,&key,1,"dir",root_permissions(),1,limit,0).unwrap().0
+            };
+            let ino={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_file(&mut authority,&key,dir,"file",root_permissions(),2,b"data",limit,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.link_catalog_file(&mut authority,&key,ino,1,"alias",3,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.rename_catalog_entry(&mut authority,&key,dir,"file",1,"moved",4,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.unlink_catalog_entry(&mut authority,&key,1,"dir",5,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.unlink_catalog_entry(&mut authority,&key,1,"moved",6,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let g=s.verify_current(&key,limit).unwrap();
+                let item=s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(ino)).unwrap().unwrap();
+                assert!(matches!(item.value,Value::Inode{nlink:1,..}));
+                assert!(s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(dir)).unwrap().is_none());
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut authority,&g,&key,ino,0,&mut out).unwrap(),4);
+                assert_eq!(&out,b"data");
+                s.unlink_catalog_entry(&mut authority,&key,1,"alias",7,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let g=s.verify_current(&key,limit).unwrap();
+                assert_eq!(g.next_inode(),Some(4));
+                assert!(s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(ino)).unwrap().is_none());
+                assert_eq!(g.occupied_slots(),4);
+                assert_eq!(s.create_catalog_file(&mut authority,&key,1,"new",root_permissions(),
+                    8,b"",limit,0).unwrap().0,4);
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_namespace_rejects_nonempty_directory_cycle_and_destination_overwrite_before_io(){
+        let mut device=MemBlockDevice::new(98);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:98};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,50,root_permissions()).unwrap();
+        let dir={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"dir",root_permissions(),1,50,0).unwrap().0
+        };
+        let child={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,dir,"child",root_permissions(),1,50,0).unwrap().0
+        };
+        for variant in 0..4{
+            let original=device.clone();
+            let pin=authority.current().unwrap();
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let result=match variant{
+                    0=>s.unlink_catalog_entry(&mut authority,&key,1,"dir",2,50,0),
+                    1=>s.rename_catalog_entry(&mut authority,&key,1,"dir",child,"cycle",2,50,0),
+                    2=>s.rename_catalog_entry(&mut authority,&key,dir,"child",1,"dir",2,50,0),
+                    _=>s.link_catalog_file(&mut authority,&key,dir,1,"alias",2,50,0),
+                };
+                assert!(result.is_err());
+            }
+            assert_eq!(authority.current().unwrap(),pin);
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
     fn catalog_offline_create_reopen_replace_truncate_and_recover(){
         for layout in [Layout::Pairs,Layout::Packed]{
             let (mut device,key,mut authority)=genesis_fixture(layout);
