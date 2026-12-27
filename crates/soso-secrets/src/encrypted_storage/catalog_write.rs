@@ -1,8 +1,9 @@
-//! Offline encrypted catalog transactions. This deliberately rebuilds the
-//! metadata index shape but reuses identical nodes; not a kernel
-//! filesystem writer, an efficient incremental B+ update, or a DAC API.
+//! Offline encrypted catalog transactions. Local B+ splits and immutable
+//! node reuse avoid rewriting unrelated metadata. Full namespace validation
+//! remains linear; this is not a kernel filesystem writer or a DAC API.
 use super::*;
 
+#[cfg(test)]
 fn tree_nodes(items:usize)->Result<usize,Error>{
     if items==0{return Err(Error::InvalidContext);}
     if items<=encrypted_catalog::CAPACITY{return Ok(1);}
@@ -16,6 +17,11 @@ fn tree_nodes(items:usize)->Result<usize,Error>{
         if level>32{return Err(Error::InvalidContext);}
     }
     total.checked_add(1).ok_or(Error::InvalidContext)
+}
+
+fn fresh_tree_id(last:&mut u64)->Result<u64,Error>{
+    *last=last.checked_add(1).ok_or(Error::InvalidContext)?;
+    Ok(*last)
 }
 
 fn branch_child(upper:Key,record:RecordRef)->encrypted_catalog::BranchChild{
@@ -119,9 +125,75 @@ impl<D:BlockDevice> Storage<'_,D>{
         Ok(items)
     }
 
-    /// Construct the same deterministic B+ shape, retaining byte-identical
-    /// nodes at the same logical identity. Changed children force their
-    /// ancestors to be rewritten. Planning and execution share this code.
+    /// Partition changed keys by the original child bounds, extending the
+    /// final child for appends. Empty subtrees disappear; overfull nodes
+    /// split locally. Existing logical identities are retained.
+    fn rewrite_children(&mut self,graph:&VerifiedGraph,key:&DataKey,
+        children:&[encrypted_catalog::BranchChild],items:&[Item],last_id:&mut u64,
+        put:&mut impl FnMut(&mut Self,u64,&[u8;BLOCK_SIZE])->Result<RecordRef,Error>,
+        depth:u8)->Result<Vec<encrypted_catalog::BranchChild>,Error>
+    {
+        if children.is_empty() || depth>32{return Err(Error::InvalidContext);}
+        let mut cursor=0;
+        let mut out=Vec::new();
+        for (i,child) in children.iter().enumerate(){
+            let end=if i+1==children.len(){items.len()}else{
+                cursor+items[cursor..].partition_point(|item|item.key<=child.upper)
+            };
+            if end>cursor{
+                let record=RecordRef{physical:child.record.slot,logical:child.logical,
+                    generation:child.record.generation,digest:child.record.digest};
+                out.extend(self.rewrite_nonroot(graph,key,record,&items[cursor..end],
+                    last_id,put,depth)?);
+            }
+            cursor=end;
+        }
+        Ok(out)
+    }
+
+    fn rewrite_nonroot(&mut self,graph:&VerifiedGraph,key:&DataKey,
+        record:RecordRef,items:&[Item],last_id:&mut u64,
+        put:&mut impl FnMut(&mut Self,u64,&[u8;BLOCK_SIZE])->Result<RecordRef,Error>,
+        depth:u8)->Result<Vec<encrypted_catalog::BranchChild>,Error>
+    {
+        if items.is_empty() || depth>32{return Err(Error::InvalidContext);}
+        let root=graph.root();
+        let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
+        let plain=self.open_verified_record(graph,key,Child{kind:block::Kind::Tree,owner:0,record})?;
+        let (node,next)=encrypted_catalog::decode_node(&plain,root.geometry,record.generation,false)
+            .map_err(|_|Error::InvalidEnvelope)?;
+        drop(plain);
+        if next.is_some(){return Err(Error::Authentication);}
+        let mut out=Vec::new();
+        match node{
+            Node::Leaf(_)=>{
+                for (i,chunk) in items.chunks(encrypted_catalog::CAPACITY).enumerate(){
+                    let id=if i==0{record.logical}else{fresh_tree_id(last_id)?};
+                    let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_leaf(
+                        chunk,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
+                    let r=put(self,id,&plain)?;
+                    out.push(branch_child(chunk.last().ok_or(Error::InvalidContext)?.key,r));
+                }
+            },
+            Node::Branch{level,children}=>{
+                let rewritten=self.rewrite_children(graph,key,&children,items,last_id,put,
+                    depth.checked_add(1).ok_or(Error::InvalidContext)?)?;
+                for (i,chunk) in rewritten.chunks(encrypted_catalog::BRANCH_CAPACITY).enumerate(){
+                    let id=if i==0{record.logical}else{fresh_tree_id(last_id)?};
+                    let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_branch(
+                        level,chunk,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
+                    let r=put(self,id,&plain)?;
+                    out.push(branch_child(chunk.last().ok_or(Error::InvalidContext)?.upper,r));
+                }
+            },
+        }
+        Ok(out)
+    }
+
+    /// Keep existing child boundaries and logical identities. Only
+    /// modified nodes, their ancestors and local splits require writes.
+    /// The planner and executor use the same traversal; full catalog
+    /// validation still deliberately scans the entire namespace.
     fn build_catalog_tree(&mut self,graph:&VerifiedGraph,key:&DataKey,
         items:&[Item],next_inode:u64,
         mut emit:impl FnMut(&mut Self,u64,&[u8;BLOCK_SIZE])->Result<RecordRef,Error>,
@@ -132,6 +204,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let old_nodes:BTreeMap<u64,RecordRef>=graph.references().values()
             .filter(|c|c.kind==block::Kind::Tree).map(|c|(c.record.logical,c.record)).collect();
+        let mut last_id=*old_nodes.keys().next_back().ok_or(Error::Authentication)?;
         let mut retained=BTreeSet::new();
         let mut put=|storage:&mut Self,logical:u64,plain:&[u8;BLOCK_SIZE]|{
             if let Some(&record)=old_nodes.get(&logical){
@@ -149,25 +222,34 @@ impl<D:BlockDevice> Storage<'_,D>{
         let tree=if items.len()<=encrypted_catalog::CAPACITY{
             let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_root_leaf(
                 items,root.geometry,generation,next_inode).map_err(|_|Error::InvalidEnvelope)?);
-            put(self,0,&plain)?
+            put(self,root.tree.logical,&plain)?
         }else{
-            let mut logical=1u64;
-            let mut children=Vec::new();
-            for leaf in items.chunks(encrypted_catalog::CAPACITY){
-                let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_leaf(
-                    leaf,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
-                let record=put(self,logical,&plain)?;
-                logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
-                children.push(branch_child(leaf.last().ok_or(Error::InvalidContext)?.key,record));
-            }
-            let mut level=1u8;
+            let plain=self.open_verified_record(graph,key,
+                Child{kind:block::Kind::Tree,owner:0,record:root.tree})?;
+            let (node,next)=encrypted_catalog::decode_node(&plain,root.geometry,root.tree.generation,true)
+                .map_err(|_|Error::InvalidEnvelope)?;
+            drop(plain);
+            if next!=graph.next_inode(){return Err(Error::Authentication);}
+            let (mut level,mut children)=match node{
+                Node::Leaf(_)=>{
+                    let mut children=Vec::new();
+                    for leaf in items.chunks(encrypted_catalog::CAPACITY){
+                        let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_leaf(
+                            leaf,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
+                        let record=put(self,fresh_tree_id(&mut last_id)?,&plain)?;
+                        children.push(branch_child(leaf.last().ok_or(Error::InvalidContext)?.key,record));
+                    }
+                    (1u8,children)
+                },
+                Node::Branch{level,children}=>(level,self.rewrite_children(graph,key,&children,
+                    items,&mut last_id,&mut put,1)?),
+            };
             while children.len()>encrypted_catalog::ROOT_BRANCH_CAPACITY{
                 let mut parents=Vec::new();
                 for chunk in children.chunks(encrypted_catalog::BRANCH_CAPACITY){
                     let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_branch(
                         level,chunk,root.geometry,generation).map_err(|_|Error::InvalidEnvelope)?);
-                    let record=put(self,logical,&plain)?;
-                    logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
+                    let record=put(self,fresh_tree_id(&mut last_id)?,&plain)?;
                     parents.push(branch_child(chunk.last().ok_or(Error::InvalidContext)?.upper,record));
                 }
                 children=parents;
@@ -176,7 +258,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             }
             let plain=zeroize::Zeroizing::new(encrypted_catalog::encode_root_branch(
                 level,&children,root.geometry,generation,next_inode).map_err(|_|Error::InvalidEnvelope)?);
-            put(self,0,&plain)?
+            put(self,root.tree.logical,&plain)?
         };
         drop(put);
         Ok((tree,retained))
@@ -209,7 +291,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=updates.len();
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
-        let _upper_bound=tree_nodes(item_count)?;
+        if item_count==0{return Err(Error::InvalidContext);}
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
