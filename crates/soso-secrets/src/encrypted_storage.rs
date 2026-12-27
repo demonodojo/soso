@@ -1564,13 +1564,13 @@ mod tests {
     }
 
     fn namespace_fixture(id:u8,layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
-        let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>122};
+        let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>242};
         let request=GenesisRequest{device:[id;16],binding:[id+16;32],key_epoch:1,
             layout,physical_blocks:blocks};
         let mut device=MemBlockDevice::new(blocks);
         let key=DataKey::generate(request.device,request.binding,1).unwrap();
         let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
-        provision_empty_catalog(&mut device,&mut authority,&key,request,128,root_permissions()).unwrap();
+        provision_empty_catalog(&mut device,&mut authority,&key,request,256,root_permissions()).unwrap();
         (device,key,authority)
     }
 
@@ -1601,32 +1601,32 @@ mod tests {
         let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
         let mountpoint={
             let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
-            s.create_catalog_directory(&mut base_auth,&base_key,1,"data",p,1,128,0).unwrap().0
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"data",p,1,256,0).unwrap().0
         };
         {
             let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
-            s.create_catalog_file(&mut base_auth,&base_key,mountpoint,"covered",p,1,b"hidden",128,0).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,mountpoint,"covered",p,1,b"hidden",256,0).unwrap();
         }
         {
             let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
-            s.create_catalog_file(&mut base_auth,&base_key,1,"data2",p,1,b"sibling",128,0).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,1,"data2",p,1,b"sibling",256,0).unwrap();
         }
         {
             let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
             s.create_catalog_directory(&mut base_auth,&base_key,1,"denied",
-                layout::InodePermissions{mode:0o700,..p},1,128,0).unwrap();
+                layout::InodePermissions{mode:0o700,..p},1,256,0).unwrap();
         }
         {
             let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
-            s.create_catalog_directory(&mut data_auth,&data_key,1,"cache",p,1,128,0).unwrap();
+            s.create_catalog_directory(&mut data_auth,&data_key,1,"cache",p,1,256,0).unwrap();
         }
         {
             let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
-            s.create_catalog_file(&mut data_auth,&data_key,1,"file",p,1,b"data",128,0).unwrap();
+            s.create_catalog_file(&mut data_auth,&data_key,1,"file",p,1,b"data",256,0).unwrap();
         }
         {
             let mut s=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
-            s.create_catalog_file(&mut cache_auth,&cache_key,1,"file",p,1,b"cache",128,0).unwrap();
+            s.create_catalog_file(&mut cache_auth,&cache_key,1,"file",p,1,b"cache",256,0).unwrap();
         }
         let revoked=core::cell::Cell::new(false);
         let mut cache_auth=Revocable{inner:cache_auth,revoked:&revoked};
@@ -1635,16 +1635,16 @@ mod tests {
         let mut cs=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
         let mut xs=Storage::attach_current(&mut denied,&mut denied_auth).unwrap();
         let id=Identity{uid:1001,gid:200,groups:&[]};
-        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,128).unwrap();
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,256).unwrap();
         let mut namespace=Namespace::new(root).unwrap();
         let mut out=[9;16];
         assert_eq!(namespace.read("/data2",0,&mut out),Err(ViewError::Denied));
         assert_eq!(out,[0;16]);
-        let bad=ReadView::open(&mut xs,&mut denied_auth,&denied_key,id,1,128).unwrap();
+        let bad=ReadView::open(&mut xs,&mut denied_auth,&denied_key,id,1,256).unwrap();
         assert_eq!(namespace.mount("/denied",bad),Err(ViewError::Denied));
-        let v=ReadView::open(&mut ds,&mut data_auth,&data_key,id,1,128).unwrap();
+        let v=ReadView::open(&mut ds,&mut data_auth,&data_key,id,1,256).unwrap();
         namespace.mount("/data",v).unwrap();
-        let v=ReadView::open(&mut cs,&mut cache_auth,&cache_key,id,1,128).unwrap();
+        let v=ReadView::open(&mut cs,&mut cache_auth,&cache_key,id,1,256).unwrap();
         namespace.mount("/data/cache",v).unwrap();
         namespace.seal().unwrap();
         assert_eq!(namespace.read("/data/file",0,&mut out).unwrap(),4);
@@ -1675,19 +1675,19 @@ mod tests {
         let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
         {
             let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
-            s.create_catalog_directory(&mut base_auth,&base_key,1,"layers",p,1,128,0).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"layers",p,1,256,0).unwrap();
         }
         let ud={
             let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
-            s.create_catalog_directory(&mut upper_auth,&upper_key,1,"dir",p,1,128,0).unwrap().0
+            s.create_catalog_directory(&mut upper_auth,&upper_key,1,"dir",p,1,256,0).unwrap().0
         };
         let ld={
             let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
-            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"dir",p,1,128,0).unwrap().0
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"dir",p,1,256,0).unwrap().0
         };
         let blocked={
             let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
-            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"blocked",p,1,128,0).unwrap().0
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"blocked",p,1,256,0).unwrap().0
         };
         for (parent,name,content,mode) in [
             (1,"same",b"upper".as_slice(),0o644),
@@ -1697,7 +1697,7 @@ mod tests {
         ]{
             let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
             s.create_catalog_file(&mut upper_auth,&upper_key,parent,name,
-                layout::InodePermissions{mode,..p},1,content,128,0).unwrap();
+                layout::InodePermissions{mode,..p},1,content,256,0).unwrap();
         }
         for (parent,name,content) in [
             (1,"same",b"lower".as_slice()),(1,"secret",b"public".as_slice()),
@@ -1706,15 +1706,15 @@ mod tests {
         ]{
             let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
             s.create_catalog_file(&mut lower_auth,&lower_key,parent,name,
-                layout::InodePermissions{mode:0o644,..p},1,content,128,0).unwrap();
+                layout::InodePermissions{mode:0o644,..p},1,content,256,0).unwrap();
         }
         let mut bs=Storage::attach_current(&mut base,&mut base_auth).unwrap();
         let mut us=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
         let mut ls=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
         let id=Identity{uid:1001,gid:200,groups:&[]};
-        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,128).unwrap();
-        let up=ReadView::open(&mut us,&mut upper_auth,&upper_key,id,1,128).unwrap();
-        let low=ReadView::open(&mut ls,&mut lower_auth,&lower_key,id,1,128).unwrap();
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,256).unwrap();
+        let up=ReadView::open(&mut us,&mut upper_auth,&upper_key,id,1,256).unwrap();
+        let low=ReadView::open(&mut ls,&mut lower_auth,&lower_key,id,1,256).unwrap();
         let mut layers=Layers::new(up).unwrap();
         layers.add_lower(low).unwrap();
         let mut ns=Namespace::new(root).unwrap();
