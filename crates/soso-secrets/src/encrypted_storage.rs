@@ -12,6 +12,7 @@ use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
 
 mod catalog_write;
 mod bitmap_tree;
+pub mod read_view;
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
 pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
@@ -1456,6 +1457,55 @@ mod tests {
         assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,other,0,&mut out).unwrap(),4);
         assert_eq!(&out,b"keep");
         assert_eq!(graph.next_inode(),Some(4));
+    }
+
+    #[test]
+    fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,80,root_permissions()).unwrap();
+        let dir={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"scope",
+                layout::InodePermissions{uid:1000,gid:100,mode:0o750},1,80,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,dir,"visible",
+                layout::InodePermissions{uid:1000,gid:100,mode:0o640},2,b"data",80,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"outside",root_permissions(),3,b"secret",80,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let id=Identity{uid:1001,gid:200,groups:&[100]};
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,dir,80).unwrap();
+            let mut out=[9;8];
+            assert_eq!(view.read("/visible",0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"data\0\0\0\0");
+            assert_eq!(view.list("/",1).unwrap(),alloc::vec![alloc::string::String::from("visible")]);
+            assert_eq!(view.list("/",0),Err(ViewError::Limit));
+            assert_eq!(view.read("/outside",0,&mut out),Err(ViewError::NotFound));
+            assert_eq!(out,[0;8]);
+            assert_eq!(view.read("/../outside",0,&mut out),Err(ViewError::InvalidPath));
+            assert_eq!(view.stat("//visible"),Err(ViewError::InvalidPath));
+        }
+        for uid in [0,1002]{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let id=Identity{uid,gid:200,groups:&[]};
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,dir,80).unwrap();
+            let mut out=[9;8];
+            assert_eq!(view.read("/visible",0,&mut out),Err(ViewError::Denied));
+            assert_eq!(out,[0;8]);
+            assert_eq!(view.list("/",4),Err(ViewError::Denied));
+        }
     }
 
     #[test]
