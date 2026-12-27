@@ -1149,6 +1149,43 @@ mod tests {
     }
 
     #[test]
+    fn catalog_offline_file_write_cuts_and_ambiguous_cas_preserve_authoritative_generation(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let last_write=match layout{Layout::Pairs=>7,Layout::Packed=>5};
+            for (cut_at,authority_fail) in [(1,0),(2,0),(last_write-1,0),(last_write,0),(0,1),(0,2)]{
+                let (mut device,key,mut genesis)=genesis_fixture(layout);
+                let request=genesis.request;
+                let pin=provision_empty_catalog(&mut device,&mut genesis,&key,request,60,root_permissions()).unwrap();
+                let original=device.clone();
+                let mut cut=CutDevice{device,fail_at:cut_at,writes:0};
+                let mut authority=Authority{pin,fail:authority_fail};
+                {
+                    let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    assert!(storage.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),
+                        1,b"data",60,0).is_err());
+                }
+                let committed=cut_at==0 && authority_fail==2;
+                assert_eq!(authority.pin.generation,if committed{2}else{1});
+                // Active genesis root and occupied data blocks are untouched.
+                let old_end=match layout{Layout::Pairs=>6,Layout::Packed=>32};
+                assert_eq!(&cut.device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
+                assert_eq!(&cut.device.data()[2*BLOCK_SIZE..old_end*BLOCK_SIZE],
+                    &original.data()[2*BLOCK_SIZE..old_end*BLOCK_SIZE]);
+                let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                assert_eq!(graph.next_inode(),Some(if committed{3}else{2}));
+                let item=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(2)).unwrap();
+                assert_eq!(item.is_some(),committed);
+                if committed{
+                    let mut out=[0;4];
+                    assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,2,0,&mut out).unwrap(),4);
+                    assert_eq!(&out,b"data");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn catalog_offline_writer_rejects_insufficient_physical_space_before_writes(){
         for layout in [Layout::Pairs,Layout::Packed]{
             let (mut device,key,mut authority)=genesis_fixture(layout);
