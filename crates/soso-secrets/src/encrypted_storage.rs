@@ -1121,6 +1121,8 @@ mod tests {
             let graph=storage.verify_current(&key,geometry.slots()).unwrap();
             assert_eq!(graph.occupied_slots(),6); // two root slots, tree, two bitmap leaves, bitmap root
             assert_eq!(graph.references().values().filter(|c|c.kind==block::Kind::Bitmap).count(),3);
+            let retained_leaf=graph.references().values().find(|c|
+                c.kind==block::Kind::Bitmap && c.record.logical==2).unwrap().record;
             let (ino,next)=storage.create_catalog_file(&mut authority,&key,1,"large-volume",
                 root_permissions(),1,b"content",geometry.slots(),0).unwrap();
             assert_eq!(next.generation,pin.generation+1);
@@ -1134,6 +1136,7 @@ mod tests {
             assert_eq!(&out,b"content");
             let second_leaf=graph.references().values().find(|c|
                 c.kind==block::Kind::Bitmap && c.record.logical==2).unwrap().record;
+            assert_eq!(second_leaf,retained_leaf);
             drop(storage);
             // A corrupt second bitmap leaf must not be silently ignored.
             let physical=geometry.record_start(second_leaf.physical).unwrap();
@@ -1453,6 +1456,85 @@ mod tests {
         assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,other,0,&mut out).unwrap(),4);
         assert_eq!(&out,b"keep");
         assert_eq!(graph.next_inode(),Some(4));
+    }
+
+    #[test]
+    fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,80,root_permissions()).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let data=alloc::vec![3u8;20*BLOCK_SIZE];
+            s.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,80,0).unwrap();
+        }
+        let ino={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"small",root_permissions(),1,b"old",80,0).unwrap().0
+        };
+        let old_leaf;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,80).unwrap();
+            old_leaf=g.references().values().find(|c|c.kind==block::Kind::Tree && c.record.logical==1)
+                .unwrap().record;
+            s.replace_catalog_file(&mut authority,&key,ino,2,b"new",80,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,80).unwrap();
+        assert_eq!(g.references().get(&old_leaf.physical).unwrap().record,old_leaf);
+        let mut out=[0;3];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,ino,0,&mut out).unwrap(),3);
+        assert_eq!(&out,b"new");
+    }
+
+    #[test]
+    fn catalog_compaction_reclaims_groups_without_overwriting_active_records(){
+        let blocks=92;
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Packed,physical_blocks:blocks};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,89,root_permissions()).unwrap();
+        let a={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"a",root_permissions(),1,b"first",89,0).unwrap().0
+        };
+        let b={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"b",root_permissions(),2,b"second",89,0).unwrap().0
+        };
+        let original=device.clone();
+        let pin=authority.current().unwrap();
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,89).unwrap();
+            assert_eq!(s.geometry().capacity(&g).unwrap().occupied_physical_blocks,60);
+            // The one free group is required by compaction; a physical
+            // floor of 30 forbids temporarily spending it.
+            assert!(s.compact_catalog_groups(&mut authority,&key,&[0,1],89,30).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+        assert_eq!(authority.current().unwrap(),pin);
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.compact_catalog_groups(&mut authority,&key,&[0,1],89,0).unwrap();
+        }
+        assert_eq!(&device.data()[2*BLOCK_SIZE..62*BLOCK_SIZE],
+            &original.data()[2*BLOCK_SIZE..62*BLOCK_SIZE]);
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,89).unwrap();
+        assert_eq!(s.geometry().capacity(&g).unwrap().occupied_physical_blocks,30);
+        assert_eq!(s.geometry().capacity(&g).unwrap().allocatable_physical_blocks,60);
+        let mut out=[0;6];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,a,0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"first");
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,b,0,&mut out).unwrap(),6);
+        assert_eq!(&out,b"second");
     }
 
     #[test]
