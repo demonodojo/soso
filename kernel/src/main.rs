@@ -12,6 +12,8 @@ mod jitter_probe;
 #[cfg(any(feature = "legacy-qemu-entropy", feature = "legacy-jitter-qemu-boot"))]
 mod entropy_drbg;
 #[cfg(feature = "legacy-jitter-qemu-boot")]
+mod entropy_lifecycle;
+#[cfg(feature = "legacy-jitter-qemu-boot")]
 mod entropy_seed;
 mod fs;
 mod fs_resize;

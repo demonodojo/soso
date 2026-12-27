@@ -140,10 +140,77 @@ fn run_inner(output: &Path, jitter: bool) -> Result<()> {
                 Err(e) => failures.push(format!("{name}: {e}")),
             }
         }
+        // Lifecycle executor: expiry is refused until a safe-context reseed,
+        // and an injected periodic failure stays rejected.
+        for (feature, name, reseeded) in [
+            ("legacy-jitter-qemu-lifecycle", "Nehalem-bios-jitter-lifecycle", true),
+            ("legacy-jitter-qemu-periodic-fail", "Nehalem-bios-jitter-periodic-fail", false),
+        ] {
+            let mut cargo = Command::new("cargo");
+            crate::as_user::apply_invoking_user(&mut cargo);
+            cargo.current_dir(root.join("kernel"))
+                .args(["build", "--release", "--locked", "--no-default-features", "--features", feature])
+                .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
+                .arg("--target-dir").arg(&target_dir)
+                .env("SOSO_VERSION", "legacy-qemu-test")
+                .env("SOSO_BUILD", super::version::git_build(&root))
+                .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+            command(cargo, &output, &format!("kernel-{name}"))?;
+            let builder = bootloader::DiskImageBuilder::new(target_dir.join("x86_64-soso/release/kernel"));
+            let bios = output.join(format!("{name}.img"));
+            builder.create_bios_image(&bios).map_err(err)?;
+            count += 1;
+            match run_lifecycle(&output.join(name), &bios, reseeded) {
+                Ok(()) => println!("PASS {name}"),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+        }
     }
     fs::write(output.join("result.txt"),
         format!("PASS {}/{}\n{}\n", count - failures.len(), count, failures.join("\n"))).map_err(err)?;
     if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+}
+
+fn lifecycle_ok(log: &str, code: Option<i32>, reseeded: bool) -> bool {
+    code == Some(33)
+        && line(log, "LEGACY_JITTER_QEMU_SEEDED")
+        && line(log, "LEGACY_JITTER_LIFECYCLE_EXPIRED_BEFORE_RESEED")
+        && line(log, "LEGACY_JITTER_LIFECYCLE_OK") == reseeded
+        && line(log, "LEGACY_JITTER_QEMU_RESEEDED") == reseeded
+        && line(log, "LEGACY_JITTER_QEMU_EXPIRED") == !reseeded
+        && line(log, "LEGACY_JITTER_LIFECYCLE_REJECTED") == !reseeded
+        && !log.contains("LEGACY_JITTER_LIFECYCLE_SERVED_STALE")
+        && !log.contains("LEGACY_JITTER_LIFECYCLE_UNEXPECTED_PASS")
+}
+
+fn run_lifecycle(dir: &Path, boot: &Path, reseeded: bool) -> Result<()> {
+    fs::create_dir(dir).map_err(err)?;
+    let serial = dir.join("serial.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-accel", "tcg", "-cpu", "Nehalem", "-m", "2G", "-smp", "1",
+        "-display", "none", "-monitor", "none", "-no-reboot", "-nic", "none",
+        "-boot", "strict=on", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", &format!("if=none,id=boot,format=raw,file={},snapshot=on", qpath(boot)?),
+        "-device", "ide-hd,drive=boot,bus=ide.0,bootindex=1",
+        "-serial", &format!("file:{}", serial.display())]);
+    qemu.stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(dir.join("qemu.stdout")).map_err(err)?))
+        .stderr(Stdio::from(File::create(dir.join("qemu.stderr")).map_err(err)?));
+    fs::write(dir.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
+    let mut child = qemu.spawn().map_err(err)?;
+    let end = Instant::now() + Duration::from_secs(120);
+    let result = loop {
+        if let Some(status) = child.try_wait().map_err(err)? {
+            let log = fs::read(&serial).map(|s| String::from_utf8_lossy(&s).into_owned()).unwrap_or_default();
+            break if lifecycle_ok(&log, status.code(), reseeded) { Ok(()) }
+                else { Err(format!("unexpected lifecycle result: {status}")) };
+        }
+        if Instant::now() >= end { break Err("timeout before lifecycle evidence".into()); }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = child.kill();
+    child.wait().map_err(err)?;
+    result
 }
 
 fn run_one(dir: &Path, cpu: &str, fw: &str, cpus: u32, rng: bool, jitter: bool, boot: &Path, data: &Path,
@@ -215,5 +282,18 @@ mod tests {
         assert!(refused("LEGACY_QEMU_ENTROPY_REQUIRED\n", Some(35)));
         assert!(!refused("LEGACY_QEMU_ENTROPY_REQUIRED\nLEGACY_QEMU_INIT=1", Some(35)));
         assert!(!refused("LEGACY_QEMU_ENTROPY_REQUIRED\n", Some(0)));
+    }
+    #[test]
+    fn lifecycle_gate_requires_expiry_and_selected_reseed_outcome() {
+        let base = "LEGACY_JITTER_QEMU_SEEDED\nLEGACY_JITTER_LIFECYCLE_EXPIRED_BEFORE_RESEED\n";
+        let ok = format!("{base}LEGACY_JITTER_QEMU_RESEEDED\nLEGACY_JITTER_LIFECYCLE_OK\n");
+        let rejected = format!("{base}LEGACY_JITTER_QEMU_EXPIRED\nLEGACY_JITTER_LIFECYCLE_REJECTED\n");
+        assert!(lifecycle_ok(&ok, Some(33), true));
+        assert!(!lifecycle_ok(&ok, Some(33), false));
+        assert!(lifecycle_ok(&rejected, Some(33), false));
+        assert!(!lifecycle_ok(&rejected, Some(33), true));
+        assert!(!lifecycle_ok(&ok, Some(35), true));
+        assert!(!lifecycle_ok(&format!("{ok}LEGACY_JITTER_LIFECYCLE_SERVED_STALE\n"), Some(33), true));
+        assert!(!lifecycle_ok(base, Some(33), true));
     }
 }

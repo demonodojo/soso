@@ -29,6 +29,9 @@ mod entropy_drbg;
 #[cfg(test)]
 #[path = "../../kernel/src/entropy_seed.rs"]
 mod entropy_seed;
+#[cfg(test)]
+#[path = "../../kernel/src/entropy_lifecycle.rs"]
+mod entropy_lifecycle;
 
 mod sal;
 mod pkg_pack;

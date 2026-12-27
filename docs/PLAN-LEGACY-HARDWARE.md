@@ -94,9 +94,21 @@ Un fallo en cualquiera de las dos lecturas impide publicar el estado. El
 resembrado rechaza semillas triviales, conserva el límite anterior ante fallo
 y borra el buffer temporal. Las pruebas host incluyen vector de referencia y
 fallos de fuente; la matriz QEMU comprueba por separado fallos inyectados de
-semilla inicial y resembrado. Esto aún no mantiene el colector después del
-arranque: falta un ejecutor fuera de IRQ que realice comprobaciones de salud
-y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
+semilla inicial y resembrado. Esto aún no mantiene el colector después del arranque: falta un ejecutor fuera de IRQ que realice comprobaciones de salud y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
+
+Ejecutor de ciclo de vida añadido solo al fixture QEMU: el colector Jitter se
+conserva vivo; cada petición pasa por una ventana de peticiones y una edad
+máxima (`kernel/src/entropy_lifecycle.rs`). Al vencer, el estado se rechaza
+hasta que el ejecutor corre en el camino inactivo del scheduler BSP, fuera de
+IRQ y sin candados durante la medición, y aplica una nueva semilla solo si la
+autoprueba de acondicionamiento y la lectura de salud pasan. Un fallo deja el
+DRBG borrado y el estado en fallo permanente. Pruebas host
+(`cargo test -p xtask entropy_lifecycle::tests` y `legacy_boot::tests`) y
+`TMPDIR=/tmp cargo xtask test-legacy-jitter-boot target/legacy-jitter-lifecycle-20261227b`
+terminaron 10/10, incluyendo caducidad sin servir estado viejo y un fallo
+inyectado de resembrado periódico que queda rechazado. Sigue siendo solo
+QEMU: no habilita entropía física ni el live en el Dell.
+
 
 ## Bloqueos comprobados
 

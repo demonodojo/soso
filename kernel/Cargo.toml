@@ -18,6 +18,10 @@ legacy-jitter-qemu-boot = ["drv-virtio-blk"]
 # Fault injection for the disposable QEMU fixture only.
 legacy-jitter-qemu-fail = ["legacy-jitter-qemu-boot"]
 legacy-jitter-qemu-fail-reseed = ["legacy-jitter-qemu-boot"]
+# Small request window to exercise the lifecycle executor in QEMU.
+legacy-jitter-qemu-lifecycle = ["legacy-jitter-qemu-boot"]
+# Fault injection for the periodic reseed only.
+legacy-jitter-qemu-periodic-fail = ["legacy-jitter-qemu-lifecycle"]
 # Trusted virtual RNG only; never included in a production image.
 legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.

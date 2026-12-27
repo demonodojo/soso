@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn jent_entropy_collector_alloc(osr: u32, flags: u32) -> *mut c_void;
     fn jent_entropy_collector_free(collector: *mut c_void);
     fn jent_read_entropy(collector: *mut c_void, dst: *mut u8, len: usize) -> isize;
+    fn jent_selftest(collector: *mut c_void) -> c_int;
 }
 
 // Dedicated symbols avoid replacing any allocator used by the rest of Soso.
@@ -37,6 +38,11 @@ unsafe extern "C" fn soso_jent_free(ptr: *mut u8) {
 #[cfg(feature = "legacy-jitter-qemu-boot")]
 pub(crate) struct BootCollector(*mut c_void);
 
+// The collector is only moved behind the kernel mutex and used by one CPU at
+// a time. The raw pointer is an opaque C allocation, not aliased elsewhere.
+#[cfg(feature = "legacy-jitter-qemu-boot")]
+unsafe impl Send for BootCollector {}
+
 #[cfg(feature = "legacy-jitter-qemu-boot")]
 impl BootCollector {
     pub(crate) fn new() -> Result<Self, ()> {
@@ -44,7 +50,16 @@ impl BootCollector {
         let collector = unsafe { jent_entropy_collector_alloc(0, 0) };
         if collector.is_null() { Err(()) } else { Ok(Self(collector)) }
     }
+    /// Conditioning known-answer self test bound to this collector.
+    pub(crate) fn health(&mut self) -> bool {
+        unsafe { jent_selftest(self.0) == 0 }
+    }
+    /// A zero-length read reports a pending health failure without output.
+    pub(crate) fn health_state(&mut self) -> bool {
+        unsafe { jent_read_entropy(self.0, core::ptr::null_mut(), 0) == 0 }
+    }
     pub(crate) fn read(&mut self, seed: &mut [u8]) -> Result<(), ()> {
+        if !self.health_state() { return Err(()); }
         let count = unsafe { jent_read_entropy(self.0, seed.as_mut_ptr(), seed.len()) };
         if count == seed.len() as isize { Ok(()) } else { Err(()) }
     }
