@@ -30,7 +30,9 @@ jobs:
       - name: Pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: Hybrid authorization, custody, encrypted records and TPM codecs
-        run: cargo test --locked -p soso-firma -p soso-secrets -p soso-hw
+        run: |
+          cargo test --locked -p soso-firma -p soso-secrets -p soso-hw
+          cargo test --locked -p soso-secrets --features host-tpm
       - name: Full filesystem and Socker host regression suites
         run: |
           cargo test --locked -p sosofs --features std
