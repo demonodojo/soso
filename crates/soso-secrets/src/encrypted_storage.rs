@@ -760,7 +760,7 @@ impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
         if result.is_err(){self.0.fenced=true;}
         result
     }
-    fn flush_roots(&mut self)->Result<(),Error>{self.flush()}
+    fn flush_roots(&mut self)->Result<(),Error>{self.0.device.flush().map_err(|_|Error::Authentication)}
 }
 
 #[cfg(test)]
