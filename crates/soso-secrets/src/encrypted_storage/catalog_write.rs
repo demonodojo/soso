@@ -70,6 +70,16 @@ fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
     Ok(())
 }
 
+enum DataInput<'a>{
+    Bytes(&'a [u8]),
+    Relocate(Child),
+}
+
+struct DataUpdate<'a>{
+    key:Key,
+    input:DataInput<'a>,
+}
+
 impl<D:BlockDevice> Storage<'_,D>{
     fn write_base(&mut self,authority:&mut impl RootAuthority,key:&DataKey,max_slots:u64)
         ->Result<VerifiedGraph,Error>
@@ -176,12 +186,28 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// items. Preflight the complete tree, data and bitmap allocation,
     /// including the physical group cost, before staging any disk writes.
     fn commit_catalog_file(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
-        key:&DataKey,mut items:Vec<Item>,ino:u64,content:&[u8],next_inode:u64,
+        key:&DataKey,items:Vec<Item>,ino:u64,content:&[u8],next_inode:u64,
         max_slots:u64,min_remaining_physical:u64)->Result<RootPin,Error>
+    {
+        let mut updates=Vec::new();
+        updates.try_reserve_exact(content.len().div_ceil(BLOCK_SIZE)).map_err(|_|Error::InvalidContext)?;
+        for (index,chunk) in content.chunks(BLOCK_SIZE).enumerate(){
+            updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,
+                offset:(index as u64).checked_mul(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?},
+                input:DataInput::Bytes(chunk)});
+        }
+        self.commit_changes(authority,graph,key,items,&updates,next_inode,
+            max_slots,min_remaining_physical,&BTreeSet::new())
+    }
+
+    fn commit_changes(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
+        max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>)
+        ->Result<RootPin,Error>
     {
         let old=graph.root();
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
-        let data_count=content.len().div_ceil(BLOCK_SIZE);
+        let data_count=updates.len();
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
         let _upper_bound=tree_nodes(item_count)?;
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
@@ -189,9 +215,8 @@ impl<D:BlockDevice> Storage<'_,D>{
         // Use temporary nonzero digests solely to validate the namespace
         // and exact planned addresses before any writes. Each is replaced
         // with the actual authenticated digest before encoding the tree.
-        for (index,&slot) in data_plan.slots.iter().enumerate(){
-            let offset=(index as u64).checked_mul(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
-            items.push(Item{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset},
+        for (update,&slot) in updates.iter().zip(&data_plan.slots){
+            items.push(Item{key:update.key,
                 value:Value::Extent(encrypted_catalog::DataRef{slot,generation,digest:[1;32]})});
         }
         items.sort_by_key(|i|i.key);
@@ -201,7 +226,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         // new generation and exact free slots, so a dirty child cannot
         // compare equal to a committed reference. Allocation prefixes
         // are deterministic under the exclusive lease.
-        let forbidden_groups=BTreeSet::new();
         let mut tree_slots=Vec::new();
         let (_,retained)=self.build_catalog_tree(graph,key,&items,next_inode,
             |storage,logical,_plain|{
@@ -211,7 +235,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 let physical=*plan.slots.last().ok_or(Error::InvalidContext)?;
                 tree_slots.push(physical);
                 Ok(RecordRef{physical,logical,generation,digest:[1;32]})
-            },&forbidden_groups)?;
+            },forbidden_groups)?;
         let mut prefix=data_plan.slots.clone();
         prefix.extend(tree_slots.iter().copied());
         let mut occupied=BTreeSet::new();
@@ -223,18 +247,35 @@ impl<D:BlockDevice> Storage<'_,D>{
         occupied.extend(prefix.iter().copied());
         occupied.extend(retained.iter().copied());
         let bitmap_plan=self.plan_bitmap(authority,graph,key,&prefix,&occupied,
-            min_remaining_physical,&forbidden_groups)?;
+            min_remaining_physical,forbidden_groups)?;
         let plan=&bitmap_plan.allocation;
 
-        for (index,chunk) in content.chunks(BLOCK_SIZE).enumerate(){
+        if !forbidden_groups.is_empty(){
+            let old_groups:BTreeSet<u64>=graph.references().keys()
+                .map(|&s|self.geometry.group(s)).collect::<Result<_,_>>()?;
+            let new_groups:BTreeSet<u64>=bitmap_plan.occupied.iter().copied().filter(|&s|s>=2)
+                .map(|s|self.geometry.group(s)).collect::<Result<_,_>>()?;
+            // Compaction must actually release every selected group and
+            // reduce physical allocation; no writes for a losing plan.
+            if !new_groups.is_disjoint(forbidden_groups) || new_groups.len()>=old_groups.len(){
+                return Err(Error::InvalidContext);
+            }
+        }
+
+        for (index,update) in updates.iter().enumerate(){
             let slot=plan.slots[index];
-            let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
-            plain[..chunk.len()].copy_from_slice(chunk);
-            let logical=index as u64;
+            let plain=match &update.input{
+                DataInput::Bytes(chunk)=>{
+                    let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
+                    plain[..chunk.len()].copy_from_slice(chunk);
+                    plain
+                },
+                DataInput::Relocate(child)=>self.open_verified_record(graph,key,*child)?,
+            };
+            let logical=update.key.offset/BLOCK_SIZE as u64;
             let record=self.stage(authority,graph,key,BlockContext{device:old.device,key_epoch:old.key_epoch,
-                generation,physical:slot,owner:ino,logical,kind:block::Kind::Data},&plain)?;
-            let k=Key{inode:ino,kind:layout::KIND_EXTENT,offset:logical*BLOCK_SIZE as u64};
-            let index=items.binary_search_by_key(&k,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
+                generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data},&plain)?;
+            let index=items.binary_search_by_key(&update.key,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
             items[index].value=Value::Extent(encrypted_catalog::DataRef{
                 slot:record.physical,generation:record.generation,digest:record.digest});
         }
@@ -249,6 +290,48 @@ impl<D:BlockDevice> Storage<'_,D>{
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
         self.publish(authority,key,graph,pin,next,max_slots)
+    }
+
+    /// Evacuate selected live packed groups, retaining all other
+    /// unchanged records where possible. Refuses a plan that cannot
+    /// release the selected groups and improve total free physical space.
+    /// Full old generation remains reachable until the authority CAS.
+    pub fn compact_catalog_groups(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        groups:&[u64],max_slots:u64,min_remaining_physical:u64)->Result<RootPin,Error>
+    {
+        let result=(||{
+            let graph=self.write_base(authority,key,max_slots)?;
+            if self.geometry.layout()!=Layout::Packed || groups.is_empty(){
+                return Err(Error::InvalidContext);
+            }
+            let forbidden:BTreeSet<u64>=groups.iter().copied().collect();
+            let live:BTreeSet<u64>=graph.references().keys().map(|&s|self.geometry.group(s))
+                .collect::<Result<_,_>>()?;
+            if forbidden.len()!=groups.len() || !forbidden.is_subset(&live){
+                return Err(Error::InvalidContext);
+            }
+            let next_inode=graph.next_inode().ok_or(Error::Authentication)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut updates=Vec::new();
+            for item in &items{
+                if let Value::Extent(extent)=&item.value{
+                    if forbidden.contains(&self.geometry.group(extent.slot)?){
+                        let child=*graph.references().get(&extent.slot).ok_or(Error::Authentication)?;
+                        if child.kind!=block::Kind::Data || child.owner!=item.key.inode
+                            || child.record.logical!=item.key.offset/BLOCK_SIZE as u64
+                            || child.record.generation!=extent.generation || child.record.digest!=extent.digest
+                        {return Err(Error::Authentication);}
+                        updates.push(DataUpdate{key:item.key,input:DataInput::Relocate(child)});
+                    }
+                }
+            }
+            let moved:BTreeSet<Key>=updates.iter().map(|u|u.key).collect();
+            items.retain(|i|!moved.contains(&i.key));
+            self.commit_changes(authority,&graph,key,items,&updates,next_inode,max_slots,
+                min_remaining_physical,&forbidden)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
     }
 
     /// Privileged offline creation of a regular file. This is intentionally
