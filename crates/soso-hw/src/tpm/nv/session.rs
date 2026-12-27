@@ -98,7 +98,10 @@ const EXTEND:u32=0x40;
 /// This is a wire-level check, not proof of safe provisioning or ownership.
 pub fn verify_extend_profile(public:&NvPublic<'_>)->Result<(),Error>{
     let required=AUTHREAD|AUTHWRITE|WRITTEN;
-    let forbidden=READLOCKED|WRITELOCKED|super::ORDERLY|super::CLEAR_STCLEAR;
+    // No alternate hierarchy/policy read or write authorization.
+    // The independently provisioned random index authValue is required.
+    let alternate=(1<<0)|(1<<1)|super::POLICYWRITE|(1<<16)|(1<<17)|(1<<19);
+    let forbidden=READLOCKED|WRITELOCKED|super::ORDERLY|super::CLEAR_STCLEAR|alternate;
     if !index_ok(public.index) || public.name[..2]!=super::SHA256.to_be_bytes() ||
         public.data_size!=32 || public.attributes&super::TYPE_MASK!=EXTEND ||
         public.attributes&required!=required || public.attributes&forbidden!=0 {
