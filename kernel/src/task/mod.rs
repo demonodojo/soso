@@ -346,6 +346,10 @@ pub mod credentials;
 pub(crate) mod elevacion;
 pub(crate) mod pila;
 pub(crate) mod v12_io;
+// Compile the experimental dispatch contract only with the isolated RAM fixture.
+#[cfg(feature = "v12-test-encrypted-ram")]
+#[allow(dead_code)]
+pub(crate) mod encrypted_io;
 pub use credentials::{Capability, Credentials};
 
 pub struct Process {
