@@ -980,6 +980,18 @@ pub mod block {
         }
     }
 
+    /// A catalog volume cannot be interpreted as a reference-only graph.
+    /// The profile is part of the independently pinned root digest.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    #[repr(u8)]
+    pub enum Profile { Graph=0, Catalog=1 }
+
+    impl Profile {
+        pub(crate) fn decode(value:u8)->Result<Self,Error>{
+            match value {0=>Ok(Self::Graph),1=>Ok(Self::Catalog),_=>Err(Error::InvalidEnvelope)}
+        }
+    }
+
     /// Experimental root commitment for one CoW generation. Bitmap refers
     /// to the authenticated root of its descriptor tree, not an assumption
     /// that all allocation bits fit in one record. The real tree/bitmap
@@ -987,6 +999,7 @@ pub mod block {
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct RootCommitment {
         pub layout:Layout,
+        pub profile:Profile,
         pub device:[u8;16],
         pub binding:[u8;32],
         pub key_epoch:u64,
@@ -1025,6 +1038,7 @@ pub mod block {
             out[..8].copy_from_slice(b"SOSOER01");
             out[8..10].copy_from_slice(&SUITE.to_le_bytes());
             out[10]=self.layout as u8;
+            out[11]=self.profile as u8;
             out[16..32].copy_from_slice(&self.device);
             out[32..40].copy_from_slice(&self.key_epoch.to_le_bytes());
             out[40..48].copy_from_slice(&self.generation.to_le_bytes());
@@ -1040,6 +1054,7 @@ pub mod block {
             if bytes.len()!=ROOT_BYTES {return Err(Error::InvalidEnvelope);}
             let root=Self {
                 layout:Layout::decode(bytes[10])?,
+                profile:Profile::decode(bytes[11])?,
                 device:bytes[16..32].try_into().unwrap(),
                 key_epoch:u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
                 generation:u64::from_le_bytes(bytes[40..48].try_into().unwrap()),
@@ -1058,7 +1073,7 @@ pub mod block {
         /// This validates the link, but does not publish an authenticated pin.
         pub fn successor(self, next:Self)->Result<[u8;ROOT_BYTES],Error> {
             let old=self.encode()?;
-            if self.layout!=next.layout || self.device!=next.device || self.binding!=next.binding
+            if self.layout!=next.layout || self.profile!=next.profile || self.device!=next.device || self.binding!=next.binding
                 || self.key_epoch!=next.key_epoch || self.geometry!=next.geometry
                 || self.generation.checked_add(1)!=Some(next.generation)
                 || digest(&old)!=next.previous
@@ -1285,7 +1300,7 @@ pub mod block {
 
             let device=[3;16];
             let binding=[4;32];
-            let old=RootCommitment{layout:Layout::Pairs,device,binding,key_epoch:1,generation:1,geometry:512,
+            let old=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device,binding,key_epoch:1,generation:1,geometry:512,
                 previous:[0;32],tree:RecordRef{physical:2,logical:0,generation:1,digest:[5;32]},
                 bitmap:RecordRef{physical:3,logical:0,generation:1,digest:[6;32]}};
             let old_bytes=old.encode().unwrap();
@@ -1344,7 +1359,7 @@ pub mod block {
             let bitmap=BlockContext{kind:Kind::Bitmap,owner:0,logical:0,physical:43,..tree};
             let tree_bytes=seal_block(&key,tree,&[11;PLAINTEXT_BYTES]).unwrap();
             let bitmap_bytes=seal_block(&key,bitmap,&[22;PLAINTEXT_BYTES]).unwrap();
-            let root=RootCommitment{layout:Layout::Pairs,device:data.device,binding:[6;32],key_epoch:1,generation:7,
+            let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device:data.device,binding:[6;32],key_epoch:1,generation:7,
                 geometry:512,previous:[8;32],
                 tree:RecordRef{physical:tree.physical,logical:tree.logical,
                     generation:tree.generation,digest:digest(&tree_bytes)},
@@ -1377,6 +1392,7 @@ pub mod block {
                 RootCommitment{generation:9,..next},
                 RootCommitment{previous:[1;32],..next},
                 RootCommitment{key_epoch:2,..next},
+                RootCommitment{profile:Profile::Catalog,..next},
                 RootCommitment{geometry:513,..next},
                 RootCommitment{binding:[7;32],..next},
                 RootCommitment{tree:RecordRef{generation:9,..root.tree},..next},
