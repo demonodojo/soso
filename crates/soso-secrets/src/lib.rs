@@ -397,14 +397,15 @@ pub mod custody {
 
     impl BootstrapPin {
         pub fn encode(self) -> Result<[u8;BOOTSTRAP_PIN_BYTES], Error> {
-            if self.binding.context.purpose != Purpose::TpmNvAuth
-                || self.manifest_digest == [0;32] || self.custody_digest == [0;32]
+            if self.manifest_digest == [0;32] || self.custody_digest == [0;32]
             {
                 return Err(Error::InvalidContext);
             }
             let mut out = [0;BOOTSTRAP_PIN_BYTES];
             out[..EPOCH_END].copy_from_slice(&self.binding.prefix()?);
-            out[..8].copy_from_slice(b"SOSOBP01");
+            out[..8].copy_from_slice(match self.binding.context.purpose{
+                Purpose::TpmNvAuth=>b"SOSOBP01",Purpose::DataKey=>b"SOSOBP02",
+            });
             out[EPOCH_END..EPOCH_END+32].copy_from_slice(&self.manifest_digest);
             out[EPOCH_END+32..].copy_from_slice(&self.custody_digest);
             Ok(out)
@@ -418,7 +419,9 @@ pub mod custody {
                         device: bytes[16..32].try_into().unwrap(),
                         recipient: bytes[32..64].try_into().unwrap(),
                         revision: u64::from_le_bytes(bytes[64..72].try_into().unwrap()),
-                        purpose: Purpose::TpmNvAuth,
+                        purpose: match u32::from_le_bytes(bytes[72..76].try_into().unwrap()){
+                            1=>Purpose::TpmNvAuth,2=>Purpose::DataKey,_=>return Err(Error::InvalidContext),
+                        },
                     },
                     provisioning: bytes[HEADER..BINDING_END].try_into().unwrap(),
                     root_epoch: u64::from_le_bytes(bytes[BINDING_END..EPOCH_END].try_into().unwrap()),
@@ -806,6 +809,23 @@ pub mod block {
 
         pub(crate) fn matches_root(&self,root:RootCommitment)->bool {
             self.device==root.device && self.binding==root.binding && self.epoch==root.key_epoch
+        }
+
+        /// Recover a volume data key from the independently current
+        /// durable custody provider. The TPM authValue purpose is never
+        /// accepted as a data key, even with valid hybrid signatures.
+        pub fn from_custody_manager<P:crate::custody::publication::RootProvider,
+            S:crate::custody::publication::CustodySlots>(
+            manager:&mut crate::custody::publication::Manager<'_,P,S>,
+            bundle:&crate::custody::publication::SignedEnvelope<'_>,
+            device:[u8;16],binding:[u8;32],epoch:u64)->Result<Self,Error>
+        {
+            let (pin,secret)=manager.recover(bundle)?;
+            if pin.binding.context.purpose!=Purpose::DataKey
+                || pin.binding.context.device!=device || pin.binding.provisioning!=binding
+                || pin.binding.context.revision!=epoch
+            {return Err(Error::Authentication);}
+            Ok(Self{device,binding,epoch,secret})
         }
 
         /// Transfer for ML-KEM envelope provisioning only. Never persist
