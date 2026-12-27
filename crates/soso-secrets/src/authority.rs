@@ -379,4 +379,193 @@ mod tests {
         assert!(open_authorized(selection,&record,&sig,&envelope,&keys,&mut custody).is_err());
         assert_eq!(custody.calls,2);
     }
+    #[test]
+    fn independent_nv_custody_recovers_both_purposes_and_rejects_rollback(){
+        use crate::{block::DataKey,custody::{self,Root,Binding,BootstrapPin,
+            publication::{Manager,SignedEnvelope,RootProvider}},
+            independent_custody::{Provider,Config,BlockCustodySlots},
+            nv_checkpoint::{self,Domain,BlockSlots,NvDigest},
+            tpm_authority::{Client,Definition,Transport}};
+        use block_dev::MemBlockDevice;
+        use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNv;
+        use hmac::{Hmac,Mac};
+        use sha2::Sha256;
+
+        struct Nv{value:[u8;32],binding:[u8;32]}
+        impl WireNv for Nv{
+            fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+            fn extend_once(&mut self,old:[u8;32],c:[u8;32])->Result<[u8;32],sosofs::FsError>{
+                if old!=self.value{return Err(sosofs::FsError::Io);}
+                let mut input=[0;64];
+                input[..32].copy_from_slice(&old);
+                input[32..].copy_from_slice(&c);
+                self.value=digest(&input);
+                Ok(self.value)
+            }
+        }
+        impl NvDigest for Nv{
+            fn domain(&self)->Domain{Domain::Custody}
+            fn binding(&self)->[u8;32]{self.binding}
+        }
+
+        // Test transport implements only the exact authorized TPM wire
+        // subset. It authenticates every command and response using the
+        // recovered envelope secret; it is not evidence of real hardware.
+        fn hmac(key:&[u8;32],hash:[u8;32],newer:[u8;32],older:[u8;32])->[u8;32]{
+            let mut m=Hmac::<Sha256>::new_from_slice(key).unwrap();
+            m.update(&hash);m.update(&newer);m.update(&older);m.update(&[0]);
+            m.finalize().into_bytes().into()
+        }
+        fn definition()->Definition{
+            let index=0x01501234u32;
+            let attributes=(1u32<<18)|(1<<29)|(1<<2)|0x40;
+            let mut raw=[0;14];
+            raw[..4].copy_from_slice(&index.to_be_bytes());
+            raw[4..6].copy_from_slice(&0x000bu16.to_be_bytes());
+            raw[6..10].copy_from_slice(&attributes.to_be_bytes());
+            raw[12..14].copy_from_slice(&32u16.to_be_bytes());
+            let mut name=[0;34];name[..2].copy_from_slice(&0x000bu16.to_be_bytes());
+            name[2..].copy_from_slice(&digest(&raw));
+            Definition{device:[9;16],tpm_identity:[3;32],domain:Domain::Root,index,name,
+                attributes,policy:Vec::new()}
+        }
+        struct Tpm{definition:Definition,value:[u8;32],nonce:Option<[u8;32]>,sequence:u8}
+        impl Tpm{
+            fn new(d:Definition)->Self{Self{definition:d,value:[23;32],nonce:None,sequence:0}}
+            fn fresh(&mut self)->[u8;32]{self.sequence+=1;[self.sequence;32]}
+        }
+        impl Transport for Tpm{
+            fn exchange(&mut self,cmd:&[u8],out:&mut [u8])->Result<usize,Error>{
+                if cmd.len()<10{return Err(Error::Authentication);}
+                let cc=u32::from_be_bytes(cmd[6..10].try_into().unwrap());
+                let d=&self.definition;
+                let (tag,body)=match cc{
+                    0x169=>{
+                        let mut b=Vec::new();
+                        b.extend_from_slice(&14u16.to_be_bytes());
+                        b.extend_from_slice(&d.index.to_be_bytes());
+                        b.extend_from_slice(&0x000bu16.to_be_bytes());
+                        b.extend_from_slice(&d.attributes.to_be_bytes());
+                        b.extend_from_slice(&[0,0]);
+                        b.extend_from_slice(&32u16.to_be_bytes());
+                        b.extend_from_slice(&34u16.to_be_bytes());
+                        b.extend_from_slice(&d.name);
+                        (0x8001u16,b)
+                    },
+                    0x176=>{
+                        let nonce=self.fresh();self.nonce=Some(nonce);
+                        let mut b=Vec::new();
+                        b.extend_from_slice(&0x02000001u32.to_be_bytes());
+                        b.extend_from_slice(&32u16.to_be_bytes());
+                        b.extend_from_slice(&nonce);
+                        (0x8001,b)
+                    },
+                    0x14e|0x136=>{
+                        let expected_len=if cc==0x14e{99}else{129};
+                        if cmd.len()!=expected_len || cmd[10..14]!=d.index.to_be_bytes()
+                            || cmd[14..18]!=d.index.to_be_bytes() || cmd[60]!=0{
+                            return Err(Error::Authentication);
+                        }
+                        let old=self.nonce.take().ok_or(Error::Authentication)?;
+                        let caller:[u8;32]=cmd[28..60].try_into().unwrap();
+                        let mut cp=Vec::new();
+                        cp.extend_from_slice(&cc.to_be_bytes());
+                        cp.extend_from_slice(&d.name);cp.extend_from_slice(&d.name);
+                        cp.extend_from_slice(&cmd[95..]);
+                        if cmd[63..95]!=hmac(&[42;32],digest(&cp),caller,old){
+                            return Err(Error::Authentication);
+                        }
+                        let mut params=Vec::new();
+                        if cc==0x14e{
+                            if cmd[95..]!=[0,32,0,0]{return Err(Error::Authentication);}
+                            params.extend_from_slice(&32u16.to_be_bytes());
+                            params.extend_from_slice(&self.value);
+                        }else{
+                            if cmd[95..97]!=[0,32]{return Err(Error::Authentication);}
+                            let mut input=[0;64];input[..32].copy_from_slice(&self.value);
+                            input[32..].copy_from_slice(&cmd[97..129]);
+                            self.value=digest(&input);
+                        }
+                        let nonce=self.fresh();
+                        let mut rp=Vec::from([0u8;4]);rp.extend_from_slice(&cc.to_be_bytes());
+                        rp.extend_from_slice(&params);
+                        let mut b=Vec::new();
+                        b.extend_from_slice(&(params.len() as u32).to_be_bytes());
+                        b.extend_from_slice(&params);
+                        b.extend_from_slice(&32u16.to_be_bytes());b.extend_from_slice(&nonce);
+                        b.push(0);b.extend_from_slice(&32u16.to_be_bytes());
+                        b.extend_from_slice(&hmac(&[42;32],digest(&rp),nonce,caller));
+                        (0x8002,b)
+                    },
+                    _=>return Err(Error::Authentication),
+                };
+                let n=10+body.len();
+                if n>out.len(){return Err(Error::Authentication);}
+                out[..2].copy_from_slice(&tag.to_be_bytes());
+                out[2..6].copy_from_slice(&(n as u32).to_be_bytes());
+                out[6..10].fill(0);out[10..n].copy_from_slice(&body);
+                Ok(n)
+            }
+        }
+
+        for purpose in [Purpose::TpmNvAuth,Purpose::DataKey]{
+            let def=definition();
+            let provisioning=if purpose==Purpose::TpmNvAuth{def.binding().unwrap()}else{[12;32]};
+            let seed=[7;SEED_BYTES];
+            let public=crate::public_key(&seed).unwrap();
+            let context=Context{device:[9;16],recipient:digest(&public),revision:1,purpose};
+            let binding=Binding{context,provisioning,root_epoch:1};
+            let envelope=crate::seal(&public,context,&[42;SECRET_BYTES]).unwrap();
+            let manifest=Manifest::for_envelope(context,provisioning,&envelope).unwrap().encode().unwrap();
+            let (signer,sig)=sign(&manifest);
+            let keys=[signer];
+            let bundle=SignedEnvelope{manifest:&manifest,signature:&sig,envelope:&envelope,keys:&keys};
+            let root=Root::import(Zeroizing::new([13;32])).unwrap();
+            let wrapped=custody::seal_seed(&root,binding,&seed).unwrap();
+            let pin=BootstrapPin{binding,manifest_digest:digest(&manifest),custody_digest:digest(&wrapped)};
+            let config=Config{device:context.device,purpose,provisioning,provider_binding:[11;32],
+                initial:[19;32],genesis_pin_digest:digest(&pin.encode().unwrap())};
+            let mut nv=Nv{value:config.initial,binding:config.provider_binding};
+            let mut provider_disk=MemBlockDevice::new(2);
+            let mut seed_disk=MemBlockDevice::new(2);
+            {
+                let mut slots=BlockSlots::new(&mut provider_disk).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Custody,config.provider_binding).unwrap();
+                let mut provider=Provider::new(journal,config,Zeroizing::new([17;32])).unwrap();
+                let mut seeds=BlockCustodySlots::new(&mut seed_disk).unwrap();
+                let mut manager=Manager::new(&mut provider,&mut seeds,context.device,provisioning).unwrap();
+                manager.provision(root,pin,&wrapped,&bundle).unwrap();
+            }
+            assert!(!provider_disk.data().windows(32).any(|w|w==[13;32]));
+            let old_provider=provider_disk.clone();
+            {
+                let mut slots=BlockSlots::new(&mut provider_disk).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Custody,config.provider_binding).unwrap();
+                let mut provider=Provider::new(journal,config,Zeroizing::new([17;32])).unwrap();
+                let mut seeds=BlockCustodySlots::new(&mut seed_disk).unwrap();
+                let mut manager=Manager::new(&mut provider,&mut seeds,context.device,provisioning).unwrap();
+                if purpose==Purpose::TpmNvAuth{
+                    let mut client=Client::from_custody(Tpm::new(def.clone()),def,&mut manager,&bundle).unwrap();
+                    let old=client.read_authenticated().unwrap();
+                    assert_eq!(old,[23;32]);
+                    let c=[31;32];let mut bytes=[0;64];
+                    bytes[..32].copy_from_slice(&old);bytes[32..].copy_from_slice(&c);
+                    assert_eq!(client.extend_once(old,c).unwrap(),digest(&bytes));
+                    assert_eq!(client.read_authenticated().unwrap(),digest(&bytes));
+                }else{
+                    let key=DataKey::from_custody_manager(&mut manager,&bundle,context.device,provisioning,1).unwrap();
+                    assert_eq!(&*key.into_secret(),&[42;32]);
+                }
+                let next=manager.rotate(pin,&bundle).unwrap();
+                assert_eq!(next.binding.root_epoch,2);
+                assert_eq!(&*manager.recover(&bundle).unwrap().1,&[42;32]);
+            }
+            let mut rollback=old_provider;
+            let mut slots=BlockSlots::new(&mut rollback).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Custody,config.provider_binding).unwrap();
+            let mut provider=Provider::new(journal,config,Zeroizing::new([17;32])).unwrap();
+            assert!(provider.current().is_err());
+        }
+    }
+
 }
