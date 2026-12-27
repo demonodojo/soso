@@ -1,0 +1,332 @@
+//! Authenticated global physical reservation ledger for isolated encrypted
+//! volume regions. This is a conservative exclusive-range allocator, NOT
+//! thin provisioning or an integration with soso-storage-pool. A trusted
+//! owner must hold the global pool/device lease for ledger and volume I/O.
+extern crate alloc;
+use alloc::{vec::Vec,collections::BTreeSet};
+use crate::{digest,Error,block::{Layout,Profile,RootCommitment,RootPin,journal::RootAuthority},
+    encrypted_storage::{GenesisAuthority,GenesisRequest,Geometry,GROUP_BLOCKS},
+    encrypted_graph::VerifiedGraph,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
+use block_dev::{Block,BlockDevice,BlockError};
+
+const MAGIC:&[u8;8]=b"SOSOCR01";
+const HEADER:usize=72;
+const ENTRY:usize=88;
+pub const MAX_VOLUMES:usize=(nv_checkpoint::MAX_PAYLOAD-HEADER)/ENTRY;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Pool{
+    pub identity:[u8;32],
+    pub device_blocks:u64,
+    pub start:u64,
+    pub blocks:u64,
+}
+impl Pool{
+    fn end(self)->Result<u64,Error>{
+        let end=self.start.checked_add(self.blocks).ok_or(Error::InvalidContext)?;
+        if self.identity==[0;32] || self.blocks==0 || end>self.device_blocks{
+            return Err(Error::InvalidContext);
+        }
+        Ok(end)
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Reservation{
+    pub device:[u8;16],
+    pub binding:[u8;32],
+    pub key_epoch:u64,
+    pub layout:Layout,
+    pub start:u64,
+    pub blocks:u64,
+    /// Minimum physically reusable 4 KiB blocks kept free throughout CoW.
+    /// No promise of contiguous logical extents or future growth.
+    pub floor:u64,
+}
+impl Reservation{
+    fn validate(self,pool:Pool)->Result<(),Error>{
+        let end=self.start.checked_add(self.blocks).ok_or(Error::InvalidContext)?;
+        let geometry=Geometry::with_layout(self.blocks,self.layout)?;
+        let unit=match self.layout{Layout::Pairs=>2,Layout::Packed=>GROUP_BLOCKS};
+        if self.device==[0;16] || self.binding==[0;32] || self.key_epoch==0
+            || self.start<pool.start || end>pool.end()?
+            || self.floor%unit!=0 || self.floor>geometry.physical_blocks()-2
+        {return Err(Error::InvalidContext);}
+        Ok(())
+    }
+    fn matches_request(self,r:GenesisRequest)->bool{
+        self.device==r.device && self.binding==r.binding && self.key_epoch==r.key_epoch
+            && self.layout==r.layout && self.blocks==r.physical_blocks
+    }
+    fn matches_root(self,r:RootCommitment,physical_blocks:u64)->bool{
+        self.device==r.device && self.binding==r.binding && self.key_epoch==r.key_epoch
+            && self.layout==r.layout && r.profile==Profile::Catalog && self.blocks==physical_blocks
+            && Geometry::with_layout(self.blocks,self.layout).is_ok_and(|g|g.slots()==r.geometry)
+    }
+    fn matches_pin(self,pin:RootPin)->bool{
+        pin.device==self.device && pin.binding==self.binding && pin.key_epoch==self.key_epoch
+            && pin.generation!=0 && pin.digest!=[0;32]
+    }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Registry{pool:Pool,entries:Vec<Reservation>}
+impl Registry{
+    pub fn new(pool:Pool,entries:Vec<Reservation>)->Result<Self,Error>{
+        pool.end()?;
+        if entries.len()>MAX_VOLUMES{return Err(Error::InvalidContext);}
+        let mut previous=None;
+        let mut bindings=BTreeSet::new();
+        let mut ranges=Vec::new();
+        for &e in &entries{
+            e.validate(pool)?;
+            if previous.is_some_and(|p|p>=e.device) || !bindings.insert(e.binding){
+                return Err(Error::InvalidContext);
+            }
+            previous=Some(e.device);
+            ranges.push((e.start,e.start.checked_add(e.blocks).ok_or(Error::InvalidContext)?));
+        }
+        ranges.sort_unstable();
+        let mut end=pool.start;
+        for (start,stop) in ranges{
+            if start<end{return Err(Error::InvalidContext);}
+            end=stop;
+        }
+        Ok(Self{pool,entries})
+    }
+    pub fn entries(&self)->&[Reservation]{&self.entries}
+    pub fn free_unassigned(&self)->u64{self.pool.blocks-self.entries.iter().map(|e|e.blocks).sum::<u64>()}
+    pub fn encode(&self)->Result<Vec<u8>,Error>{
+        Self::new(self.pool,self.entries.clone())?;
+        let mut bytes=alloc::vec![0;HEADER+self.entries.len()*ENTRY];
+        bytes[..8].copy_from_slice(MAGIC);
+        bytes[8..40].copy_from_slice(&self.pool.identity);
+        bytes[40..48].copy_from_slice(&self.pool.device_blocks.to_le_bytes());
+        bytes[48..56].copy_from_slice(&self.pool.start.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.pool.blocks.to_le_bytes());
+        bytes[64..68].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (i,e) in self.entries.iter().enumerate(){
+            let b=&mut bytes[HEADER+i*ENTRY..HEADER+(i+1)*ENTRY];
+            b[..16].copy_from_slice(&e.device);
+            b[16..48].copy_from_slice(&e.binding);
+            b[48..56].copy_from_slice(&e.key_epoch.to_le_bytes());
+            b[56..64].copy_from_slice(&e.start.to_le_bytes());
+            b[64..72].copy_from_slice(&e.blocks.to_le_bytes());
+            b[72..80].copy_from_slice(&e.floor.to_le_bytes());
+            b[80]=e.layout as u8;
+        }
+        Ok(bytes)
+    }
+    pub fn decode(pool:Pool,bytes:&[u8])->Result<Self,Error>{
+        if bytes.len()<HEADER || bytes.len()>nv_checkpoint::MAX_PAYLOAD{return Err(Error::InvalidEnvelope);}
+        let count=u32::from_le_bytes(bytes[64..68].try_into().unwrap()) as usize;
+        if count>MAX_VOLUMES || bytes.len()!=HEADER+count*ENTRY{return Err(Error::InvalidEnvelope);}
+        let mut entries=Vec::new();
+        entries.try_reserve_exact(count).map_err(|_|Error::InvalidContext)?;
+        for b in bytes[HEADER..].chunks_exact(ENTRY){
+            entries.push(Reservation{
+                device:b[..16].try_into().unwrap(),binding:b[16..48].try_into().unwrap(),
+                key_epoch:u64::from_le_bytes(b[48..56].try_into().unwrap()),
+                start:u64::from_le_bytes(b[56..64].try_into().unwrap()),
+                blocks:u64::from_le_bytes(b[64..72].try_into().unwrap()),
+                floor:u64::from_le_bytes(b[72..80].try_into().unwrap()),
+                layout:Layout::decode(b[80])?,
+            });
+        }
+        let registry=Self::new(pool,entries)?;
+        if registry.encode()?.as_slice()!=bytes{return Err(Error::InvalidEnvelope);}
+        Ok(registry)
+    }
+}
+
+/// A verified grant is bound to the exact authenticated ledger revision.
+/// It is not by itself a lease: the trusted caller must hold the exclusive
+/// global pool lease and prevent concurrent raw access to the regions.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Grant{pool:Pool,revision:u64,reservation:Reservation}
+impl Grant{
+    pub fn reservation(self)->Reservation{self.reservation}
+    pub fn revision(self)->u64{self.revision}
+}
+
+pub struct Ledger<'a,N,S>{journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool}
+impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
+    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool)->Result<Self,Error>{
+        pool.end()?;
+        if journal.domain()!=Domain::Capacity{return Err(Error::InvalidContext);}
+        Ok(Self{journal,pool})
+    }
+    fn current(&mut self)->Result<(Checkpoint,Registry),Error>{
+        let c=self.journal.current()?;
+        let r=Registry::decode(self.pool,&c.payload)?;
+        Ok((c,r))
+    }
+    /// Explicit initialization with independently authorized exact registry.
+    pub fn initialize(&mut self,initial:[u8;32],authorized_digest:[u8;32],registry:&Registry)
+        ->Result<(),Error>
+    {
+        let payload=registry.encode()?;
+        if registry.pool!=self.pool || digest(&payload)!=authorized_digest{
+            return Err(Error::Authentication);
+        }
+        self.journal.initialize(initial,&Checkpoint{revision:1,payload})
+    }
+    pub fn grant(&mut self,device:[u8;16])->Result<Grant,Error>{
+        let (c,r)=self.current()?;
+        let reservation=*r.entries.iter().find(|e|e.device==device).ok_or(Error::Authentication)?;
+        Ok(Grant{pool:self.pool,revision:c.revision,reservation})
+    }
+    fn verify_grant(&mut self,grant:Grant)->Result<(),Error>{
+        if self.grant(grant.reservation.device)?!=grant{return Err(Error::Authentication);}
+        Ok(())
+    }
+    /// Administrative, serialized registration. Existing regions cannot
+    /// be removed, resized, rebound or recycled by this interface.
+    pub fn register(&mut self,expected_revision:u64,entry:Reservation)->Result<(),Error>{
+        let (old,mut registry)=self.current()?;
+        if old.revision!=expected_revision{return Err(Error::Authentication);}
+        registry.entries.push(entry);
+        registry.entries.sort_by_key(|e|e.device);
+        let registry=Registry::new(self.pool,registry.entries)?;
+        let next=Checkpoint{revision:old.revision.checked_add(1).ok_or(Error::InvalidContext)?,
+            payload:registry.encode()?};
+        self.journal.compare_exchange(&old,&next)
+    }
+    /// Only the trusted administrative owner may change a floor.
+    /// Read the independent current root and verify actual available
+    /// group capacity, not a caller-supplied free-space count.
+    pub fn change_floor(&mut self,grant:Grant,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,floor:u64)->Result<(),Error>
+    {
+        self.verify_grant(grant)?;
+        let pin=authority.current()?;
+        let root=graph.root();
+        let r=grant.reservation;
+        if !r.matches_root(root,r.blocks) || !r.matches_pin(pin)
+            || pin.generation!=root.generation || pin.digest!=digest(&root.encode()?)
+        {return Err(Error::Authentication);}
+        let geometry=Geometry::with_layout(r.blocks,r.layout)?;
+        if floor>geometry.capacity(graph)?.allocatable_physical_blocks{return Err(Error::InvalidContext);}
+        let (old,mut registry)=self.current()?;
+        if old.revision!=grant.revision{return Err(Error::Authentication);}
+        let entry=registry.entries.iter_mut().find(|e|e.device==r.device).ok_or(Error::Authentication)?;
+        entry.floor=floor;
+        let next=Checkpoint{revision:old.revision.checked_add(1).ok_or(Error::InvalidContext)?,
+            payload:registry.encode()?};
+        self.journal.compare_exchange(&old,&next)
+    }
+}
+
+/// Bounded physical slice of the independently identified pool. Never
+/// exposes a neighbouring volume; caller owns the physical device lease.
+pub struct VolumeDevice<'a,D>{device:&'a mut D,grant:Grant}
+impl<'a,D:BlockDevice> VolumeDevice<'a,D>{
+    pub fn new(device:&'a mut D,grant:Grant)->Result<Self,Error>{
+        grant.reservation.validate(grant.pool)?;
+        if device.block_count()!=grant.pool.device_blocks{return Err(Error::InvalidContext);}
+        Ok(Self{device,grant})
+    }
+    fn translate(&self,block:u64)->Result<u64,BlockError>{
+        if self.device.block_count()!=self.grant.pool.device_blocks
+            || block>=self.grant.reservation.blocks{return Err(BlockError::OutOfRange);}
+        self.grant.reservation.start.checked_add(block).ok_or(BlockError::OutOfRange)
+    }
+}
+impl<D:BlockDevice> BlockDevice for VolumeDevice<'_,D>{
+    fn block_count(&self)->u64{self.grant.reservation.blocks}
+    fn read_block(&mut self,block:u64,out:&mut Block)->Result<(),BlockError>{
+        let physical=self.translate(block)?;
+        self.device.invalidate_block(physical);
+        self.device.read_block(physical,out)
+    }
+    fn write_block(&mut self,block:u64,bytes:&Block)->Result<(),BlockError>{
+        let physical=self.translate(block)?;
+        self.device.write_block(physical,bytes)?;
+        self.device.invalidate_block(physical);
+        Ok(())
+    }
+    fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    fn last_read_cached(&self)->bool{self.device.last_read_cached()}
+    fn invalidate_block(&mut self,block:u64){
+        if let Ok(physical)=self.translate(block){self.device.invalidate_block(physical);}
+    }
+    fn invalidate_all(&mut self){self.device.invalidate_all();}
+}
+
+/// Combine independent data-root and capacity authorities. The same
+/// exclusive pool lease must cover both journals and all volume I/O.
+/// Any ledger revision change invalidates this lease, even for an
+/// unrelated volume. Reacquire from the independently current registry.
+pub struct ReservedAuthority<'a,'j,A,N,S>{
+    root:&'a mut A,ledger:&'a mut Ledger<'j,N,S>,grant:Grant,
+}
+impl<'a,'j,A:RootAuthority,N:NvDigest,S:Slots> ReservedAuthority<'a,'j,A,N,S>{
+    pub fn new(root:&'a mut A,ledger:&'a mut Ledger<'j,N,S>,grant:Grant)->Result<Self,Error>{
+        ledger.verify_grant(grant)?;
+        Ok(Self{root,ledger,grant})
+    }
+    fn check(&mut self)->Result<Reservation,Error>{
+        self.ledger.verify_grant(self.grant)?;
+        Ok(self.grant.reservation)
+    }
+}
+impl<A:RootAuthority,N:NvDigest,S:Slots> RootAuthority for ReservedAuthority<'_,'_,A,N,S>{
+    fn current(&mut self)->Result<RootPin,Error>{
+        let r=self.check()?;
+        let pin=self.root.current()?;
+        if !r.matches_pin(pin){return Err(Error::Authentication);}
+        Ok(pin)
+    }
+    fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+        let r=self.check()?;
+        if !r.matches_pin(old) || !r.matches_pin(next){return Err(Error::Authentication);}
+        self.root.compare_exchange(old,next)
+    }
+    fn physical_floor(&mut self,root:RootCommitment,physical_blocks:u64)->Result<u64,Error>{
+        let r=self.check()?;
+        if !r.matches_root(root,physical_blocks){return Err(Error::Authentication);}
+        Ok(r.floor)
+    }
+}
+impl<A:GenesisAuthority,N:NvDigest,S:Slots> GenesisAuthority for ReservedAuthority<'_,'_,A,N,S>{
+    fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
+        if !self.check()?.matches_request(request){return Err(Error::Authentication);}
+        self.root.authorize_empty(request)
+    }
+    fn genesis_floor(&mut self,request:GenesisRequest)->Result<u64,Error>{
+        let r=self.check()?;
+        if !r.matches_request(request){return Err(Error::Authentication);}
+        Ok(r.floor)
+    }
+    fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>{
+        let r=self.check()?;
+        if !r.matches_request(request) || !r.matches_pin(pin){return Err(Error::Authentication);}
+        self.root.initialize(request,pin)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn pool()->Pool{Pool{identity:[8;32],device_blocks:128,start:2,blocks:120}}
+    fn entry(id:u8,start:u64,blocks:u64,floor:u64)->Reservation{
+        Reservation{device:[id;16],binding:[id;32],key_epoch:1,layout:Layout::Pairs,start,blocks,floor}
+    }
+    #[test]
+    fn registry_rejects_overcommit_overlap_duplicates_and_noncanonical_bytes(){
+        let pool=pool();
+        let a=entry(1,2,60,8);
+        let b=entry(2,62,60,12);
+        let r=Registry::new(pool,alloc::vec![a,b]).unwrap();
+        assert_eq!(r.free_unassigned(),0);
+        let bytes=r.encode().unwrap();
+        assert_eq!(Registry::decode(pool,&bytes).unwrap(),r);
+        assert!(Registry::new(pool,alloc::vec![a,entry(2,60,60,0)]).is_err());
+        assert!(Registry::new(pool,alloc::vec![a,entry(2,62,62,0)]).is_err());
+        assert!(Registry::new(pool,alloc::vec![a,entry(1,62,60,0)]).is_err());
+        assert!(Registry::new(pool,alloc::vec![entry(1,2,60,59)]).is_err());
+        let mut bad=bytes.clone();bad[HEADER+81]=1;
+        assert!(Registry::decode(pool,&bad).is_err());
+        assert!(Registry::decode(Pool{identity:[9;32],..pool},&bytes).is_err());
+    }
+}
