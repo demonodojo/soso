@@ -1046,6 +1046,69 @@ mod tests {
         layout::InodePermissions{uid:0,gid:0,mode:0o755}
     }
 
+    /// Sparse test device: exercise a large geometry without allocating
+    /// hundreds of MiB just to hold the unused zero blocks.
+    struct SparseTestDevice{
+        blocks:u64,
+        written:BTreeMap<u64,Block>,
+    }
+    impl BlockDevice for SparseTestDevice{
+        fn block_count(&self)->u64{self.blocks}
+        fn read_block(&mut self,block:u64,buf:&mut Block)->Result<(),BlockError>{
+            if block>=self.blocks{return Err(BlockError::OutOfRange);}
+            if let Some(b)=self.written.get(&block){*buf=*b;}else{buf.fill(0);}
+            Ok(())
+        }
+        fn write_block(&mut self,block:u64,buf:&Block)->Result<(),BlockError>{
+            if block>=self.blocks{return Err(BlockError::OutOfRange);}
+            self.written.insert(block,*buf);
+            Ok(())
+        }
+        fn flush(&mut self)->Result<(),BlockError>{Ok(())}
+    }
+
+    #[test]
+    fn catalog_multileaf_bitmap_genesis_and_write_cross_previous_geometry_limit(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let leaf=encrypted_graph::BITS_PER_LEAF;
+            let blocks=match layout{
+                Layout::Pairs=>2+2*(leaf-1),
+                Layout::Packed=>2+GROUP_BLOCKS*(leaf-1).div_ceil(RECORDS_PER_GROUP),
+            };
+            let geometry=Geometry::with_layout(blocks,layout).unwrap();
+            assert!(geometry.slots()>leaf);
+            let mut device=SparseTestDevice{blocks,written:BTreeMap::new()};
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,
+                geometry.slots(),root_permissions()).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,geometry.slots()).unwrap();
+            assert_eq!(graph.occupied_slots(),6); // two root slots, tree, two bitmap leaves, bitmap root
+            assert_eq!(graph.references().values().filter(|c|c.kind==block::Kind::Bitmap).count(),3);
+            let (ino,next)=storage.create_catalog_file(&mut authority,&key,1,"large-volume",
+                root_permissions(),1,b"content",geometry.slots(),0).unwrap();
+            assert_eq!(next.generation,pin.generation+1);
+            drop(storage);
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,geometry.slots()).unwrap();
+            assert_eq!(graph.occupied_slots(),7);
+            assert_eq!(graph.next_inode(),Some(3));
+            let mut out=[0;7];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),7);
+            assert_eq!(&out,b"content");
+            let second_leaf=graph.references().values().find(|c|
+                c.kind==block::Kind::Bitmap && c.record.logical==2).unwrap().record;
+            drop(storage);
+            // A corrupt second bitmap leaf must not be silently ignored.
+            let physical=geometry.record_start(second_leaf.physical).unwrap();
+            device.written.get_mut(&physical).unwrap()[0]^=1;
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            assert!(storage.verify_current(&key,geometry.slots()).is_err());
+        }
+    }
+
     #[test]
     fn catalog_genesis_requires_blank_media_and_consumes_independent_authorization(){
         for layout in [Layout::Pairs,Layout::Packed]{
