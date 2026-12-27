@@ -7,6 +7,7 @@ use super::*;
 use alloc::boxed::Box;
 mod layers;
 pub use layers::Layers;
+pub mod handles;
 
 // Private object-safe adapter: only the verified ReadView can be
 // installed. Different devices and authorities need not share a type.
@@ -166,6 +167,18 @@ impl<'a> Namespace<'a>{
     fn ready(&mut self)->Result<()>{
         if !self.sealed{return Err(ViewError::Denied);}
         self.check()
+    }
+
+    // Directory-relative capabilities require SEARCH on the directory
+    // itself, not just its ancestors. Used by the descriptor adapter.
+    fn searchable_directory(&mut self,path:&str)->Result<()>{
+        let result=(||{
+            self.ready()?;
+            let (i,len)=self.route(path)?;
+            let suffix=if len==path.len(){"/"}else{&path[len..]};
+            self.mounts[i].catalog.searchable_directory(suffix)
+        })();
+        self.finish(result)
     }
 
     pub fn stat(&mut self,path:&str)->Result<Stat>{
