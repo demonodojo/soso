@@ -782,6 +782,10 @@ impl Manifiesto {
                     agregar_volumen(&mut volumenes, v)?;
                     volumenes_ro.push(volumenes.last().unwrap().0.clone());
                 }
+                // Never ignore security requests even on older manifest versions.
+                "encrypted_mount" | "v12_encrypted_mount" | "physical_reserve" | "custody_key" => {
+                    return Err("cifrado o reserva física todavía no soportados".into());
+                }
                 // A security-sensitive format must reject unknown fields.
                 _ if cabecera == Some(MAGIC4) || cabecera == Some(MAGIC5) => return Err(format!("clave no admitida en v4: {k}")),
                 // Claves de fases posteriores: se ignoran para que un
