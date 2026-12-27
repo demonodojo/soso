@@ -1,5 +1,5 @@
 //! Offline encrypted catalog transactions. This deliberately rebuilds the
-//! entire metadata index and a single bitmap leaf; it is not a kernel
+//! entire metadata index and multilevel bitmap; it is not a kernel
 //! filesystem writer, an efficient incremental B+ update, or a DAC API.
 use super::*;
 
@@ -31,7 +31,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         self.check()?;
         if self.root_staged || !self.staged.is_empty()
             || self.active.profile!=Profile::Catalog
-            || self.active.geometry>encrypted_graph::BITS_PER_LEAF
         {return Err(Error::InvalidContext);}
         let graph=self.verify_current(key,max_slots)?;
         self.check_catalog(authority,&graph,key)?;
@@ -124,8 +123,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=content.len().div_ceil(BLOCK_SIZE);
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
+        let bitmap_count=bitmap_tree::node_count(old.geometry)?;
         let count=data_count.checked_add(tree_nodes(item_count)?)
-            .and_then(|n|n.checked_add(1)).ok_or(Error::InvalidContext)?;
+            .and_then(|n|n.checked_add(bitmap_count)).ok_or(Error::InvalidContext)?;
         let plan=self.plan_free_records(authority,graph,count,min_remaining_physical)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
@@ -139,15 +139,13 @@ impl<D:BlockDevice> Storage<'_,D>{
         items.sort_by_key(|i|i.key);
         encrypted_catalog::validate_namespace(&items,old.geometry,generation,next_inode)
             .map_err(|_|Error::InvalidEnvelope)?;
-        let mut bits=alloc::vec![0u8;old.geometry.div_ceil(8) as usize];
-        bits[0]=3;
+        let mut occupied=BTreeSet::new();
+        occupied.insert(0);
+        occupied.insert(1);
         for item in &items{
-            if let Value::Extent(r)=&item.value{
-                bits[(r.slot/8) as usize]|=1u8<<(r.slot%8);
-            }
+            if let Value::Extent(r)=&item.value{occupied.insert(r.slot);}
         }
-        for &slot in &plan.slots{bits[(slot/8) as usize]|=1u8<<(slot%8);}
-        let bitmap_plain=encrypted_graph::encode_bitmap_leaf(0,old.geometry,&bits)?;
+        occupied.extend(plan.slots.iter().copied());
 
         for (index,chunk) in content.chunks(BLOCK_SIZE).enumerate(){
             let slot=plan.slots[index];
@@ -163,10 +161,12 @@ impl<D:BlockDevice> Storage<'_,D>{
         }
         let mut slots=plan.slots.iter().copied().skip(data_count);
         let tree=self.rebuild_catalog_tree(authority,graph,key,&items,next_inode,&mut slots)?;
-        let bitmap=self.stage(authority,graph,key,BlockContext{device:old.device,key_epoch:old.key_epoch,
-            generation,physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical:0,
-            kind:block::Kind::Bitmap},&bitmap_plain)?;
-        if slots.next().is_some(){return Err(Error::InvalidContext);}
+        let bitmap_slots=&plan.slots[count-bitmap_count..];
+        if slots.ne(bitmap_slots.iter().copied()){return Err(Error::InvalidContext);}
+        let bitmap=bitmap_tree::build(old.geometry,generation,&occupied,bitmap_slots,
+            |physical,logical,plain|self.stage(authority,graph,key,BlockContext{
+                device:old.device,key_epoch:old.key_epoch,generation,physical,
+                owner:0,logical,kind:block::Kind::Bitmap},plain))?;
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
         self.publish(authority,key,graph,pin,next,max_slots)
