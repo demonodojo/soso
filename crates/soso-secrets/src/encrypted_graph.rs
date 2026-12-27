@@ -250,9 +250,17 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
             if expected_level.is_some_and(|l|l!=0){return Err(Error::InvalidEnvelope);}
             let (start,count)=decode_bitmap_leaf(&plain,root.geometry)?;
             if !ranges.insert(start){return Err(Error::Authentication);}
-            for i in 0..count {
-                if plain[BITMAP_HEADER+(i/8) as usize] & (1u8<<(i%8))!=0 {
-                    bitmap.insert(start+i);
+            // The canonical codec already rejected trailing out-of-range
+            // bits. Scan bytes and visit set bits only: sparse volumes
+            // do not need an iteration for every unused record slot.
+            let len=count.div_ceil(8) as usize;
+            for (index,&byte) in plain[BITMAP_HEADER..BITMAP_HEADER+len].iter().enumerate(){
+                let mut bits=byte;
+                while bits!=0{
+                    let bit=bits.trailing_zeros() as u64;
+                    let slot=start+(index as u64)*8+bit;
+                    bitmap.insert(slot);
+                    bits&=bits-1;
                 }
             }
         } else {
