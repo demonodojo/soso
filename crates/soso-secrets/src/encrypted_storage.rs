@@ -181,6 +181,7 @@ pub struct GenesisRequest {
 /// based on disk contents or infer that a missing pin means "new volume".
 pub trait GenesisAuthority:RootAuthority {
     fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>;
+    fn genesis_floor(&mut self,_request:GenesisRequest)->Result<u64,Error>{Err(Error::Authentication)}
     fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>;
 }
 
@@ -229,6 +230,10 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
         generation:1,digest:digest(&bytes)};
     authority.authorize_empty(request)?;
+    let floor=authority.genesis_floor(request)?;
+    if floor>geometry.physical_blocks()-2-geometry.physical_cost(records)?{
+        return Err(Error::InvalidContext);
+    }
 
     // No writes until every block is known zero; a zero superblock alone
     // is not evidence that the volume is safe to initialize.
@@ -238,6 +243,7 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
         }
     }
     authority.authorize_empty(request)?;
+    if authority.genesis_floor(request)?!=floor{return Err(Error::Authentication);}
     if device.block_count()!=geometry.physical_blocks(){return Err(Error::Authentication);}
     // First persist an incompatible marker in the inactive root slot.
     // Even an interrupted genesis must not invite legacy auto-format.
@@ -291,7 +297,10 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     pub fn attach_current(device:&'a mut D,authority:&mut impl RootAuthority)
         ->Result<Self,Error>
     {
-        Self::attach(device,authority.current()?)
+        let storage=Self::attach(device,authority.current()?)?;
+        let floor=authority.physical_floor(storage.active,storage.geometry.physical_blocks())?;
+        if floor>storage.geometry.physical_blocks()-2{return Err(Error::InvalidContext);}
+        Ok(storage)
     }
 
     /// Internal read-only selection helper. The caller must acquire the
@@ -529,6 +538,22 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         result
     }
 
+    fn enforce_floor(&self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        extra_group:Option<u64>)->Result<u64,Error>
+    {
+        if graph.root()!=self.active{return Err(Error::Authentication);}
+        let floor=authority.physical_floor(self.active,self.geometry.physical_blocks())?;
+        let mut staged=BTreeSet::new();
+        for &slot in self.staged.keys(){staged.insert(self.geometry.group(slot)?);}
+        if let Some(group)=extra_group{staged.insert(group);}
+        let group_cost=match self.geometry.layout(){Layout::Pairs=>2,Layout::Packed=>GROUP_BLOCKS};
+        let cost=(staged.len() as u64).checked_mul(group_cost).ok_or(Error::InvalidContext)?;
+        let remaining=self.geometry.capacity(graph)?.allocatable_physical_blocks
+            .checked_sub(cost).ok_or(Error::Authentication)?;
+        if remaining<floor{return Err(Error::InvalidContext);}
+        Ok(floor)
+    }
+
     /// Plan free record slots without writing or reserving them.
     /// The caller must retain the exclusive authority lease. Existing
     /// staged groups are charged in full; their remaining slots can be
@@ -543,6 +568,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             self.fenced=true;
             return Err(Error::Authentication);
         }
+        let min_remaining_physical=min_remaining_physical.max(self.enforce_floor(authority,graph,None)?);
         let geometry=self.geometry;
         let (per,physical)=match geometry.layout(){
             Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)
@@ -609,6 +635,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                     if self.geometry.group(slot)?==group{return Err(Error::Authentication);}
                 }
             }
+            self.enforce_floor(authority,graph,Some(group))?;
             let bytes=block::seal_block(key,context,plain)?;
             let record=RecordRef{physical:context.physical,logical:context.logical,
                 generation:context.generation,digest:digest(&bytes)};
@@ -638,11 +665,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             // Reverify current ownership at the publication boundary.
             let fresh=self.verify_current(key,max_slots)?;
             if fresh.references()!=previous.references(){return Err(Error::Authentication);}
+            let floor=self.enforce_floor(authority,&fresh,None)?;
             let mut io=JournalStorage(&mut *self);
             let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
             journal.publish(expected,next,|io,root|{
                 let storage=&mut *io.0;
                 let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                if storage.geometry.capacity(&candidate)?.allocatable_physical_blocks<floor{
+                    return Err(Error::InvalidContext);
+                }
                 // The inode allocator high-water mark cannot move backwards.
                 // A deleted inode below it must not be reintroduced by a
                 // subsequent generation, even with a valid AEAD tag.
@@ -775,6 +806,7 @@ mod tests {
 
     struct Authority { pin:RootPin,fail:u8 }
     impl RootAuthority for Authority {
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
         fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
         fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
             if old!=self.pin || self.fail==1{return Err(Error::Authentication);}
@@ -1013,6 +1045,7 @@ mod tests {
         fail:u8,
     }
     impl RootAuthority for FreshAuthority{
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
         fn current(&mut self)->Result<RootPin,Error>{self.current.ok_or(Error::Authentication)}
         fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
             if self.current!=Some(old){return Err(Error::Authentication);}
@@ -1021,6 +1054,7 @@ mod tests {
         }
     }
     impl GenesisAuthority for FreshAuthority{
+        fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
         fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
             if self.request!=request || !self.authorized || self.current.is_some(){
                 return Err(Error::Authentication);
