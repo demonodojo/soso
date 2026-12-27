@@ -1,11 +1,13 @@
 //! Authenticated reference graph for the experimental encrypted layout.
-//! Not the SosoFS B+ tree item encoding yet. The walker authenticates all
+//! Profile::Catalog also validates the SosoFS B+ index and namespace.
+//! The walker authenticates all
 //! reachable records before a mount/allocator can use their information.
 extern crate alloc;
 use alloc::{collections::{BTreeMap,BTreeSet}, vec::Vec};
-use crate::{block::{self, BlockContext, DataKey, Kind, RecordRef, RootCommitment},
+use crate::{block::{self, BlockContext, DataKey, Kind, Profile, RecordRef, RootCommitment},
     encrypted_storage::Storage, Error};
 use block_dev::BlockDevice;
+use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{Key,FT_SYMLINK}};
 
 const NODE_MAGIC:&[u8;8]=b"SOSOEN01";
 const BITMAP_MAGIC:&[u8;8]=b"SOSOEA01";
@@ -135,6 +137,8 @@ pub struct VerifiedGraph {
     root:RootCommitment,
     occupied:BTreeSet<u64>,
     references:BTreeMap<u64,Child>,
+    next_inode:Option<u64>,
+    inodes:BTreeSet<u64>,
 }
 
 impl VerifiedGraph {
@@ -143,9 +147,20 @@ impl VerifiedGraph {
     pub fn occupied_slots(&self)->u64{self.occupied.len() as u64}
     pub fn free_records(&self)->u64{self.root.geometry-self.occupied_slots()}
     pub(crate) fn references(&self)->&BTreeMap<u64,Child>{&self.references}
+    pub fn next_inode(&self)->Option<u64>{self.next_inode}
+    pub(crate) fn inodes(&self)->&BTreeSet<u64>{&self.inodes}
 }
 
-struct Pending { child:Child, expected_level:Option<u8>, parent_generation:u64 }
+struct Pending {
+    child:Child, expected_level:Option<u8>, parent_generation:u64,
+    lower:Option<Key>,upper:Option<Key>,is_root:bool,
+}
+
+fn pending_ref(child:Child,expected_level:Option<u8>,parent_generation:u64)->Pending{
+    Pending{child,expected_level,parent_generation,lower:None,upper:None,is_root:false}
+}
+
+fn catalog_error(_:encrypted_catalog::Error)->Error{Error::InvalidEnvelope}
 
 /// The caller supplies the independently selected root (or authorized
 /// prospective root). Verify every record and reject cycles, aliasing,
@@ -168,11 +183,13 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
     let mut bitmap=BTreeSet::new();
     let mut ranges=BTreeSet::new();
     let mut pending=Vec::new();
+    let mut catalog_items:Vec<Item>=Vec::new();
+    let mut next_inode=None;
     for (kind,record) in [(Kind::Tree,root.tree),(Kind::Bitmap,root.bitmap)] {
         pending.push(Pending{child:Child{kind,owner:0,record},
-            expected_level:None,parent_generation:root.generation});
+            expected_level:None,parent_generation:root.generation,lower:None,upper:None,is_root:true});
     }
-    while let Some(Pending{child:c,expected_level,parent_generation})=pending.pop() {
+    while let Some(Pending{child:c,expected_level,parent_generation,lower,upper,is_root})=pending.pop() {
         let r=c.record;
         if r.physical<2 || r.physical>=root.geometry || r.generation==0
             || r.generation>parent_generation || r.digest==[0;32]
@@ -185,6 +202,48 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
         let plain=block::open_block(key,context,r.digest,&bytes)?;
         if c.kind==Kind::Data {
             if expected_level.is_some(){return Err(Error::InvalidEnvelope);}
+            continue;
+        }
+        if c.kind==Kind::Tree && root.profile==Profile::Catalog {
+            let (node,high_water)=encrypted_catalog::decode_node(&plain,root.geometry,r.generation,is_root)
+                .map_err(catalog_error)?;
+            if is_root {next_inode=high_water;}
+            match node {
+                Node::Leaf(items)=>{
+                    if expected_level.is_some_and(|l|l!=0){return Err(Error::InvalidEnvelope);}
+                    let first=items.first().ok_or(Error::InvalidEnvelope)?.key;
+                    let last=items.last().ok_or(Error::InvalidEnvelope)?.key;
+                    if lower.is_some_and(|k|first<=k) || upper.is_some_and(|k|last!=k)
+                        || catalog_items.last().is_some_and(|i|i.key>=first)
+                    {return Err(Error::Authentication);}
+                    for item in &items{
+                        if let Value::Extent(extent)=&item.value{
+                            let child=Child{kind:Kind::Data,owner:item.key.inode,
+                                record:RecordRef{physical:extent.slot,generation:extent.generation,
+                                    logical:item.key.offset/block::PLAINTEXT_BYTES as u64,digest:extent.digest}};
+                            if pending.len() as u64>=root.geometry{return Err(Error::InvalidContext);}
+                            pending.push(pending_ref(child,None,r.generation));
+                        }
+                    }
+                    catalog_items.extend(items);
+                },
+                Node::Branch{level,children}=>{
+                    if expected_level.is_some_and(|l|l!=level)
+                        || upper.is_some_and(|k|children.last().map(|c|c.upper)!=Some(k))
+                        || lower.is_some_and(|k|children.first().is_none_or(|c|c.upper<=k))
+                    {return Err(Error::Authentication);}
+                    // Stack order is reversed to visit leaves in B+ order.
+                    for (i,child) in children.iter().enumerate().rev(){
+                        if pending.len() as u64>=root.geometry{return Err(Error::InvalidContext);}
+                        let lower=if i==0{lower}else{Some(children[i-1].upper)};
+                        pending.push(Pending{child:Child{kind:Kind::Tree,owner:0,
+                            record:RecordRef{physical:child.record.slot,generation:child.record.generation,
+                                logical:child.logical,digest:child.record.digest}},
+                            expected_level:Some(level-1),parent_generation:r.generation,
+                            lower,upper:Some(child.upper),is_root:false});
+                    }
+                },
+            }
             continue;
         }
         if c.kind==Kind::Bitmap && &plain[..8]==BITMAP_MAGIC {
@@ -205,12 +264,44 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
                 // Bound pending references even for a graph of malicious
                 // repeated children before they are visited.
                 if pending.len() as u64>=root.geometry{return Err(Error::InvalidContext);}
-                pending.push(Pending{child,expected_level:child_level,parent_generation:r.generation});
+                pending.push(pending_ref(child,child_level,r.generation));
             }
         }
     }
     if ranges.len() as u64!=root.geometry.div_ceil(BITS_PER_LEAF)
         || bitmap!=occupied
     {return Err(Error::Authentication);}
-    Ok(VerifiedGraph{root,occupied,references})
+    let mut inodes=BTreeSet::new();
+    if root.profile==Profile::Catalog {
+        encrypted_catalog::validate_namespace(&catalog_items,root.geometry,root.generation,
+            next_inode.ok_or(Error::Authentication)?).map_err(catalog_error)?;
+        let mut metadata=BTreeMap::new();
+        for item in &catalog_items {
+            if let Value::Inode{file_type,size,..}=&item.value{
+                inodes.insert(item.key.inode);
+                metadata.insert(item.key.inode,(*file_type,*size));
+            }
+        }
+        // Verify the canonical last-block padding and symlink bytes after
+        // the complete inode namespace has been validated. Avoid keeping
+        // decrypted file contents in the graph or in long-lived buffers.
+        for item in &catalog_items {
+            if let Value::Extent(extent)=&item.value{
+                let &(kind,size)=metadata.get(&item.key.inode).ok_or(Error::Authentication)?;
+                let used=(size-item.key.offset).min(block::PLAINTEXT_BYTES as u64) as usize;
+                if kind==FT_SYMLINK || used<block::PLAINTEXT_BYTES{
+                    let bytes=storage.read_record(extent.slot)?;
+                    let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
+                        generation:extent.generation,physical:extent.slot,owner:item.key.inode,
+                        logical:item.key.offset/block::PLAINTEXT_BYTES as u64,kind:Kind::Data};
+                    let plain=block::open_block(key,context,extent.digest,&bytes)?;
+                    if plain[used..].iter().any(|&v|v!=0)
+                        || (kind==FT_SYMLINK && (plain[..used].contains(&0)
+                            || core::str::from_utf8(&plain[..used]).is_err()))
+                    {return Err(Error::InvalidEnvelope);}
+                }
+            }
+        }
+    }
+    Ok(VerifiedGraph{root,occupied,references,next_inode,inodes})
 }
