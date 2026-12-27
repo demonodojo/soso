@@ -24,6 +24,52 @@ fn branch_child(upper:Key,record:RecordRef)->encrypted_catalog::BranchChild{
             generation:record.generation,digest:record.digest}}
 }
 
+fn check_name(name:&str)->Result<(),Error>{
+    if name.is_empty() || name.len()>layout::NAME_MAX || name=="." || name==".."
+        || name.as_bytes().contains(&0) || name.as_bytes().contains(&b'/')
+    {return Err(Error::InvalidContext);}
+    Ok(())
+}
+
+fn inode_index(items:&[Item],ino:u64)->Result<usize,Error>{
+    items.binary_search_by_key(&Key::inode(ino),|i|i.key).map_err(|_|Error::InvalidContext)
+}
+
+fn require_dir(items:&[Item],ino:u64)->Result<(),Error>{
+    if !matches!(&items[inode_index(items,ino)?].value,
+        Value::Inode{file_type:layout::FT_DIR,..})
+    {return Err(Error::InvalidContext);}
+    Ok(())
+}
+
+fn dirent_index(items:&[Item],parent:u64,name:&str)->Option<usize>{
+    items.iter().position(|i|i.key.inode==parent &&
+        matches!(&i.value,Value::Dirent{name:n,..} if n.as_slice()==name.as_bytes()))
+}
+
+/// Allocate a dirent key without assuming deletion closes a collision
+/// chain. SosoFS directory lookup scans collisions including gaps.
+fn dirent_key(items:&[Item],parent:u64,name:&str)->Result<Key,Error>{
+    if dirent_index(items,parent,name).is_some(){return Err(Error::InvalidContext);}
+    let mut offset=layout::name_hash(name.as_bytes());
+    for _ in 0..=items.len(){
+        let key=Key{inode:parent,kind:layout::KIND_DIRENT,offset};
+        if items.binary_search_by_key(&key,|i|i.key).is_err(){return Ok(key);}
+        offset=offset.wrapping_add(1);
+    }
+    Err(Error::InvalidContext)
+}
+
+fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
+    let index=inode_index(items,ino)?;
+    let Value::Inode{file_type,mtime:time,..}=&mut items[index].value else{
+        return Err(Error::InvalidEnvelope);
+    };
+    if *file_type!=layout::FT_DIR{return Err(Error::InvalidContext);}
+    *time=mtime;
+    Ok(())
+}
+
 impl<D:BlockDevice> Storage<'_,D>{
     fn write_base(&mut self,authority:&mut impl RootAuthority,key:&DataKey,max_slots:u64)
         ->Result<VerifiedGraph,Error>
@@ -180,27 +226,16 @@ impl<D:BlockDevice> Storage<'_,D>{
         max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
     {
         let result=(||{
-            if name.is_empty() || name.len()>layout::NAME_MAX || name=="." || name==".."
-                || name.as_bytes().contains(&0) || name.as_bytes().contains(&b'/')
-            {return Err(Error::InvalidContext);}
+            check_name(name)?;
             let graph=self.write_base(authority,key,max_slots)?;
             let ino=graph.next_inode().ok_or(Error::Authentication)?;
             let next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
-            let parent_index=items.binary_search_by_key(&Key::inode(parent),|i|i.key)
-                .map_err(|_|Error::InvalidContext)?;
-            if !matches!(&items[parent_index].value,Value::Inode{file_type:layout::FT_DIR,..}){
-                return Err(Error::InvalidContext);
-            }
-            if items.iter().any(|i|i.key.inode==parent &&
-                matches!(&i.value,Value::Dirent{name:n,..} if n.as_slice()==name.as_bytes()))
-            {return Err(Error::InvalidContext);}
-            let mut offset=layout::name_hash(name.as_bytes());
-            while items.binary_search_by_key(&Key{inode:parent,kind:layout::KIND_DIRENT,offset},|i|i.key).is_ok(){
-                offset=offset.wrapping_add(1);
-            }
+            require_dir(&items,parent)?;
+            let key_dirent=dirent_key(&items,parent,name)?;
+            touch_dir(&mut items,parent,mtime)?;
             items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
-            items.push(Item{key:Key{inode:parent,kind:layout::KIND_DIRENT,offset},
+            items.push(Item{key:key_dirent,
                 value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
             items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
                 size:u64::try_from(content.len()).map_err(|_|Error::InvalidContext)?,
@@ -208,6 +243,106 @@ impl<D:BlockDevice> Storage<'_,D>{
             let pin=self.commit_catalog_file(authority,&graph,key,items,ino,content,next_inode,
                 max_slots,min_remaining_physical)?;
             Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Create an empty directory in one privileged offline transaction.
+    pub fn create_catalog_directory(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        parent:u64,name:&str,permissions:layout::InodePermissions,mtime:u64,
+        max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
+    {
+        let result=(||{
+            check_name(name)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let ino=graph.next_inode().ok_or(Error::Authentication)?;
+            let next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            require_dir(&items,parent)?;
+            let key_dirent=dirent_key(&items,parent,name)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+            items.push(Item{key:key_dirent,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_DIR,
+                size:0,mtime,nlink:1,permissions}});
+            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,&[],next_inode,
+                max_slots,min_remaining_physical)?;
+            Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Remove one name (empty directory only). Retain regular-file data
+    /// until its last hard link is removed. next_inode is never reduced.
+    pub fn unlink_catalog_entry(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        parent:u64,name:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            check_name(name)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let next_inode=graph.next_inode().ok_or(Error::Authentication)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            require_dir(&items,parent)?;
+            let index=dirent_index(&items,parent,name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=items.remove(index).value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            let index=inode_index(&items,child)?;
+            let Value::Inode{file_type,nlink,..}=&items[index].value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            let kind=*file_type;
+            let links=*nlink;
+            if child==layout::ROOT_INODE || links==0{return Err(Error::InvalidContext);}
+            if kind==layout::FT_DIR && items.iter().any(|i|i.key.inode==child &&
+                matches!(&i.value,Value::Dirent{..}))
+            {return Err(Error::InvalidContext);}
+            if links>1{
+                if kind!=layout::FT_FILE{return Err(Error::InvalidEnvelope);}
+                let Value::Inode{nlink,..}=&mut items[index].value else{
+                    return Err(Error::InvalidEnvelope);
+                };
+                *nlink-=1;
+            }else{
+                items.retain(|i|i.key.inode!=child);
+            }
+            touch_dir(&mut items,parent,mtime)?;
+            self.commit_catalog_file(authority,&graph,key,items,child,&[],next_inode,
+                max_slots,min_remaining_physical)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Move one name without overwriting an existing destination.
+    /// Full namespace validation rejects moving a directory beneath
+    /// itself or any descendant before the first physical write.
+    pub fn rename_catalog_entry(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        old_parent:u64,old_name:&str,new_parent:u64,new_name:&str,mtime:u64,
+        max_slots:u64,min_remaining_physical:u64)->Result<RootPin,Error>
+    {
+        let result=(||{
+            check_name(old_name)?;
+            check_name(new_name)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let next_inode=graph.next_inode().ok_or(Error::Authentication)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            require_dir(&items,old_parent)?;
+            require_dir(&items,new_parent)?;
+            let index=dirent_index(&items,old_parent,old_name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=items.remove(index).value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            let key_dirent=dirent_key(&items,new_parent,new_name)?;
+            touch_dir(&mut items,old_parent,mtime)?;
+            touch_dir(&mut items,new_parent,mtime)?;
+            items.push(Item{key:key_dirent,
+                value:Value::Dirent{child,name:new_name.as_bytes().to_vec()}});
+            self.commit_catalog_file(authority,&graph,key,items,child,&[],next_inode,
+                max_slots,min_remaining_physical)
         })();
         if result.is_err(){self.fenced=true;}
         result
