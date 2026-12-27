@@ -1106,6 +1106,122 @@ mod tests {
     }
 
     #[test]
+    fn catalog_offline_create_reopen_replace_truncate_and_recover(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let initial=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            let data=[41u8;5000];
+            let ino;
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let (created,pin)=storage.create_catalog_file(&mut authority,&key,1,"file",
+                    root_permissions(),1,&data,60,0).unwrap();
+                ino=created;
+                assert_eq!(ino,2);
+                assert_eq!(pin.generation,initial.generation+1);
+            }
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                assert_eq!(graph.next_inode(),Some(3));
+                let mut out=[0u8;5001];
+                assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),5000);
+                assert_eq!(&out[..5000],&data);
+                assert_eq!(out[5000],0);
+                storage.replace_catalog_file(&mut authority,&key,ino,2,b"new",60,0).unwrap();
+            }
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                let mut out=[0;8];
+                assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),3);
+                assert_eq!(&out,b"new\0\0\0\0\0");
+                storage.replace_catalog_file(&mut authority,&key,ino,3,b"",60,0).unwrap();
+            }
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            let mut out=[99;8];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),0);
+            assert_eq!(out,[0;8]);
+            assert_eq!(graph.next_inode(),Some(3));
+        }
+    }
+
+    #[test]
+    fn catalog_offline_writer_rejects_insufficient_physical_space_before_writes(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            let original=device.clone();
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                assert!(storage.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),
+                    0,b"x",60,request.physical_blocks).is_err());
+            }
+            assert_eq!(authority.current().unwrap(),pin);
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
+    fn packed_allocator_charges_staged_group_once_and_excludes_live_group_holes(){
+        let (mut device,key,mut authority)=genesis_fixture(Layout::Packed);
+        let request=authority.request;
+        provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,60).unwrap();
+        let plan=storage.plan_free_records(&mut authority,&graph,1,0).unwrap();
+        assert_eq!(plan.slots,alloc::vec![31]);
+        assert_eq!(plan.new_physical_blocks,30);
+        assert!(storage.plan_free_records(&mut authority,&graph,1,1).is_err());
+        assert!(storage.plan_free_records(&mut authority,&graph,30,0).is_err());
+        storage.stage(&mut authority,&graph,&key,context(Kind::Data,31,2,2,0),&[0;4096]).unwrap();
+        let rest=storage.plan_free_records(&mut authority,&graph,28,0).unwrap();
+        assert_eq!(rest.slots.first(),Some(&32));
+        assert_eq!(rest.slots.last(),Some(&59));
+        assert_eq!(rest.new_physical_blocks,0);
+        assert_eq!(rest.remaining_physical_blocks,0);
+    }
+
+    #[test]
+    fn catalog_offline_writer_rebuilds_multilevel_metadata_and_preserves_other_file(){
+        let mut device=MemBlockDevice::new(98);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:98};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,50,root_permissions()).unwrap();
+        let mut data=alloc::vec![17u8;14*4096];
+        data[4096]=42;
+        let ino;
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            ino=storage.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,50,0).unwrap().0;
+        }
+        let other;
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            other=storage.create_catalog_file(&mut authority,&key,1,"other",root_permissions(),1,b"keep",50,0).unwrap().0;
+        }
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,50).unwrap();
+            let mut out=[0;3];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,4095,&mut out).unwrap(),3);
+            assert_eq!(out,[17,42,17]);
+            storage.replace_catalog_file(&mut authority,&key,ino,2,b"short",50,0).unwrap();
+        }
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,50).unwrap();
+        let mut out=[0;4];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,other,0,&mut out).unwrap(),4);
+        assert_eq!(&out,b"keep");
+        assert_eq!(graph.next_inode(),Some(4));
+    }
+
+    #[test]
     fn catalog_read_authenticates_lookup_clamps_eof_and_fences_stale_authority(){
         let (mut device,key,_,pin)=catalog_fixture(0);
         let mut authority=Authority{pin,fail:0};
