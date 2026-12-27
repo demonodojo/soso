@@ -60,7 +60,7 @@ fn gpt_root_reservation_is_independent_of_mount_compatibility() {
 #[cfg(test)]
 #[test]
 fn encrypted_candidate_marker_is_not_a_legacy_or_permission_mount() {
-    for encrypted in [b"SOSOFSE1",b"SOSOFSE2"] {
+    for encrypted in [b"SOSOFSE1",b"SOSOFSE2",b"SOSOFSE3",b"SOSOFSE4"] {
     assert_eq!(format_marker(encrypted),FormatMarker::UnknownSosofs);
     assert!(incompatible_superblock_marker(encrypted));
     assert!(protects_against_reinitialization(encrypted));
