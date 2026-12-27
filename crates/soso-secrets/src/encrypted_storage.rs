@@ -1666,6 +1666,77 @@ mod tests {
     }
 
     #[test]
+    fn catalog_multi_volume_layers_merge_names_and_never_bypass_shadowing_or_dac(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,base_key,mut base_auth)=namespace_fixture(5,Layout::Pairs);
+        let (mut upper,upper_key,mut upper_auth)=namespace_fixture(6,Layout::Pairs);
+        let (mut lower,lower_key,mut lower_auth)=namespace_fixture(7,Layout::Packed);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"layers",p,1,128,0).unwrap();
+        }
+        let ud={
+            let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+            s.create_catalog_directory(&mut upper_auth,&upper_key,1,"dir",p,1,128,0).unwrap().0
+        };
+        let ld={
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"dir",p,1,128,0).unwrap().0
+        };
+        let blocked={
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"blocked",p,1,128,0).unwrap().0
+        };
+        for (parent,name,content,mode) in [
+            (1,"same",b"upper".as_slice(),0o644),
+            (1,"secret",b"private".as_slice(),0o600),
+            (1,"blocked",b"file".as_slice(),0o644),
+            (ud,"a",b"A".as_slice(),0o644),
+        ]{
+            let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+            s.create_catalog_file(&mut upper_auth,&upper_key,parent,name,
+                layout::InodePermissions{mode,..p},1,content,128,0).unwrap();
+        }
+        for (parent,name,content) in [
+            (1,"same",b"lower".as_slice()),(1,"secret",b"public".as_slice()),
+            (1,"lower-only",b"only".as_slice()),(ld,"b",b"B".as_slice()),
+            (blocked,"child",b"hidden".as_slice()),
+        ]{
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_file(&mut lower_auth,&lower_key,parent,name,
+                layout::InodePermissions{mode:0o644,..p},1,content,128,0).unwrap();
+        }
+        let mut bs=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+        let mut us=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+        let mut ls=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,128).unwrap();
+        let up=ReadView::open(&mut us,&mut upper_auth,&upper_key,id,1,128).unwrap();
+        let low=ReadView::open(&mut ls,&mut lower_auth,&lower_key,id,1,128).unwrap();
+        let mut layers=Layers::new(up).unwrap();
+        layers.add_lower(low).unwrap();
+        let mut ns=Namespace::new(root).unwrap();
+        ns.mount_layers("/layers",layers).unwrap();
+        ns.seal().unwrap();
+        let mut out=[0;16];
+        assert_eq!(ns.read("/layers/same",0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"upper");
+        assert_eq!(ns.read("/layers/lower-only",0,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"only");
+        assert_eq!(ns.read("/layers/secret",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        assert_eq!(ns.read("/layers/blocked/child",0,&mut out),Err(ViewError::NotDirectory));
+        assert_eq!(out,[0;16]);
+        assert_eq!(ns.list("/layers/dir",2).unwrap(),alloc::vec![
+            alloc::string::String::from("a"),alloc::string::String::from("b")]);
+        assert_eq!(ns.list("/layers/dir",1),Err(ViewError::Limit));
+        assert_eq!(ns.read("/layers/dir/b",0,&mut out).unwrap(),1);
+        assert_eq!(out[0],b'B');
+    }
+
+    #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
