@@ -26,6 +26,7 @@ const BYTES:usize=SECRET_END+16;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Config{
     pub device:[u8;16],
+    pub purpose:Purpose,
     pub provisioning:[u8;32],
     pub provider_binding:[u8;32],
     pub initial:[u8;32],
@@ -36,7 +37,7 @@ pub struct Config{
 fn check_pin(config:Config,pin:BootstrapPin)->Result<(),Error>{
     pin.encode()?;
     if pin.binding.context.device!=config.device || pin.binding.provisioning!=config.provisioning
-        || pin.binding.context.purpose!=Purpose::TpmNvAuth{
+        || pin.binding.context.purpose!=config.purpose{
         return Err(Error::Authentication);
     }
     Ok(())
