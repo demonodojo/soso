@@ -13,6 +13,8 @@ on:
       - 'crates/sosofs/**'
       - 'crates/socker-core/**'
       - 'kernel/**'
+      - 'xtask/src/test.rs'
+      - 'xtask/src/main.rs'
       - '.github/workflows/sosofs-phase-b.yml'
   workflow_dispatch:
 
@@ -52,3 +54,32 @@ jobs:
       - name: Compile experimental TPM NV driver on the real kernel target
         working-directory: kernel
         run: cargo build --locked --features tpm-nv
+
+  encrypted-ram-qemu:
+    needs: host
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: QEMU dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf
+      - name: Compile opt-in fixture on actual kernel target
+        working-directory: kernel
+        run: cargo build --locked --features v12-test-encrypted-ram
+      - name: Run isolated encrypted RAM fixture
+        env:
+          SOSO_QEMU_ACCEL: tcg
+        run: cargo xtask test-v12-encrypted-ram
+      - name: Preserve guest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-ram-qemu-logs
+          path: target/test-v12-encrypted-ram-*/*.log
+          if-no-files-found: warn
