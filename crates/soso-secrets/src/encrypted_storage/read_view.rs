@@ -10,6 +10,7 @@ pub const MAX_PATH_BYTES:usize=4096;
 pub const MAX_COMPONENTS:usize=128;
 pub const MAX_READ_BYTES:usize=256*1024;
 pub const MAX_DIR_ENTRIES:usize=4096;
+pub const MAX_MOUNTS:usize=63;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ViewError{Denied,InvalidPath,NotFound,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
@@ -88,6 +89,9 @@ pub struct ReadView<'s,'d,'id,D,A>{
     graph:VerifiedGraph,
     identity:Identity<'id>,
     root:u64,
+    // Canonical mount destinations; trusted setup only. No raw handle
+    // is returned to the user and no mount can modify either subtree.
+    mounts:Vec<(String,u64)>,
 }
 impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     /// Trusted setup only. The scope must be a directory in the verified
@@ -99,12 +103,44 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         storage.check_catalog(authority,&graph,key)?;
         storage.enforce_floor(authority,&graph,None)?;
         if storage.root_staged || !storage.staged.is_empty(){return Err(Error::Authentication.into());}
-        let mut view=Self{storage,authority,key,graph,identity,root:scope};
+        let mut view=Self{storage,authority,key,graph,identity,root:scope,mounts:Vec::new()};
         let stat=view.inode(scope)?;
         if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
         view.check()?;
         Ok(view)
     }
+    /// Trusted mount setup. Attach a read-only directory scope from the
+    /// same authenticated catalog at an existing directory. Parent mounts
+    /// must be admitted before their descendants. No hidden fallback and
+    /// no mount on "/" or over a symlink/non-directory. This is not a
+    /// userspace operation or an authorization to accept inode IDs from it.
+    pub fn mount_directory(&mut self,destination:&str,scope:u64)->Result<()>{
+        let result=(||{
+            if destination=="/" || self.mounts.len()>=MAX_MOUNTS ||
+                components(destination)?.any(|p|p==".socker-ocultos"){
+                return Err(ViewError::InvalidPath);
+            }
+            if self.mounts.iter().any(|(p,_)|p==destination ||
+                p.strip_prefix(destination).is_some_and(|s|s.starts_with('/'))){
+                return Err(ViewError::InvalidPath);
+            }
+            let (_,covered)=self.resolve(destination)?;
+            let target=self.inode(scope)?;
+            if covered.file_type!=layout::FT_DIR || target.file_type!=layout::FT_DIR{
+                return Err(ViewError::NotDirectory);
+            }
+            if !permissions::permits(self.identity,covered.permissions,Access::SEARCH) ||
+                !permissions::permits(self.identity,target.permissions,Access::SEARCH){
+                return Err(ViewError::Denied);
+            }
+            self.mounts.try_reserve(1).map_err(|_|ViewError::Limit)?;
+            Ok(())
+        })();
+        self.finish(result)?;
+        self.mounts.push((String::from(destination),scope));
+        Ok(())
+    }
+
     fn check(&mut self)->Result<()>{
         if let Err(e)=self.storage.check_catalog(self.authority,&self.graph,self.key){
             self.storage.fenced=true;
@@ -124,7 +160,9 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.check()?;
         let mut ino=self.root;
         let mut stat=self.inode(ino)?;
+        let mut prefix=String::new();
         for component in components(path)?{
+            prefix.push('/');prefix.push_str(component);
             if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
             if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
                 return Err(ViewError::Denied);
@@ -138,6 +176,19 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
             stat=self.inode(ino)?;
             // No implicit traversal outside the scope through symlinks.
             if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+            if let Some((_,scope))=self.mounts.iter().find(|(p,_)|p==&prefix){
+                let scope=*scope;
+                if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+                if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                    return Err(ViewError::Denied);
+                }
+                ino=scope;
+                stat=self.inode(ino)?;
+                if stat.file_type!=layout::FT_DIR{return Err(Error::Authentication.into());}
+                if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                    return Err(ViewError::Denied);
+                }
+            }
         }
         Ok((ino,stat))
     }
