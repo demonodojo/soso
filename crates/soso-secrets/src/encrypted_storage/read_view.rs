@@ -1,0 +1,191 @@
+//! Read-only, permission-checked catalog session for a future VFS adapter.
+//! No raw inode handles, write APIs, symlink following or kernel mount.
+//! The caller owns an authenticated identity and the independent volume
+//! lease for the complete session. All operations recheck the root pin.
+use super::*;
+use alloc::string::String;
+use sosofs::permissions::{self,Access,Identity};
+
+pub const MAX_PATH_BYTES:usize=4096;
+pub const MAX_COMPONENTS:usize=128;
+pub const MAX_READ_BYTES:usize=256*1024;
+pub const MAX_DIR_ENTRIES:usize=4096;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ViewError{Denied,InvalidPath,NotFound,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
+impl From<Error> for ViewError{
+    fn from(e:Error)->Self{Self::Storage(e)}
+}
+type Result<T>=core::result::Result<T,ViewError>;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Stat{
+    pub file_type:u8,
+    pub size:u64,
+    pub mtime:u64,
+    pub permissions:layout::InodePermissions,
+}
+
+fn components(path:&str)->Result<impl Iterator<Item=&str>>{
+    if !path.starts_with('/') || path.len()>MAX_PATH_BYTES || path.as_bytes().contains(&0){
+        return Err(ViewError::InvalidPath);
+    }
+    let rest=&path[1..];
+    if !rest.is_empty() && (rest.split('/').count()>MAX_COMPONENTS ||
+        rest.split('/').any(|p|p.is_empty() || p=="." || p==".." || p.len()>layout::NAME_MAX)){
+        return Err(ViewError::InvalidPath);
+    }
+    Ok(rest.split('/').filter(|p|!p.is_empty()))
+}
+
+impl<D:BlockDevice> Storage<'_,D>{
+    // Scan just the B+ key range of one directory. Bounds and ordering
+    // have already been authenticated by verify_current. Every accessed
+    // node is reauthenticated. No assumption about gaps in hash probing.
+    fn visit_dirents(&mut self,graph:&VerifiedGraph,key:&DataKey,parent:u64,
+        mut visit:impl FnMut(u64,&[u8])->Result<bool>)->Result<()>
+    {
+        let root=graph.root();
+        let lower=Key{inode:parent,kind:layout::KIND_DIRENT,offset:0};
+        let upper=Key{offset:u64::MAX,..lower};
+        let mut pending=Vec::new();
+        pending.push((root.tree,true));
+        while let Some((r,is_root))=pending.pop(){
+            let plain=self.open_verified_record(graph,key,Child{kind:block::Kind::Tree,owner:0,record:r})?;
+            let (node,next)=encrypted_catalog::decode_node(&plain,root.geometry,r.generation,is_root)
+                .map_err(|_|Error::InvalidEnvelope)?;
+            if is_root && next!=graph.next_inode(){return Err(Error::Authentication.into());}
+            match node{
+                Node::Leaf(items)=>{
+                    for item in items{
+                        if item.key<lower || item.key>upper{continue;}
+                        let Value::Dirent{child,name}=item.value else{return Err(Error::InvalidEnvelope.into());};
+                        if !visit(child,&name)?{return Ok(());}
+                    }
+                },
+                Node::Branch{children,..}=>{
+                    let start=children.partition_point(|c|c.upper<lower);
+                    let end=children.partition_point(|c|c.upper<upper);
+                    if start==children.len(){continue;}
+                    for child in children[start..children.len().min(end+1)].iter().rev(){
+                        pending.push((RecordRef{physical:child.record.slot,logical:child.logical,
+                            generation:child.record.generation,digest:child.record.digest},false));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A scoped read-only capability created by trusted mount setup, not
+/// from a caller-selected inode. The raw storage/key/authority remain
+/// exclusively borrowed, and no mutation API or inode identifier escapes.
+pub struct ReadView<'s,'d,'id,D,A>{
+    storage:&'s mut Storage<'d,D>,
+    authority:&'s mut A,
+    key:&'s DataKey,
+    graph:VerifiedGraph,
+    identity:Identity<'id>,
+    root:u64,
+}
+impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
+    /// Trusted setup only. The scope must be a directory in the verified
+    /// catalog. A user-supplied path cannot change this root.
+    pub fn open(storage:&'s mut Storage<'d,D>,authority:&'s mut A,key:&'s DataKey,
+        identity:Identity<'id>,scope:u64,max_slots:u64)->Result<Self>
+    {
+        let graph=storage.verify_current(key,max_slots)?;
+        storage.check_catalog(authority,&graph,key)?;
+        storage.enforce_floor(authority,&graph,None)?;
+        if storage.root_staged || !storage.staged.is_empty(){return Err(Error::Authentication.into());}
+        let mut view=Self{storage,authority,key,graph,identity,root:scope};
+        let stat=view.inode(scope)?;
+        if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+        view.check()?;
+        Ok(view)
+    }
+    fn check(&mut self)->Result<()>{
+        if let Err(e)=self.storage.check_catalog(self.authority,&self.graph,self.key){
+            self.storage.fenced=true;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    fn inode(&mut self,ino:u64)->Result<Stat>{
+        let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+            .ok_or(ViewError::NotFound)?;
+        let Value::Inode{file_type,size,mtime,permissions,..}=item.value else{
+            return Err(Error::InvalidEnvelope.into());
+        };
+        Ok(Stat{file_type,size,mtime,permissions})
+    }
+    fn resolve(&mut self,path:&str)->Result<(u64,Stat)>{
+        self.check()?;
+        let mut ino=self.root;
+        let mut stat=self.inode(ino)?;
+        for component in components(path)?{
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                return Err(ViewError::Denied);
+            }
+            let mut found=None;
+            self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
+                if name==component.as_bytes(){found=Some(child);return Ok(false);}
+                Ok(true)
+            })?;
+            ino=found.ok_or(ViewError::NotFound)?;
+            stat=self.inode(ino)?;
+            // No implicit traversal outside the scope through symlinks.
+            if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+        }
+        Ok((ino,stat))
+    }
+    fn finish<T>(&mut self,result:Result<T>)->Result<T>{
+        if matches!(&result,Err(ViewError::Storage(_))){self.storage.fenced=true;return result;}
+        self.check()?;
+        result
+    }
+    pub fn stat(&mut self,path:&str)->Result<Stat>{
+        let result=self.resolve(path).map(|(_,stat)|stat);
+        self.finish(result)
+    }
+    /// Return names only, bounded by the caller's limit and a fixed
+    /// ceiling. Never return partial listing after an authentication error.
+    pub fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
+        let result=(||{
+            if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
+            let (ino,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
+                return Err(ViewError::Denied);
+            }
+            let mut names=Vec::new();
+            self.storage.visit_dirents(&self.graph,self.key,ino,|_,name|{
+                if names.len()==limit{return Err(ViewError::Limit);}
+                let name=core::str::from_utf8(name).map_err(|_|Error::InvalidEnvelope)?;
+                names.try_reserve(1).map_err(|_|ViewError::Limit)?;
+                names.push(String::from(name));
+                Ok(true)
+            })?;
+            names.sort_unstable();
+            Ok(names)
+        })();
+        self.finish(result)
+    }
+    pub fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
+        out.fill(0);
+        let result=(||{
+            if out.len()>MAX_READ_BYTES{return Err(ViewError::Limit);}
+            let (ino,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
+            if !permissions::permits(self.identity,stat.permissions,Access::READ){
+                return Err(ViewError::Denied);
+            }
+            Ok(self.storage.read_catalog_file(self.authority,&self.graph,self.key,ino,offset,out)?)
+        })();
+        let result=self.finish(result);
+        if result.is_err(){out.fill(0);}
+        result
+    }
+}
