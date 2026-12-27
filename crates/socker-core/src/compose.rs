@@ -1423,6 +1423,22 @@ mod v12_storage_tests {
 mod v12_compose_mount_tests {
     use super::*;
     #[test]
+    fn encrypted_storage_declarations_fail_closed_before_launch(){
+        let base="services:\n  app:\n    image: alpine\n";
+        for suffix in [
+            "    x-soso-encrypted-mounts:\n      - '/data|catalog-id'\n",
+            "    x-soso-v12-encrypted-mounts:\n      - '/data|catalog-id'\n",
+            "    x-soso-v12-mounts:\n      - '/data|encrypted:catalog-id|/lower'\n",
+            "    storage_opt:\n      soso.encrypted: 'true'\n",
+            "    storage_opt:\n      soso.physical-reserve: '32'\n",
+        ]{
+            assert!(parsear(&format!("{base}{suffix}"),"demo",None).is_err());
+        }
+        let plain=format!("{base}    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n");
+        assert!(parsear(&plain,"demo",None).is_ok());
+    }
+
+    #[test]
     fn layered_mounts_parse_and_reject_conflicts() {
         let yaml="services:\n  app:\n    image: alpine\n    x-soso-v12-mounts:\n      - '/data|/upper|/lower'\n      - '/cache|/u2|/l2'\n";
         let p=parsear(yaml,"demo",None).unwrap();
