@@ -633,6 +633,121 @@ mod tests {
         assert!(Storage::attach(&mut mixed,pin).is_err());
     }
 
+    fn catalog_items(data:RecordRef,ino:u64,file_type:u8,size:u64)
+        ->alloc::vec::Vec<sosofs::encrypted_catalog::Item>
+    {
+        use sosofs::{encrypted_catalog::{Item,Value,DataRef},layout::{self,Key,InodePermissions}};
+        let perms=InodePermissions{uid:1000,gid:100,mode:0o640};
+        alloc::vec![
+            Item{key:Key::inode(1),value:Value::Inode{file_type:layout::FT_DIR,size:0,mtime:1,nlink:1,
+                permissions:InodePermissions{mode:0o755,..perms}}},
+            Item{key:Key{inode:1,kind:layout::KIND_DIRENT,offset:layout::name_hash(b"file")},
+                value:Value::Dirent{child:ino,name:b"file".to_vec()}},
+            Item{key:Key::inode(ino),value:Value::Inode{file_type,size,mtime:1,nlink:1,
+                permissions:perms}},
+            Item{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset:0},
+                value:Value::Extent(DataRef{slot:data.physical,generation:data.generation,
+                    digest:data.digest})},
+        ]
+    }
+
+    /// Build encrypted, AEAD-valid fixtures. Semantic failures cannot be
+    /// explained by an invalid tag or unauthenticated root pin.
+    fn catalog_fixture(variant:u8)->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        use sosofs::{encrypted_catalog as cat,layout::{self,Key}};
+        let mut device=MemBlockDevice::new(22);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(22).unwrap().slots();
+        let mut content=[0;4096];
+        content[..4].copy_from_slice(b"file");
+        if variant==3{content[4]=1;}
+        if variant==4{content[0]=0;}
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&content);
+        let mut items=catalog_items(data,7,if variant==4{layout::FT_SYMLINK}else{layout::FT_FILE},4);
+        if variant==2 {
+            if let cat::Value::Inode{nlink,..}=&mut items[2].value{*nlink=2;}
+        }
+        let left=initial_record(&mut device,&key,context(Kind::Tree,5,1,0,1),
+            &cat::encode_leaf(&items[..2],geometry,1).unwrap());
+        let right=initial_record(&mut device,&key,context(Kind::Tree,6,1,0,2),
+            &cat::encode_leaf(&items[2..],geometry,1).unwrap());
+        let children=[
+            cat::BranchChild{upper:if variant==1{Key::inode(2)}else{items[1].key},
+                logical:1,record:cat::DataRef{slot:left.physical,generation:1,digest:left.digest}},
+            cat::BranchChild{upper:items[3].key,logical:2,
+                record:cat::DataRef{slot:right.physical,generation:1,digest:right.digest}},
+        ];
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),
+            &cat::encode_root_branch(1,&children,geometry,1,if variant==5{7}else{10}).unwrap());
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),
+            &encode_bitmap_leaf(0,geometry,&[127,0]).unwrap());
+        let root=RootCommitment{layout:Layout::Pairs,profile:if variant==6{Profile::Graph}else{Profile::Catalog},
+            device:DEVICE,binding:BINDING,key_epoch:1,generation:1,geometry,
+            previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    #[test]
+    fn catalog_verifier_requires_bplus_bounds_namespace_data_padding_and_profile(){
+        for variant in 0..=6{
+            let (mut device,key,_,pin)=catalog_fixture(variant);
+            let mut authority=Authority{pin,fail:0};
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let result=storage.verify_current(&key,12);
+            if variant==0 {
+                let graph=result.unwrap();
+                assert_eq!(graph.next_inode(),Some(10));
+                assert_eq!(graph.occupied_slots(),7);
+            }else{
+                assert!(result.is_err(),"invalid catalog variant {}",variant);
+            }
+        }
+        let (mut device,_,_,pin)=catalog_fixture(0);
+        // Even a valid catalog pin cannot be used with a reference-only
+        // physical marker, and vice versa.
+        device.data_mut()[..8].copy_from_slice(MAGIC);
+        assert!(Storage::attach(&mut device,pin).is_err());
+    }
+
+    #[test]
+    fn catalog_publication_checks_semantics_and_inode_high_water_before_cas(){
+        use sosofs::{encrypted_catalog as cat,layout};
+        for variant in 0..=4 {
+            let (mut device,key,old,pin)=catalog_fixture(0);
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,12).unwrap();
+                let ino=if variant==2{8}else{7};
+                let mut content=[0;4096];
+                content[..4].copy_from_slice(b"next");
+                let data=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Data,7,2,ino,0),&content).unwrap();
+                let mut items=catalog_items(data,ino,layout::FT_FILE,4);
+                if variant==3 {
+                    if let cat::Value::Inode{nlink,..}=&mut items[2].value{*nlink=2;}
+                }
+                let tree=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Tree,8,2,0,0),
+                    &cat::encode_root_leaf(&items,old.geometry,2,if variant==1{9}else{11}).unwrap()).unwrap();
+                let bitmap=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Bitmap,9,2,0,0),
+                    &encode_bitmap_leaf(0,old.geometry,&[131,3]).unwrap()).unwrap();
+                let next=RootCommitment{generation:2,previous:pin.digest,tree,bitmap,
+                    profile:if variant==4{Profile::Graph}else{old.profile},..old};
+                let result=storage.publish(&mut authority,&key,&graph,pin,next,12);
+                assert_eq!(result.is_ok(),variant==0);
+                assert_eq!(authority.pin.generation,if variant==0{2}else{1});
+            }
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,12).unwrap();
+            assert_eq!(graph.next_inode(),Some(if variant==0{11}else{10}));
+        }
+    }
+
     #[test]
     fn multi_level_graph_rejects_aliasing_wrong_levels_and_duplicate_identity(){
         for variant in 0..4 {
