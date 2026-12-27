@@ -10,6 +10,8 @@ build = "build.rs"
 tpm-probe = []
 # Explicit experimental authenticated NV path; no default boot writes.
 tpm-nv = ["tpm-probe", "dep:sha2"]
+# Disposable RAM-only QEMU fixture; never a release or installed-root profile.
+v12-test-encrypted-ram = ["dep:soso-secrets"]
 default = ["drv-all"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
@@ -107,6 +109,7 @@ soso-resize-core = { path = "../crates/soso-resize-core" }
 soso-log-core = { path = "../crates/soso-log-core" }
 espfat-core = { path = "../crates/espfat-core" }
 soso-firma = { path = "../crates/soso-firma" }
+soso-secrets = { path = "../crates/soso-secrets", optional = true }
 soso-update-core = { path = "../crates/soso-update-core", default-features = false, features = ["txn"] }
 # Sólo `identity` + `record`. El resto del crate (manifest, pack, transacción)
 # no hace falta aquí y el tamaño del kernel no es gratis: ver U2 en
