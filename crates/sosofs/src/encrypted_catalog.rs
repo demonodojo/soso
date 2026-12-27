@@ -212,6 +212,63 @@ pub fn decode_branch(bytes:&[u8;BLOCK_SIZE],geometry:u64,generation:u64)
     Ok((level,children))
 }
 
+/// The root's encrypted payload pins the inode allocation high-water
+/// mark. Reserve its last eight bytes for next_inode; non-root nodes
+/// retain the ordinary canonical zero padding. A full branch cannot
+/// be used as root because its final entry overlaps this field.
+pub const ROOT_BRANCH_CAPACITY:usize=(BLOCK_SIZE-HEADER-8)/BRANCH_ENTRY;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Node {
+    Leaf(Vec<Item>),
+    Branch{level:u8,children:Vec<BranchChild>},
+}
+
+fn encode_root_tail(mut bytes:[u8;BLOCK_SIZE],next_inode:u64)
+    ->Result<[u8;BLOCK_SIZE],Error>
+{
+    if next_inode<=ROOT_INODE || bytes[BLOCK_SIZE-8..]!=[0;8]{
+        return Err(Error::Invalid);
+    }
+    bytes[BLOCK_SIZE-8..].copy_from_slice(&next_inode.to_le_bytes());
+    Ok(bytes)
+}
+
+pub fn encode_root_leaf(items:&[Item],geometry:u64,generation:u64,next_inode:u64)
+    ->Result<[u8;BLOCK_SIZE],Error>
+{
+    encode_root_tail(encode_leaf(items,geometry,generation)?,next_inode)
+}
+
+pub fn encode_root_branch(level:u8,children:&[BranchChild],geometry:u64,generation:u64,
+    next_inode:u64)->Result<[u8;BLOCK_SIZE],Error>
+{
+    if children.len()>ROOT_BRANCH_CAPACITY{return Err(Error::Invalid);}
+    encode_root_tail(encode_branch(level,children,geometry,generation)?,next_inode)
+}
+
+/// Decode exactly one profile-selected catalog node. Root/non-root is
+/// determined by the authenticated traversal, not by inspecting padding.
+pub fn decode_node(bytes:&[u8;BLOCK_SIZE],geometry:u64,generation:u64,is_root:bool)
+    ->Result<(Node,Option<u64>),Error>
+{
+    let mut normalized=*bytes;
+    let next_inode=if is_root{
+        let n=u64::from_le_bytes(bytes[BLOCK_SIZE-8..].try_into().unwrap());
+        if n<=ROOT_INODE{return Err(Error::Invalid);}
+        normalized[BLOCK_SIZE-8..].fill(0);
+        Some(n)
+    }else{None};
+    let node=if &bytes[..8]==MAGIC{
+        Node::Leaf(decode_leaf(&normalized,geometry,generation)?)
+    }else if &bytes[..8]==BRANCH_MAGIC{
+        let (level,children)=decode_branch(&normalized,geometry,generation)?;
+        if is_root && children.len()>ROOT_BRANCH_CAPACITY{return Err(Error::Invalid);}
+        Node::Branch{level,children}
+    }else{return Err(Error::Invalid);};
+    Ok((node,next_inode))
+}
+
 /// Lookup routing is valid only after authenticating the branch and
 /// validating that each child's actual maximum key equals its bound.
 /// The caller must enforce disjoint, ordered child ranges recursively.
@@ -337,6 +394,22 @@ mod tests {
         let mut changed=items.clone();
         changed[3].key.offset=1;
         assert!(encode_leaf(&changed,32,2).is_err());
+    }
+
+    #[test]
+    fn encrypted_catalog_root_binds_inode_high_water_mark(){
+        let items=fixture();
+        let bytes=encode_root_leaf(&items,32,2,3).unwrap();
+        assert_eq!(decode_node(&bytes,32,2,true).unwrap(),(Node::Leaf(items.clone()),Some(3)));
+        assert!(decode_node(&bytes,32,2,false).is_err());
+        assert!(decode_node(&encode_leaf(&items,32,2).unwrap(),32,2,true).is_err());
+        assert!(encode_root_leaf(&items,32,2,1).is_err());
+        let child=BranchChild{upper:items.last().unwrap().key,logical:1,
+            record:DataRef{slot:4,generation:1,digest:[3;32]}};
+        let bytes=encode_root_branch(1,&[child],32,2,3).unwrap();
+        assert_eq!(decode_node(&bytes,32,2,true).unwrap(),
+            (Node::Branch{level:1,children:vec![child]},Some(3)));
+        assert!(decode_node(&bytes,32,2,false).is_err());
     }
 
     #[test]
