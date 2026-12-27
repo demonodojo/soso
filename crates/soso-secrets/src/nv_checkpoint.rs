@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use crate::{digest,Error};
 use block_dev::{BlockDevice,BLOCK_SIZE};
-pub use sosofs::shared_policy::journal::authority::nv_extend::NvDigest;
+use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
 
 const MAGIC:&[u8;8]=b"SOSONJ01";
 const HEADER:usize=56;
@@ -16,6 +16,13 @@ pub const MAX_PAYLOAD:usize=BLOCK_SIZE-HEADER;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
 pub enum Domain{Root=1,Capacity=2,Custody=3}
+
+/// Authenticated NV transport plus the independently provisioned domain
+/// and exact definition binding. Journals reject accidental index reuse.
+pub trait NvDigest:WireNvDigest{
+    fn domain(&self)->Domain;
+    fn binding(&self)->[u8;32];
+}
 
 pub trait Slots{
     fn read(&mut self,slot:u8)->Result<[u8;BLOCK_SIZE],Error>;
@@ -101,7 +108,9 @@ pub struct Journal<'a,N,S>{
 }
 impl<'a,N:NvDigest,S:Slots> Journal<'a,N,S>{
     pub fn new(nv:&'a mut N,slots:&'a mut S,domain:Domain,binding:[u8;32])->Result<Self,Error>{
-        if binding==[0;32]{return Err(Error::InvalidContext);}
+        if binding==[0;32] || nv.domain()!=domain || nv.binding()!=binding{
+            return Err(Error::InvalidContext);
+        }
         Ok(Self{nv,slots,domain,binding,fenced:false})
     }
 
@@ -208,6 +217,10 @@ mod tests{
     use block_dev::MemBlockDevice;
     struct Nv{value:[u8;32],fail:u8,writes:usize}
     impl NvDigest for Nv{
+        fn domain(&self)->Domain{Domain::Root}
+        fn binding(&self)->[u8;32]{[8;32]}
+    }
+    impl WireNvDigest for Nv{
         fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
         fn extend_once(&mut self,old:[u8;32],c:[u8;32])->Result<[u8;32],sosofs::FsError>{
             if old!=self.value || self.fail==1{return Err(sosofs::FsError::Io);}
@@ -249,7 +262,7 @@ mod tests{
                 assert!(Journal::new(&mut nv,&mut slots,Domain::Root,[8;32]).unwrap().current().is_err());
             }
             let mut slots=BlockSlots::new(&mut dev).unwrap();
-            assert!(Journal::new(&mut nv,&mut slots,Domain::Capacity,[8;32]).unwrap().current().is_err());
+            assert!(Journal::new(&mut nv,&mut slots,Domain::Capacity,[8;32]).is_err());
         }
     }
 }
