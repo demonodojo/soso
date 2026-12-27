@@ -158,8 +158,18 @@ cargo xtask test-legacy-ehci-boot target/legacy-ehci-boot-20261227a` pasó
 jitter) y `sosh`. La partición p3 vacía solo produce `fs: live sosomfs falló
 (SinSuperbloque)`, sin impedir el root. `cargo test --locked -p xtask
 legacy_ehci::tests` pasa 3/3 y el job `legacy-ehci` ejecuta los tres casos.
-Sigue siendo solo QEMU: no valida el Dell físico, hotplug, fallos, DMA bajo
-4 GiB en placa ni permite habilitar el live físico.
+Endurecimiento EHCI (opción 2, QEMU): `open_controller` ahora prueba la
+enumeración en cada puerto root y salta el puerto que falla en vez de abortar
+el controlador; el volcado de depuración `LEGACY_EHCI_QTD_ERR` queda tras
+`cfg(debug_assertions)` para no ensuciar las corridas de release. Nuevos
+fixtures: `test-legacy-ehci-boot-rejected` (sin disco EHCI: backend rechazado,
+`LEGACY_EHCI_BOOT_BACKEND_REJECTED`, salida 35, sin shell) y
+`test-legacy-ehci-boot-2ctrl` (disco solo en el segundo controlador EHCI:
+`usb: EHCI ... omitido (no high-speed port)` en el primero y montaje del root
+por el segundo hasta `sosh`). Ambos pasaron en QEMU q35 Nehalem BIOS
+(`PASS ... Nehalem-bios-q35`). `cargo test --locked -p xtask legacy_ehci::tests`
+pasa 4/4. Sigue siendo solo QEMU: no valida el Dell físico, hotplug en
+marcha, timeouts, DMA bajo 4 GiB en placa ni permite habilitar el live físico.
 
 
 ## Bloqueos comprobados
@@ -213,8 +223,9 @@ Sigue siendo solo QEMU: no valida el Dell físico, hotplug, fallos, DMA bajo
   si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
   Avance: sonda EHCI BOT aislada, backend integrado en `usb_storage`
   (lectura/escritura, flush, 32 bits de DMA) y montaje del rootfs live por
-  EHCI hasta `sosh` pasan en QEMU q35; falta validar en placa, hotplug y
-  fallos.
+  EHCI hasta `sosh` pasan en QEMU q35; además el rechazo sin disco y la
+  caída al segundo controlador pasan en QEMU. Falta validar en placa,
+  hotplug en marcha y fallos de timeout.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,

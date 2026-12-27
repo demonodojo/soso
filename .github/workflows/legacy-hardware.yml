@@ -146,7 +146,7 @@ jobs:
 
   legacy-ehci:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -159,6 +159,10 @@ jobs:
         run: cargo xtask test-legacy-ehci-storage target/legacy-ci-ehci-storage
       - name: Rootfs live mounted over EHCI to shell
         run: cargo xtask test-legacy-ehci-boot target/legacy-ci-ehci-boot
+      - name: EHCI backend rejected without disk
+        run: cargo xtask test-legacy-ehci-boot-rejected target/legacy-ci-ehci-boot-rejected
+      - name: EHCI fallback to second controller
+        run: cargo xtask test-legacy-ehci-boot-2ctrl target/legacy-ci-ehci-boot-2ctrl
       - name: Preserve probe logs (no disk images)
         if: always()
         uses: actions/upload-artifact@v4

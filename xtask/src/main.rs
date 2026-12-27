@@ -238,6 +238,28 @@ fn main() {
                 exit(1);
             }
         }
+        "test-legacy-ehci-boot-rejected" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-ehci-boot-rejected LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_ehci::run_boot_rejected(Path::new(logdir)) {
+                eprintln!("test-legacy-ehci-boot-rejected: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-ehci-boot-2ctrl" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-ehci-boot-2ctrl LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_ehci::run_boot_second_controller(Path::new(logdir)) {
+                eprintln!("test-legacy-ehci-boot-2ctrl: {e}");
+                exit(1);
+            }
+        }
         "test-legacy-fpu" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [logdir] = args.as_slice() else {

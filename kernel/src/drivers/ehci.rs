@@ -246,6 +246,7 @@ impl Ehci {
             let tok = self.rd(off);
             if tok & QTD_ACTIVE == 0 {
                 if tok & QTD_ERRORS != 0 {
+                    #[cfg(debug_assertions)]
                     println!(
                         "LEGACY_EHCI_QTD_ERR idx={idx} tok={tok:#010x} q0={:#010x} q1={:#010x} q2={:#010x}",
                         self.rd(Self::qtd_off(0) + 8),
@@ -621,14 +622,24 @@ fn open_controller(d: &pci::PciDevice) -> Result<Ehci, &'static str> {
         e.port_write(port, sc | PORT_CHANGE);
         let sc = e.port_read(port);
         if sc & PORT_CCS != 0 && sc & PORT_PE != 0 {
-            chosen = Some(port);
-            break;
+            // Try to enumerate this port. If the device fails (wrong class,
+            // bad descriptor, no mass storage bulk endpoints), skip it and
+            // keep looking on the other root ports of the same controller.
+            match e.enumerate(port) {
+                Ok(()) => {
+                    chosen = Some(port);
+                    break;
+                }
+                Err(err) => {
+                    println!("usb: EHCI puerto {} omitido ({err})", port);
+                    continue;
+                }
+            }
         }
     }
     let Some(port) = chosen else {
         return Err("no high-speed port");
     };
-    e.enumerate(port)?;
     // BOT inquiry, test unit ready, read capacity.
     let mut cdb = [0u8; 10];
     cdb[0] = 0x12; // INQUIRY

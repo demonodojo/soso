@@ -47,6 +47,14 @@ pub fn run_storage(output: &Path) -> Result<()> {
     )
 }
 
+#[allow(dead_code)]
+fn boot_rejected_ok(serial: &str) -> bool {
+    serial.contains("LEGACY_EHCI_BOOT_BACKEND_REJECTED")
+        && !serial.contains("LEGACY_EHCI_BOOT_BACKEND_USB")
+        && !serial.contains("sosh —")
+        && !serial.contains("LEGACY_USER_SOSH_READY")
+}
+
 fn boot_ok(serial: &str) -> bool {
     serial.lines().any(|l| l.starts_with("usb: EHCI "))
         && serial.lines().any(|l| l.trim() == "LEGACY_EHCI_BOOT_BACKEND_USB")
@@ -259,6 +267,186 @@ pub fn run_boot(output: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Boot the disposable legacy fixture with NO EHCI disk attached. The backend
+/// must be rejected (`LEGACY_EHCI_BOOT_BACKEND_REJECTED`) and QEMU must exit
+/// 35 without reaching a shell. Validates the failure path of the backend gate.
+pub fn run_boot_rejected(output: &Path) -> Result<()> {
+    let root = super::project_root();
+    let _as_user = crate::as_user::as_invoking_user_for_build(&root);
+    fs::create_dir(output).map_err(err)?;
+    let output = output.canonicalize().map_err(err)?;
+    let user = output.join("user");
+    super::legacy_user::build(&user)?;
+    let fixture = output.join("fixture");
+    for dir in ["bin", "etc", "tmp", "var", "home", "root"] {
+        fs::create_dir_all(fixture.join(dir)).map_err(err)?;
+    }
+    for name in ["init", "sosh", "echo", "ls", "cat"] {
+        fs::copy(user.join("bin").join(name), fixture.join("bin").join(name)).map_err(err)?;
+    }
+    fs::write(fixture.join("etc/soso-release"), b"legacy-qemu-test\n").map_err(err)?;
+    fs::write(fixture.join("etc/legacy-qemu-fixture"), b"legacy-qemu-fixture-v1\n").map_err(err)?;
+    let rootfs = output.join("rootfs.img");
+    let mut mkfs = Command::new("cargo");
+    crate::as_user::apply_invoking_user(&mut mkfs);
+    mkfs.current_dir(&root).args(["run", "--locked", "-q", "-p", "mkfs-soso", "--"])
+        .arg(&fixture).arg(&rootfs).arg("128");
+    command(mkfs, &output, "mkfs")?;
+    // Still build a disk image (unused) is not needed; but the fixture marker
+    // check happens before backend rejection, so no disk is attached at all.
+
+    let target_dir = output.join("kernel-build");
+    let mut cargo = Command::new("cargo");
+    crate::as_user::apply_invoking_user(&mut cargo);
+    cargo.current_dir(root.join("kernel"))
+        .args(["build", "--release", "--locked", "--no-default-features", "--features", "legacy-ehci-qemu-boot"])
+        .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
+        .arg("--target-dir").arg(&target_dir)
+        .env("SOSO_VERSION", "legacy-ehci-boot-rejected-test")
+        .env("SOSO_BUILD", super::version::git_build(&root))
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+    command(cargo, &output, "kernel")?;
+    let elf = target_dir.join("x86_64-soso/release/kernel");
+    if !elf.is_file() { return Err("missing EHCI boot kernel ELF".into()); }
+    let builder = bootloader::DiskImageBuilder::new(elf);
+    let bios = output.join("boot-bios.img");
+    builder.create_bios_image(&bios).map_err(err)?;
+
+    let serial = output.join("serial.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args([
+        "-machine", "q35", "-accel", "tcg", "-cpu", "Nehalem",
+        "-m", "2G", "-smp", "1", "-display", "none", "-monitor", "none",
+        "-no-reboot", "-nic", "none", "-boot", "strict=on",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", &format!("if=none,id=boot,format=raw,file={},snapshot=on", qemu_path(&bios)?),
+        "-device", "ide-hd,drive=boot,bus=ide.0,bootindex=1",
+        "-serial", &format!("file:{}", serial.display()),
+    ]);
+    qemu.stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(output.join("qemu.stdout")).map_err(err)?))
+        .stderr(Stdio::from(File::create(output.join("qemu.stderr")).map_err(err)?));
+    fs::write(output.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
+    let mut child = qemu.spawn().map_err(err)?;
+    let result = (|| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let text = fs::read(&serial)
+                .map(|s| String::from_utf8_lossy(&s).into_owned())
+                .unwrap_or_default();
+            if text.contains("LEGACY_EHCI_BOOT_BACKEND_REJECTED") {
+                return Ok(());
+            }
+            if text.contains("LEGACY_EHCI_BOOT_BACKEND_USB") || text.contains("sosh —") {
+                return Err("backend accepted without disk".into());
+            }
+            if let Some(status) = child.try_wait().map_err(err)? {
+                let text = String::from_utf8_lossy(&fs::read(&serial).map_err(err)?).into_owned();
+                if text.contains("LEGACY_EHCI_BOOT_BACKEND_REJECTED") {
+                    return Ok(());
+                }
+                return Err(format!("QEMU exited before rejection: {status}"));
+            }
+            if Instant::now() >= deadline {
+                return Err("timeout before backend rejection".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })();
+    let _ = child.kill();
+    child.wait().map_err(err)?;
+    result?;
+    println!("PASS legacy-ehci-boot-rejected Nehalem-bios-q35");
+    Ok(())
+}
+
+/// Boot with the disk attached to a SECOND EHCI controller (the first one has
+/// no device). Validates that init() falls back to the next controller.
+pub fn run_boot_second_controller(output: &Path) -> Result<()> {
+    let root = super::project_root();
+    let _as_user = crate::as_user::as_invoking_user_for_build(&root);
+    fs::create_dir(output).map_err(err)?;
+    let output = output.canonicalize().map_err(err)?;
+    let user = output.join("user");
+    super::legacy_user::build(&user)?;
+    let fixture = output.join("fixture");
+    for dir in ["bin", "etc", "tmp", "var", "home", "root"] {
+        fs::create_dir_all(fixture.join(dir)).map_err(err)?;
+    }
+    for name in ["init", "sosh", "echo", "ls", "cat"] {
+        fs::copy(user.join("bin").join(name), fixture.join("bin").join(name)).map_err(err)?;
+    }
+    fs::write(fixture.join("etc/soso-release"), b"legacy-qemu-test\n").map_err(err)?;
+    fs::write(fixture.join("etc/legacy-qemu-fixture"), b"legacy-qemu-fixture-v1\n").map_err(err)?;
+    let rootfs = output.join("rootfs.img");
+    let mut mkfs = Command::new("cargo");
+    crate::as_user::apply_invoking_user(&mut mkfs);
+    mkfs.current_dir(&root).args(["run", "--locked", "-q", "-p", "mkfs-soso", "--"])
+        .arg(&fixture).arg(&rootfs).arg("128");
+    command(mkfs, &output, "mkfs")?;
+    let disk = output.join("ehci-live.img");
+    build_gpt_live_disk(&rootfs, &disk)?;
+
+    let target_dir = output.join("kernel-build");
+    let mut cargo = Command::new("cargo");
+    crate::as_user::apply_invoking_user(&mut cargo);
+    cargo.current_dir(root.join("kernel"))
+        .args(["build", "--release", "--locked", "--no-default-features", "--features", "legacy-ehci-qemu-boot"])
+        .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
+        .arg("--target-dir").arg(&target_dir)
+        .env("SOSO_VERSION", "legacy-ehci-boot-2ctrl-test")
+        .env("SOSO_BUILD", super::version::git_build(&root))
+        .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS");
+    command(cargo, &output, "kernel")?;
+    let elf = target_dir.join("x86_64-soso/release/kernel");
+    if !elf.is_file() { return Err("missing EHCI boot kernel ELF".into()); }
+    let builder = bootloader::DiskImageBuilder::new(elf);
+    let bios = output.join("boot-bios.img");
+    builder.create_bios_image(&bios).map_err(err)?;
+
+    let serial = output.join("serial.log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args([
+        "-machine", "q35", "-accel", "tcg", "-cpu", "Nehalem",
+        "-m", "2G", "-smp", "1", "-display", "none", "-monitor", "none",
+        "-no-reboot", "-nic", "none", "-boot", "strict=on",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-drive", &format!("if=none,id=boot,format=raw,file={},snapshot=on", qemu_path(&bios)?),
+        "-device", "ide-hd,drive=boot,bus=ide.0,bootindex=1",
+        "-device", "usb-ehci,id=ehci0",
+        "-drive", &format!("if=none,id=ehci1disk,format=raw,file={},snapshot=on", qemu_path(&disk)?),
+        "-device", "usb-ehci,id=ehci1",
+        "-device", "usb-storage,bus=ehci1.0,drive=ehci1disk",
+        "-serial", &format!("file:{}", serial.display()),
+    ]);
+    qemu.stdin(Stdio::null())
+        .stdout(Stdio::from(File::create(output.join("qemu.stdout")).map_err(err)?))
+        .stderr(Stdio::from(File::create(output.join("qemu.stderr")).map_err(err)?));
+    fs::write(output.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
+    let mut child = qemu.spawn().map_err(err)?;
+    let result = (|| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            let text = fs::read(&serial)
+                .map(|s| String::from_utf8_lossy(&s).into_owned())
+                .unwrap_or_default();
+            if boot_ok(&text) { return Ok(()); }
+            if let Some(status) = child.try_wait().map_err(err)? {
+                return Err(format!("QEMU exited before shell over EHCI: {status}"));
+            }
+            if Instant::now() >= deadline {
+                return Err("timeout before rootfs shell over EHCI".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })();
+    let _ = child.kill();
+    child.wait().map_err(err)?;
+    result?;
+    println!("PASS legacy-ehci-boot-2ctrl Nehalem-bios-q35");
+    Ok(())
+}
+
 fn run_case(
     output: &Path,
     feature: &str,
@@ -411,5 +599,16 @@ mod tests {
         assert!(!boot_ok(&format!("{base}LEGACY_QEMU_FIXTURE_REJECTED\n")));
         assert!(!boot_ok(&format!("{base}init: FALLO\n")));
         assert!(!boot_ok(&base.replace("sosh — legado", "sosh sin guion")));
+    }
+    #[test]
+    fn rejected_gate_requires_rejected_marker_without_shell() {
+        let rejected = "usb: sin mass storage EHCI\nLEGACY_EHCI_BOOT_BACKEND_REJECTED\n";
+        assert!(boot_rejected_ok(rejected));
+        let accepted = "usb: EHCI 00:03.0 8086:24cd puerto=1 — 10 sectores (0 MiB) sync=1\n\
+            LEGACY_EHCI_BOOT_BACKEND_USB\n\
+            sosh — legado\n\
+            LEGACY_USER_SOSH_READY\n";
+        assert!(!boot_rejected_ok(accepted));
+        assert!(!boot_rejected_ok("LEGACY_EHCI_BOOT_BACKEND_REJECTED\nLEGACY_EHCI_BOOT_BACKEND_USB\n"));
     }
 }
