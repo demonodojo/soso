@@ -237,3 +237,21 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn tree_budget_matches_root_and_internal_capacities(){
+        let leaf=encrypted_catalog::CAPACITY;
+        let root=encrypted_catalog::ROOT_BRANCH_CAPACITY;
+        assert!(tree_nodes(0).is_err());
+        assert_eq!(tree_nodes(1).unwrap(),1);
+        assert_eq!(tree_nodes(leaf).unwrap(),1);
+        assert_eq!(tree_nodes(leaf+1).unwrap(),3);
+        assert_eq!(tree_nodes(leaf*root).unwrap(),root+1);
+        let children=root+1;
+        assert_eq!(tree_nodes(leaf*root+1).unwrap(),
+            children+children.div_ceil(encrypted_catalog::BRANCH_CAPACITY)+1);
+    }
+}
