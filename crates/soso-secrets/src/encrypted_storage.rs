@@ -10,6 +10,8 @@ use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockCon
 use block_dev::{Block, BlockDevice, BLOCK_SIZE};
 use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
 
+mod catalog_write;
+
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
 pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
 pub const CATALOG_PAIRS_MAGIC: &[u8;8] = b"SOSOFSE3";
