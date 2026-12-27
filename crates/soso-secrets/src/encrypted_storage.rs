@@ -11,6 +11,7 @@ use block_dev::{Block, BlockDevice, BLOCK_SIZE};
 use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
 
 mod catalog_write;
+mod bitmap_tree;
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
 pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
@@ -185,8 +186,8 @@ pub trait GenesisAuthority:RootAuthority {
 
 /// Explicit offline genesis on a completely zeroed, exclusively owned
 /// volume. The independent provider, not the disk, authorizes creation.
-/// This first implementation supports one bitmap leaf; larger devices
-/// require a multi-level bitmap builder. No implicit formatting or retry.
+/// The bitmap includes its own complete preplanned multilevel index.
+/// No implicit formatting or retry.
 /// A partial creation with no committed authority requires separate,
 /// explicitly authorized recovery; this function rejects nonzero media.
 pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
@@ -194,27 +195,35 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     max_slots:u64,permissions:layout::InodePermissions,
 )->Result<RootPin,Error>{
     let geometry=Geometry::with_layout(request.physical_blocks,request.layout)?;
+    let bitmap_count=bitmap_tree::node_count(geometry.slots())?;
+    let records=1u64.checked_add(u64::try_from(bitmap_count).map_err(|_|Error::InvalidContext)?)
+        .ok_or(Error::InvalidContext)?;
     if device.block_count()!=request.physical_blocks || geometry.slots()>max_slots
-        || geometry.slots()>encrypted_graph::BITS_PER_LEAF
-        || geometry.physical_cost(2)?.checked_mul(2).and_then(|n|n.checked_add(2))
+        || geometry.physical_cost(records)?.checked_mul(2).and_then(|n|n.checked_add(2))
             .is_none_or(|n|n>geometry.physical_blocks())
     {return Err(Error::InvalidContext);}
     let root_item=Item{key:Key::inode(layout::ROOT_INODE),value:Value::Inode{
         file_type:layout::FT_DIR,size:0,mtime:0,nlink:1,permissions}};
     let tree_plain=encrypted_catalog::encode_root_leaf(&[root_item],geometry.slots(),1,2)
         .map_err(|_|Error::InvalidContext)?;
-    let mut bits=alloc::vec![0u8;geometry.slots().div_ceil(8) as usize];
-    bits[0]=15; // roots 0/1, tree 2, bitmap 3
-    let bitmap_plain=encrypted_graph::encode_bitmap_leaf(0,geometry.slots(),&bits)?;
-    let context=|kind,physical|BlockContext{device:request.device,key_epoch:request.key_epoch,
-        generation:1,physical,owner:0,logical:0,kind};
-    let tree_bytes=block::seal_block(key,context(block::Kind::Tree,2),&tree_plain)?;
-    let bitmap_bytes=block::seal_block(key,context(block::Kind::Bitmap,3),&bitmap_plain)?;
+    let context=|kind,physical,logical|BlockContext{device:request.device,key_epoch:request.key_epoch,
+        generation:1,physical,owner:0,logical,kind};
+    let tree_bytes=block::seal_block(key,context(block::Kind::Tree,2,0),&tree_plain)?;
+    let bitmap_slots:Vec<u64>=(3..3+bitmap_count as u64).collect();
+    let occupied:BTreeSet<u64>=(0..2+records).collect();
+    let mut bitmap_records=Vec::new();
+    bitmap_records.try_reserve_exact(bitmap_count).map_err(|_|Error::InvalidContext)?;
+    let bitmap=bitmap_tree::build(geometry.slots(),1,&occupied,&bitmap_slots,|physical,logical,plain|{
+        let bytes=block::seal_block(key,context(block::Kind::Bitmap,physical,logical),plain)?;
+        let record=RecordRef{physical,logical,generation:1,digest:digest(&bytes)};
+        bitmap_records.push((physical,bytes));
+        Ok(record)
+    })?;
     let root=RootCommitment{layout:request.layout,profile:Profile::Catalog,
         device:request.device,binding:request.binding,key_epoch:request.key_epoch,
         generation:1,geometry:geometry.slots(),previous:[0;32],
         tree:RecordRef{physical:2,logical:0,generation:1,digest:digest(&tree_bytes)},
-        bitmap:RecordRef{physical:3,logical:0,generation:1,digest:digest(&bitmap_bytes)}};
+        bitmap};
     if !key.matches_root(root){return Err(Error::Authentication);}
     let bytes=root.encode()?;
     let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
@@ -239,11 +248,11 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     if read_fresh(device,1)?!=fence{return Err(Error::Authentication);}
 
     // A provisional adapter never escapes this function. Stage only the
-    // two planned records in the verified blank geometry.
+    // planned records in the verified blank geometry.
     let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
         root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
     storage.stage_record(2,&tree_bytes)?;
-    storage.stage_record(3,&bitmap_bytes)?;
+    for (slot,bytes) in &bitmap_records{storage.stage_record(*slot,bytes)?;}
     storage.flush_records()?;
     encrypted_graph::verify(&mut storage,key,root,max_slots)?;
     let wrapped=wrap_root(&bytes);
