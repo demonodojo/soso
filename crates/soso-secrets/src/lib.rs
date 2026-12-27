@@ -9,6 +9,8 @@
 pub mod authority;
 pub mod encrypted_storage;
 pub mod encrypted_graph;
+pub mod nv_checkpoint;
+pub mod capacity;
 
 use aes_gcm::{Aes256Gcm,Nonce,Tag,aead::{AeadInPlace,KeyInit}};
 use hkdf::Hkdf;
@@ -1142,6 +1144,12 @@ pub mod block {
         pub trait RootAuthority {
             fn current(&mut self) -> Result<RootPin,Error>;
             fn compare_exchange(&mut self,old:RootPin,next:RootPin) -> Result<(),Error>;
+            /// Mandatory independent physical-reservation admission for
+            /// Storage. Bare checkpoint authorities are not writable
+            /// volume authorities; no missing-policy fallback.
+            fn physical_floor(&mut self,_root:RootCommitment,_physical_blocks:u64)
+                ->Result<u64,Error>{Err(Error::Authentication)}
+
         }
 
         /// Reserved root slots and the storage backing the staged graph.
