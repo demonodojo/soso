@@ -216,6 +216,17 @@ fn main() {
                 exit(1);
             }
         }
+        "test-legacy-ehci-storage" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-ehci-storage LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_ehci::run_storage(Path::new(logdir)) {
+                eprintln!("test-legacy-ehci-storage: {e}");
+                exit(1);
+            }
+        }
         "test-legacy-fpu" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             let [logdir] = args.as_slice() else {

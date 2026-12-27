@@ -122,9 +122,25 @@ velocidad, disco de 32768 sectores, `LEGACY_EHCI_READ_OK` (cabecera GPT en
 LBA 1 y marca en LBA 2) y `LEGACY_EHCI_COMPLETE` con salida 33. El gate exige
 cada marcador y rechaza `FAIL`/`TRY_FAIL`. Pruebas host
 (`cargo test -p xtask legacy_ehci::tests`) pasan. El job `legacy-ehci` del
-workflow legacy conserva solo registros. Queda pendiente: integrarlo en el
-backend USB, validar placa física (incluido DMA bajo 4 GiB), hotplug,
-fallos y el resto de puertos, y solo entonces habilitar el live.
+workflow legacy conserva solo registros.
+
+Integración EHCI en `usb_storage`: cuando no aparece almacenamiento xHCI,
+`usb_storage::init()` (y `rescan()`) abre el primer disco EHCI de 512 B.
+`read_sector`, `read_sectors`, `write_sector`, `write_sectors`, `flush`,
+`active`, `sector_count`, `supports_durable_flush` e `inventory_lines` usan
+ese disco como alternativa; `live_disk` los consume sin cambios. El backend
+admite varias controladoras y puertos, comprueba DMA por debajo de 4 GiB y
+usa timeouts; el flush es SYNCHRONIZE CACHE(10) y se desactiva si el
+dispositivo lo rechaza. `usb: EHCI 00:03.0 8086:24cd puerto=1 — 32768
+sectores (16 MiB) sync=1` en `TMPDIR=/tmp cargo xtask
+test-legacy-ehci-storage target/legacy-ehci-storage-20261227a` (Nehalem BIOS
+q35, `usb-ehci` + `usb-storage`) pasó por `usb_storage`: leyó GPT en LBA 1,
+marcador en LBA 2, escribió LBA 3, releyó y verificó, y terminó con
+`LEGACY_EHCI_STORAGE_READ_OK`, `WRITE_OK`, `COMPLETE` y salida 33. Pruebas
+host `cargo test -p xtask legacy_ehci::tests` pasan 2/2. El job `legacy-ehci`
+ejecuta ambas sondas. Queda pendiente: montar el rootfs live por EHCI en el
+fixture, hotplug, fallos, validar placa física (incluido DMA bajo 4 GiB) y
+solo entonces habilitar el live.
 
 
 ## Bloqueos comprobados
@@ -176,8 +192,9 @@ fallos y el resto de puertos, y solo entonces habilitar el live.
   UHCI/OHCI/EHCI/xHCI.
 - [ ] P1: validar acceso PCI en hardware y backend USB EHCI/UHCI/OHCI
   si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
-  Avance: sonda EHCI BOT aislada (solo lectura, 32 bits de DMA) pasa en
-  QEMU q35; falta integrarla en el backend USB y validarla en placa.
+  Avance: sonda EHCI BOT aislada y backend integrado en `usb_storage`
+  (lectura/escritura, flush, 32 bits de DMA) pasan en QEMU q35; falta probar
+  el montaje del rootfs live, validar en placa, hotplug y fallos.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,

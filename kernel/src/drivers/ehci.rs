@@ -117,7 +117,13 @@ struct Ehci {
     tag: u32,
     sector_size: u32,
     sectors: u64,
+    port: u8,
+    sync_cache: bool,
 }
+
+// SAFETY: acceso serializado con el Mutex global; MMIO y DMA tienen
+// direcciones estables mientras viva el controlador.
+unsafe impl Send for Ehci {}
 
 impl Ehci {
     fn cap_r32(&self, off: usize) -> u32 {
@@ -476,10 +482,7 @@ impl Ehci {
         self.control_in(&setup, &mut [])?;
         self.setup_ep_qh(QH_OUT, 1, ep_out, mps_out, false, QH_IN);
         self.setup_ep_qh(QH_IN, 1, ep_in, mps_in, false, QH_HEAD);
-        println!(
-            "LEGACY_EHCI_PORT port={port} ep_in={ep_in} ep_out={ep_out} mps_in={mps_in} mps_out={mps_out}"
-        );
-        println!("LEGACY_EHCI_DEVICE vid={:04x} pid={:04x}", self.vid, self.pid);
+        self.port = port;
         Ok(())
     }
 
@@ -493,6 +496,30 @@ impl Ehci {
             *b = self.db(DATA_SEC + i);
         }
         Ok(())
+    }
+
+    fn scsi_write(&mut self, lba: u32, buf: &[u8; 512]) -> Result<(), &'static str> {
+        for (i, b) in buf.iter().enumerate() {
+            self.wb(DATA_SEC + i, *b);
+        }
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x2a; // WRITE(10)
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        cdb[7..9].copy_from_slice(&1u16.to_be_bytes());
+        self.bot(&cdb, false, DATA_SEC, 512)
+    }
+
+    fn scsi_sync(&mut self) -> Result<(), &'static str> {
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x35; // SYNCHRONIZE CACHE(10)
+        self.bot(&cdb, false, 0, 0)
+    }
+
+    fn clear_sense(&mut self) -> Result<(), &'static str> {
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x03; // REQUEST SENSE
+        cdb[4] = 18;
+        self.bot(&cdb, true, DATA_SEC, 18)
     }
 }
 
@@ -533,6 +560,8 @@ fn init_controller(d: &pci::PciDevice) -> Result<Ehci, &'static str> {
         tag: 0,
         sector_size: 512,
         sectors: 0,
+        port: 0,
+        sync_cache: false,
     };
 
     // Controller reset.
@@ -564,7 +593,7 @@ fn init_controller(d: &pci::PciDevice) -> Result<Ehci, &'static str> {
     Ok(e)
 }
 
-fn try_controller(d: &pci::PciDevice) -> Result<(), &'static str> {
+fn open_controller(d: &pci::PciDevice) -> Result<Ehci, &'static str> {
     let mut e = init_controller(d)?;
     // Allow QEMU/devices to settle after power/reset.
     tsc::spin_us(100_000);
@@ -592,13 +621,9 @@ fn try_controller(d: &pci::PciDevice) -> Result<(), &'static str> {
         e.port_write(port, sc | PORT_CHANGE);
         let sc = e.port_read(port);
         if sc & PORT_CCS != 0 && sc & PORT_PE != 0 {
-            println!("LEGACY_EHCI_CONTROLLER {:02x}:{:02x}.{} {:04x}:{:04x}", d.bus, d.device, d.function, d.vendor_id, d.device_id);
             chosen = Some(port);
             break;
         }
-        println!(
-            "LEGACY_EHCI_PORT_SKIP port={port} sc={sc:#010x} (companion controller?)"
-        );
     }
     let Some(port) = chosen else {
         return Err("no high-speed port");
@@ -631,22 +656,33 @@ fn try_controller(d: &pci::PciDevice) -> Result<(), &'static str> {
     }
     e.sector_size = block;
     e.sectors = last_lba as u64 + 1;
+    // SYNCHRONIZE CACHE is optional. A refusing device gets REQUEST SENSE
+    // to clear the sense state and flush becomes a no-op, as in xHCI.
+    match e.scsi_sync() {
+        Ok(()) => e.sync_cache = true,
+        Err("csw status") => {
+            e.clear_sense()?;
+            e.sync_cache = false;
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(e)
+}
+
+fn print_controller(d: &pci::PciDevice, e: &Ehci) {
+    println!(
+        "LEGACY_EHCI_CONTROLLER {:02x}:{:02x}.{} {:04x}:{:04x}",
+        d.bus, d.device, d.function, d.vendor_id, d.device_id
+    );
+    println!(
+        "LEGACY_EHCI_PORT port={} ep_in={} ep_out={} mps_in={} mps_out={}",
+        e.port, e.ep_in, e.ep_out, e.mps_in, e.mps_out
+    );
+    println!("LEGACY_EHCI_DEVICE vid={:04x} pid={:04x}", e.vid, e.pid);
     println!(
         "LEGACY_EHCI_DISK sectors={} block={}",
         e.sectors, e.sector_size
     );
-    let mut sec = [0u8; 512];
-    e.scsi_read(1, &mut sec)?;
-    if &sec[0..8] != b"EFI PART" {
-        return Err("LBA 1 is not a GPT header");
-    }
-    let mut data = [0u8; 512];
-    e.scsi_read(2, &mut data)?;
-    if &data[0..14] != b"SOSO-EHCI-DATA" {
-        return Err("LBA 2 marker mismatch");
-    }
-    println!("LEGACY_EHCI_READ_OK");
-    Ok(())
 }
 
 /// Probe every EHCI controller and read the attached mass storage disk.
@@ -658,8 +694,20 @@ pub fn probe() -> bool {
         return false;
     }
     for d in &devs {
-        match try_controller(d) {
-            Ok(()) => {
+        match open_controller(d) {
+            Ok(mut e) => {
+                print_controller(d, &e);
+                let mut sec = [0u8; 512];
+                let mut data = [0u8; 512];
+                let ok = e.scsi_read(1, &mut sec).is_ok()
+                    && &sec[0..8] == b"EFI PART"
+                    && e.scsi_read(2, &mut data).is_ok()
+                    && &data[0..14] == b"SOSO-EHCI-DATA";
+                if !ok {
+                    println!("LEGACY_EHCI_TRY_FAIL {:02x}:{:02x}.{} marker mismatch", d.bus, d.device, d.function);
+                    continue;
+                }
+                println!("LEGACY_EHCI_READ_OK");
                 println!("LEGACY_EHCI_COMPLETE");
                 return true;
             }
@@ -673,4 +721,145 @@ pub fn probe() -> bool {
     }
     println!("LEGACY_EHCI_FAIL");
     false
+}
+
+// ---------------------------------------------------------------------------
+// Backend integration: one EHCI mass storage disk for usb_storage/live_disk.
+// ---------------------------------------------------------------------------
+
+static BACKEND: spin::Mutex<Option<Ehci>> = spin::Mutex::new(None);
+
+/// Initialize the first EHCI controller that exposes a 512-byte mass storage
+/// disk. Returns true when a disk is ready. Called by usb_storage as fallback
+/// when no xHCI mass storage appears.
+pub fn init() -> bool {
+    if BACKEND.lock().is_some() {
+        return true;
+    }
+    let devs: alloc::vec::Vec<pci::PciDevice> =
+        pci::devices().iter().copied().filter(is_ehci).collect();
+    if devs.is_empty() {
+        println!("usb: sin controlador EHCI en PCI");
+        return false;
+    }
+    for d in &devs {
+        match open_controller(d) {
+            Ok(e) => {
+                println!(
+                    "usb: EHCI {:02x}:{:02x}.{} {:04x}:{:04x} puerto={} — {} sectores ({} MiB) sync={}",
+                    d.bus,
+                    d.device,
+                    d.function,
+                    d.vendor_id,
+                    d.device_id,
+                    e.port,
+                    e.sectors,
+                    e.sectors * e.sector_size as u64 / (1024 * 1024),
+                    e.sync_cache as u8,
+                );
+                *BACKEND.lock() = Some(e);
+                return true;
+            }
+            Err(err) => {
+                println!(
+                    "usb: EHCI {:02x}:{:02x}.{} omitido ({err})",
+                    d.bus, d.device, d.function
+                );
+            }
+        }
+    }
+    println!("usb: sin mass storage EHCI");
+    false
+}
+
+pub fn present() -> bool {
+    BACKEND.lock().is_some()
+}
+
+pub fn sector_count() -> Option<u64> {
+    BACKEND.lock().as_ref().map(|e| e.sectors)
+}
+
+pub fn supports_durable_flush() -> bool {
+    BACKEND.lock().as_ref().is_some_and(|e| e.sync_cache)
+}
+
+pub fn read_sector(lba: u64, buf: &mut [u8; 512]) -> Result<(), &'static str> {
+    let mut guard = BACKEND.lock();
+    let e = guard.as_mut().ok_or("sin ehci")?;
+    if lba > u32::MAX as u64 || lba >= e.sectors {
+        return Err("lba");
+    }
+    e.scsi_read(lba as u32, buf)
+}
+
+pub fn write_sector(lba: u64, buf: &[u8; 512]) -> Result<(), &'static str> {
+    let mut guard = BACKEND.lock();
+    let e = guard.as_mut().ok_or("sin ehci")?;
+    if lba > u32::MAX as u64 || lba >= e.sectors {
+        return Err("lba");
+    }
+    e.scsi_write(lba as u32, buf)
+}
+
+pub fn flush() -> Result<(), &'static str> {
+    let mut guard = BACKEND.lock();
+    let e = guard.as_mut().ok_or("sin ehci")?;
+    if !e.sync_cache {
+        return Ok(());
+    }
+    e.scsi_sync()
+}
+
+/// Integrated probe through `usb_storage` (feature `legacy-ehci-storage-probe`).
+/// Reads GPT and marker, writes and reads back one sector, then flushes.
+#[cfg(feature = "legacy-ehci-storage-probe")]
+pub fn storage_probe() -> bool {
+    use crate::drivers::usb_storage;
+    let ok = (|| -> bool {
+        if !usb_storage::active() || usb_storage::sector_count() != Some(32768) {
+            println!("LEGACY_EHCI_STORAGE_FAIL sin disco EHCI");
+            return false;
+        }
+        let mut hdr = [0u8; 512];
+        if usb_storage::read_sector(1, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+            println!("LEGACY_EHCI_STORAGE_FAIL LBA 1");
+            return false;
+        }
+        let mut pair = [0u8; 1024];
+        if usb_storage::read_sectors(2, &mut pair).is_err() || &pair[0..14] != b"SOSO-EHCI-DATA" {
+            println!("LEGACY_EHCI_STORAGE_FAIL LBA 2");
+            return false;
+        }
+        println!("LEGACY_EHCI_STORAGE_READ_OK");
+        let mut pattern = [0u8; 512];
+        pattern[0..16].copy_from_slice(b"SOSO-EHCI-WRITE!");
+        for (i, b) in pattern[16..].iter_mut().enumerate() {
+            *b = (i as u8) ^ 0xa5;
+        }
+        if usb_storage::write_sector(3, &pattern).is_err() {
+            println!("LEGACY_EHCI_STORAGE_FAIL write");
+            return false;
+        }
+        let mut back = [0u8; 512];
+        if usb_storage::read_sector(3, &mut back).is_err() || back != pattern {
+            println!("LEGACY_EHCI_STORAGE_FAIL readback");
+            return false;
+        }
+        if usb_storage::write_sectors(3, &pair).is_err() || usb_storage::flush().is_err() {
+            println!("LEGACY_EHCI_STORAGE_FAIL flush");
+            return false;
+        }
+        let mut back2 = [0u8; 512];
+        if usb_storage::read_sector(3, &mut back2).is_err() || back2 != pair[..512] {
+            println!("LEGACY_EHCI_STORAGE_FAIL readback2");
+            return false;
+        }
+        println!("LEGACY_EHCI_STORAGE_WRITE_OK");
+        true
+    })();
+    if ok {
+        println!("LEGACY_EHCI_STORAGE_COMPLETE");
+    }
+    ok
 }

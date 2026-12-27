@@ -170,6 +170,7 @@ pub fn init() {
     let xhcs: Vec<_> = pci::devices().iter().copied().filter(is_xhci).collect();
     if xhcs.is_empty() {
         println!("usb: sin controlador xHCI en PCI");
+        crate::drivers::ehci::init();
         return;
     }
 
@@ -226,7 +227,11 @@ pub fn init() {
     }
 
     let n = hosts.len();
-    let has_ms = hosts.iter().any(|h| h.ms.is_some());
+    // Fallback legacy: EHCI (USB 2.0) mass storage when no xHCI disk appears.
+    if !hosts.iter().any(|h| h.ms.is_some()) {
+        crate::drivers::ehci::init();
+    }
+    let has_ms = hosts.iter().any(|h| h.ms.is_some()) || crate::drivers::ehci::present();
     let has_kbd = hosts.iter().any(|h| h.ctrl.lock().has_keyboard());
     *HOSTS.lock() = hosts;
     publish_ctrl_ptrs();
@@ -294,93 +299,122 @@ pub fn inventory_lines() -> Vec<alloc::string::String> {
             }
         }
     }
+    if let Some(sectors) = crate::drivers::ehci::sector_count() {
+        out.push(alloc::format!("usb: ehci mass storage {sectors} sectores"));
+    }
     out
 }
 
 #[allow(dead_code)]
 pub fn present() -> bool {
-    HOSTS.lock().iter().any(|h| h.ms.is_some())
+    HOSTS.lock().iter().any(|h| h.ms.is_some()) || crate::drivers::ehci::present()
 }
 
 pub fn read_sector(lba: u64, buf: &mut [u8; SECTOR]) -> Result<(), &'static str> {
     let mut guard = HOSTS.lock();
-    let host = guard
-        .iter_mut()
-        .find(|h| h.ms.is_some())
-        .ok_or("sin usb")?;
-    let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    if lba >= ms.sectors {
-        return Err("lba");
+    if let Some(host) = guard.iter_mut().find(|h| h.ms.is_some()) {
+        let ms = host.ms.as_ref().ok_or("sin mass storage")?;
+        if lba >= ms.sectors {
+            return Err("lba");
+        }
+        let mut ctrl = host.ctrl.lock();
+        return if ctrl.read_sector10(ms, lba as u32, buf) {
+            Ok(())
+        } else {
+            Err("usb read")
+        };
     }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.read_sector10(ms, lba as u32, buf) {
-        Ok(())
-    } else {
-        Err("usb read")
+    drop(guard);
+    if crate::drivers::ehci::present() {
+        return crate::drivers::ehci::read_sector(lba, buf);
     }
+    Err("sin usb")
 }
 
 /// `buf.len()/512` sectores consecutivos en una sola transacción BOT.
 pub fn read_sectors(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+    if buf.len() % SECTOR != 0 {
+        return Err("usb read");
+    }
     let mut guard = HOSTS.lock();
-    let host = guard
-        .iter_mut()
-        .find(|h| h.ms.is_some())
-        .ok_or("sin usb")?;
-    let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    let n = (buf.len() / SECTOR) as u64;
-    if lba.saturating_add(n) > ms.sectors {
-        return Err("lba");
+    if let Some(host) = guard.iter_mut().find(|h| h.ms.is_some()) {
+        let ms = host.ms.as_ref().ok_or("sin mass storage")?;
+        let n = (buf.len() / SECTOR) as u64;
+        if lba.saturating_add(n) > ms.sectors {
+            return Err("lba");
+        }
+        let mut ctrl = host.ctrl.lock();
+        return if ctrl.read_sectors10(ms, lba as u32, buf) {
+            Ok(())
+        } else {
+            Err("usb read")
+        };
     }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.read_sectors10(ms, lba as u32, buf) {
-        Ok(())
-    } else {
-        Err("usb read")
+    drop(guard);
+    if crate::drivers::ehci::present() {
+        for (i, chunk) in buf.chunks_mut(SECTOR).enumerate() {
+            let sec: &mut [u8; SECTOR] = chunk.try_into().map_err(|_| "usb read")?;
+            crate::drivers::ehci::read_sector(lba + i as u64, sec)?;
+        }
+        return Ok(());
     }
+    Err("sin usb")
 }
 
 pub fn write_sector(lba: u64, buf: &[u8; SECTOR]) -> Result<(), &'static str> {
     let mut guard = HOSTS.lock();
-    let host = guard
-        .iter_mut()
-        .find(|h| h.ms.is_some())
-        .ok_or("sin usb")?;
-    let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    if lba >= ms.sectors {
-        return Err("lba");
+    if let Some(host) = guard.iter_mut().find(|h| h.ms.is_some()) {
+        let ms = host.ms.as_ref().ok_or("sin mass storage")?;
+        if lba >= ms.sectors {
+            return Err("lba");
+        }
+        let mut ctrl = host.ctrl.lock();
+        return if ctrl.write_sectors10(ms, lba as u32, buf) {
+            Ok(())
+        } else {
+            Err("usb write")
+        };
     }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.write_sectors10(ms, lba as u32, buf) {
-        Ok(())
-    } else {
-        Err("usb write")
+    drop(guard);
+    if crate::drivers::ehci::present() {
+        return crate::drivers::ehci::write_sector(lba, buf);
     }
+    Err("sin usb")
 }
 
 /// `buf.len()/512` sectores consecutivos en una transacción BOT (o sector a sector si falla).
 pub fn write_sectors(lba: u64, buf: &[u8]) -> Result<(), &'static str> {
-    let mut guard = HOSTS.lock();
-    let host = guard
-        .iter_mut()
-        .find(|h| h.ms.is_some())
-        .ok_or("sin usb")?;
-    let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    let n = (buf.len() / SECTOR) as u64;
-    if lba.saturating_add(n) > ms.sectors {
-        return Err("lba");
+    if buf.len() % SECTOR != 0 {
+        return Err("usb write");
     }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.write_sectors10(ms, lba as u32, buf) {
+    let mut guard = HOSTS.lock();
+    if let Some(host) = guard.iter_mut().find(|h| h.ms.is_some()) {
+        let ms = host.ms.as_ref().ok_or("sin mass storage")?;
+        let n = (buf.len() / SECTOR) as u64;
+        if lba.saturating_add(n) > ms.sectors {
+            return Err("lba");
+        }
+        let mut ctrl = host.ctrl.lock();
+        if ctrl.write_sectors10(ms, lba as u32, buf) {
+            return Ok(());
+        }
+        drop(ctrl);
+        drop(guard);
+        for (i, chunk) in buf.chunks(SECTOR).enumerate() {
+            let sec: &[u8; SECTOR] = chunk.try_into().map_err(|_| "usb write")?;
+            write_sector(lba + i as u64, sec)?;
+        }
         return Ok(());
     }
-    drop(ctrl);
     drop(guard);
-    for (i, chunk) in buf.chunks(SECTOR).enumerate() {
-        let sec: &[u8; SECTOR] = chunk.try_into().map_err(|_| "usb write")?;
-        write_sector(lba + i as u64, sec)?;
+    if crate::drivers::ehci::present() {
+        for (i, chunk) in buf.chunks(SECTOR).enumerate() {
+            let sec: &[u8; SECTOR] = chunk.try_into().map_err(|_| "usb write")?;
+            crate::drivers::ehci::write_sector(lba + i as u64, sec)?;
+        }
+        return Ok(());
     }
-    Ok(())
+    Err("sin usb")
 }
 
 pub fn supports_durable_flush() -> bool {
@@ -388,30 +422,34 @@ pub fn supports_durable_flush() -> bool {
         .lock()
         .iter()
         .any(|h| h.ms.as_ref().is_some_and(|m| m.sync_cache))
+        || crate::drivers::ehci::supports_durable_flush()
 }
 
 pub fn flush() -> Result<(), &'static str> {
     let mut guard = HOSTS.lock();
-    let host = guard
-        .iter_mut()
-        .find(|h| h.ms.is_some())
-        .ok_or("sin usb")?;
-    let ms = host.ms.as_ref().ok_or("sin mass storage")?;
-    /* Linux sd_sync_cache: ILLEGAL_REQUEST / asc 0x20 → éxito; sin WCE no
-     * emite flushes. Write-through asumido (sd.c:2974-2979 asc 0x24). */
-    if !ms.sync_cache {
-        return Ok(());
+    if let Some(host) = guard.iter_mut().find(|h| h.ms.is_some()) {
+        let ms = host.ms.as_ref().ok_or("sin mass storage")?;
+        /* Linux sd_sync_cache: ILLEGAL_REQUEST / asc 0x20 → éxito; sin WCE no
+         * emite flushes. Write-through asumido (sd.c:2974-2979 asc 0x24). */
+        if !ms.sync_cache {
+            return Ok(());
+        }
+        let mut ctrl = host.ctrl.lock();
+        return if ctrl.synchronize_cache10(ms) {
+            Ok(())
+        } else {
+            Err("usb flush")
+        };
     }
-    let mut ctrl = host.ctrl.lock();
-    if ctrl.synchronize_cache10(ms) {
-        Ok(())
-    } else {
-        Err("usb flush")
+    drop(guard);
+    if crate::drivers::ehci::present() {
+        return crate::drivers::ehci::flush();
     }
+    Err("sin usb")
 }
 
 pub fn active() -> bool {
-    HOSTS.lock().iter().any(|h| h.ms.is_some())
+    HOSTS.lock().iter().any(|h| h.ms.is_some()) || crate::drivers::ehci::present()
 }
 
 pub fn sector_count() -> Option<u64> {
@@ -419,6 +457,7 @@ pub fn sector_count() -> Option<u64> {
         .lock()
         .iter()
         .find_map(|h| h.ms.as_ref().map(|m| m.sectors))
+        .or_else(crate::drivers::ehci::sector_count)
 }
 
 /// Evento de teclado USB normalizado para el driver PS/2/keymap.
@@ -636,6 +675,9 @@ pub fn rescan() {
         return;
     }
     let mut guard = HOSTS.lock();
+    if !guard.iter().any(|h| h.ms.is_some()) {
+        crate::drivers::ehci::init();
+    }
     for host in guard.iter_mut() {
         let mut ctrl = host.ctrl.lock();
         ctrl.drain_port_events();

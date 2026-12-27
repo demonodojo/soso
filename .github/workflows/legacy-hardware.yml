@@ -155,6 +155,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc
       - name: Isolated EHCI mass storage probe
         run: cargo xtask test-legacy-ehci target/legacy-ci-ehci
+      - name: Integrated EHCI storage probe through usb_storage
+        run: cargo xtask test-legacy-ehci-storage target/legacy-ci-ehci-storage
       - name: Preserve probe logs (no disk images)
         if: always()
         uses: actions/upload-artifact@v4
@@ -168,6 +170,13 @@ jobs:
             target/legacy-ci-ehci/qemu.stdout
             target/legacy-ci-ehci/qemu.stderr
             target/legacy-ci-ehci/command.txt
+            target/legacy-ci-ehci-storage/build.stdout
+            target/legacy-ci-ehci-storage/build.stderr
+            target/legacy-ci-ehci-storage/build.command
+            target/legacy-ci-ehci-storage/serial.log
+            target/legacy-ci-ehci-storage/qemu.stdout
+            target/legacy-ci-ehci-storage/qemu.stderr
+            target/legacy-ci-ehci-storage/command.txt
           if-no-files-found: warn
 
   legacy-sal-sdk:

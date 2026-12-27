@@ -25,7 +25,34 @@ fn probe_ok(code: Option<i32>, serial: &str) -> bool {
             || l.starts_with("LEGACY_EHCI_TRY_FAIL"))
 }
 
+fn storage_ok(code: Option<i32>, serial: &str) -> bool {
+    code == Some(33)
+        && serial.lines().any(|l| l.trim() == "LEGACY_EHCI_STORAGE_START")
+        && serial.lines().any(|l| l.trim() == "LEGACY_EHCI_STORAGE_READ_OK")
+        && serial.lines().any(|l| l.trim() == "LEGACY_EHCI_STORAGE_WRITE_OK")
+        && serial.lines().any(|l| l.trim() == "LEGACY_EHCI_STORAGE_COMPLETE")
+        && !serial.lines().any(|l| l.starts_with("LEGACY_EHCI_STORAGE_FAIL"))
+}
+
 pub fn run(output: &Path) -> Result<()> {
+    run_case(output, "legacy-ehci-probe", "legacy-ehci-probe", probe_ok)
+}
+
+pub fn run_storage(output: &Path) -> Result<()> {
+    run_case(
+        output,
+        "legacy-ehci-storage-probe",
+        "legacy-ehci-storage-probe",
+        storage_ok,
+    )
+}
+
+fn run_case(
+    output: &Path,
+    feature: &str,
+    label: &str,
+    gate: fn(Option<i32>, &str) -> bool,
+) -> Result<()> {
     let root = super::project_root();
     let _as_user = crate::as_user::as_invoking_user_for_build(&root);
     fs::create_dir(output).map_err(err)?;
@@ -34,7 +61,7 @@ pub fn run(output: &Path) -> Result<()> {
     let mut cargo = Command::new("cargo");
     crate::as_user::apply_invoking_user(&mut cargo);
     cargo.current_dir(root.join("kernel"))
-        .args(["build", "--release", "--locked", "--no-default-features", "--features", "legacy-ehci-probe"])
+        .args(["build", "--release", "--locked", "--no-default-features", "--features", feature])
         .arg("--target").arg(root.join("kernel/x86_64-soso.json"))
         .arg("--target-dir").arg(&target_dir)
         .env("SOSO_VERSION", "legacy-ehci-test")
@@ -99,7 +126,7 @@ pub fn run(output: &Path) -> Result<()> {
         loop {
             if let Some(status) = child.try_wait().map_err(err)? {
                 let text = String::from_utf8_lossy(&fs::read(&serial).map_err(err)?).into_owned();
-                return if probe_ok(status.code(), &text) {
+                return if gate(status.code(), &text) {
                     Ok(())
                 } else {
                     Err(format!("expected EHCI read evidence and exit 33; got {status}"))
@@ -114,7 +141,7 @@ pub fn run(output: &Path) -> Result<()> {
     let _ = child.kill();
     child.wait().map_err(err)?;
     result?;
-    println!("PASS legacy-ehci-probe Nehalem-bios-q35");
+    println!("PASS {label} Nehalem-bios-q35");
     Ok(())
 }
 
@@ -136,5 +163,19 @@ mod tests {
         assert!(!probe_ok(Some(33), &LOG.replace("LEGACY_EHCI_COMPLETE", "")));
         assert!(!probe_ok(Some(33), &format!("{LOG}LEGACY_EHCI_FAIL\n")));
         assert!(!probe_ok(Some(33), &LOG.replace("LEGACY_EHCI_PORT ", "OTHER ")));
+    }
+    #[test]
+    fn storage_gate_requires_usb_storage_read_write_and_no_fail() {
+        let log = "LEGACY_EHCI_STORAGE_START\n\
+	LEGACY_EHCI_STORAGE_READ_OK\n\
+	LEGACY_EHCI_STORAGE_WRITE_OK\n\
+	LEGACY_EHCI_STORAGE_COMPLETE\n";
+        assert!(storage_ok(Some(33), log));
+        assert!(!storage_ok(Some(35), log));
+        assert!(!storage_ok(Some(33), &log.replace("LEGACY_EHCI_STORAGE_READ_OK", "")));
+        assert!(!storage_ok(Some(33), &log.replace("LEGACY_EHCI_STORAGE_WRITE_OK", "")));
+        assert!(!storage_ok(Some(33), &log.replace("LEGACY_EHCI_STORAGE_COMPLETE", "")));
+        assert!(!storage_ok(Some(33), &format!("{log}LEGACY_EHCI_STORAGE_FAIL write\n")));
+        assert!(!storage_ok(Some(33), &log.replace("LEGACY_EHCI_STORAGE_START", "")));
     }
 }
