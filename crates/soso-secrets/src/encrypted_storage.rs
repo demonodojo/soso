@@ -5,12 +5,14 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
-    DataKey, Layout, RecordRef, RootCommitment, RootPin, SelectedRoot},
+    DataKey, Layout, Profile, RecordRef, RootCommitment, RootPin, SelectedRoot},
     encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
 use block_dev::{Block, BlockDevice, BLOCK_SIZE};
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
 pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
+pub const CATALOG_PAIRS_MAGIC: &[u8;8] = b"SOSOFSE3";
+pub const CATALOG_PACKED_MAGIC: &[u8;8] = b"SOSOFSE4";
 pub const BLOCKS_PER_RECORD: u64 = 2;
 pub const RECORDS_PER_GROUP:u64=29;
 pub const GROUP_BLOCKS:u64=30;
@@ -123,12 +125,18 @@ fn read_fresh(device:&mut impl BlockDevice, block:u64)->Result<Block,Error> {
     Ok(bytes)
 }
 
-fn magic(layout:Layout)->&'static [u8;8]{
-    match layout{Layout::Pairs=>MAGIC,Layout::Packed=>PACKED_MAGIC}
+fn magic(layout:Layout,profile:Profile)->&'static [u8;8]{
+    match (layout,profile){
+        (Layout::Pairs,Profile::Graph)=>MAGIC,
+        (Layout::Packed,Profile::Graph)=>PACKED_MAGIC,
+        (Layout::Pairs,Profile::Catalog)=>CATALOG_PAIRS_MAGIC,
+        (Layout::Packed,Profile::Catalog)=>CATALOG_PACKED_MAGIC,
+    }
 }
 fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
     let layout=Layout::decode(bytes[18])?;
-    if &bytes[..8]!=magic(layout) || bytes[ROOT_END..].iter().any(|&v|v!=0) {
+    let profile=Profile::decode(bytes[19])?;
+    if &bytes[..8]!=magic(layout,profile) || bytes[ROOT_END..].iter().any(|&v|v!=0) {
         return Err(Error::InvalidEnvelope);
     }
     Ok(bytes[8..ROOT_END].try_into().unwrap())
@@ -136,7 +144,7 @@ fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
 
 fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
     let mut out=[0;BLOCK_SIZE];
-    out[..8].copy_from_slice(magic(Layout::decode(bytes[10]).expect("canonical root")));
+    out[..8].copy_from_slice(magic(Layout::decode(bytes[10]).expect("canonical root"),Profile::decode(bytes[11]).expect("canonical root")));
     out[8..ROOT_END].copy_from_slice(bytes);
     out
 }
@@ -179,7 +187,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         let layout=selected.commitment().layout;
         let geometry=Geometry::with_layout(device.block_count(),layout)?;
         // A mixed layout or legacy/encrypted image is never writable.
-        if other.starts_with(b"SOSOFS") && !other.starts_with(magic(layout)) {
+        if other.starts_with(b"SOSOFS") && !other.starts_with(magic(layout,selected.commitment().profile)) {
             return Err(Error::InvalidEnvelope);
         }
         if selected.commitment().geometry!=geometry.slots() {
@@ -451,7 +459,7 @@ mod tests {
         let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
         let plain=encode_bitmap_leaf(0,geometry,&[0b00011111,0]).unwrap();
         let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
-        let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+        let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
             geometry,previous:[0;32],tree,bitmap};
         let bytes=root.encode().unwrap();
         device.write_block(0,&wrap_root(&bytes)).unwrap();
@@ -506,7 +514,7 @@ mod tests {
         let bitmap=put(context(Kind::Bitmap,3,1,0,0),&plain);
         drop(put);
         device.write_block(geometry.sidecar(0).unwrap(),&sidecar).unwrap();
-        let root=RootCommitment{layout:Layout::Packed,device:DEVICE,binding:BINDING,
+        let root=RootCommitment{layout:Layout::Packed,profile:Profile::Graph,device:DEVICE,binding:BINDING,
             key_epoch:1,generation:1,geometry:geometry.slots(),previous:[0;32],tree,bitmap};
         let bytes=root.encode().unwrap();
         device.write_block(0,&wrap_root(&bytes)).unwrap();
@@ -635,7 +643,7 @@ mod tests {
             let plain=encode_bitmap_leaf(0,geometry,
                 &[if variant==1{0b11011111}else{0xff},0]).unwrap();
             let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
-            let root=RootCommitment{layout:Layout::Pairs,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+            let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
                 geometry,previous:[0;32],tree,bitmap};
             let bytes=root.encode().unwrap();
             device.write_block(0,&wrap_root(&bytes)).unwrap();
