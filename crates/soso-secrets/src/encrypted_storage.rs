@@ -8,6 +8,7 @@ use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockCon
     DataKey, Layout, Profile, RecordRef, RootCommitment, RootPin, SelectedRoot},
     encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
 use block_dev::{Block, BlockDevice, BLOCK_SIZE};
+use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
 pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
@@ -287,6 +288,126 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         let active=self.active;
         let result=encrypted_graph::verify(self,key,active,max_slots);
         if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn check_catalog(&self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey)->Result<(),Error>
+    {
+        self.check()?;
+        if self.root_staged || self.active.profile!=Profile::Catalog
+            || authority.current()?!=self.active_pin || graph.root()!=self.active
+            || graph.next_inode().is_none() || !key.matches_root(self.active)
+        {return Err(Error::Authentication);}
+        Ok(())
+    }
+
+    fn open_verified_record(&mut self,graph:&VerifiedGraph,key:&DataKey,child:Child)
+        ->Result<zeroize::Zeroizing<[u8;block::PLAINTEXT_BYTES]>,Error>
+    {
+        if graph.references().get(&child.record.physical)!=Some(&child){
+            return Err(Error::Authentication);
+        }
+        let r=child.record;
+        let root=graph.root();
+        let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
+            generation:r.generation,physical:r.physical,owner:child.owner,
+            logical:r.logical,kind:child.kind};
+        let bytes=self.read_record(r.physical)?;
+        block::open_block(key,context,r.digest,&bytes)
+    }
+
+    fn find_item(&mut self,graph:&VerifiedGraph,key:&DataKey,needle:Key)
+        ->Result<Option<Item>,Error>
+    {
+        let root=graph.root();
+        let mut record=root.tree;
+        let mut level=None;
+        let mut is_root=true;
+        // The entire graph/ranges were verified before this lookup. Each
+        // access still reauthenticates the exact record to detect a disk
+        // change since verification. Never infer a digest from disk.
+        for _ in 0..=32{
+            let plain=self.open_verified_record(graph,key,Child{kind:block::Kind::Tree,owner:0,record})?;
+            let (node,next)=encrypted_catalog::decode_node(&plain,root.geometry,record.generation,is_root)
+                .map_err(|_|Error::InvalidEnvelope)?;
+            if is_root && next!=graph.next_inode(){return Err(Error::Authentication);}
+            match node {
+                Node::Leaf(mut items)=>{
+                    if level.is_some_and(|l|l!=0){return Err(Error::Authentication);}
+                    return Ok(items.binary_search_by_key(&needle,|i|i.key).ok()
+                        .map(|index|items.swap_remove(index)));
+                },
+                Node::Branch{level:actual,children}=>{
+                    if level.is_some_and(|l|l!=actual){return Err(Error::Authentication);}
+                    let Some(child)=encrypted_catalog::route_branch(&children,needle) else{
+                        return Ok(None);
+                    };
+                    record=RecordRef{physical:child.record.slot,logical:child.logical,
+                        generation:child.record.generation,digest:child.record.digest};
+                    level=Some(actual-1);
+                    is_root=false;
+                },
+            }
+        }
+        Err(Error::Authentication)
+    }
+
+    /// Privileged offline item lookup, not a user-facing filesystem or
+    /// DAC implementation. The caller must own the global volume lease.
+    pub fn lookup_catalog_item(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,needle:Key)->Result<Option<Item>,Error>
+    {
+        let result=(||{
+            self.check_catalog(authority,graph,key)?;
+            let item=self.find_item(graph,key,needle)?;
+            self.check_catalog(authority,graph,key)?;
+            Ok(item)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Privileged offline read of one regular inode. Sparse holes return
+    /// zeros and reads clamp at EOF. The output is cleared on any error
+    /// (including an authority change) so partial plaintext is not returned.
+    /// No path traversal, permissions, mount or kernel integration here.
+    pub fn read_catalog_file(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,ino:u64,offset:u64,out:&mut [u8])
+        ->Result<usize,Error>
+    {
+        out.fill(0);
+        let result=(||{
+            self.check_catalog(authority,graph,key)?;
+            let item=self.find_item(graph,key,Key::inode(ino))?.ok_or(Error::InvalidContext)?;
+            let Value::Inode{file_type,size,..}=item.value else{return Err(Error::InvalidEnvelope);};
+            if file_type!=layout::FT_FILE{return Err(Error::InvalidContext);}
+            let count=(out.len() as u64).min(size.saturating_sub(offset)) as usize;
+            let mut copied=0usize;
+            while copied<count{
+                let pos=offset+copied as u64;
+                let index=pos/block::PLAINTEXT_BYTES as u64;
+                let start=index*block::PLAINTEXT_BYTES as u64;
+                let within=(pos-start) as usize;
+                let n=(count-copied).min(block::PLAINTEXT_BYTES-within);
+                let k=Key{inode:ino,kind:layout::KIND_EXTENT,offset:start};
+                if let Some(item)=self.find_item(graph,key,k)?{
+                    let Value::Extent(extent)=item.value else{return Err(Error::InvalidEnvelope);};
+                    let child=Child{kind:block::Kind::Data,owner:ino,
+                        record:RecordRef{physical:extent.slot,logical:index,
+                            generation:extent.generation,digest:extent.digest}};
+                    let plain=self.open_verified_record(graph,key,child)?;
+                    out[copied..copied+n].copy_from_slice(&plain[within..within+n]);
+                }
+                copied+=n;
+            }
+            self.check_catalog(authority,graph,key)?;
+            Ok(count)
+        })();
+        if result.is_err(){
+            out.fill(0);
+            self.fenced=true;
+        }
         result
     }
 
