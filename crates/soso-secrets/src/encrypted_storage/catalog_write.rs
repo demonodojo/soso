@@ -180,6 +180,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
     {
         let result=(||{
+            if name.is_empty() || name.len()>layout::NAME_MAX || name=="." || name==".."
+                || name.as_bytes().contains(&0) || name.as_bytes().contains(&b'/')
+            {return Err(Error::InvalidContext);}
             let graph=self.write_base(authority,key,max_slots)?;
             let ino=graph.next_inode().ok_or(Error::Authentication)?;
             let next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
