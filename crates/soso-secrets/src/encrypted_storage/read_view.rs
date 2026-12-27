@@ -12,6 +12,8 @@ pub const MAX_READ_BYTES:usize=256*1024;
 pub const MAX_DIR_ENTRIES:usize=4096;
 pub const MAX_MOUNTS:usize=63;
 
+pub mod namespace;
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ViewError{Denied,InvalidPath,NotFound,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
 impl From<Error> for ViewError{
@@ -197,6 +199,20 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.check()?;
         result
     }
+    // Namespace admission must test SEARCH on the directory itself,
+    // not merely stat it (which only needs search on its ancestors).
+    fn searchable_directory(&mut self,path:&str)->Result<()>{
+        let result=(||{
+            let (_,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                return Err(ViewError::Denied);
+            }
+            Ok(())
+        })();
+        self.finish(result)
+    }
+
     pub fn stat(&mut self,path:&str)->Result<Stat>{
         let result=self.resolve(path).map(|(_,stat)|stat);
         self.finish(result)
