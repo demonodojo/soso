@@ -144,6 +144,32 @@ jobs:
             target/legacy-ci-hybrid/*/command.txt
           if-no-files-found: warn
 
+  legacy-ehci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc
+      - name: Isolated EHCI mass storage probe
+        run: cargo xtask test-legacy-ehci target/legacy-ci-ehci
+      - name: Preserve probe logs (no disk images)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-ehci-probe-logs
+          path: |
+            target/legacy-ci-ehci/build.stdout
+            target/legacy-ci-ehci/build.stderr
+            target/legacy-ci-ehci/build.command
+            target/legacy-ci-ehci/serial.log
+            target/legacy-ci-ehci/qemu.stdout
+            target/legacy-ci-ehci/qemu.stderr
+            target/legacy-ci-ehci/command.txt
+          if-no-files-found: warn
+
   legacy-sal-sdk:
     runs-on: ubuntu-latest
     timeout-minutes: 45

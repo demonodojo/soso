@@ -109,6 +109,23 @@ terminaron 10/10, incluyendo caducidad sin servir estado viejo y un fallo
 inyectado de resembrado periódico que queda rechazado. Sigue siendo solo
 QEMU: no habilita entropía física ni el live en el Dell.
 
+Sonda EHCI aislada: primer paso de la ruta USB del Dell (allí el stick usa
+EHCI Intel 8086:3b3c/3b34, no xHCI). `kernel/src/drivers/ehci.rs` implementa
+un controlador síncrono mínimo para almacenamiento masivo BOT: solo 32 bits
+de DMA, sin IRQ, sin HID ni controladoras compañeras. No se integra todavía
+en `usb_storage`/`live_disk` ni monta discos. La feature `legacy-ehci-probe`
+se compila aislada (`drv-usb` y `drv-virtio-blk`) y termina antes de init de
+usuarios y de pedir entropía. `TMPDIR=/tmp cargo xtask test-legacy-ehci
+target/legacy-ehci-20261227f` arrancó Nehalem BIOS en q35 con `usb-ehci` y un
+`usb-storage` sintético: imprimió controladora 8086:24cd, puerto 1 a alta
+velocidad, disco de 32768 sectores, `LEGACY_EHCI_READ_OK` (cabecera GPT en
+LBA 1 y marca en LBA 2) y `LEGACY_EHCI_COMPLETE` con salida 33. El gate exige
+cada marcador y rechaza `FAIL`/`TRY_FAIL`. Pruebas host
+(`cargo test -p xtask legacy_ehci::tests`) pasan. El job `legacy-ehci` del
+workflow legacy conserva solo registros. Queda pendiente: integrarlo en el
+backend USB, validar placa física (incluido DMA bajo 4 GiB), hotplug,
+fallos y el resto de puertos, y solo entonces habilitar el live.
+
 
 ## Bloqueos comprobados
 
@@ -159,6 +176,8 @@ QEMU: no habilita entropía física ni el live en el Dell.
   UHCI/OHCI/EHCI/xHCI.
 - [ ] P1: validar acceso PCI en hardware y backend USB EHCI/UHCI/OHCI
   si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
+  Avance: sonda EHCI BOT aislada (solo lectura, 32 bits de DMA) pasa en
+  QEMU q35; falta integrarla en el backend USB y validarla en placa.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,

@@ -36,6 +36,7 @@ mod entropy_lifecycle;
 mod sal;
 mod pkg_pack;
 mod legacy_hybrid;
+mod legacy_ehci;
 mod legacy_fpu_probe;
 mod legacy_user;
 mod legacy_boot;
@@ -201,6 +202,17 @@ fn main() {
             };
             if let Err(e) = legacy_fpu_probe::run_hardware(Path::new(logdir)) {
                 eprintln!("test-legacy-hardware: {e}");
+                exit(1);
+            }
+        }
+        "test-legacy-ehci" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let [logdir] = args.as_slice() else {
+                eprintln!("uso: cargo xtask test-legacy-ehci LOGDIR");
+                exit(2);
+            };
+            if let Err(e) = legacy_ehci::run(Path::new(logdir)) {
+                eprintln!("test-legacy-ehci: {e}");
                 exit(1);
             }
         }

@@ -194,6 +194,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     println!("boot: pci");
     drivers::pci::init_ecam();
     drivers::pci::init();
+    #[cfg(feature = "legacy-ehci-probe")]
+    {
+        x86_64::instructions::interrupts::disable();
+        let ok = drivers::ehci::probe();
+        if crate::qemu::bajo_hypervisor() {
+            crate::qemu::exit(if ok { crate::qemu::ExitCode::Success } else { crate::qemu::ExitCode::Failed });
+        }
+        loop { x86_64::instructions::hlt(); }
+    }
     #[cfg(feature = "legacy-qemu-entropy")]
     entropy::init_virtual();
     #[cfg(feature = "legacy-jitter-qemu-boot")]
@@ -505,6 +514,8 @@ compile_error!("legacy hardware inventory must be built independently");
 compile_error!("legacy jitter probe must be built independently");
 #[cfg(all(feature = "legacy-jitter-qemu-boot", any(feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-jitter-probe", feature = "legacy-hardware-probe", feature = "legacy-fpu-probe", feature = "v12-ota", feature = "drv-all")))]
 compile_error!("legacy jitter QEMU fixture must be built independently");
+#[cfg(all(feature = "legacy-ehci-probe", any(feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-jitter-probe", feature = "legacy-hardware-probe", feature = "legacy-jitter-qemu-boot", feature = "legacy-fpu-probe", feature = "v12-ota", feature = "drv-all")))]
+compile_error!("legacy EHCI probe must be built independently");
 
 /// Stop before SMP, IOMMU, PCI BAR sizing, disk/USB drivers, entropy and
 /// networking. The physical report remains visible after the final HLT.
