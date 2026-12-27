@@ -329,4 +329,107 @@ mod tests{
         assert!(Registry::decode(pool,&bad).is_err());
         assert!(Registry::decode(Pool{identity:[9;32],..pool},&bytes).is_err());
     }
+    struct Nv{domain:Domain,binding:[u8;32],value:[u8;32]}
+    impl sosofs::shared_policy::journal::authority::nv_extend::NvDigest for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],sosofs::FsError>{
+            if old!=self.value{return Err(sosofs::FsError::Io);}
+            let mut input=[0;64];
+            input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);
+            self.value=digest(&input);
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
+    }
+    #[test]
+    fn protected_reservation_survives_reopen_and_blocks_raw_staging(){
+        use block_dev::MemBlockDevice;
+        use crate::{block::{DataKey,BlockContext,Kind},encrypted_storage::{Storage,provision_empty_catalog},
+            nv_root,nv_checkpoint::BlockSlots};
+        use sosofs::layout::InodePermissions;
+        let pool=Pool{identity:[8;32],device_blocks:186,start:2,blocks:184};
+        let r=Reservation{device:[1;16],binding:[2;32],key_epoch:1,
+            layout:Layout::Packed,start:2,blocks:92,floor:30};
+        let other=Reservation{device:[3;16],binding:[4;32],start:94,..r};
+        let registry=Registry::new(pool,alloc::vec![r,other]).unwrap();
+        let initial=[5;32];
+        let mut capacity_nv=Nv{domain:Domain::Capacity,binding:[6;32],value:initial};
+        let mut capacity_disk=MemBlockDevice::new(2);
+        {
+            let mut slots=BlockSlots::new(&mut capacity_disk).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut capacity_nv,&mut slots,Domain::Capacity,[6;32]).unwrap();
+            let mut ledger=Ledger::new(journal,pool).unwrap();
+            ledger.initialize(initial,digest(&registry.encode().unwrap()),&registry).unwrap();
+        }
+        let old_capacity=capacity_disk.clone();
+        let mut root_nv=Nv{domain:Domain::Root,binding:[7;32],value:[9;32]};
+        let mut root_disk=MemBlockDevice::new(2);
+        let mut root_slots=BlockSlots::new(&mut root_disk).unwrap();
+        let root_journal=nv_checkpoint::Journal::new(&mut root_nv,&mut root_slots,Domain::Root,[7;32]).unwrap();
+        let request=GenesisRequest{device:r.device,binding:r.binding,key_epoch:1,layout:r.layout,physical_blocks:r.blocks};
+        let mut root=nv_root::Authority::new(root_journal,nv_root::Config{request,initial:[9;32]}).unwrap();
+        let key=DataKey::generate(r.device,r.binding,1).unwrap();
+        let mut disk=MemBlockDevice::new(pool.device_blocks);
+        let pin;
+        {
+            let mut slots=BlockSlots::new(&mut capacity_disk).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut capacity_nv,&mut slots,Domain::Capacity,[6;32]).unwrap();
+            let mut ledger=Ledger::new(journal,pool).unwrap();
+            let grant=ledger.grant(r.device).unwrap();
+            let mut device=VolumeDevice::new(&mut disk,grant).unwrap();
+            let mut authority=ReservedAuthority::new(&mut root,&mut ledger,grant).unwrap();
+            provision_empty_catalog(&mut device,&mut authority,&key,request,89,
+                InodePermissions{uid:0,gid:0,mode:0o755}).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            pin=storage.create_catalog_file(&mut authority,&key,1,"file",
+                InodePermissions{uid:0,gid:0,mode:0o755},1,b"data",89,0).unwrap().1;
+        }
+        {
+            let mut slots=BlockSlots::new(&mut capacity_disk).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut capacity_nv,&mut slots,Domain::Capacity,[6;32]).unwrap();
+            let mut ledger=Ledger::new(journal,pool).unwrap();
+            let old_grant=ledger.grant(r.device).unwrap();
+            let graph={
+                let mut device=VolumeDevice::new(&mut disk,old_grant).unwrap();
+                let mut authority=ReservedAuthority::new(&mut root,&mut ledger,old_grant).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,89).unwrap();
+                assert_eq!(storage.geometry().capacity(&graph).unwrap().allocatable_physical_blocks,60);
+                assert!(storage.plan_free_records(&mut authority,&graph,30,0).is_err());
+                graph
+            };
+            ledger.change_floor(old_grant,&mut root,&graph,60).unwrap();
+            assert!(ReservedAuthority::new(&mut root,&mut ledger,old_grant).is_err());
+            let grant=ledger.grant(r.device).unwrap();
+            assert_eq!(grant.reservation().floor,60);
+            let before=disk.clone();
+            {
+                let mut device=VolumeDevice::new(&mut disk,grant).unwrap();
+                let mut authority=ReservedAuthority::new(&mut root,&mut ledger,grant).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,89).unwrap();
+                assert!(storage.plan_free_records(&mut authority,&graph,1,0).is_err());
+                // Group zero is free after the first file commit, but
+                // raw stage may not bypass the independently pinned floor.
+                let c=BlockContext{device:r.device,key_epoch:1,generation:pin.generation+1,
+                    physical:2,owner:3,logical:0,kind:Kind::Data};
+                assert!(storage.stage(&mut authority,&graph,&key,c,&[0;4096]).is_err());
+            }
+            assert_eq!(disk.data(),before.data());
+            assert_eq!(root.current().unwrap(),pin);
+        }
+        // Physical region of the other volume and the pool guard remain untouched.
+        assert!(disk.data()[..2*4096].iter().all(|&b|b==0));
+        assert!(disk.data()[94*4096..].iter().all(|&b|b==0));
+        let mut rollback=old_capacity;
+        let mut slots=BlockSlots::new(&mut rollback).unwrap();
+        let journal=nv_checkpoint::Journal::new(&mut capacity_nv,&mut slots,Domain::Capacity,[6;32]).unwrap();
+        let mut ledger=Ledger::new(journal,pool).unwrap();
+        assert!(ledger.grant(r.device).is_err());
+    }
+
 }
