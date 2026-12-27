@@ -249,6 +249,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     {
         println!("boot: live-disk");
         drivers::live_disk::init();
+        #[cfg(feature = "legacy-ehci-qemu-boot")]
+        {
+            let usb = drivers::live_disk::backend()
+                == Some(drivers::live_disk::LiveBackend::Usb)
+                && drivers::ehci::present();
+            if usb {
+                println!("LEGACY_EHCI_BOOT_BACKEND_USB");
+            } else {
+                println!("LEGACY_EHCI_BOOT_BACKEND_REJECTED");
+                qemu::exit(qemu::ExitCode::Failed);
+            }
+        }
         drivers::updslot::detect_layout();
         // La identidad decide a dónde van los logs, así que se lee antes que
         // el log FAT y antes de montar sosofs.
@@ -342,6 +354,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let _ = drivers::rtl8169::init();
     println!("boot: red");
     net::ssh::set_v12_boot_allowed(pareja_coherente);
+    net::ssh::load_v12_boot_credentials();
     net::init();
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
@@ -529,6 +542,8 @@ compile_error!("legacy jitter QEMU fixture must be built independently");
 compile_error!("legacy EHCI probe must be built independently");
 #[cfg(all(feature = "legacy-ehci-storage-probe", any(feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-jitter-probe", feature = "legacy-hardware-probe", feature = "legacy-jitter-qemu-boot", feature = "legacy-fpu-probe", feature = "legacy-ehci-probe", feature = "v12-ota", feature = "drv-all")))]
 compile_error!("legacy EHCI storage probe must be built independently");
+#[cfg(all(feature = "legacy-ehci-qemu-boot", any(feature = "legacy-qemu-boot", feature = "legacy-qemu-entropy", feature = "legacy-jitter-probe", feature = "legacy-hardware-probe", feature = "legacy-fpu-probe", feature = "legacy-ehci-probe", feature = "legacy-ehci-storage-probe", feature = "v12-ota", feature = "drv-all")))]
+compile_error!("legacy EHCI QEMU fixture must be built independently");
 
 /// Stop before SMP, IOMMU, PCI BAR sizing, disk/USB drivers, entropy and
 /// networking. The physical report remains visible after the final HLT.

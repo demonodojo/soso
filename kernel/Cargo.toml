@@ -15,6 +15,8 @@ legacy-hardware-probe = ["drv-virtio-blk"]
 legacy-ehci-probe = ["drv-virtio-blk", "drv-usb"]
 # Integrated EHCI backend probe through usb_storage; no IRQ, never mounts.
 legacy-ehci-storage-probe = ["drv-virtio-blk", "drv-usb"]
+# QEMU-only legacy fixture: rootfs live mounted from EHCI mass storage.
+legacy-ehci-qemu-boot = ["legacy-jitter-qemu-boot", "drv-live-disk"]
 # Standalone hardware diagnostic; never seeds the kernel RNG or mounts disks.
 legacy-jitter-probe = ["drv-virtio-blk"]
 # Jitter-seeded legacy fixture, restricted to QEMU and a disposable rootfs.

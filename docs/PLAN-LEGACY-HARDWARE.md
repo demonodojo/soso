@@ -138,9 +138,28 @@ q35, `usb-ehci` + `usb-storage`) pasó por `usb_storage`: leyó GPT en LBA 1,
 marcador en LBA 2, escribió LBA 3, releyó y verificó, y terminó con
 `LEGACY_EHCI_STORAGE_READ_OK`, `WRITE_OK`, `COMPLETE` y salida 33. Pruebas
 host `cargo test -p xtask legacy_ehci::tests` pasan 2/2. El job `legacy-ehci`
-ejecuta ambas sondas. Queda pendiente: montar el rootfs live por EHCI en el
-fixture, hotplug, fallos, validar placa física (incluido DMA bajo 4 GiB) y
-solo entonces habilitar el live.
+ejecuta ambas sondas. Falta hotplug, fallos, validar placa física (incluido
+DMA bajo 4 GiB) y solo entonces habilitar el live.
+
+Montaje del rootfs live por EHCI en fixture QEMU: la feature
+`legacy-ehci-qemu-boot` combina el fixture jitter QEMU con `drv-live-disk`
+y solo arranca bajo hipervisor. `xtask/src/legacy_ehci.rs::run_boot`
+construye userspace legacy, un rootfs SosoFS de 128 MiB con `mkfs-soso` y un
+disco GPT validado (p2 root, p3 models vacía, GPT primaria y de respaldo con
+CRC) conectado como `usb-storage` en `usb-ehci`; el kernel arranca por
+BIOS/IDE. El gate exige `usb: EHCI ...`, `LEGACY_EHCI_BOOT_BACKEND_USB`
+(backend `Usb` y `ehci::present()` tras `live_disk::init()`), `fs: sosofs
+live`, `LEGACY_QEMU_INIT=`, `LEGACY_USER_FPU_SIGNALS_ENTROPY_OK`, `sosh —`
+y `LEGACY_USER_SOSH_READY`, sin rechazos ni fallo de init. `TMPDIR=/tmp
+cargo xtask test-legacy-ehci-boot target/legacy-ehci-boot-20261227a` pasó
+(`PASS legacy-ehci-boot Nehalem-bios-q35`, salida 0): `usb: EHCI 00:02.0
+8086:24cd puerto=1 — 266273 sectores (130 MiB) sync=1`, `fs: sosofs live
+(generación 1, 32768 bloques)`, 73 comprobaciones `init: OK` (XMM, señales,
+jitter) y `sosh`. La partición p3 vacía solo produce `fs: live sosomfs falló
+(SinSuperbloque)`, sin impedir el root. `cargo test --locked -p xtask
+legacy_ehci::tests` pasa 3/3 y el job `legacy-ehci` ejecuta los tres casos.
+Sigue siendo solo QEMU: no valida el Dell físico, hotplug, fallos, DMA bajo
+4 GiB en placa ni permite habilitar el live físico.
 
 
 ## Bloqueos comprobados
@@ -192,9 +211,10 @@ solo entonces habilitar el live.
   UHCI/OHCI/EHCI/xHCI.
 - [ ] P1: validar acceso PCI en hardware y backend USB EHCI/UHCI/OHCI
   si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
-  Avance: sonda EHCI BOT aislada y backend integrado en `usb_storage`
-  (lectura/escritura, flush, 32 bits de DMA) pasan en QEMU q35; falta probar
-  el montaje del rootfs live, validar en placa, hotplug y fallos.
+  Avance: sonda EHCI BOT aislada, backend integrado en `usb_storage`
+  (lectura/escritura, flush, 32 bits de DMA) y montaje del rootfs live por
+  EHCI hasta `sosh` pasan en QEMU q35; falta validar en placa, hotplug y
+  fallos.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,
