@@ -5437,7 +5437,7 @@ mod tests {
             }
             v.create("/volume/one",b"",0,0o600,false).unwrap();
             v.create("/volume/two",b"",0,0o600,false).unwrap();
-            v.symlink("/alias","/volume",0).unwrap();
+            v.symlink("/volume-alias","/volume",0).unwrap();
         }
         let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
         let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
@@ -5445,7 +5445,7 @@ mod tests {
         let mut b=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap());
         a.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()
             .with_shared_volume_limits(limits).unwrap()).unwrap();
-        b.add("/data",fs.prepare_shared_volume(id,"/alias",false).unwrap()
+        b.add("/data",fs.prepare_shared_volume(id,"/volume-alias",false).unwrap()
             .with_shared_volume_limits(limits).unwrap()).unwrap();
         fs.admit_overlay_mounts(1,id,a,&[]).unwrap();
         fs.admit_overlay_mounts(2,id,b,&[]).unwrap();
@@ -5455,7 +5455,7 @@ mod tests {
         for (ro,policy) in [(false,None),(true,None),(false,Some(SharedVolumeLimits{
             data_blocks:2,..limits}))] {
             let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
-            let volume=fs.prepare_shared_volume(id,"/alias",ro).unwrap();
+            let volume=fs.prepare_shared_volume(id,"/volume-alias",ro).unwrap();
             let volume=match policy {
                 Some(limit)=>volume.with_shared_volume_limits(limit).unwrap(),
                 None=>volume,
