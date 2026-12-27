@@ -834,6 +834,56 @@ mod tests {
     }
 
     #[test]
+    fn catalog_read_authenticates_lookup_clamps_eof_and_fences_stale_authority(){
+        let (mut device,key,_,pin)=catalog_fixture(0);
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,12).unwrap();
+        let item=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(7))
+            .unwrap().unwrap();
+        assert_eq!(item.key,Key::inode(7));
+        assert!(storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(8))
+            .unwrap().is_none());
+        let mut out=[99;8];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,1,&mut out).unwrap(),3);
+        assert_eq!(&out,b"ile\0\0\0\0\0");
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,u64::MAX,&mut out).unwrap(),0);
+        assert_eq!(out,[0;8]);
+        authority.pin=RootPin{generation:2,digest:[9;32],..pin};
+        out.fill(99);
+        assert!(storage.read_catalog_file(&mut authority,&graph,&key,7,0,&mut out).is_err());
+        assert_eq!(out,[0;8]);
+    }
+
+    #[test]
+    fn catalog_sparse_read_returns_zero_holes_and_verified_data(){
+        let mut device=MemBlockDevice::new(18);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(18).unwrap().slots();
+        let mut content=[0;4096];
+        content[..4].copy_from_slice(b"tail");
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,1),&content);
+        let mut items=catalog_items(data,7,layout::FT_FILE,4100);
+        items[3].key.offset=4096;
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),
+            &encrypted_catalog::encode_root_leaf(&items,geometry,1,8).unwrap());
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),
+            &encode_bitmap_leaf(0,geometry,&[31,0]).unwrap());
+        let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Catalog,
+            device:DEVICE,binding:BINDING,key_epoch:1,generation:1,geometry,
+            previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,10).unwrap();
+        let mut out=[99;9];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,4094,&mut out).unwrap(),6);
+        assert_eq!(&out,b"\0\0tail\0\0\0");
+    }
+
+    #[test]
     fn catalog_publication_checks_semantics_and_inode_high_water_before_cas(){
         use sosofs::{encrypted_catalog as cat,layout};
         for variant in 0..=4 {
