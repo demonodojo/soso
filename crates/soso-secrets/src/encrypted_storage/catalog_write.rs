@@ -183,7 +183,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=content.len().div_ceil(BLOCK_SIZE);
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
-        let bitmap_count=bitmap_tree::node_count(old.geometry)?;
         let _upper_bound=tree_nodes(item_count)?;
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
@@ -213,20 +212,19 @@ impl<D:BlockDevice> Storage<'_,D>{
                 tree_slots.push(physical);
                 Ok(RecordRef{physical,logical,generation,digest:[1;32]})
             },&forbidden_groups)?;
-        let count=data_count.checked_add(tree_slots.len()).and_then(|n|n.checked_add(bitmap_count))
-            .ok_or(Error::InvalidContext)?;
-        let plan=self.plan_free_records(authority,graph,count,min_remaining_physical)?;
-        if plan.slots[..data_count]!=data_plan.slots
-            || plan.slots[data_count..data_count+tree_slots.len()]!=tree_slots
-        {return Err(Error::Authentication);}
+        let mut prefix=data_plan.slots.clone();
+        prefix.extend(tree_slots.iter().copied());
         let mut occupied=BTreeSet::new();
         occupied.insert(0);
         occupied.insert(1);
         for item in &items{
             if let Value::Extent(r)=&item.value{occupied.insert(r.slot);}
         }
-        occupied.extend(plan.slots.iter().copied());
+        occupied.extend(prefix.iter().copied());
         occupied.extend(retained.iter().copied());
+        let bitmap_plan=self.plan_bitmap(authority,graph,key,&prefix,&occupied,
+            min_remaining_physical,&forbidden_groups)?;
+        let plan=&bitmap_plan.allocation;
 
         for (index,chunk) in content.chunks(BLOCK_SIZE).enumerate(){
             let slot=plan.slots[index];
@@ -247,11 +245,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,
                 kind:block::Kind::Tree},plain),&forbidden_groups)?;
         if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
-        let bitmap_slots=&plan.slots[count-bitmap_count..];
-        let bitmap=bitmap_tree::build(old.geometry,generation,&occupied,bitmap_slots,
-            |physical,logical,plain|self.stage(authority,graph,key,BlockContext{
-                device:old.device,key_epoch:old.key_epoch,generation,physical,
-                owner:0,logical,kind:block::Kind::Bitmap},plain))?;
+        let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan)?;
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
         self.publish(authority,key,graph,pin,next,max_slots)
