@@ -5,6 +5,9 @@ edition = "2024"
 license = "GPL-2.0-only"
 description = "Experimental post-quantum secret envelopes for trusted offline provisioning"
 
+[features]
+host-tpm = []
+
 [dependencies]
 block-dev = { path = "../block-dev" }
 ml-kem = { version = "=0.3.3", default-features = false, features = ["zeroize"] }
@@ -15,6 +18,8 @@ zeroize = { version = "1", default-features = false }
 getrandom = "0.2"
 soso-firma = { path = "../soso-firma" }
 sosofs = { path = "../sosofs", default-features = false }
+soso-hw = { path = "../soso-hw" }
+hmac = { version = "0.12.1", default-features = false }
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.1", default-features = false }
