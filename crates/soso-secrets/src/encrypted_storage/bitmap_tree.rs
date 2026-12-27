@@ -52,7 +52,7 @@ pub(super) fn build(geometry:u64,generation:u64,occupied:&BTreeSet<u64>,
         let id=if leaf_count==1{0}else{logical};
         let slot=slots.next().ok_or(Error::InvalidContext)?;
         let record=emit(slot,id,&plain)?;
-        if record.physical!=slot || record.logical!=id || record.generation!=generation
+        if record.physical!=slot || record.logical!=id || record.generation==0 || record.generation>generation
             || record.digest==[0;32]{return Err(Error::Authentication);}
         children.push(Child{kind:block::Kind::Bitmap,owner:0,record});
         logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -77,6 +77,94 @@ pub(super) fn build(geometry:u64,generation:u64,occupied:&BTreeSet<u64>,
     }
     if slots.next().is_some(){return Err(Error::InvalidContext);}
     Ok(children.pop().ok_or(Error::InvalidContext)?.record)
+}
+
+/// Deterministic emission order used by build: non-root identities
+/// 1..n-1, then root 0. This permits preflight of bitmap self-allocation.
+fn ids(count:usize)->impl Iterator<Item=u64>{
+    (1..count as u64).chain(core::iter::once(0))
+}
+
+pub(super) struct IncrementalPlan{
+    pub allocation:AllocationPlan,
+    pub occupied:BTreeSet<u64>,
+    pub slots:Vec<u64>,
+    pub dirty:BTreeSet<u64>,
+    pub old:BTreeMap<u64,RecordRef>,
+}
+
+impl<D:BlockDevice> Storage<'_,D>{
+    /// Monotone fixed point. Moving a bitmap record changes the bits
+    /// describing its own old/new slots and can force additional leaves
+    /// and ancestors dirty. Never write until this closure has stabilized.
+    pub(super) fn plan_bitmap(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,prefix:&[u64],base:&BTreeSet<u64>,
+        floor:u64,forbidden_groups:&BTreeSet<u64>)->Result<IncrementalPlan,Error>
+    {
+        let root=graph.root();
+        let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
+        let count=node_count(root.geometry)?;
+        let old:BTreeMap<u64,RecordRef>=graph.references().values()
+            .filter(|c|c.kind==block::Kind::Bitmap).map(|c|(c.record.logical,c.record)).collect();
+        let mut dirty=BTreeSet::new();
+        for id in ids(count){
+            match old.get(&id){
+                Some(r) if !forbidden_groups.contains(&self.geometry.group(r.physical)?)=>{},
+                _=>{dirty.insert(id);},
+            }
+        }
+        // Each nonconvergent pass marks at least one additional node.
+        for _ in 0..=count{
+            let total=prefix.len().checked_add(dirty.len()).ok_or(Error::InvalidContext)?;
+            let allocation=self.plan_free_records(authority,graph,total,floor)?;
+            if allocation.slots[..prefix.len()]!=*prefix{return Err(Error::Authentication);}
+            let mut fresh=allocation.slots[prefix.len()..].iter().copied();
+            let mut slots=Vec::new();
+            let mut occupied=base.clone();
+            for id in ids(count){
+                let slot=if dirty.contains(&id){fresh.next().ok_or(Error::InvalidContext)?}
+                    else{old.get(&id).ok_or(Error::Authentication)?.physical};
+                if !occupied.insert(slot){return Err(Error::Authentication);}
+                slots.push(slot);
+            }
+            if fresh.next().is_some(){return Err(Error::Authentication);}
+            let mut newly_dirty=BTreeSet::new();
+            build(root.geometry,generation,&occupied,&slots,|physical,logical,plain|{
+                if !dirty.contains(&logical){
+                    let record=*old.get(&logical).ok_or(Error::Authentication)?;
+                    let bytes=self.open_verified_record(graph,key,
+                        Child{kind:block::Kind::Bitmap,owner:0,record})?;
+                    if &*bytes==plain{return Ok(record);}
+                    newly_dirty.insert(logical);
+                }
+                Ok(RecordRef{physical,logical,generation,digest:[1;32]})
+            })?;
+            if newly_dirty.is_empty(){
+                return Ok(IncrementalPlan{allocation,occupied,slots,dirty,old});
+            }
+            dirty.extend(newly_dirty);
+        }
+        Err(Error::Authentication)
+    }
+
+    pub(super) fn execute_bitmap(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,plan:&IncrementalPlan)->Result<RecordRef,Error>
+    {
+        let root=graph.root();
+        let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
+        build(root.geometry,generation,&plan.occupied,&plan.slots,|physical,logical,plain|{
+            if !plan.dirty.contains(&logical){
+                let record=*plan.old.get(&logical).ok_or(Error::Authentication)?;
+                let bytes=self.open_verified_record(graph,key,
+                    Child{kind:block::Kind::Bitmap,owner:0,record})?;
+                if &*bytes!=plain{return Err(Error::Authentication);}
+                Ok(record)
+            }else{
+                self.stage(authority,graph,key,BlockContext{device:root.device,key_epoch:root.key_epoch,
+                    generation,physical,owner:0,logical,kind:block::Kind::Bitmap},plain)
+            }
+        })
+    }
 }
 
 #[cfg(test)]
