@@ -1769,11 +1769,13 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hkdf",
+ "hmac",
  "ml-dsa",
  "ml-kem",
  "sha2",
  "signature 3.0.0",
  "soso-firma",
+ "soso-hw",
  "sosofs",
  "zeroize",
 ]
