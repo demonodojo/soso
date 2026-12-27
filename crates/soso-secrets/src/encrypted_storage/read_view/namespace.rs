@@ -5,13 +5,15 @@
 //! in a mounted catalog must never fall back to the covered subtree.
 use super::*;
 use alloc::boxed::Box;
+mod layers;
+pub use layers::Layers;
 
 // Private object-safe adapter: only the verified ReadView can be
 // installed. Different devices and authorities need not share a type.
 trait Catalog {
     fn check(&mut self)->Result<()>;
     fn identity(&self)->Identity<'_>;
-    fn pin(&self)->RootPin;
+    fn pins(&self,out:&mut Vec<RootPin>);
     fn searchable_directory(&mut self,path:&str)->Result<()>;
     fn stat(&mut self,path:&str)->Result<Stat>;
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>;
@@ -20,7 +22,7 @@ trait Catalog {
 impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn check(&mut self)->Result<()>{ReadView::check(self)}
     fn identity(&self)->Identity<'_>{self.identity}
-    fn pin(&self)->RootPin{self.storage.active_pin}
+    fn pins(&self,out:&mut Vec<RootPin>){out.push(self.storage.active_pin);}
     fn searchable_directory(&mut self,path:&str)->Result<()>{ReadView::searchable_directory(self,path)}
     fn stat(&mut self,path:&str)->Result<Stat>{ReadView::stat(self,path)}
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{ReadView::list(self,path,limit)}
@@ -109,30 +111,49 @@ impl<'a> Namespace<'a>{
     /// provisioning binding collision is rejected. Parent-first order
     /// and exact component matching prevent rerouting admitted children.
     pub fn mount<'s:'a,'d:'a,'id:'a,D:BlockDevice+'a,A:RootAuthority+'a>(
-        &mut self,destination:&str,mut view:ReadView<'s,'d,'id,D,A>)->Result<()>
+        &mut self,destination:&str,view:ReadView<'s,'d,'id,D,A>)->Result<()>
     {
+        self.admit(destination,Box::new(view))
+    }
+
+    /// Mount immutable ordered read-only layers from distinct catalogs.
+    /// No copy-up, whiteouts or writable layer support.
+    pub fn mount_layers(&mut self,destination:&str,layers:Layers<'a>)->Result<()>{
+        self.admit(destination,Box::new(layers))
+    }
+
+    fn admit(&mut self,destination:&str,mut catalog:Box<dyn Catalog+'a>)->Result<()>{
         let result=(||{
             self.check()?;
             if self.sealed || destination=="/" || self.mounts.len()>MAX_MOUNTS
                 || components(destination)?.any(|p|p==".socker-ocultos")
             {return Err(ViewError::InvalidPath);}
-            let pin=view.storage.active_pin;
-            if !same_identity(self.mounts[0].catalog.identity(),view.identity){
+            if !same_identity(self.mounts[0].catalog.identity(),catalog.identity()){
                 return Err(ViewError::Denied);
             }
             if self.mounts.iter().any(|m|m.destination==destination ||
-                m.destination.strip_prefix(destination).is_some_and(|s|s.starts_with('/')) ||
-                m.catalog.pin().device==pin.device || m.catalog.pin().binding==pin.binding)
+                m.destination.strip_prefix(destination).is_some_and(|s|s.starts_with('/')))
             {return Err(ViewError::InvalidPath);}
+            let mut used=Vec::new();
+            for mount in &self.mounts{mount.catalog.pins(&mut used);}
+            let mut proposed=Vec::new();
+            catalog.pins(&mut proposed);
+            for pin in proposed{
+                if used.iter().any(|p|p.device==pin.device || p.binding==pin.binding){
+                    return Err(ViewError::InvalidPath);
+                }
+                used.push(pin);
+            }
             let (index,len)=self.route(destination)?;
             let suffix=if len==destination.len(){"/"}else{&destination[len..]};
             self.mounts[index].catalog.searchable_directory(suffix)?;
-            view.searchable_directory("/")?;
+            catalog.searchable_directory("/")?;
+            catalog.check()?;
             self.mounts.try_reserve(1).map_err(|_|ViewError::Limit)?;
             Ok(())
         })();
         self.finish(result)?;
-        self.mounts.push(Mount{destination:String::from(destination),catalog:Box::new(view)});
+        self.mounts.push(Mount{destination:String::from(destination),catalog});
         Ok(())
     }
 
