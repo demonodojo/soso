@@ -1774,6 +1774,7 @@ dependencies = [
  "sha2",
  "signature 3.0.0",
  "soso-firma",
+ "sosofs",
  "zeroize",
 ]
 
