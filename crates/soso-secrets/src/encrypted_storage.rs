@@ -1509,6 +1509,61 @@ mod tests {
     }
 
     #[test]
+    fn catalog_read_mount_routes_nested_scopes_without_falling_back(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(258);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:258};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,130,root_permissions()).unwrap();
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let dirs=[
+            (1,"container"),(1,"data"),(1,"cache"),(2,"mnt"),(3,"nested"),
+        ];
+        for (i,(parent,name)) in dirs.into_iter().enumerate(){
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            assert_eq!(s.create_catalog_directory(&mut authority,&key,parent,name,p,1,130,0).unwrap().0,
+                i as u64+2);
+        }
+        for (parent,name,content,mode) in [
+            (5,"file",b"hidden".as_slice(),0o644),
+            (5,"old-only",b"old".as_slice(),0o644),
+            (3,"file",b"mounted".as_slice(),0o644),
+            (4,"file",b"nested".as_slice(),0o644),
+            (3,"protected",b"secret".as_slice(),0o600),
+            (5,"protected",b"fallback".as_slice(),0o644),
+        ]{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,parent,name,layout::InodePermissions{mode,..p},
+                2,content,130,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let mut view=ReadView::open(&mut s,&mut authority,&key,id,2,130).unwrap();
+        let mut out=[0;16];
+        assert_eq!(view.read("/mnt/file",0,&mut out).unwrap(),6);
+        assert_eq!(&out[..6],b"hidden");
+        view.mount_directory("/mnt",3).unwrap();
+        view.mount_directory("/mnt/nested",4).unwrap();
+        assert_eq!(view.mount_directory("/mnt",4),Err(ViewError::InvalidPath));
+        assert_eq!(view.mount_directory("/missing",4),Err(ViewError::NotFound));
+        assert_eq!(view.read("/mnt/file",0,&mut out).unwrap(),7);
+        assert_eq!(&out[..7],b"mounted");
+        assert_eq!(view.read("/mnt/nested/file",0,&mut out).unwrap(),6);
+        assert_eq!(&out[..6],b"nested");
+        assert_eq!(view.read("/mnt/old-only",0,&mut out),Err(ViewError::NotFound));
+        assert_eq!(out,[0;16]);
+        assert_eq!(view.read("/mnt/protected",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        assert_eq!(view.list("/mnt",4).unwrap(),alloc::vec![
+            alloc::string::String::from("file"),alloc::string::String::from("nested"),
+            alloc::string::String::from("protected")]);
+        assert_eq!(view.read("/mnt/nested/../file",0,&mut out),Err(ViewError::InvalidPath));
+    }
+
+    #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
