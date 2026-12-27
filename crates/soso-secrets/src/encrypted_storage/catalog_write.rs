@@ -274,6 +274,35 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
+    /// Add a regular-file hard link without copying the data records.
+    /// No directory or symlink hard links in this experimental profile.
+    pub fn link_catalog_file(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        ino:u64,parent:u64,name:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            check_name(name)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let next_inode=graph.next_inode().ok_or(Error::Authentication)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            require_dir(&items,parent)?;
+            let key_dirent=dirent_key(&items,parent,name)?;
+            let index=inode_index(&items,ino)?;
+            let Value::Inode{file_type,nlink,..}=&mut items[index].value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            if *file_type!=layout::FT_FILE{return Err(Error::InvalidContext);}
+            *nlink=nlink.checked_add(1).ok_or(Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+            items.push(Item{key:key_dirent,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            self.commit_catalog_file(authority,&graph,key,items,ino,&[],next_inode,
+                max_slots,min_remaining_physical)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Remove one name (empty directory only). Retain regular-file data
     /// until its last hard link is removed. next_inode is never reduced.
     pub fn unlink_catalog_entry(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
