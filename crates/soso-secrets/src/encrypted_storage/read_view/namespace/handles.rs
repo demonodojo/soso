@@ -59,6 +59,17 @@ impl<'a> Table<'a>{
         if owner!=self.owner{return Err(HandleError::Owner);}
         Ok(())
     }
+    /// Called by the trusted scheduler adapter before dispatch. Credentials
+    /// are compared to those of the pinned namespace, not to arguments
+    /// from a userspace descriptor operation. A change revokes the table.
+    pub fn validate_identity(&mut self,owner:TaskOwner,identity:Identity<'_>)->HResult<()>{
+        self.check(owner)?;
+        if !same_identity(self.namespace.mounts[0].catalog.identity(),identity){
+            self.revoke();
+            return Err(ViewError::Denied.into());
+        }
+        Ok(())
+    }
     fn check(&mut self,owner:TaskOwner)->HResult<()>{
         self.owner(owner)?;
         if self.revoked{return Err(HandleError::Revoked);}
