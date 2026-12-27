@@ -516,7 +516,7 @@ pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
     let fields:Vec<&str>=spec.split('|').collect();
     if fields.len()<3 || fields.len()>10 || mounts.len()>=63 ||
         fields.iter().any(|p|!p.starts_with('/') || *p=="/" || p.len()>4096 ||
-            p[1..].split('/').any(|c|c.is_empty() || c=="." || c==".." ||
+            p[1..].split('/').any(|c|c.is_empty() || c=="." || c==".." || c.len()>255 ||
                 c.contains(['\0','\r','\n','\t']))) {
         return Err("montaje v12 inválido: DEST|UPPER|LOWER[|LOWER...]".into());
     }
@@ -1020,6 +1020,28 @@ mod tests {
         for v in ["/host:/app:ro", "data:/app:shared", "data:/app:ro:rw", "data:/a|b"] {
             assert!(modo_volumen(v).is_err());
         }
+    }
+
+    #[test]
+    fn phase_b_encryption_declarations_cannot_downgrade_to_legacy_mounts(){
+        let mut m=Manifiesto::nuevo("demo",Base::Vacia);
+        m.capas.push("/images/base".into());
+        let serialized=m.a_texto();
+        assert_eq!(Manifiesto::parse(&serialized).unwrap(),m);
+        for declaration in ["encrypted_mount=/data|catalog-id", "v12_encrypted_mount=/data|catalog-id",
+            "v12_mount=/data|encrypted:catalog-id|/lower"]{
+            let candidate=format!("{serialized}{declaration}\n");
+            assert!(Manifiesto::parse(&candidate).is_err());
+        }
+        let mut disk=None;
+        let mut storage=None;
+        for key in ["soso.encrypted","soso.physical-reserve","soso.custody-key"]{
+            assert!(aplicar_storage_opt(&mut disk,&mut storage,key,"1").is_err());
+            assert_eq!(disk,None);assert_eq!(storage,None);
+        }
+        let long="a".repeat(256);
+        assert!(m.set_v12_mounts(&[format!("/data|/{long}|/lower")]).is_err());
+        assert_eq!(m.a_texto(),serialized);
     }
 
     #[test]
