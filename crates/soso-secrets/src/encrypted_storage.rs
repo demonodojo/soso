@@ -1737,6 +1737,89 @@ mod tests {
     }
 
     #[test]
+    fn catalog_descriptor_table_enforces_owner_cursor_scope_and_revocation(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=namespace_fixture(8,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let scope={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"scope",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,scope,"file",p,2,b"abcdef",128,0).unwrap();
+        }
+        let revoked=core::cell::Cell::new(false);
+        let mut authority=Revocable{inner:authority,revoked:&revoked};
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let owner=TaskOwner{pid:42,space:99};
+        let wrong=TaskOwner{pid:43,..owner};
+        let old_space=TaskOwner{space:98,..owner};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,scope,128).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let mut table=Table::new(ns,owner,2).unwrap();
+        table.validate_identity(owner,id).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        let file=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_eq!(table.open(owner,"/file",Kind::File),Err(HandleError::Limit));
+        let mut out=[9;2];
+        assert_eq!(table.read(wrong,file,&mut out),Err(HandleError::Owner));
+        assert_eq!(out,[0;2]);
+        assert_eq!(table.read(old_space,file,&mut out),Err(HandleError::Owner));
+        assert_eq!(table.read(owner,dir,&mut out),Err(HandleError::WrongKind));
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),2);
+        assert_eq!(&out,b"ab");
+        assert_eq!(table.pread(owner,file,4,&mut out).unwrap(),2);
+        assert_eq!(&out,b"ef");
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),2);
+        assert_eq!(&out,b"cd");
+        assert_eq!(table.seek(owner,file,u64::MAX).unwrap(),u64::MAX);
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),0);
+        assert_eq!(out,[0;2]);
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        assert_eq!(table.read_dir(owner,dir).unwrap(),None);
+        table.rewind_dir(owner,dir).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        assert_eq!(table.close(wrong,file),Err(HandleError::Owner));
+        table.close(owner,file).unwrap();
+        assert_eq!(table.open_at(owner,dir,"../file",Kind::File),
+            Err(HandleError::View(ViewError::InvalidPath)));
+        let reopened=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_ne!(file,reopened);
+        assert_eq!(table.read(owner,file,&mut out),Err(HandleError::InvalidHandle));
+        let mut forged=reopened;forged.session[0]^=1;
+        assert_eq!(table.read(owner,forged,&mut out),Err(HandleError::InvalidHandle));
+        revoked.set(true);
+        assert!(matches!(table.read(owner,reopened,&mut out),Err(HandleError::View(ViewError::Storage(_)))));
+        assert_eq!(out,[0;2]);
+        revoked.set(false);
+        assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
+    }
+
+    #[test]
+    fn catalog_descriptor_credentials_change_invalidates_open_handles(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=namespace_fixture(9,Layout::Pairs);
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[100]};
+        let owner=TaskOwner{pid:1,space:2};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,128).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let mut table=Table::new(ns,owner,4).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        let reordered=Identity{groups:&[100,100],..id};
+        table.validate_identity(owner,reordered).unwrap();
+        assert_eq!(table.validate_identity(owner,Identity{groups:&[],..id}),
+            Err(HandleError::View(ViewError::Denied)));
+        assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
+    }
+
+    #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
