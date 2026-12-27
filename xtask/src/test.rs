@@ -7254,6 +7254,34 @@ impl Drop for QemuVivo {
 /// Real NVMe command-path smoke test of the experimental pool, using
 /// exclusively fresh regular-file images. No installed root, OTA or
 /// caller-supplied disk path. A second boot must be byte-for-byte read-only.
+/// Disposable kernel fixture, no data disk or physical TPM attached.
+pub fn run_encrypted_catalog_ram() {
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-encrypted-ram-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::preset_qemu(), false, &["v12-test-encrypted-ram"]);
+    let serial = dir.join("serial.log");
+    let stderr = std::fs::File::create(dir.join("qemu.err")).expect("QEMU log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-encrypted-ram.fd");
+    qemu.args(["-drive", &format!("format=raw,file={},snapshot=on", boot.display())])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+    let mut guest = QemuVivo(qemu.spawn().expect("launch encrypted RAM QEMU"));
+    let result = espera_salida(&mut guest.0, Duration::from_secs(240));
+    drop(guest);
+    assert_eq!(result, Some(33), "encrypted RAM fixture; logs: {}", dir.display());
+    let output = std::fs::read_to_string(&serial).expect("guest serial log");
+    for marker in ["V12_ENCRYPTED_RAM_PAIRS_OK", "V12_ENCRYPTED_RAM_PACKED_OK"] {
+        assert!(output.contains(marker), "missing {marker}; logs: {}", dir.display());
+    }
+    println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
+}
+
 pub fn run_storage_pool_nvme() {
     const PAGE: usize = 4096;
     const PAGES: usize = 1024;
