@@ -349,6 +349,18 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             journal.publish(expected,next,|io,root|{
                 let storage=&mut *io.0;
                 let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                // The inode allocator high-water mark cannot move backwards.
+                // A deleted inode below it must not be reintroduced by a
+                // subsequent generation, even with a valid AEAD tag.
+                match (fresh.next_inode(),candidate.next_inode()) {
+                    (Some(old),Some(new)) if new>=old=>{
+                        if candidate.inodes().difference(fresh.inodes()).any(|&ino|ino<old){
+                            return Err(Error::Authentication);
+                        }
+                    },
+                    (None,None)=>{},
+                    _=>return Err(Error::Authentication),
+                }
                 let mut new_count=0usize;
                 for (&slot,child) in candidate.references() {
                     if let Some(old)=fresh.references().get(&slot) {
