@@ -127,6 +127,32 @@ fn multi_volume_fixture(){
     assert_eq!(&out[..7],b"mounted");
     assert_eq!(ns.read("/data/covered",0,&mut out),Err(ViewError::NotFound));
     assert_eq!(out,[0;16]);
+    // Boot fixture runs before scheduler initialization; its owners
+    // are synthetic. The real dispatch adapter obtains them from PROCS.
+    use soso_secrets::encrypted_storage::read_view::namespace::handles::{
+        Table,TaskOwner,Kind,HandleError};
+    let owner=TaskOwner{pid:42,space:99};
+    let wrong=TaskOwner{pid:43,..owner};
+    let mut table=Table::new(ns,owner,4).expect("descriptor table");
+    table.validate_identity(owner,id).expect("credentials");
+    let dir=table.open(owner,"/data",Kind::Directory).expect("directory descriptor");
+    let file=table.open_at(owner,dir,"file",Kind::File).expect("relative file");
+    assert_eq!(table.read(wrong,file,&mut out),Err(HandleError::Owner));
+    assert_eq!(out,[0;16]);
+    assert_eq!(table.read(owner,file,&mut out[..3]).expect("first read"),3);
+    assert_eq!(&out[..3],b"mou");
+    assert_eq!(table.pread(owner,file,6,&mut out[..1]).expect("pread"),1);
+    assert_eq!(out[0],b'd');
+    assert_eq!(table.read(owner,file,&mut out).expect("next read"),4);
+    assert_eq!(&out[..4],b"nted");
+    assert_eq!(table.read_dir(owner,dir).expect("readdir").as_deref(),Some("file"));
+    assert_eq!(table.read_dir(owner,dir).expect("directory EOF"),None);
+    table.close(owner,file).expect("close");
+    assert_eq!(table.read(owner,file,&mut out),Err(HandleError::InvalidHandle));
+    assert_eq!(out,[0;16]);
+    table.revoke();
+    assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
+    crate::println!("V12_ENCRYPTED_RAM_HANDLES_OK");
 }
 pub fn run()->!{
     if !qemu::bajo_hypervisor(){qemu::exit(ExitCode::Failed);}
