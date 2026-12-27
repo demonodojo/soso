@@ -67,7 +67,7 @@ pub(super) fn build(geometry:u64,generation:u64,occupied:&BTreeSet<u64>,
             let id=if width==1{0}else{logical};
             let slot=slots.next().ok_or(Error::InvalidContext)?;
             let record=emit(slot,id,&plain)?;
-            if record.physical!=slot || record.logical!=id || record.generation!=generation
+            if record.physical!=slot || record.logical!=id || record.generation==0 || record.generation>generation
                 || record.digest==[0;32]{return Err(Error::Authentication);}
             parents.push(Child{kind:block::Kind::Bitmap,owner:0,record});
             logical=logical.checked_add(1).ok_or(Error::InvalidContext)?;
