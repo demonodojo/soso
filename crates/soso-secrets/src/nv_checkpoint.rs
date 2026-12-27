@@ -133,6 +133,19 @@ impl<'a,N:NvDigest,S:Slots> Journal<'a,N,S>{
         result
     }
 
+    /// Only the exact independently provisioned initial digest denotes
+    /// an unused provider. A missing, corrupt or lost active slot never
+    /// produces None. Caller still holds the exclusive index lease.
+    pub fn current_or_unused(&mut self,initial:[u8;32])->Result<Option<Checkpoint>,Error>{
+        let result=(||{
+            if initial==[0;32]{return Err(Error::InvalidContext);}
+            if self.nv_current()?==initial{return Ok(None);}
+            self.recover().map(|(_,value)|Some(value))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Check only a separately pinned, nonzero, initialized digest.
     /// Missing disk records never authorize a new identity.
     pub fn check_unused(&mut self,initial:[u8;32])->Result<(),Error>{
