@@ -931,6 +931,114 @@ mod tests {
         assert!(Storage::attach(&mut device,pin).is_err());
     }
 
+    struct FreshAuthority {
+        request:GenesisRequest,
+        current:Option<RootPin>,
+        authorized:bool,
+        fail:u8,
+    }
+    impl RootAuthority for FreshAuthority{
+        fn current(&mut self)->Result<RootPin,Error>{self.current.ok_or(Error::Authentication)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if self.current!=Some(old){return Err(Error::Authentication);}
+            self.current=Some(next);
+            Ok(())
+        }
+    }
+    impl GenesisAuthority for FreshAuthority{
+        fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
+            if self.request!=request || !self.authorized || self.current.is_some(){
+                return Err(Error::Authentication);
+            }
+            Ok(())
+        }
+        fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>{
+            self.authorize_empty(request)?;
+            if self.fail==1{return Err(Error::Authentication);}
+            self.current=Some(pin);
+            self.authorized=false;
+            if self.fail==2{return Err(Error::Authentication);}
+            Ok(())
+        }
+    }
+    fn genesis_fixture(layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let physical_blocks=match layout{Layout::Pairs=>18,Layout::Packed=>62};
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks};
+        (MemBlockDevice::new(physical_blocks),DataKey::generate(DEVICE,BINDING,1).unwrap(),
+            FreshAuthority{request,current:None,authorized:true,fail:0})
+    }
+    fn root_permissions()->layout::InodePermissions{
+        layout::InodePermissions{uid:0,gid:0,mode:0o755}
+    }
+
+    #[test]
+    fn catalog_genesis_requires_blank_media_and_consumes_independent_authorization(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            assert_eq!(authority.current().unwrap(),pin);
+            assert!(!authority.authorized);
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(graph.root().profile,Profile::Catalog);
+            assert_eq!(graph.root().layout,layout);
+            assert_eq!(graph.next_inode(),Some(2));
+            assert_eq!(graph.occupied_slots(),4);
+            let root=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(1))
+                .unwrap().unwrap();
+            assert!(matches!(root.value,Value::Inode{file_type:layout::FT_DIR,..}));
+            drop(storage);
+            let original=device.clone();
+            assert!(provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).is_err());
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
+    fn catalog_genesis_never_overwrites_nonzero_or_unauthorized_media(){
+        for variant in 0..5{
+            let (mut device,key,mut authority)=genesis_fixture(Layout::Pairs);
+            let mut request=authority.request;
+            let mut perms=root_permissions();
+            match variant{
+                0=>device.data_mut()[17*BLOCK_SIZE+5]=1,
+                1=>device.data_mut()[..8].copy_from_slice(b"SOSOFS12"),
+                2=>authority.authorized=false,
+                3=>request.binding=[9;32],
+                _=>perms.uid=u32::MAX,
+            }
+            let original=device.clone();
+            assert!(provision_empty_catalog(&mut device,&mut authority,&key,request,60,perms).is_err());
+            assert_eq!(device.data(),original.data());
+            assert!(authority.current.is_none());
+        }
+    }
+
+    #[test]
+    fn catalog_genesis_cut_or_ambiguous_authority_never_implicitly_reinitializes(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let root_write=match layout{Layout::Pairs=>6,Layout::Packed=>5};
+            for (fail_at,authority_fail) in [(1,0),(2,0),(root_write,0),(0,1),(0,2)]{
+                let (device,key,mut authority)=genesis_fixture(layout);
+                let mut cut=CutDevice{device,fail_at,writes:0};
+                authority.fail=authority_fail;
+                let request=authority.request;
+                assert!(provision_empty_catalog(&mut cut,&mut authority,&key,request,60,root_permissions()).is_err());
+                if authority_fail==2{
+                    let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    assert_eq!(storage.verify_current(&key,60).unwrap().next_inode(),Some(2));
+                }else{
+                    assert!(authority.current.is_none());
+                    assert!(Storage::attach_current(&mut cut,&mut authority).is_err());
+                }
+                let original=cut.device.clone();
+                assert!(provision_empty_catalog(&mut cut,&mut authority,&key,request,60,root_permissions()).is_err());
+                assert_eq!(cut.device.data(),original.data());
+            }
+        }
+    }
+
     #[test]
     fn catalog_read_authenticates_lookup_clamps_eof_and_fences_stale_authority(){
         let (mut device,key,_,pin)=catalog_fixture(0);
