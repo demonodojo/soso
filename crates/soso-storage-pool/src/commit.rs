@@ -1275,6 +1275,43 @@ mod tests {
         view.read_block(31,&mut out).unwrap();assert_eq!(out,[0x93;DATA_BLOCK_BYTES]);
     }
 
+
+    #[test]
+    fn authenticated_encrypted_batch_is_one_generation_and_preserves_old_map_on_cut(){
+        use block_dev::BlockDevice;
+        for cut in [0,1,2]{
+            let mut s=authenticated_initial();
+            let loc=s.create_encrypted([7;32],32,20,2).unwrap();
+            let before=s.pin().unwrap();
+            {let mut d=s.borrow_encrypted(loc).unwrap();
+                d.write_block_batch(&[(0,&[0x41;DATA_BLOCK_BYTES]),(1,&[0x42;DATA_BLOCK_BYTES])]).unwrap();}
+            let old=s.pin().unwrap();
+            assert_eq!(old.generation,before.generation+1);
+            let (io,mut nv)=s.into_parts();nv.cut=cut;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            {
+                let mut d=s.borrow_encrypted(loc).unwrap();
+                assert_eq!(d.write_block_batch(&[(0,&[0x51;DATA_BLOCK_BYTES]),
+                    (1,&[0x52;DATA_BLOCK_BYTES]),(2,&[0x53;DATA_BLOCK_BYTES])]).is_ok(),cut==0);
+                if cut!=0{assert!(d.flush().is_err());}
+            }
+            let (mut io,mut nv)=s.into_parts();io.crash();nv.cut=0;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            assert_eq!(s.pin().unwrap().generation,old.generation+u64::from(cut!=1));
+            let mut d=s.borrow_encrypted(loc).unwrap();
+            for (n,old,new) in [(0,0x41,0x51),(1,0x42,0x52),(2,0,0x53)]{
+                let mut out=[0;DATA_BLOCK_BYTES];d.read_block(n,&mut out).unwrap();
+                assert_eq!(out,[if cut==1{old}else{new};DATA_BLOCK_BYTES]);
+            }
+        }
+        let mut s=authenticated_initial();
+        let loc=s.create_encrypted([7;32],32,20,2).unwrap();
+        let before=s.pin().unwrap();
+        {let mut d=s.borrow_encrypted(loc).unwrap();
+            assert!(d.write_block_batch(&[(0,&[1;DATA_BLOCK_BYTES]),(0,&[2;DATA_BLOCK_BYTES])]).is_err());}
+        assert_eq!(s.pin().unwrap(),before);
+    }
+
     #[test]
     fn incremental_data_log_preserves_old_data_until_nv_commit(){
         use authenticated::delta::log::{self,data::DataLog};

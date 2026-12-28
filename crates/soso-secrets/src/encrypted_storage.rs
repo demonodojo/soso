@@ -383,8 +383,8 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                     let first:&Block=bytes[..BLOCK_SIZE].try_into().unwrap();
                     let mut second=[0;BLOCK_SIZE];
                     second[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
-                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
-                    self.device.write_block(start+1,&second).map_err(|_|Error::Authentication)?;
+                    self.device.write_block_batch(&[(start,first),(start+1,&second)])
+                        .map_err(|_|Error::Authentication)?;
                     self.device.invalidate_block(start);
                     self.device.invalidate_block(start+1);
                 },

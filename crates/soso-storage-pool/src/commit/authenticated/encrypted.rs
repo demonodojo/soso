@@ -30,22 +30,58 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
     }
 }
 
+
+/// Prepare all replacements from the candidate's ORIGINAL free map,
+/// after charging newly allocated holes against quota and guarantees.
+/// Never recycle a block released by this very batch, even when its
+/// old logical owner was also overwritten. All errors precede I/O.
+pub(super) fn prepare_batch(a:&mut Allocator,id:VolumeId,writes:&[(u64,&Block)])
+    ->Result<(),CommitError>{
+    let mut logical=Vec::new();
+    logical.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+    logical.extend(writes.iter().map(|(n,_)|*n));
+    logical.sort_unstable();
+    if logical.windows(2).any(|p|p[0]==p[1]){return Err(CommitError::InvalidDataWrite);}
+    let mut replacements=Vec::new();
+    replacements.try_reserve_exact(logical.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+    for n in logical{
+        if a.translate(id,n).map_err(CommitError::Allocation)?.is_some(){
+            replacements.push(n);
+        }else{
+            a.allocate(id,n,1,1).map_err(CommitError::Allocation)?;
+        }
+    }
+    let count=u64::try_from(replacements.len()).map_err(|_|CommitError::InvalidDataWrite)?;
+    if count>a.shared_free_blocks(){return Err(CommitError::Allocation(crate::Error::ReservedSpace));}
+    let mut targets=Vec::new();
+    targets.try_reserve_exact(replacements.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+    for (&start,&len) in &a.free{
+        let needed=count-targets.len() as u64;
+        for offset in 0..len.min(needed){targets.push(start+offset);}
+        if targets.len()==replacements.len(){break;}
+    }
+    if targets.len()!=replacements.len(){return Err(CommitError::Allocation(crate::Error::NoSpace));}
+    for (n,physical) in replacements.into_iter().zip(targets){
+        a.release_range(id,n,1).map_err(CommitError::Allocation)?;
+        a.restore_extent(id,crate::Extent{logical:n,physical,blocks:1}).map_err(CommitError::Allocation)?;
+    }
+    Ok(())
+}
+
 pub struct EncryptedDevice<'a,D:DataIo,A:MapAuthority>{pool:&'a mut AuthenticatedSession<D,A>,loc:EncryptedAllocation,failed:bool}
 impl<D:DataIo,A:MapAuthority> EncryptedDevice<'_,D,A>{
     fn ready(&self)->Result<(),CommitError>{
         if self.failed || self.pool.encrypted_allocation(self.loc.owner)?!=self.loc{return Err(CommitError::Poisoned);}Ok(())
     }
-    fn write(&mut self,n:u64,bytes:&Block)->Result<(),CommitError>{
-        self.ready()?;let pin=self.pool.pin()?;let mut a=self.pool.candidate()?;
-        let old=a.translate(self.loc.volume,n).map_err(CommitError::Allocation)?;
-        if old.is_some(){
-            // Allocate a replacement from the old free map before release.
-            if a.shared_free_blocks()==0{return Err(CommitError::Allocation(crate::Error::NoSpace));}
-            let physical=*a.free.keys().next().ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
-            a.release_range(self.loc.volume,n,1).map_err(CommitError::Allocation)?;
-            a.restore_extent(self.loc.volume,crate::Extent{logical:n,physical,blocks:1}).map_err(CommitError::Allocation)?;
-        }else{a.allocate(self.loc.volume,n,1,1).map_err(CommitError::Allocation)?;}
-        self.pool.apply_inner(pin,a,&[NewBlock{volume:self.loc.volume,logical:n,data:bytes}])?;Ok(())
+    fn write_batch(&mut self,writes:&[(u64,&Block)])->Result<(),CommitError>{
+        self.ready()?;
+        if writes.is_empty(){return Ok(());}
+        let pin=self.pool.pin()?;let mut a=self.pool.candidate()?;
+        prepare_batch(&mut a,self.loc.volume,writes)?;
+        let mut blocks=Vec::new();
+        blocks.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for &(n,data) in writes{blocks.push(NewBlock{volume:self.loc.volume,logical:n,data});}
+        self.pool.apply_inner(pin,a,&blocks)?;Ok(())
     }
 }
 impl<D:DataIo,A:MapAuthority> BlockDevice for EncryptedDevice<'_,D,A>{
@@ -57,7 +93,11 @@ impl<D:DataIo,A:MapAuthority> BlockDevice for EncryptedDevice<'_,D,A>{
     }
     fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
         if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
-        let result=self.write(n,bytes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
+        self.write_block_batch(&[(n,bytes)])
+    }
+    fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),BlockError>{
+        if writes.iter().any(|(n,_)|*n>=self.loc.blocks){return Err(BlockError::OutOfRange);}
+        let result=self.write_batch(writes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
     }
     fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
 }
