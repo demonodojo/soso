@@ -157,3 +157,70 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use block_dev::MemBlockDevice;
+    use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+    struct Nv{value:[u8;32],cut:u8}
+    impl WireNvDigest for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],sosofs::FsError>{
+            if old!=self.value || self.cut==1{return Err(sosofs::FsError::Io);}
+            let mut input=[0;64];input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);
+            self.value=digest(&input);
+            if self.cut==2{return Err(sosofs::FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{Domain::OtaRestore}
+        fn binding(&self)->[u8;32]{[21;32]}
+    }
+    struct Root{pin:RootPin,cas:u64}
+    impl RootAuthority for Root{
+        fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if old!=self.pin{return Err(Error::Authentication);}
+            self.cas+=1;self.pin=next;Ok(())
+        }
+    }
+    #[test]
+    fn receipt_nv_cut_never_permits_unrecorded_root_cas(){
+        let config=Config{source:[1;32],pool:[2;32],request:GenesisRequest{
+            device:[3;16],binding:[4;32],key_epoch:1,layout:Layout::Pairs,physical_blocks:64},
+            guarantee:64,floor:0};
+        let old=RootPin{device:[3;16],binding:[4;32],key_epoch:1,generation:7,digest:[5;32]};
+        let next=RootPin{generation:8,digest:[6;32],..old};
+        let initial=[7;32];let authorization=[8;32];
+        for cut in [0,1,2]{
+            let mut nv=Nv{value:initial,cut};
+            let mut disk=MemBlockDevice::new(2);
+            let mut root=Root{pin:old,cas:0};
+            {
+                let mut slots=nv_checkpoint::BlockSlots::new(&mut disk).unwrap();
+                let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::OtaRestore,[21;32]).unwrap();
+                let mut recording=RecordingRoot{root:&mut root,journal:&mut journal,
+                    config,expected:old,retained:[9;32],kernel:[10;32],authorization,initial,attempted:false};
+                assert_eq!(recording.compare_exchange(old,next).is_ok(),cut==0);
+                assert!(recording.compare_exchange(old,next).is_err());
+            }
+            assert_eq!(root.cas,u64::from(cut==0));
+            assert_eq!(root.pin,if cut==0{next}else{old});
+            nv.cut=0;
+            let mut slots=nv_checkpoint::BlockSlots::new(&mut disk).unwrap();
+            let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::OtaRestore,[21;32]).unwrap();
+            let c=journal.current_or_unused(initial).unwrap();
+            if cut==1{assert!(c.is_none());}else{
+                let c=c.unwrap();
+                let receipt=RestoreReceipt::decode(config,&c,authorization).unwrap();
+                assert_eq!(receipt.predecessor,old);assert_eq!(receipt.successor,next);
+                assert_eq!(receipt.kernel,[10;32]);
+                assert!(RestoreReceipt::decode(config,&c,[11;32]).is_err());
+            }
+        }
+    }
+}
