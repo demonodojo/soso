@@ -8,7 +8,13 @@ use crate::{FsError, permissions::SharedVolumeLimits};
 const MAGIC: &[u8;8] = b"SOSOQ001";
 const HEADER: usize = 40;
 const ENTRY: usize = 40;
-pub const MAX_SHARED_POLICY_ENTRIES: usize = 256;
+/// Default provisioned journal size, not a registry limit.
+pub const DEFAULT_SHARED_POLICY_ENTRIES: usize = 256;
+
+pub(crate) fn encoded_len(count:usize)->Result<usize,FsError>{
+    u32::try_from(count).map_err(|_|FsError::NoSpace)?;
+    count.checked_mul(ENTRY).and_then(|n|n.checked_add(HEADER+4)).ok_or(FsError::NoSpace)
+}
 
 pub mod journal;
 
@@ -29,9 +35,10 @@ pub struct SharedVolumePolicy {
 impl SharedVolumePolicy {
     pub fn new(volume_id:[u8;16], revision:u64, entries:Vec<SharedVolumePolicyEntry>)
         -> Result<Self,FsError> {
-        if volume_id == [0;16] || revision == 0 || entries.len()>MAX_SHARED_POLICY_ENTRIES {
+        if volume_id == [0;16] || revision == 0 {
             return Err(FsError::Corrupt);
         }
+        encoded_len(entries.len())?;
         let mut previous=crate::layout::ROOT_INODE;
         for entry in &entries {
             if entry.root_inode<=previous || entry.owner_uid==u32::MAX {
@@ -43,7 +50,7 @@ impl SharedVolumePolicy {
     }
     pub fn entries(&self)->&[SharedVolumePolicyEntry] { &self.entries }
     pub fn encode(&self)->Result<Vec<u8>,FsError> {
-        let len=HEADER+self.entries.len()*ENTRY+4;
+        let len=encoded_len(self.entries.len())?;
         let mut out=Vec::new();
         out.try_reserve_exact(len).map_err(|_|FsError::NoSpace)?;
         out.extend_from_slice(MAGIC);
@@ -65,14 +72,14 @@ impl SharedVolumePolicy {
     }
     pub fn decode(bytes:&[u8],expected_volume:[u8;16],expected_revision:u64)
         -> Result<Self,FsError> {
-        if bytes.len()<HEADER+4 || bytes.len()>HEADER+ENTRY*MAX_SHARED_POLICY_ENTRIES+4 ||
+        if bytes.len()<HEADER+4 ||
             &bytes[..8]!=MAGIC || bytes[8..24]!=expected_volume ||
             u64::from_le_bytes(bytes[24..32].try_into().unwrap())!=expected_revision ||
             bytes[36..40]!=[0;4] {
             return Err(FsError::Corrupt);
         }
         let count=u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
-        if count>MAX_SHARED_POLICY_ENTRIES || bytes.len()!=HEADER+count*ENTRY+4 {
+        if bytes.len()!=encoded_len(count).map_err(|_|FsError::Corrupt)? {
             return Err(FsError::Corrupt);
         }
         let end=bytes.len()-4;
