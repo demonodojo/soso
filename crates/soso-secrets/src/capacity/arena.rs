@@ -12,8 +12,9 @@ use core::cell::RefCell;
 pub struct RegistryArena{pool:Pool,start:u64,blocks:u64,checkpoint_start:u64,binding:[u8;32]}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct RegistryLocation{arena:[u8;32],binding:[u8;32],start:u64,blocks:u64}
+pub struct RegistryLocation{pool:Pool,arena:[u8;32],binding:[u8;32],start:u64,blocks:u64}
 impl RegistryLocation{
+    pub fn pool(self)->Pool{self.pool}
     pub fn arena_binding(self)->[u8;32]{self.arena}
     pub fn binding(self)->[u8;32]{self.binding}
     pub fn start(self)->u64{self.start}
@@ -57,7 +58,7 @@ impl RegistryArena{
         let mut h=Sha256::new();
         h.update(b"soso capacity registry physical region v1\0");
         h.update(self.binding);h.update(start.to_le_bytes());h.update(blocks.to_le_bytes());
-        Ok(RegistryLocation{arena:self.binding,binding:h.finalize().into(),start,blocks})
+        Ok(RegistryLocation{pool:self.pool,arena:self.binding,binding:h.finalize().into(),start,blocks})
     }
     fn check(self,loc:RegistryLocation)->Result<(),Error>{
         if self.region(loc.start,loc.blocks)?!=loc{return Err(Error::Authentication);}

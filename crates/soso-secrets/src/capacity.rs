@@ -180,7 +180,8 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         storage:&'a mut dyn RegistrySlots)->Result<Self,Error>{
         pool.end()?;
         if journal.domain()!=Domain::Capacity || storage.binding()==[0;32]
-            || storage.binding()==journal.binding() || storage.binding()==pool.identity{
+            || storage.binding()==journal.binding() || storage.binding()==pool.identity
+            || storage.location().is_some_and(|l|l.pool()!=pool){
             return Err(Error::InvalidContext);
         }
         external::capacity_bytes(storage)?;
@@ -240,8 +241,28 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
     pub fn relocate_external(mut self,expected_revision:u64,
         target:&'a mut dyn RegistrySlots)->Result<Self,Error>{
         let (old,registry)=self.current()?;
+        self.relocate_registry(expected_revision,old,registry,target)
+    }
+
+    /// Register and grow in one NV transition, not a relocation followed
+    /// by an independently committed registration. Caller provisions the
+    /// disjoint larger target under the same exclusive device lease.
+    pub fn register_relocated(mut self,expected_revision:u64,entry:Reservation,
+        target:&'a mut dyn RegistrySlots)->Result<Self,Error>{
+        let (old,mut registry)=self.current()?;
+        if old.revision!=expected_revision{return Err(Error::Authentication);}
+        registry.entries.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+        registry.entries.push(entry);
+        registry.entries.sort_by_key(|e|e.device);
+        let registry=Registry::new(self.pool,registry.entries)?;
+        self.relocate_registry(expected_revision,old,registry,target)
+    }
+
+    fn relocate_registry(mut self,expected_revision:u64,old:Checkpoint,registry:Registry,
+        target:&'a mut dyn RegistrySlots)->Result<Self,Error>{
         if old.revision!=expected_revision || target.binding()==[0;32]
-            || target.binding()==self.journal.binding() || target.binding()==self.pool.identity{
+            || target.binding()==self.journal.binding() || target.binding()==self.pool.identity
+            || target.location().is_some_and(|l|l.pool()!=self.pool){
             return Err(Error::Authentication);
         }
         let bytes=registry.encode()?;
@@ -250,6 +271,13 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         if let Some(source)=self.external.as_deref(){
             if source.binding()==target.binding() ||
                 capacity<=external::capacity_bytes(source)?{return Err(Error::InvalidContext);}
+            if let Some(from)=source.location(){
+                let to=target.location().ok_or(Error::InvalidContext)?;
+                if from.arena_binding()!=to.arena_binding() ||
+                    (from.start()<to.start()+to.blocks() && to.start()<from.start()+from.blocks()){
+                    return Err(Error::InvalidContext);
+                }
+            }
         }
         let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
         if self.journal.current()?!=old{return Err(Error::Authentication);}
