@@ -237,6 +237,9 @@ pub fn free(id: u64, as_id: u64, contenedor: u64) -> Result<(), i64> {
         return Err(-soso_abi::EPERM);
     }
     seg.owner_live = false;
+    // No new mapping can be authorized after the creator releases
+    // ownership; existing mappings retain their independent refs.
+    seg.concedidos=Vec::new();
     seg.refs = seg.refs.saturating_sub(1);
     if seg.refs == 0 {
         let Some(mut seg) = entry.take() else {
@@ -253,8 +256,14 @@ pub fn owner_gone(as_id: u64) {
     let mut segs = SEGMENTS.lock();
     for entry in segs.iter_mut() {
         let Some(seg) = entry.as_mut() else { continue; };
+        // Remove a dead grantee even if it did not create this
+        // segment. Handles are monotonic: never transfer stale grants
+        // to an unrelated future address space.
+        seg.concedidos.retain(|&id|id!=as_id);
+        if seg.concedidos.is_empty(){seg.concedidos=Vec::new();}
         if seg.creador_as != as_id || !seg.owner_live { continue; }
         seg.owner_live = false;
+        seg.concedidos=Vec::new();
         seg.refs = seg.refs.saturating_sub(1);
         if seg.refs == 0 {
             if let Some(mut dead) = entry.take() { free_frames(&mut dead.frames); }

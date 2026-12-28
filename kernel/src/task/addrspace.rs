@@ -137,16 +137,12 @@ impl Drop for AddrSpaceInner {
         #[cfg(feature = "drv-gpu-nvidia")]
         crate::drivers::gpu::espacio_muerto(self.id);
         crate::vfs::soltar_inodo(*self.inodo_elf.get_mut());
-        let shm_regions: Vec<MmapRegion> = self
-            .mmap
-            .lock()
-            .regions
-            .iter()
-            .filter(|r| r.shm_id != 0)
-            .cloned()
-            .collect();
-        for r in &shm_regions {
-            let _ = unmap_keep_frames(self.pml4, r.virt_start, r.len);
+        // Last Arc owner: no concurrent mmap reader exists. Teardown
+        // must not allocate a temporary region list while handling OOM.
+        // Do not hold the mmap lock across SHM/frame retirement.
+        let pml4=self.pml4;
+        for r in self.mmap.get_mut().regions.iter().filter(|r|r.shm_id!=0){
+            let _=unmap_keep_frames(pml4,r.virt_start,r.len);
             super::shm::drop_ref(r.shm_id);
         }
         super::shm::owner_gone(self.id);
