@@ -3295,32 +3295,84 @@ struct DescriptorEntry {
     scope: Option<NamespaceRoot>,
 }
 
-/// Mount-local, bounded descriptor registry. IDs are never reused during
-/// this mount; destroying the registry invalidates all its descriptors.
-pub(crate) struct DescriptorTable {
-    entries: alloc::collections::BTreeMap<u64, DescriptorEntry>,
-    next: u64,
-    overlays: alloc::collections::BTreeMap<u64, LiveOverlay>,
-    overlay_dirs:alloc::collections::BTreeMap<u64,OverlayDirAnchor>,
-    last_overlay_id:u64,
+/// Sorted, fallibly reserved slots. Registry IDs are monotonic, so
+/// insertion normally appends. Unlike BTreeMap insertion, reservation
+/// can fail before any filesystem mutation is published.
+struct RegistrySlots<T>{rows:Vec<(u64,T)>}
+impl<T> RegistrySlots<T>{
+    fn new()->Self{Self{rows:Vec::new()}}
+    fn len(&self)->usize{self.rows.len()}
+    fn is_empty(&self)->bool{self.rows.is_empty()}
+    fn reserve(&mut self)->Result<()>{
+        self.rows.try_reserve(1).map_err(|_|FsError::NoSpace.into())
+    }
+    fn index(&self,id:&u64)->core::result::Result<usize,usize>{
+        self.rows.binary_search_by_key(id,|(key,_)|*key)
+    }
+    fn get(&self,id:&u64)->Option<&T>{self.index(id).ok().map(|i|&self.rows[i].1)}
+    fn get_mut(&mut self,id:&u64)->Option<&mut T>{
+        let i=self.index(id).ok()?;Some(&mut self.rows[i].1)
+    }
+    fn contains_key(&self,id:&u64)->bool{self.index(id).is_ok()}
+    fn iter(&self)->impl Iterator<Item=(&u64,&T)>{self.rows.iter().map(|(id,value)|(id,value))}
+    fn values(&self)->impl Iterator<Item=&T>{self.rows.iter().map(|(_,value)|value)}
+    fn insert_reserved(&mut self,id:u64,value:T){
+        match self.index(&id){
+            Ok(i)=>self.rows[i].1=value,
+            Err(i)=>{assert!(self.rows.len()<self.rows.capacity());self.rows.insert(i,(id,value));},
+        }
+    }
+    fn remove(&mut self,id:&u64){if let Ok(i)=self.index(id){self.rows.remove(i);}}
+    fn retain(&mut self,mut keep:impl FnMut(&u64,&T)->bool){
+        self.rows.retain(|(id,value)|keep(id,value));
+    }
 }
-struct LiveOverlay {
+
+/// Optional administrator/admission budgets, not on-disk limits.
+/// A None budget allows allocation until resource exhaustion.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RegistryLimits{
+    pub descriptors:Option<usize>,
+    pub namespaces:Option<usize>,
+}
+
+/// Mount-local descriptor registry. IDs are never reused during
+/// this mount; destroying the registry invalidates all its descriptors.
+pub(crate) struct DescriptorTable{
+    entries:RegistrySlots<DescriptorEntry>,
+    next:u64,
+    overlays:RegistrySlots<LiveOverlay>,
+    overlay_dirs:RegistrySlots<OverlayDirAnchor>,
+    last_overlay_id:u64,
+    limits:RegistryLimits,
+}
+struct LiveOverlay{
     table:OverlayMountTable,
     retired:bool,
 }
 #[derive(Clone)]
-struct OverlayDirAnchor {
+struct OverlayDirAnchor{
     mount:String,
     scope:NamespaceRoot,
     ino:u64,
     hint:String,
 }
-impl DescriptorTable {
-    const LIMIT: usize = 256;
-    pub(crate) fn new() -> Self {
-        Self { entries: alloc::collections::BTreeMap::new(), next: 1,
-            overlays:alloc::collections::BTreeMap::new(),
-            overlay_dirs:alloc::collections::BTreeMap::new(),last_overlay_id:0 }
+impl DescriptorTable{
+    pub(crate) fn new()->Self{
+        Self{entries:RegistrySlots::new(),next:1,overlays:RegistrySlots::new(),
+            overlay_dirs:RegistrySlots::new(),last_overlay_id:0,limits:RegistryLimits::default()}
+    }
+    pub(crate) fn set_limits(&mut self,limits:RegistryLimits){self.limits=limits;}
+    fn reserve_descriptor(&mut self)->Result<()>{
+        if self.limits.descriptors.is_some_and(|n|self.entries.len()>=n)
+            || self.next.checked_add(1).is_none(){return Err(FsError::NoSpace.into());}
+        self.entries.reserve()
+    }
+    fn reserve_namespace(&mut self)->Result<()>{
+        if self.limits.namespaces.is_some_and(|n|self.overlays.len()>=n){
+            return Err(FsError::NoSpace.into());
+        }
+        self.overlays.reserve()
     }
     /// Admission and guard publication share the exclusive volume lock.
     /// Namespace ids must increase: retired ids can never be resurrected.
@@ -3330,10 +3382,11 @@ impl DescriptorTable {
     }
     pub(crate) fn admit_overlay_mounts<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>, namespace:u64,
         setup:Identity<'_>, table:OverlayMountTable, external:&[RootReservation])->Result<()> {
-        if namespace==0 || namespace<=self.last_overlay_id || self.overlays.len()>=256
+        if namespace==0 || namespace<=self.last_overlay_id
             || self.entries.values().any(|e|e.owner.namespace==namespace) {
             return Err(AuthorizationError::Denied);
         }
+        self.reserve_namespace()?;
         let mut live=self.overlay_reservations()?;
         live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
         live.extend_from_slice(external);
@@ -3360,13 +3413,13 @@ impl DescriptorTable {
         }
         install_image_guards(fs,&guards)?;
         fs.physical_limits=limits;
-        self.overlays.insert(namespace,LiveOverlay{table,retired:false});
+        self.overlays.insert_reserved(namespace,LiveOverlay{table,retired:false});
         self.last_overlay_id=namespace;
         Ok(())
     }
     fn physical_limits(&self,exclude:&[u64])->Result<Vec<OverlayMountTable>> {
         let mut limits=Vec::new();
-        for (&namespace,entry) in &self.overlays {
+        for (&namespace,entry) in self.overlays.iter() {
             if exclude.contains(&namespace) || !entry.table.has_enforced_limits(){continue;}
             limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
             limits.push(entry.table.clone());
@@ -3412,7 +3465,7 @@ impl DescriptorTable {
     }
     pub(crate) fn mount_namespace_for_root(&self,scope:Option<NamespaceRoot>)->Result<Option<u64>> {
         let Some(scope)=scope else{return Ok(None);};
-        for (&namespace,entry) in &self.overlays {
+        for (&namespace,entry) in self.overlays.iter() {
             for (index,(_,topology)) in entry.table.mounts.iter().enumerate() {
                 if topology.upper()==scope {
                     if entry.retired || index!=0 {return Err(AuthorizationError::Denied);}
@@ -3433,7 +3486,7 @@ impl DescriptorTable {
     pub(crate) fn reap_overlays<D:BlockDevice>(&mut self,fs:&mut Sosofs<D>)->Result<()> {
         let mut live=Vec::new();
         let mut dead=Vec::new();
-        for (&namespace,entry) in &self.overlays {
+        for (&namespace,entry) in self.overlays.iter() {
             if entry.retired && !self.entries.values().any(|e|e.owner.namespace==namespace) {
                 dead.try_reserve(1).map_err(|_|FsError::NoSpace)?;
                 dead.push(namespace);
@@ -3466,10 +3519,10 @@ impl DescriptorTable {
         owner.process != 0 && owner.epoch != 0
     }
     fn insert(&mut self, entry: DescriptorEntry) -> Result<u64> {
-        if self.entries.len() >= Self::LIMIT { return Err(FsError::NoSpace.into()); }
+        self.reserve_descriptor()?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(FsError::NoSpace)?;
-        self.entries.insert(id, entry);
+        self.entries.insert_reserved(id,entry);
         Ok(id)
     }
     pub(crate) fn open<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
@@ -3555,9 +3608,10 @@ impl DescriptorTable {
         if kind!=FT_DIR {return Err(FsError::NotADir.into());}
         // Verify all merged contributors, not just the first layer.
         overlay_names(fs,id,topology.upper(),topology.lowers(),&canonical)?;
+        self.overlay_dirs.reserve()?;
         let fd=self.insert(DescriptorEntry{owner,uid:id.uid,gid:id.gid,ino,
             mode:FileAccess::Directory,scope:Some(scope)})?;
-        self.overlay_dirs.insert(fd,OverlayDirAnchor{mount,scope,ino,hint:canonical});
+        self.overlay_dirs.insert_reserved(fd,OverlayDirAnchor{mount,scope,ino,hint:canonical});
         Ok(fd)
     }
     fn overlay_directory_path<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
@@ -3616,7 +3670,7 @@ impl DescriptorTable {
         let mut out=Vec::new();
         out.try_reserve_exact(max).map_err(|_|FsError::NoSpace)?;
         if posix {
-            if skip==0 {out.push((String::from("."),self.overlay_dirs[&fd].ino,FT_DIR));}
+            if skip==0 {out.push((String::from("."),self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?.ino,FT_DIR));}
             if skip<2 && out.len()<max {
                 let parent=canonical.rsplit_once('/').map(|(p,_)|p).unwrap_or("");
                 let parent=if parent.is_empty(){"/"}else{parent};
@@ -3641,7 +3695,7 @@ impl DescriptorTable {
     pub(crate) fn overlay_dir_metadata<D:BlockDevice>(&self,fs:&mut Sosofs<D>,
         owner:DescriptorOwner,fd:u64,id:Identity<'_>)->Result<(u64,crate::layout::InodeItem,InodePermissions)> {
         self.overlay_directory_path(fs,owner,fd,id)?;
-        let ino=self.overlay_dirs[&fd].ino;
+        let ino=self.overlay_dirs.get(&fd).ok_or(AuthorizationError::Denied)?.ino;
         Ok((ino,fs.stat_inode(ino)?,fs.inode_permissions(ino)?))
     }
 
@@ -3666,9 +3720,7 @@ impl DescriptorTable {
             || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
             return Err(AuthorizationError::Denied);
         }
-        if self.entries.len()>=Self::LIMIT || self.next.checked_add(1).is_none() {
-            return Err(FsError::NoSpace.into());
-        }
+        self.reserve_descriptor()?;
         let upper=topology.upper();
         let lowers=topology.lowers();
         let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;
@@ -3729,9 +3781,7 @@ impl DescriptorTable {
         scope:Option<NamespaceRoot>)->Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
         self.require_plain_namespace(owner.namespace)?;
-        if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
-            return Err(FsError::NoSpace.into());
-        }
+        self.reserve_descriptor()?;
         let mut view=match scope {
             Some(root)=>AuthorizedV12::scoped(fs,identity,umask,root)?,
             None=>AuthorizedV12::new(fs,identity,umask),
@@ -3769,9 +3819,7 @@ impl DescriptorTable {
             return Err(AuthorizationError::Denied);
         }
         self.require_plain_namespace(owner.namespace)?;
-        if self.entries.len() >= Self::LIMIT || self.next.checked_add(1).is_none() {
-            return Err(FsError::NoSpace.into());
-        }
+        self.reserve_descriptor()?;
         let mut view = match scope {
             Some(root) => AuthorizedV12::scoped(fs, identity, umask, root)?,
             None => AuthorizedV12::new(fs, identity, umask),
@@ -3843,9 +3891,12 @@ impl DescriptorTable {
             return Err(AuthorizationError::Denied);
         }
         let anchor=self.overlay_dirs.get(&id).cloned();
-        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        if anchor.is_some(){
+            self.overlay_directory_path(fs,owner,id,identity)?;
+            self.overlay_dirs.reserve()?;
+        }
         let new=self.insert(DescriptorEntry { mode, ..entry })?;
-        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        if let Some(anchor)=anchor {self.overlay_dirs.insert_reserved(new,anchor);}
         Ok(new)
     }
     /// Trusted fork/exec incarnation delegation, never an arbitrary userspace target.
@@ -3866,9 +3917,12 @@ impl DescriptorTable {
             return Err(AuthorizationError::Denied);
         }
         let anchor=self.overlay_dirs.get(&id).cloned();
-        if anchor.is_some() {self.overlay_directory_path(fs,owner,id,identity)?;}
+        if anchor.is_some(){
+            self.overlay_directory_path(fs,owner,id,identity)?;
+            self.overlay_dirs.reserve()?;
+        }
         let new=self.insert(DescriptorEntry { owner: target, ..entry })?;
-        if let Some(anchor)=anchor {self.overlay_dirs.insert(new,anchor);}
+        if let Some(anchor)=anchor {self.overlay_dirs.insert_reserved(new,anchor);}
         Ok(new)
     }
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
