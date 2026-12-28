@@ -184,11 +184,35 @@ fn writable_upper_fixture(){
             s.overlay_copy_up(&mut ua,&uk,&mut lv,id,1,"/original",Some("/renamed"),
                 Some(b"upper"),2,128,0).expect("copy-up and rename");
         }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_write_at(&mut ua,&uk,&mut lv,id,1,"/renamed",4098,b"Z",3,128,0)
+                .expect("sparse write");
+        }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,128).expect("upper view");
+            let mut out=[9u8;4];
+            assert_eq!(uv.read("/renamed",4096,&mut out).expect("sparse tail"),3);
+            assert_eq!(out,[0,0,b'Z',0]);
+        }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,1,"/renamed",5,4,128,0)
+                .expect("truncate");
+        }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,1,"/renamed",8192,5,128,0)
+                .expect("extend sparse");
+        }
         let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper reattach");
         let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,128).expect("upper view");
         let mut out=[0u8;5];
         assert_eq!(uv.read("/renamed",0,&mut out).expect("upper read"),5);
         assert_eq!(&out,b"upper");
+        assert_eq!(uv.read("/renamed",4096,&mut out).expect("truncated extent"),5);
+        assert_eq!(out,[0;5]);
         assert_eq!(uv.stat("/original"),Err(ViewError::Whiteout));
         assert_eq!(lv.read("/original",0,&mut out).expect("lower read"),5);
         assert_eq!(&out,b"lower");
@@ -205,5 +229,6 @@ pub fn run()->!{
     crate::println!("V12_ENCRYPTED_RAM_MULTI_VOLUME_OK");
     writable_upper_fixture();
     crate::println!("V12_ENCRYPTED_RAM_COPY_UP_OK");
+    crate::println!("V12_ENCRYPTED_RAM_SPARSE_WRITE_OK");
     qemu::exit(ExitCode::Success)
 }
