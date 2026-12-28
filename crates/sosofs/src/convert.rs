@@ -627,6 +627,53 @@ mod tests {
     }
 
     #[test]
+    fn installed_disk_workspace_conversion_preserves_trial_and_rollback(){
+        let before=image(256,8);
+        let mut dev=before.clone();
+        let limit=geometry_work_limit(&dev).max(OFFLINE_LIMIT+1);
+        let blocks=scratch_geometry(&mut dev,limit).unwrap().required_blocks();
+        let mut too_small=MemBlockDevice::new(blocks-1);
+        assert!(convert_on_disk(&mut dev,&mut too_small,limit,&ProductionPolicy::default()).is_err());
+        assert_eq!(dev.data(),before.data());
+        let mut work=MemBlockDevice::new(blocks);
+        convert_on_disk(&mut dev,&mut work,limit,&ProductionPolicy::default()).unwrap();
+        assert_eq!(state(&mut dev),Ok(State::Ready));
+        let expected=check_v12(dev.clone(),LIMIT).unwrap();
+        let mut claims=MemBlockDevice::new(integrity_workspace_blocks(dev.block_count()));
+        assert_eq!(check_v12_on_disk(dev.clone(),&mut claims,limit).unwrap(),expected);
+        begin_trial(&mut dev).unwrap();
+        assert_eq!(state(&mut dev),Ok(State::Trying));
+        drop(work);
+        roll_back(&mut dev).unwrap();
+        assert_eq!(state(&mut dev),Ok(State::Legacy));
+        assert_v11(&before,&dev,"disk workspace rollback");
+    }
+
+    #[test]
+    fn installed_disk_workspace_target_cut_recovers_without_scratch(){
+        let before=image(256,8);
+        let mut initial=before.clone();
+        let limit=geometry_work_limit(&initial);
+        let blocks=scratch_geometry(&mut initial,limit).unwrap().required_blocks();
+        let mut whole=CrashDisk::new(before.clone(),usize::MAX,false);
+        let mut work=MemBlockDevice::new(blocks);
+        convert_on_disk(&mut whole,&mut work,limit,&ProductionPolicy::default()).unwrap();
+        for torn in [false,true]{
+            for cut in 0..whole.ops{
+                let mut disk=CrashDisk::new(before.clone(),cut,torn);
+                let mut work=MemBlockDevice::new(blocks);
+                assert!(convert_on_disk(&mut disk,&mut work,limit,&ProductionPolicy::default()).is_err());
+                drop(work);
+                let mut disk=disk.durable;
+                if state(&mut disk).unwrap()!=State::Legacy{
+                    roll_back(&mut disk).unwrap();
+                }
+                assert_v11(&before,&disk,"disk workspace conversion cut");
+            }
+        }
+    }
+
+    #[test]
     fn every_cut_leaves_an_intact_v11_or_an_accepted_v12() {
         let before = image(256, 8);
         let mut whole = CrashDisk::new(before.clone(), usize::MAX, false);
