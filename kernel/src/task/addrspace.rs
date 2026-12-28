@@ -228,6 +228,8 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
     }
     // Never switch CR3 to this disposable tree. Its last Arc tears down
     // all private tables and frames, including empty intermediates.
+    drop(space);
+    super::elf::tls::retirement_diagnostic()?;
     Ok(())
 }
 

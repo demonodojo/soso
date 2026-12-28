@@ -121,16 +121,23 @@ impl Layout {
         self.reap(space);
     }
 
-    pub fn allocate_thread(&mut self,space:&AddrSpace,tid:u64,available:u64)->Option<u64>{
-        if tid==0 || self.first.is_none() ||
-            self.slots.iter().any(|s|matches!(s.state,SlotState::Live(owner) if owner==tid)){return None;}
-        self.reap(space);
+    fn first_gap(&self)->Option<(u64,usize)>{
         let len=self.len()?;
         let mut start=self.next;let mut index=0;
         for slot in &self.slots{
             if start.checked_add(len)?<=slot.start{break;}
             start=slot.start.checked_add(len)?;index+=1;
         }
+        if start.checked_add(len)? > END{return None;}
+        Some((start,index))
+    }
+
+    pub fn allocate_thread(&mut self,space:&AddrSpace,tid:u64,available:u64)->Option<u64>{
+        if tid==0 || self.first.is_none() ||
+            self.slots.iter().any(|s|matches!(s.state,SlotState::Live(owner) if owner==tid)){return None;}
+        self.reap(space);
+        let len=self.len()?;
+        let (start,index)=self.first_gap()?;
         let end=start.checked_add(len)?;
         if end>END{return None;}
         if (start..end).step_by(4096).any(|va|space.is_mapped(va)){return None;}
@@ -139,7 +146,7 @@ impl Layout {
         if self.slots.len()==self.slots.capacity(){
             // The old slot array remains live while admitting its replacement.
             let capacity=self.slots.len().checked_add(1)?;
-            if room.checked_sub(Self::slot_pages(capacity))?<cost{return None;}
+            if room.checked_sub(Self::slot_pages(capacity))? < cost{return None;}
             let mut next=Vec::new();next.try_reserve_exact(capacity).ok()?;
             room=available.checked_sub(Self::slot_pages(next.capacity()))?;
             if room<cost{return None;}
@@ -231,11 +238,13 @@ pub(in crate::task) fn retirement_diagnostic()->Result<(),&'static str>{
     layout.reap(&space);
     if reusable && layout.slots.iter().any(|s|s.start==a){return Err("TLS acknowledged slot not released");}
     let quarantined=layout.slots.iter().any(|s|s.start==a);
-    let c=layout.allocate_thread(&space,3,8).ok_or("TLS next thread fixture")?;
-    if quarantined && c==a && layout.slots.iter().any(|s|s.start==a &&
-        !matches!(s.state,SlotState::Live(3))){
-        return Err("TLS unacknowledged VA reused");
+    // Inspect the allocator before another reap can change the state.
+    if layout.first_gap().map(|(start,_)|start==a)!=Some(!quarantined){
+        return Err("TLS quarantined slot treated as free");
     }
+    let permanent=layout.slots.iter().any(|s|s.start==a && matches!(s.state,SlotState::Retiring(None)));
+    let c=layout.allocate_thread(&space,3,8).ok_or("TLS next thread fixture")?;
+    if permanent && c==a{return Err("TLS quarantined VA reused");}
     let mut canary=[0;8];space.read(c+0x28,&mut canary).ok_or("TLS canary read")?;
     if u64::from_le_bytes(canary)!=0x00c0_ffee_5050_1200{return Err("TLS canary not initialized");}
     Ok(())
