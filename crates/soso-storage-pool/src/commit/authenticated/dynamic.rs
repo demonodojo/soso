@@ -289,6 +289,10 @@ fn read_record<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:Lo
 }
 fn verify_locations(a:&Allocator,pin:LocationPin,locations:&[u64])->Result<(),CommitError>{
     check_bank(a,pin)?;
+    verify_record_locations(a,pin,locations)
+}
+fn verify_record_locations(a:&Allocator,pin:LocationPin,locations:&[u64])->Result<(),CommitError>{
+    if u64::try_from(locations.len()).ok()!=Some(pin.record_blocks()){return Err(CommitError::Corrupt);}
     for (i,&p) in locations.iter().enumerate(){
         if physical(a,pin.bank_volume,pin.record_offset()+i as u64)?!=p{return Err(CommitError::Corrupt);}
     }
@@ -335,8 +339,56 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:
     }
     Ok((active,bytes))
 }
+// On append the current map was already reconstructed and authenticated
+// under this same exclusive lease. Reauthenticate every retained page
+// from the device, but do not reconstruct every intermediate allocator
+// again. Verify the newest delta against that exact active map.
+fn verify_append<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:LocationPin,
+    a:&Allocator,bytes:&[u8],old_pin:LocationPin,old:&Allocator)->Result<(),CommitError>{
+    old_pin.successor(pin)?;
+    if old_pin.bank_volume!=pin.bank_volume || old_pin.bank_blocks!=pin.record_offset(){
+        return Err(CommitError::Corrupt);
+    }
+    check_bank(old,old_pin)?;check_bank(a,pin)?;
+    let v=&old.volumes[&old_pin.bank_volume];
+    let new=&a.volumes[&pin.bank_volume];
+    if v.extents.values().any(|e|new.extents.get(&e.logical)!=Some(e)){
+        return Err(CommitError::Corrupt);
+    }
+    {
+        let (actual,locations)=read_record(dev,authority,pin)?;
+        if actual!=bytes || actual.get(..8)!=Some(DELTA_MAGIC.as_slice()) ||
+            LocationPin::decode(actual.get(8..8+PIN_SIZE).ok_or(CommitError::Corrupt)?)?!=old_pin{
+            return Err(CommitError::Corrupt);
+        }
+        verify_record_locations(a,pin,&locations)?;
+        let replayed=super::delta::replay_verified_base(&HashOnly(authority),old_pin.map,old,pin.map,
+            &actual[8+PIN_SIZE..],usize::MAX,actual.len())?;
+        verify_locations(&replayed,pin,&locations)?;
+    }
+    // Constant number of records in RAM. The exact predecessor locator
+    // and all previous page digests were authenticated at open/commit;
+    // verify them again, including their physical ownership in the
+    // unchanged bank prefix. Corruption still prevents NV publication.
+    let mut previous=old_pin;
+    loop{
+        let (record,locations)=read_record(dev,authority,previous)?;
+        verify_record_locations(a,previous,&locations)?;
+        if previous.record_offset()==0{
+            if authority.sha256(&record)!=previous.map.digest{return Err(CommitError::Corrupt);}
+            return Ok(());
+        }
+        if record.get(..8)!=Some(DELTA_MAGIC.as_slice()){return Err(CommitError::Corrupt);}
+        let parent=LocationPin::decode(record.get(8..8+PIN_SIZE).ok_or(CommitError::Corrupt)?)?;
+        parent.successor(previous)?;
+        if parent.bank_volume!=previous.bank_volume || parent.bank_blocks!=previous.record_offset(){
+            return Err(CommitError::Corrupt);
+        }
+        previous=parent;
+    }
+}
 fn write_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:LocationPin,
-    a:&Allocator,bytes:&[u8])->Result<(),CommitError>{
+    a:&Allocator,bytes:&[u8],previous:Option<(LocationPin,&Allocator)>)->Result<(),CommitError>{
     pin.encode()?;check_bank(a,pin)?;
     if dev.block_count()!=pin.blocks || u64::try_from(bytes.len()).ok()!=Some(pin.len) ||
         chain_digest(a,pin.bank_volume,pin.record_offset(),bytes,authority)?!=pin.head_digest{return Err(CommitError::Geometry);}
@@ -351,7 +403,10 @@ fn write_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:Loca
         next=address;digest=authority.sha256(&page);
     }
     dev.flush().map_err(|_|CommitError::Io)?;
-    if read_map(dev,authority,pin)?.1!=bytes{return Err(CommitError::Corrupt);}
+    if pin.record_offset()!=0{
+        let (old_pin,old)=previous.ok_or(CommitError::Corrupt)?;
+        verify_append(dev,authority,pin,a,bytes,old_pin,old)?;
+    }else if read_map(dev,authority,pin)?.1!=bytes{return Err(CommitError::Corrupt);}
     Ok(())
 }
 /// Exact genesis pin for an empty allocator. No implicit formatting or
@@ -378,7 +433,7 @@ pub fn seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,authorize
         fresh(dev,p-authorized.start,&mut page)?;
         if page.iter().any(|b|*b!=0){return Err(CommitError::NotBlank);}
     }
-    write_map(dev,authority,authorized,&candidate,&bytes)
+    write_map(dev,authority,authorized,&candidate,&bytes,None)
 }
 
 /// A sole exclusive local-coordinate device lease. Ordinary and typed
@@ -508,7 +563,7 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
                 }
             }
         }
-        write_map(&mut self.dev,&self.authority,next,&candidate,&bytes)?;
+        write_map(&mut self.dev,&self.authority,next,&candidate,&bytes,Some((expected,&self.active)))?;
         self.authority.compare_exchange(expected,next)?;
         if self.authority.current()?!=next{return Err(CommitError::Conflict);}
         self.active=candidate;self.pin=next;self.fenced=false;Ok(next)
