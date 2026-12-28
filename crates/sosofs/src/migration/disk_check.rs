@@ -63,48 +63,75 @@ impl ReverseIndex{
         work.invalidate_block(page);
         Ok(())
     }
-    fn initialize<W:BlockDevice>(&self,work:&mut W)->Result<(),FsError>{
+    fn check_capacity<W:BlockDevice>(&self,work:&W)->Result<(),FsError>{
         if self.base.checked_add(self.pages()).ok_or(FsError::NoSpace)?>work.block_count(){
             return Err(FsError::NoSpace);
         }
-        for i in 0..self.pages(){
-            let page=self.base+i;
-            let mut bytes=[0;BLOCK_SIZE];
-            let trailer=BLOCK_SIZE-INDEX_TRAILER;
-            let count=(self.count-i as usize*INDEX_PER_PAGE).min(INDEX_PER_PAGE);
-            bytes[trailer..trailer+8].copy_from_slice(&page.to_le_bytes());
-            bytes[trailer+8..trailer+12].copy_from_slice(&(count as u32).to_le_bytes());
-            Self::seal(work,page,&mut bytes)?;
-        }
         Ok(())
     }
-    fn read<W:BlockDevice>(&self,work:&mut W,index:usize)->Result<ReverseRecord,FsError>{
-        let (_,off,bytes)=self.page(work,index)?;
+    fn publish_page<W:BlockDevice>(&self,work:&mut W,i:u64,bytes:&mut Block)->Result<(),FsError>{
+        if i>=self.pages(){return Err(FsError::Corrupt);}
+        let page=self.base.checked_add(i).ok_or(FsError::NoSpace)?;
+        let trailer=BLOCK_SIZE-INDEX_TRAILER;
+        let count=(self.count-i as usize*INDEX_PER_PAGE).min(INDEX_PER_PAGE);
+        bytes[trailer..trailer+8].copy_from_slice(&page.to_le_bytes());
+        bytes[trailer+8..trailer+12].copy_from_slice(&(count as u32).to_le_bytes());
+        Self::seal(work,page,bytes)
+    }
+    #[cfg(test)]
+    fn initialize<W:BlockDevice>(&self,work:&mut W)->Result<(),FsError>{
+        self.check_capacity(work)?;
+        for i in 0..self.pages(){self.publish_page(work,i,&mut [0;BLOCK_SIZE])?;}
+        Ok(())
+    }
+    fn decode(bytes:&Block,off:usize)->Result<ReverseRecord,FsError>{
         let r=&bytes[off..off+INDEX_RECORD];
         let ino=u64::from_le_bytes(r[..8].try_into().unwrap());
         if ino==0 || r[20]>1 || r[21]>2 || r[22..].iter().any(|b|*b!=0){return Err(FsError::Corrupt);}
         Ok(ReverseRecord{ino,parent:u64::from_le_bytes(r[8..16].try_into().unwrap()),
             refs:u32::from_le_bytes(r[16..20].try_into().unwrap()),dir:r[20]!=0,state:r[21]})
     }
-    fn write<W:BlockDevice>(&self,work:&mut W,index:usize,r:ReverseRecord)->Result<(),FsError>{
-        let (page,off,mut bytes)=self.page(work,index)?;
+    fn read<W:BlockDevice>(&self,work:&mut W,index:usize)->Result<ReverseRecord,FsError>{
+        let (_,off,bytes)=self.page(work,index)?;
+        Self::decode(&bytes,off)
+    }
+    fn encode(bytes:&mut Block,off:usize,r:ReverseRecord){
         let dst=&mut bytes[off..off+INDEX_RECORD];
         dst[..8].copy_from_slice(&r.ino.to_le_bytes());
         dst[8..16].copy_from_slice(&r.parent.to_le_bytes());
         dst[16..20].copy_from_slice(&r.refs.to_le_bytes());
         dst[20]=u8::from(r.dir);dst[21]=r.state;
+    }
+    fn write<W:BlockDevice>(&self,work:&mut W,index:usize,r:ReverseRecord)->Result<(),FsError>{
+        let (page,off,mut bytes)=self.page(work,index)?;
+        Self::encode(&mut bytes,off,r);
         Self::seal(work,page,&mut bytes)
     }
     fn find<W:BlockDevice>(&self,work:&mut W,ino:u64)->Result<(usize,ReverseRecord),FsError>{
-        let (mut lo,mut hi)=(0,self.count);
+        // Binary-search physical pages, then records within one page in RAM.
+        // Never re-read the same page for each midpoint within that page.
+        let (mut lo,mut hi)=(0,self.pages() as usize);
         while lo<hi{
             let mid=lo+(hi-lo)/2;
-            let r=self.read(work,mid)?;
-            match r.ino.cmp(&ino){
-                core::cmp::Ordering::Less=>lo=mid+1,
-                core::cmp::Ordering::Greater=>hi=mid,
-                core::cmp::Ordering::Equal=>return Ok((mid,r)),
+            let start=mid*INDEX_PER_PAGE;
+            let count=(self.count-start).min(INDEX_PER_PAGE);
+            let (_,_,bytes)=self.page(work,start)?;
+            let first=Self::decode(&bytes,0)?;
+            let last=Self::decode(&bytes,(count-1)*INDEX_RECORD)?;
+            if first.ino>last.ino{return Err(FsError::Corrupt);}
+            if ino<first.ino{hi=mid;continue;}
+            if ino>last.ino{lo=mid+1;continue;}
+            let (mut a,mut b)=(0,count);
+            while a<b{
+                let m=a+(b-a)/2;
+                let r=Self::decode(&bytes,m*INDEX_RECORD)?;
+                match r.ino.cmp(&ino){
+                    core::cmp::Ordering::Less=>a=m+1,
+                    core::cmp::Ordering::Greater=>b=m,
+                    core::cmp::Ordering::Equal=>return Ok((start+m,r)),
+                }
             }
+            return Err(FsError::Corrupt);
         }
         Err(FsError::Corrupt)
     }
@@ -202,18 +229,27 @@ pub fn check_v12_on_disk<D:BlockDevice,W:BlockDevice>(
         Ok(())
     })?;
     let index=ReverseIndex{base:pages,count:report.inodes};
-    index.initialize(claims.work)?;
+    index.check_capacity(claims.work)?;
     let mut ordinal=0usize;
     let mut previous=0u64;
-    walk_inode_payloads(&mut fs,limit,|key,payload|{
-        if key!=Key::inode(key.inode) || key.inode<=previous{return Err(FsError::Corrupt);}
-        let (i,_)=InodeItem::read_from_prefix(payload).map_err(|_|FsError::Corrupt)?;
-        index.write(claims.work,ordinal,ReverseRecord{ino:key.inode,parent:0,refs:0,
-            dir:i.file_type==FT_DIR,state:0})?;
-        ordinal=ordinal.checked_add(1).ok_or(FsError::Corrupt)?;
-        previous=key.inode;
-        Ok(())
-    })?;
+    {
+        let mut page=[0;BLOCK_SIZE];
+        walk_inode_payloads(&mut fs,limit,|key,payload|{
+            if ordinal>=index.count || key!=Key::inode(key.inode) || key.inode<=previous{
+                return Err(FsError::Corrupt);
+            }
+            let (i,_)=InodeItem::read_from_prefix(payload).map_err(|_|FsError::Corrupt)?;
+            ReverseIndex::encode(&mut page,ordinal%INDEX_PER_PAGE*INDEX_RECORD,
+                ReverseRecord{ino:key.inode,parent:0,refs:0,dir:i.file_type==FT_DIR,state:0});
+            ordinal=ordinal.checked_add(1).ok_or(FsError::Corrupt)?;
+            previous=key.inode;
+            if ordinal%INDEX_PER_PAGE==0 || ordinal==index.count{
+                index.publish_page(claims.work,((ordinal-1)/INDEX_PER_PAGE) as u64,&mut page)?;
+                page.fill(0);
+            }
+            Ok(())
+        })?;
+    }
     if ordinal!=index.count{return Err(FsError::Corrupt);}
     // Scan dirents once, incrementing the compact record of each target.
     // Missing children, non-directory parents and directory aliases fail.
