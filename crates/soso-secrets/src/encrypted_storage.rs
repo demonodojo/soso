@@ -2006,6 +2006,53 @@ mod tests {
     }
 
     #[test]
+    fn catalog_direct_dirfd_walk_exceeds_absolute_path_budget_without_raw_inode_admission(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=large_stream_fixture(39,Layout::Pairs);
+        let p=root_permissions();
+        let name=alloc::string::String::from_utf8(alloc::vec![b'a';240]).unwrap();
+        let mut parent=1;
+        for _ in 0..18{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            parent=s.create_catalog_directory(&mut authority,&key,parent,&name,p,1,512,0).unwrap().0;
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,parent,"file",p,1,b"deep",512,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,512).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let owner=TaskOwner{pid:42,space:99};
+        let mut table=Table::new(ns,owner,4).unwrap();
+        let mut dir=table.open(owner,"/",Kind::Directory).unwrap();
+        for _ in 0..18{
+            let next=table.open_at(owner,dir,&name,Kind::Directory).unwrap();
+            table.close(owner,dir).unwrap();
+            dir=next;
+        }
+        assert!(18*(name.len()+1)>4096);
+        for bad in ["..","/file","./file",".socker-ocultos","file/.."]{
+            assert!(matches!(table.open_at(owner,dir,bad,Kind::File),
+                Err(HandleError::View(ViewError::InvalidPath))));
+        }
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        let file=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_eq!(table.stat(owner,file).unwrap().size,4);
+        let mut out=[9;4];
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),4);
+        assert_eq!(&out,b"deep");
+        let other=TaskOwner{pid:43,..owner};
+        assert_eq!(table.pread(other,file,0,&mut out),Err(HandleError::Owner));
+        assert_eq!(out,[0;4]);
+        table.close(owner,file).unwrap();
+        assert_eq!(table.stat(owner,file),Err(HandleError::InvalidHandle));
+    }
+
+    #[test]
     fn catalog_large_directory_and_descriptor_quota_are_not_fixed_constants(){
         use super::read_view::{ReadView,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
         use sosofs::permissions::Identity;
