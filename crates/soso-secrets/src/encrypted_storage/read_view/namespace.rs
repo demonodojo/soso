@@ -17,6 +17,7 @@ trait Catalog {
     fn pins(&self,out:&mut Vec<RootPin>);
     fn searchable_directory(&mut self,path:&str)->Result<()>;
     fn stat(&mut self,path:&str)->Result<Stat>;
+    fn opaque_directory(&mut self,path:&str)->Result<bool>;
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>;
     fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>;
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>;
@@ -27,6 +28,7 @@ impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn pins(&self,out:&mut Vec<RootPin>){out.push(self.storage.active_pin);}
     fn searchable_directory(&mut self,path:&str)->Result<()>{ReadView::searchable_directory(self,path)}
     fn stat(&mut self,path:&str)->Result<Stat>{ReadView::stat(self,path)}
+    fn opaque_directory(&mut self,path:&str)->Result<bool>{ReadView::opaque_directory(self,path)}
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{ReadView::list(self,path,limit)}
     fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{ReadView::directory_entries(self,path,limit)}
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
