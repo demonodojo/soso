@@ -346,6 +346,78 @@ pub fn convert<D: BlockDevice>(dev: &mut D, limit: usize, policy: &ProductionPol
     Ok(report)
 }
 
+/// Convert an installed partition using an independently reserved
+/// disposable workspace. Same Ready/Trying/rollback record as convert;
+/// never place the workspace in a live or potentially allocatable
+/// block of the root. The trusted caller owns both physical leases.
+/// No source writes before the exact candidate has been verified.
+pub fn convert_on_disk<D:BlockDevice,W:BlockDevice>(
+    dev:&mut D,work:&mut W,limit:usize,policy:&ProductionPolicy,
+)->Result<PreparationReport,FsError>{
+    if inspect(dev)?.state!=State::Legacy{return Err(FsError::Corrupt);}
+    let source=preflight(dev)?;
+    let mut original=[[0;BLOCK_SIZE];2];
+    for slot in 0..2{uncached(dev,slot,&mut original[slot as usize])?;}
+    let latest=latest_legacy_slot(&original)?;
+    let mut headers=[[0;Superblock::SIZE];2];
+    for (header,block) in headers.iter_mut().zip(&original){
+        header.copy_from_slice(&block[..Superblock::SIZE]);
+    }
+    let record=Record{phase:Phase::Ready,latest:latest as u8,headers};
+    if record.original().is_none_or(|sb|sb.generation.get()!=source.generation){
+        return Err(FsError::Corrupt);
+    }
+    let pinned=record.pinned_blocks(dev)?;
+    let facts=classify(dev,limit)?;
+    let shared=RefCell::new(&mut *dev);
+    let mut reader=Shared(&shared);
+    let (report,mut scratch)=crate::migration::disk_scratch::stage_disk(
+        &mut reader,work,limit,|ino,inode|policy.permissions(&facts,ino,inode))?;
+    drop(facts);
+    let mut block=[0;BLOCK_SIZE];
+    uncached(&mut scratch,report.candidate_generation%2,&mut block)?;
+    let mut candidate=Superblock::parse(&block).ok_or(FsError::Corrupt)?;
+    if candidate.generation.get()!=report.candidate_generation{return Err(FsError::Corrupt);}
+    candidate.magic=MAGIC_V12;
+    let mut published=[0;BLOCK_SIZE];
+    candidate.write_to_block(&mut published);
+    for slot in 0..2{scratch.write_block(slot,&published).map_err(|_|FsError::Io)?;}
+    scratch.flush().map_err(|_|FsError::Io)?;
+    // Exact ordered comparison, including all data CRCs and the source
+    // allocation map, before fencing the real volume.
+    verify_copy(&mut Shared(&shared),&mut scratch,limit)?;
+    scratch.visit_staged(|b,_|{
+        if b>=source.blocks || (b>=2 && pinned[(b/8) as usize] & (1<<(b%8))!=0){
+            return Err(FsError::Corrupt);
+        }
+        Ok(())
+    })?;
+    {
+        let mut disk=shared.borrow_mut();
+        let fence=record.fence();
+        durable_write(&mut **disk,1-latest as u64,&fence)?;
+        durable_write(&mut **disk,latest as u64,&fence)?;
+    }
+    scratch.visit_staged(|b,data|{
+        if b>=2{shared.borrow_mut().write_block(b,data).map_err(|_|FsError::Io)?;}
+        Ok(())
+    })?;
+    shared.borrow_mut().flush().map_err(|_|FsError::Io)?;
+    scratch.visit_staged(|b,data|{
+        if b>=2{
+            uncached(&mut **shared.borrow_mut(),b,&mut block)?;
+            if block!=*data{return Err(FsError::Corrupt);}
+        }
+        Ok(())
+    })?;
+    drop(scratch);
+    let mut disk=shared.borrow_mut();
+    record.write_to_block(&mut published);
+    durable_write(&mut **disk,latest as u64,&published)?;
+    durable_write(&mut **disk,1-latest as u64,&published)?;
+    Ok(report)
+}
+
 /// Record durably that this boot is about to mount the converted volume. If it
 /// does not end in an accreditation, the next boot finds `Trying`.
 pub fn begin_trial<D: BlockDevice>(dev: &mut D) -> Result<(), FsError> {
@@ -362,6 +434,32 @@ pub fn begin_trial<D: BlockDevice>(dev: &mut D) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Verify every extent of the legacy generation without a retained
+/// list. Preserve the structural walk, bounds and CRC checks.
+fn verify_legacy_data_streaming<D:BlockDevice>(fs:&mut Sosofs<D>,limit:usize)->Result<(),FsError>{
+    use zerocopy::FromBytes;
+    walk_tree(fs,limit,|record|{
+        if let TreeRecord::Item(key,_)=record{
+            if !matches!(key.kind,KIND_INODE|KIND_DIRENT|KIND_EXTENT){return Err(FsError::Corrupt);}
+        }
+        Ok(())
+    })?;
+    let mut cursor=Some(Key::MIN);
+    while let Some(min)=cursor{
+        let Some((key,payload))=fs.find_first_keyed(min,Key::MAX,&mut |_,_|true)? else{break;};
+        cursor=next_catalog_key(key);
+        if key.kind!=KIND_EXTENT{continue;}
+        let (extent,_)=ExtentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
+        let start=extent.start_block.get();
+        let n=extent.block_count.get();
+        let end=start.checked_add(u64::from(n)).ok_or(FsError::Corrupt)?;
+        if start<2 || n==0 || u64::from(n)>EXTENT_MAX_BLOCKS || end>fs.block_count()
+            || (start..end).any(|b|!fs.bloque_en_uso(b)){return Err(FsError::Corrupt);}
+        check_data(&mut fs.dev,&[(start,n,extent.crc.get())])?;
+    }
+    Ok(())
+}
+
 /// Return to the v11 generation, discarding whatever v12 wrote meanwhile.
 /// The whole v11 volume, file contents included, is checked before the first
 /// write; if it is not intact the volume is left as found. Repeatable after a
@@ -375,9 +473,11 @@ pub fn roll_back<D: BlockDevice>(dev: &mut D) -> Result<u64, FsError> {
     let original = record.original().ok_or(FsError::Corrupt)?;
     let mut legacy = AsLegacy { dev: &mut *dev, record };
     if preflight(&mut legacy)?.generation != original.generation.get() { return Err(FsError::Corrupt); }
-    let summary = summarize(&mut Sosofs::mount(ReadOnly(&mut legacy))?, false, false, OFFLINE_LIMIT)?;
-    check_data(dev, &summary.extents)?;
-    drop(summary);
+    let limit=geometry_work_limit(&legacy);
+    let mut fs=Sosofs::mount(ReadOnly(&mut legacy))?;
+    verify_legacy_data_streaming(&mut fs,limit)?;
+    drop(fs);
+    drop(legacy);
 
     let latest = u64::from(record.latest);
     if found.state != State::Interrupted {
