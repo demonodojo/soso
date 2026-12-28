@@ -758,6 +758,43 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
 struct ExpectedBatch{addresses:Vec<u64>,prior:LocationPin,next:LocationPin}
 struct Sequence{pending:Vec<ExpectedBatch>,final_pin:LocationPin}
 
+/// Opaque, non-cloneable address-only admission. A trusted coordinator
+/// keeps the entire pool exclusively borrowed across short classified
+/// loans. Each write rechecks the exact location/map pin and incarnation.
+/// Dropping this token abandons the uncommitted suffix, not a rollback.
+pub struct EncryptedSequence{allocation:EncryptedAllocation,state:Option<Sequence>}
+
+impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
+    pub(super) fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
+        ->Result<EncryptedSequence,CommitError>{
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.admit_addresses(batches)?;
+        Ok(EncryptedSequence{allocation:loc,state:dev.sequence.take()})
+    }
+
+    pub(super) fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,
+        sequence:&mut EncryptedSequence,writes:&[(u64,&Block)])->Result<(),CommitError>{
+        // Consume the state before any possible error. An interrupted or
+        // mismatched batch can never be retried through the same token.
+        let state=sequence.state.take().ok_or(CommitError::Conflict)?;
+        if loc!=sequence.allocation{return Err(CommitError::Conflict);}
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.sequence=Some(state);
+        dev.write_batch(writes)?;
+        sequence.state=dev.sequence.take();
+        Ok(())
+    }
+
+    pub(super) fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,
+        mut sequence:EncryptedSequence)->Result<(),CommitError>{
+        let state=sequence.state.take().ok_or(CommitError::Conflict)?;
+        if loc!=sequence.allocation{return Err(CommitError::Conflict);}
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.sequence=Some(state);
+        dev.close_sequence()
+    }
+}
+
 pub struct DynamicEncryptedDevice<'a,D:BlockDevice,A:LocationAuthority>{
     pool:&'a mut Dynamic<D,A>,loc:EncryptedAllocation,failed:bool,sequence:Option<Sequence>,
 }

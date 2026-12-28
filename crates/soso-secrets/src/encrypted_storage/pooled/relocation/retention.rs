@@ -99,6 +99,7 @@ struct RestorePool<'p,P>{
 }
 struct RestoreDevice<'s,'p,P>{
     session:&'s RestorePool<'p,P>,allocation:EncryptedAllocation,writable:bool,
+    sequence:Option<soso_storage_pool::commit::authenticated::dynamic::EncryptedSequence>,
 }
 impl<P:EncryptedPool> RestoreDevice<'_,'_,P>{
     fn io<T>(&self,f:impl FnOnce(&mut P)->Result<T,block_dev::BlockError>)
@@ -129,9 +130,34 @@ impl<P:EncryptedPool> BlockDevice for RestoreDevice<'_,'_,P>{
     fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),block_dev::BlockError>{
         if !self.writable{return Err(block_dev::BlockError::Io);}
         if writes.iter().any(|(n,_)|*n>=self.block_count()){return Err(block_dev::BlockError::OutOfRange);}
-        self.io(|pool|{
+        let mut sequence=self.sequence.take();
+        let result=self.io(|pool|{
+            if let Some(reserved)=&mut sequence{
+                return pool.write_encrypted_sequence(self.allocation,reserved,writes)
+                    .map_err(|_|block_dev::BlockError::Io);
+            }
             let mut dev=pool.borrow_encrypted(self.allocation).map_err(|_|block_dev::BlockError::Io)?;
             dev.write_block_batch(writes)
+        });
+        if result.is_ok(){self.sequence=sequence;}
+        result
+    }
+    fn begin_write_sequence(&mut self,batches:&[&[u64]])->Result<bool,block_dev::BlockError>{
+        if !self.writable || self.sequence.is_some(){return Err(block_dev::BlockError::Io);}
+        let sequence=self.io(|pool|pool.plan_encrypted_sequence(self.allocation,batches)
+            .map_err(|_|block_dev::BlockError::Io))?;
+        self.sequence=sequence;
+        Ok(self.sequence.is_some())
+    }
+    fn finish_write_sequence(&mut self)->Result<(),block_dev::BlockError>{
+        if !self.writable{return Err(block_dev::BlockError::Io);}
+        let sequence=self.sequence.take();
+        self.io(|pool|{
+            if let Some(reserved)=sequence{
+                pool.finish_encrypted_sequence(self.allocation,reserved)
+                    .map_err(|_|block_dev::BlockError::Io)?;
+            }
+            Ok(())
         })
     }
     fn flush(&mut self)->Result<(),block_dev::BlockError>{
@@ -308,8 +334,8 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             let pin={
                 let session=RestorePool{pool:core::cell::RefCell::new(pool),
                     failed:core::cell::Cell::new(false)};
-                let mut src=RestoreDevice{session:&session,allocation:record.allocation,writable:false};
-                let mut dst=RestoreDevice{session:&session,allocation:live,writable:true};
+                let mut src=RestoreDevice{session:&session,allocation:record.allocation,writable:false,sequence:None};
+                let mut dst=RestoreDevice{session:&session,allocation:live,writable:true,sequence:None};
                 let mut historical=HistoricalRoot{pin:record.anchor.root,config};
                 let mut root=PooledAuthority{root:authority,request:config.request,allocation:live};
                 let mut source=Storage::attach_current(&mut src,&mut historical)?;
