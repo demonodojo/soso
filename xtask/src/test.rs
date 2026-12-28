@@ -7290,7 +7290,10 @@ pub fn run_encrypted_catalog_ram() {
 
 pub fn run_storage_pool_nvme() {
     const PAGE: usize = 4096;
-    const PAGES: usize = 1024;
+    const POOL_END: usize = 1023;
+    const SOURCE_START: usize = POOL_END + 1;
+    const SOURCE_BLOCKS: usize = 128;
+    const PAGES: usize = SOURCE_START + SOURCE_BLOCKS + 1;
     fn guard(tag: &[u8]) -> [u8; PAGE] {
         let mut page = [0; PAGE];
         page[..tag.len()].copy_from_slice(tag);
@@ -7301,10 +7304,19 @@ pub fn run_storage_pool_nvme() {
     std::fs::create_dir(&dir).expect("unique pool fixture directory");
     let boot = super::build_image_with_extra_features(
         &super::drivers::preset_qemu(), false, &["storage-pool-nvme-test"]);
+    // Prepare a v11 filesystem independent of the pool. The guest sees two
+    // disjoint ranges on one disposable NVMe with a guard between them.
+    let source_dir = dir.join("legacy-source");
+    std::fs::create_dir(&source_dir).unwrap();
+    std::fs::write(source_dir.join("original"), b"pool workspace conversion fixture").unwrap();
+    let mut source = block_dev::MemBlockDevice::new(SOURCE_BLOCKS as u64);
+    sosofs::builder::build_image(&source_dir, &mut source).expect("v11 source fixture");
     for bytes in [512, 4096] {
         let image = dir.join(format!("pool-{bytes}.img"));
         let mut raw = vec![0; PAGES * PAGE];
         raw[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SEED-v1"));
+        raw[POOL_END * PAGE..SOURCE_START * PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SOURCE-v1"));
+        raw[SOURCE_START * PAGE..(PAGES - 1) * PAGE].copy_from_slice(source.data());
         raw[(PAGES - 1) * PAGE..].copy_from_slice(&guard(b"SOSO-POOL-QEMU-END-v1"));
         std::fs::write(&image, &raw).unwrap();
         let launch = |phase: &str, tag: &str, expected: i32, marker: &str| {
@@ -7334,8 +7346,13 @@ pub fn run_storage_pool_nvme() {
         launch("refuse", "not-pool-fixture", 35, "POOL_NVME_REFUSED_OR_FAILED: not a tagged test NVMe");
         assert_eq!(std::fs::read(&image).unwrap(), raw);
         launch("seed", "soso-pool-test-only", 33, &format!("POOL_NVME_SEED_OK sector={bytes}"));
+        let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-seed.log"))).unwrap();
+        assert!(serial.contains(&format!("POOL_NVME_WORKSPACE_CONVERSION_OK sector={bytes}")),
+            "missing physical workspace conversion marker");
         let mut committed = std::fs::read(&image).unwrap();
         assert_eq!(&committed[..PAGE], &raw[..PAGE]);
+        assert_eq!(&committed[POOL_END * PAGE..SOURCE_START * PAGE],
+            &raw[POOL_END * PAGE..SOURCE_START * PAGE]);
         assert_eq!(&committed[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
         assert_ne!(committed, raw);
         // Only the host changes the phase guard; the second guest must not
