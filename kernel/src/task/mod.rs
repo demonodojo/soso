@@ -36,7 +36,9 @@ use x86_64::structures::paging::{FrameAllocator, FrameDeallocator};
 
 /// Ticks del sistema (`pit::HZ` = 1 kHz) por rodaja de tiempo: 20 ms.
 const TIMESLICE_TICKS: u32 = 20;
-pub const MAX_FDS: usize = 256;
+/// Native ABI shares syscall 3 with old Linux close callers. Keep
+/// descriptor numbers below the native executable address range.
+pub const FD_NUMBER_BOUND:usize=addrspace::USER_BASE as usize;
 
 // ---- estado ----
 
@@ -290,24 +292,87 @@ pub enum Fd {
 /// referencia a la tabla de dos hilos del mismo proceso.
 pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 
-pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>, core::cell::UnsafeCell<[bool; MAX_FDS]>);
+pub struct TablaFdsDentro(
+    core::cell::UnsafeCell<Vec<Option<Fd>>>,
+    core::cell::UnsafeCell<Vec<bool>>,
+    core::cell::Cell<(usize,usize)>,
+);
 
 // SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
 unsafe impl Send for TablaFdsDentro {}
 unsafe impl Sync for TablaFdsDentro {}
 
 impl TablaFds {
-    pub fn nueva(fds: Vec<Option<Fd>>) -> TablaFds {
-        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds), core::cell::UnsafeCell::new([false; MAX_FDS]))))
+    /// Default soft quota is a share of mapped kernel heap; the hard
+    /// quota is bounded by the address/ABI range and the actual heap.
+    /// Both are shared by threads and inherited by fork.
+    fn default_limits()->(usize,usize){
+        let cost=core::mem::size_of::<Option<Fd>>().saturating_add(1).max(1);
+        let hard=(usize::try_from(crate::mm::heap::heap_mapeado_bytes()).unwrap_or(usize::MAX)/cost)
+            .min(FD_NUMBER_BOUND).max(4);
+        ((hard/64).max(4),hard)
     }
-
-    // Per-slot flags for non-v12 descriptors, under the same PROCS lock.
-    pub(super) fn legacy_cloexec(&self, index: usize) -> bool {
-        unsafe { (&*self.0.1.get()).get(index).copied().unwrap_or(false) }
+    pub fn nueva(fds:Vec<Option<Fd>>)->Self{
+        // All nonempty table construction uses the fallible path.
+        assert!(fds.is_empty());
+        Self(alloc::sync::Arc::new(TablaFdsDentro(
+            core::cell::UnsafeCell::new(fds),core::cell::UnsafeCell::new(Vec::new()),
+            core::cell::Cell::new(Self::default_limits()))))
     }
-
-    pub(super) fn set_legacy_cloexec(&mut self, index: usize, value: bool) {
-        if let Some(flag) = unsafe { (&mut *self.0.1.get()).get_mut(index) } { *flag = value; }
+    pub(super) fn limits(&self)->(usize,usize){self.0.2.get()}
+    pub(super) fn limit(&self)->usize{self.limits().0}
+    /// Unprivileged callers can lower the hard limit, and adjust soft
+    /// within it. No descriptor is implicitly closed when lowering it.
+    pub(super) fn set_limits(&self,soft:usize,hard:usize)->Result<(),i64>{
+        if soft>hard{return Err(-soso_abi::EINVAL);}
+        if hard>self.limits().1{return Err(-soso_abi::EPERM);}
+        self.0.2.set((soft,hard));Ok(())
+    }
+    pub(super) fn available(&self)->usize{
+        let limit=self.limit();
+        self.iter().take(limit).filter(|s|s.is_none()).count()
+            .saturating_add(limit.saturating_sub(self.len()))
+    }
+    /// Reserve BOTH arrays before an operation can acquire an external
+    /// resource or publish a filesystem mutation. A failed reservation
+    /// may retain capacity but never installs a descriptor.
+    pub(super) fn reserve_through(&mut self,len:usize)->Result<(),i64>{
+        if len>self.limit(){return Err(-soso_abi::EMFILE);}
+        self.reserve_storage(len)
+    }
+    fn reserve_storage(&mut self,len:usize)->Result<(),i64>{
+        if len>FD_NUMBER_BOUND{return Err(-soso_abi::EMFILE);}
+        let extra=len.saturating_sub(self.len());
+        self.try_reserve(extra).map_err(|_|-soso_abi::ENOMEM)?;
+        let flags=unsafe{&mut *self.0.1.get()};
+        flags.try_reserve(len.saturating_sub(flags.len())).map_err(|_|-soso_abi::ENOMEM)?;
+        if flags.len()<len{flags.resize(len,false);}
+        Ok(())
+    }
+    pub(super) fn reserve_free(&mut self,count:usize)->Result<(),i64>{
+        if count>self.available(){return Err(-soso_abi::EMFILE);}
+        let free=self.iter().take(self.limit()).filter(|s|s.is_none()).count();
+        let needed=self.len().checked_add(count.saturating_sub(free)).ok_or(-soso_abi::EMFILE)?;
+        if needed>self.len(){self.reserve_through(needed)?;}
+        Ok(())
+    }
+    fn fork_empty(&self)->Result<Self,i64>{
+        let mut child=Self::nueva(Vec::new());
+        child.0.2.set(self.limits());
+        // Existing live descriptors above a subsequently lowered soft
+        // limit remain valid and are inherited; no new high FD is issued.
+        child.reserve_storage(self.len())?;
+        child.resize_with(self.len(),||None);
+        Ok(child)
+    }
+    // Per-slot flags for non-v12 descriptors, under the PROCS lock.
+    pub(super) fn legacy_cloexec(&self,index:usize)->bool{
+        unsafe{(&*self.0.1.get()).get(index).copied().unwrap_or(false)}
+    }
+    pub(super) fn set_legacy_cloexec(&mut self,index:usize,value:bool){
+        // Every slot is reserved before insertion, including fork/spawn.
+        if let Some(flag)=unsafe{(&mut *self.0.1.get()).get_mut(index)}{*flag=value;}
+        else{debug_assert!(!value);}
     }
 
     /// La misma tabla para un hilo nuevo del proceso.
@@ -2965,6 +3030,7 @@ pub fn spawn_console_io_cwd(
     if candidate_wm && V12_WM_PID.load(Ordering::Acquire) != 0 { return Err(-abi::EBUSY); }
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
+    fds.reserve_through(stdio_fds.slot_count())?;
     stdio_fds.reissue_v12(source,target,child_credentials)?;
     if let Some(candidate)=prepared_overlay.take() {
         // No fallible work after publication: PROCS remains held until
@@ -3922,7 +3988,7 @@ extern "C" fn schedule_inner() -> ! {
                 }
                 if accept {
                     // Do not dequeue a child if it cannot be installed.
-                    if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
+                    if procs[i].fds.reserve_free(1).is_err() {
                         procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
                         procs[i].state = State::Runnable;
                         continue;
@@ -3939,6 +4005,7 @@ extern "C" fn schedule_inner() -> ! {
                                 procs[i].ctx.rax = fd;
                                 procs[i].state = State::Runnable;
                             } else {
+                                syscall::defer_uninstalled_tcp(server_slot,procs[i].pid);
                                 procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
                                 procs[i].state = State::Runnable;
                             }
@@ -4857,7 +4924,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     // Reserve a new table identity before issuing any delegated lease.
     // First admit every distinct v12 open description, then clone legacy
     // pipe references. On error all newly issued leases are dropped.
-    let mut fds=TablaFds::nueva(core::iter::repeat_with(|| None).take(p.fds.len()).collect());
+    let mut fds=p.fds.fork_empty()?;
     let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
         epoch: parent_space.id(), namespace: p.contenedor };
     let target = sosofs::permissions::DescriptorOwner { process: fds.id(),
