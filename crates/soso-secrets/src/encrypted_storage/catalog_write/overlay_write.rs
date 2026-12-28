@@ -468,6 +468,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 remove_regular(&mut items,index)?;
                 k
             }else{
+                if !visible{return Err(Error::InvalidContext);}
                 let stat=lower.stat(path).map_err(map_view)?;
                 if stat.file_type!=layout::FT_FILE || !permissions::permits_remove(identity,p,stat.permissions){
                     return Err(Error::Authentication);
@@ -652,6 +653,134 @@ impl<D:BlockDevice> Storage<'_,D>{
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let pin=self.commit_catalog_file(authority,&graph,key,items,child,content,next,
                 max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Move a self-contained upper directory or copy a lower-only tree
+    /// into a new opaque upper destination and hide its source in one
+    /// root publication. Refuse mixed trees that still merge with the
+    /// lower, rather than silently dropping their inherited children.
+    /// Lower-only tree copies are bounded to 256 nodes and 256 KiB of
+    /// aggregate file content, with no symlink or special-mode copying.
+    pub fn overlay_rename_directory<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        source:&str,destination:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            if source==destination || destination.strip_prefix(source)
+                .is_some_and(|s|s.starts_with('/')){return Err(Error::InvalidContext);}
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (src,name,p,src_visible)=materialize_parent(&mut items,&mut next,upper_scope,
+                source,identity,lower,mtime)?;
+            let (dst,target,_,dst_visible)=materialize_parent(&mut items,&mut next,upper_scope,
+                destination,identity,lower,mtime)?;
+            if dirent_index(&items,dst,target).is_some(){return Err(Error::InvalidContext);}
+            if dst_visible{no_lower_destination(lower,destination)?;}
+            let mut file_data:Vec<(u64,Zeroizing<Vec<u8>>)>=Vec::new();
+            if let Some(i)=dirent_index(&items,src,name){
+                let Value::Dirent{child,..}=&items[i].value else{return Err(Error::InvalidContext);};
+                let child=*child;
+                let (kind,perms)=metadata(&items,child)?;
+                if kind!=layout::FT_DIR || !permissions::permits_remove(identity,p,perms){
+                    return Err(Error::Authentication);
+                }
+                if src_visible && !is_opaque(&items,child){
+                    match lower.stat(source){
+                        Err(ViewError::NotFound|ViewError::Whiteout)=>{},
+                        Ok(stat) if stat.file_type!=layout::FT_DIR=>{},
+                        Ok(_)=>return Err(Error::InvalidContext),
+                        Err(e)=>return Err(map_view(e)),
+                    }
+                }
+                items[i].value=Value::Whiteout{name:name.as_bytes().to_vec()};
+                let k=dirent_key(&items,dst,target)?;
+                items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                items.push(Item{key:k,value:Value::Dirent{child,name:target.as_bytes().to_vec()}});
+                items.sort_by_key(|i|i.key);
+                mark_opaque(&mut items,child)?;
+            }else{
+                if !src_visible{return Err(Error::InvalidContext);}
+                let stat=lower.stat(source).map_err(map_view)?;
+                if stat.file_type!=layout::FT_DIR || !permissions::permits_remove(identity,p,stat.permissions){
+                    return Err(Error::Authentication);
+                }
+                let source_key=dirent_key(&items,src,name)?;
+                items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                items.push(Item{key:source_key,value:Value::Whiteout{name:name.as_bytes().to_vec()}});
+                items.sort_by_key(|i|i.key);
+                let mut pending=Vec::new();
+                pending.push((String::from(source),dst,String::from(target),true));
+                let mut nodes=0usize;
+                let mut total=0usize;
+                while let Some((path,parent,name,root))=pending.pop(){
+                    nodes+=1;
+                    if nodes>256 || path.len()>MAX_PATH_BYTES{return Err(Error::InvalidContext);}
+                    let stat=lower.stat(&path).map_err(map_view)?;
+                    let directory=stat.file_type==layout::FT_DIR;
+                    if (!directory && stat.file_type!=layout::FT_FILE)
+                        || stat.permissions.mode & !(if directory{0o1777}else{0o777})!=0
+                    {return Err(Error::InvalidContext);}
+                    let ino=next;
+                    next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+                    let k=dirent_key(&items,parent,&name)?;
+                    items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+                    items.push(Item{key:k,value:Value::Dirent{child:ino,name:name.into_bytes()}});
+                    items.push(Item{key:Key::inode(ino),value:Value::Inode{
+                        file_type:stat.file_type,size:if directory{0}else{stat.size},
+                        mtime:stat.mtime,nlink:1,permissions:stat.permissions}});
+                    items.sort_by_key(|i|i.key);
+                    if directory{
+                        if root{mark_opaque(&mut items,ino)?;}
+                        let names=lower.list(&path,256).map_err(map_view)?;
+                        if nodes.checked_add(pending.len()).and_then(|n|n.checked_add(names.len()))
+                            .is_none_or(|n|n>256){return Err(Error::InvalidContext);}
+                        pending.try_reserve(names.len()).map_err(|_|Error::InvalidContext)?;
+                        for name in names{
+                            check_name(&name)?;
+                            let len=path.len().checked_add(1+name.len()).ok_or(Error::InvalidContext)?;
+                            if len>MAX_PATH_BYTES{return Err(Error::InvalidContext);}
+                            let mut child_path=String::new();
+                            child_path.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+                            child_path.push_str(&path);child_path.push('/');child_path.push_str(&name);
+                            pending.push((child_path,ino,name,false));
+                        }
+                    }else{
+                        let len=usize::try_from(stat.size).map_err(|_|Error::InvalidContext)?;
+                        total=total.checked_add(len).ok_or(Error::InvalidContext)?;
+                        if total>MAX_READ_BYTES{return Err(Error::InvalidContext);}
+                        let mut bytes=Zeroizing::new(Vec::new());
+                        bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+                        bytes.resize(len,0);
+                        if lower.read(&path,0,&mut bytes[..]).map_err(map_view)?!=len{
+                            return Err(Error::Authentication);
+                        }
+                        file_data.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        file_data.push((ino,bytes));
+                    }
+                }
+            }
+            touch_dir(&mut items,src,mtime)?;
+            touch_dir(&mut items,dst,mtime)?;
+            let mut updates=Vec::new();
+            for (ino,bytes) in &file_data{
+                updates.try_reserve(bytes.len().div_ceil(BLOCK_SIZE)).map_err(|_|Error::InvalidContext)?;
+                for (i,chunk) in bytes.chunks(BLOCK_SIZE).enumerate(){
+                    updates.push(DataUpdate{key:Key{inode:*ino,kind:layout::KIND_EXTENT,
+                        offset:i as u64*BLOCK_SIZE as u64},input:DataInput::Bytes(chunk)});
+                }
+            }
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
+                max_slots,min_remaining_physical,&BTreeSet::new())?;
             lower.check_overlay_source(identity,pin).map_err(map_view)?;
             Ok(pin)
         })();
