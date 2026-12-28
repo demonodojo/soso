@@ -19,6 +19,7 @@ getrandom = "0.2"
 soso-firma = { path = "../soso-firma" }
 sosofs = { path = "../sosofs", default-features = false }
 soso-hw = { path = "../soso-hw" }
+soso-storage-pool = { path = "../soso-storage-pool" }
 hmac = { version = "0.12.1", default-features = false }
 
 [dev-dependencies]

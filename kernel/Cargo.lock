@@ -981,6 +981,7 @@ dependencies = [
  "sha2",
  "soso-firma",
  "soso-hw",
+ "soso-storage-pool",
  "sosofs",
  "zeroize",
 ]

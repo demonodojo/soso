@@ -1776,6 +1776,7 @@ dependencies = [
  "signature 3.0.0",
  "soso-firma",
  "soso-hw",
+ "soso-storage-pool",
  "sosofs",
  "zeroize",
 ]
