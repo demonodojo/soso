@@ -1987,7 +1987,7 @@ impl LegacyFileFault {
             return Some(false);
         }
         self.commit(va, HUGE, |available| {
-            if available < 512 || self.space.map_page_2m(va, pending.frame(), mmap::region_prot(r)).is_none() {
+            if self.space.map_page_2m_budgeted(va,pending.frame(),mmap::region_prot(r),available).is_none() {
                 return false;
             }
             pending.installed();
@@ -2021,6 +2021,7 @@ impl LegacyFileFault {
         self.commit(base_va, bytes as u64, |available| {
             if available < pages as u64 { return false; }
             let mut served = false;
+            let mut room=available;
             for i in 0..pages {
                 let va = base_va + (i*4096) as u64;
                 if self.space.is_mapped(va) {
@@ -2031,9 +2032,11 @@ impl LegacyFileFault {
                 let dst = unsafe { &mut *crate::mm::phys_to_virt(
                     pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
                 dst.copy_from_slice(&buf[i*4096..(i+1)*4096]);
-                if self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+                let before=self.space.accounted_pages();
+                if self.space.map_new_fault_page_budgeted(va,pending.frame(),mmap::region_prot(r),room).is_none(){
                     break;
                 }
+                room=room.saturating_sub(self.space.accounted_pages().saturating_sub(before));
                 pending.installed();
                 crate::mm::reclaim::register(&self.space, va, false);
                 if va == page { served = true; }
@@ -2067,7 +2070,7 @@ impl LegacyFileFault {
             return self.commit(va, 4096, |_| false);
         }
         self.commit(va, 4096, |available| {
-            if available == 0 || self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+            if self.space.map_new_fault_page_budgeted(va,pending.frame(),mmap::region_prot(r),available).is_none() {
                 return false;
             }
             pending.installed();
@@ -2143,7 +2146,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
                 reason = Some((is_write, "tope de memoria (pila)"));
                 return false;
             }
-            return space.ensure_mapped(addr & !0xfff).is_some();
+            return space.ensure_mapped_budgeted(addr & !0xfff,addrspace::UserProt::Rw,available).is_some();
         }
         let (region, revision) = match space.mmap_fault_snapshot(addr) {
             Some(r) => r,
@@ -2198,7 +2201,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
             let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
             dst.fill(0);
             if v12_io::read_model_mapping(region.inode,off,&mut dst[..n]).is_err()
-                || space.map_new_model_page(va,frame).is_none(){
+                || space.map_new_fault_page_budgeted(va,frame,addrspace::UserProt::R,available).is_none(){
                 unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
                 return false;
             }
@@ -2357,7 +2360,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
         let dst = unsafe { &mut *crate::mm::phys_to_virt(
             pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
         dst.fill(0);
-        if space.map_new_fault_page(addr & !0xfff, pending.frame(), mmap::region_prot(&region)).is_none() {
+        if space.map_new_fault_page_budgeted(addr & !0xfff,pending.frame(),mmap::region_prot(&region),available).is_none(){
             reason = Some((is_write, "map_page falló"));
             return false;
         }

@@ -195,6 +195,9 @@ struct AddrSpaceInner {
     pml4: PhysFrame,
     // Serializes page-table operations within this address space.
     page_tables: Mutex<()>,
+    // Own PML4 plus every allocated user intermediate table. The
+    // kernel-shared upper entries are not charged to this address space.
+    table_pages:AtomicU64,
     mmap: Mutex<MmapBook>,
     // Published under the mmap lock. PROCS accounting must not acquire
     // that lock from a fault/reclaim path which may already own it.
@@ -257,6 +260,18 @@ impl WeakAddrSpace {
 
     pub fn vivo(&self) -> bool {
         self.inner.strong_count() > 0
+    }
+}
+
+// x86_64's mapper requests only intermediate page-table frames through
+// this allocator. Count even tables left behind by a failed leaf install;
+// they remain linked and are freed only with the address space.
+struct TableFrames<'a,A>{allocator:&'a mut A,pages:&'a AtomicU64}
+unsafe impl<A:FrameAllocator<Size4KiB>> FrameAllocator<Size4KiB> for TableFrames<'_,A>{
+    fn allocate_frame(&mut self)->Option<PhysFrame>{
+        let frame=self.allocator.allocate_frame()?;
+        self.pages.fetch_add(1,Ordering::AcqRel);
+        Some(frame)
     }
 }
 
@@ -341,6 +356,7 @@ impl AddrSpace {
                 id,
                 pml4: frame,
                 page_tables: Mutex::new(()),
+                table_pages:AtomicU64::new(1),
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
@@ -480,15 +496,35 @@ impl AddrSpace {
     /// de 2 MiB cuentan 512). Es el contador del tope de memoria de socker
     /// (C1): lo lee el kernel antes de admitir un mapeo nuevo, y lo
     /// mantienen `map_page*`/`unmap_range*`/`evict_page`. No incluye las
-    /// páginas de las tablas, que no son del proceso.
+    /// páginas de las tablas; accounted_pages añade su coste privado.
     pub fn paginas(&self) -> u64 {
         self.inner.paginas.load(Ordering::Relaxed)
     }
 
-    // Resident user mappings plus allocated mmap metadata. Page-table
-    // and other auxiliary backing still need separate accounting.
+    // Count actual private intermediate tables including empty retained
+    // ones. Read atomically; PROCS never acquires the page-table lock for
+    // accounting, which would invert the reclaim path's lock order.
     pub(super) fn accounted_pages(&self)->u64{
         self.paginas().saturating_add(self.inner.mmap_pages.load(Ordering::Acquire))
+            .saturating_add(self.inner.table_pages.load(Ordering::Acquire))
+    }
+
+    /// Exact additional frames for a missing leaf, under page_tables lock.
+    /// No table walk beyond an unused or huge parent. User addresses
+    /// occupy L4[0]; a shared kernel entry is never admitted here.
+    fn missing_tables_locked(&self,va:u64,huge:bool)->Option<u64>{
+        if va>=USER_MAX{return None;}
+        let l4=&table_mut(self.pml4())[0];
+        if l4.is_unused(){return Some(if huge{2}else{3});}
+        if !l4.flags().contains(PageTableFlags::PRESENT) || l4.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        let l3=&table_mut(PhysFrame::containing_address(l4.addr()))[((va>>30)&511) as usize];
+        if l3.is_unused(){return Some(if huge{1}else{2});}
+        if !l3.flags().contains(PageTableFlags::PRESENT) || l3.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        let l2=&table_mut(PhysFrame::containing_address(l3.addr()))[((va>>21)&511) as usize];
+        if huge{return if l2.is_unused(){Some(0)}else{None};}
+        if l2.is_unused(){return Some(1);}
+        if !l2.flags().contains(PageTableFlags::PRESENT) || l2.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        Some(0)
     }
 
     /// Suma (o resta, si `resta`) páginas al contador. Saturante hacia abajo:
@@ -533,12 +569,17 @@ impl AddrSpace {
     }
 
     pub fn ensure_mapped_prot(&self, va: u64, prot: UserProt) -> Option<PhysFrame> {
+        self.ensure_mapped_budgeted(va,prot,u64::MAX)
+    }
+    pub(super) fn ensure_mapped_budgeted(&self,va:u64,prot:UserProt,available:u64)->Option<PhysFrame>{
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
         if let Some(frame) = mapper.translate_page(page).ok() {
             return Some(frame);
         }
+        if self.missing_tables_locked(va,false)?.checked_add(1)?>available{return None;}
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         let frame = fa.allocate_frame()?;
         unsafe {
@@ -546,7 +587,7 @@ impl AddrSpace {
                 .as_mut_ptr::<[u8; 4096]>()
                 .write([0; 4096]);
             if mapper.map_to_with_table_flags(
-                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa,
+                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages},
             ).is_err() {
                 // No leaf was installed. Return the data frame even if
                 // allocation of an intermediate page table failed.
@@ -656,6 +697,7 @@ impl AddrSpace {
 
     /// Mapea una página de usuario con el frame dado.
     pub fn map_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
@@ -670,14 +712,14 @@ impl AddrSpace {
                 self.paginas_suma(1, true);
                 let mut fa = mm::FRAME_ALLOC.get()?.lock();
                 mapper
-                    .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
+                    .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                     .ok()?;
                 self.paginas_suma(1, false);
                 return Some(());
             }
             let mut fa = mm::FRAME_ALLOC.get()?.lock();
             mapper
-                .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?;
         }
         self.paginas_suma(1, false);
@@ -693,6 +735,10 @@ impl AddrSpace {
     }
 
     pub(super) fn map_new_fault_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        self.map_new_fault_page_budgeted(va,frame,prot,u64::MAX)
+    }
+
+    pub(super) fn map_new_fault_page_budgeted(&self,va:u64,frame:PhysFrame,prot:UserProt,available:u64)->Option<()>{
         if va == 0 || va % 4096 != 0
             || va.checked_add(4096).is_none_or(|end| end > USER_MAX)
         {
@@ -707,10 +753,11 @@ impl AddrSpace {
         ) {
             return None;
         }
+        if self.missing_tables_locked(va,false)?.checked_add(1)?>available{return None;}
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
-                .map_to_with_table_flags(page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?
                 .flush();
         }
@@ -720,15 +767,21 @@ impl AddrSpace {
 
     /// Mapea una página de usuario de 2 MiB con el bloque físico dado.
     pub fn map_page_2m(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        self.map_page_2m_budgeted(va,frame,prot,u64::MAX)
+    }
+
+    pub(super) fn map_page_2m_budgeted(&self,va:u64,frame:PhysFrame,prot:UserProt,available:u64)->Option<()>{
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
+        if self.missing_tables_locked(va,true)?.checked_add(512)?>available{return None;}
         let frame2m = PhysFrame::<Size2MiB>::containing_address(frame.start_address());
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
-                .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?.flush();
         }
         self.paginas_suma(512, false);
