@@ -62,6 +62,11 @@ impl PageRef{
 pub trait PageStore{
     fn block_count(&self)->u64;
     fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>;
+    /// Reserve exactly the pages for one edit before the first stage.
+    /// No selected page may be counted as free, including pages that
+    /// would become unreachable after the edit. The caller owns cleanup
+    /// if subsequent I/O or publication fails.
+    fn reserve_new(&mut self,pages:u64)->Result<(),CommitError>;
     fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>;
     fn sha256(&self,page:&Block)->[u8;32];
 }
@@ -206,7 +211,11 @@ pub fn edit(store:&mut impl PageStore,root:Option<PageRef>,key:Key,value:Option<
     if let Some(e)=value{e.check()?;if e.key!=key{return Err(CommitError::Corrupt);}}
     let Some(mut r)=root else{
         return match value{
-            Some(e)=>Ok((Some(stage(store,Node::Leaf(alloc::vec![e]))?),None)),
+            Some(e)=>{
+                let mut entries=Vec::new();entries.try_reserve_exact(1).map_err(|_|ImageError::TooLarge)?;
+                entries.push(e);store.reserve_new(1)?;
+                Ok((Some(stage(store,Node::Leaf(entries))?),None))
+            },
             None=>Ok((None,None)),
         };
     };
@@ -233,6 +242,20 @@ pub fn edit(store:&mut impl PageStore,root:Option<PageRef>,key:Key,value:Option<
             entries.try_reserve(1).map_err(|_|ImageError::TooLarge)?;entries.insert(i,e);None
         }
     };
+    // Count exact path-local writes, including propagated splits and
+    // collapsed root, before allocating a single shadow page.
+    let mut replacement=entries.len().div_ceil(LEAF_MAX);
+    let mut pages=replacement as u64;
+    let mut collapsed=false;
+    for (depth,(_,children,_)) in path.iter().enumerate().rev(){
+        let n=children.len().checked_sub(1).and_then(|n|n.checked_add(replacement))
+            .ok_or(CommitError::Geometry)?;
+        if depth==0 && n==1{collapsed=true;break;}
+        replacement=n.div_ceil(BRANCH_MAX);
+        pages=pages.checked_add(replacement as u64).ok_or(CommitError::Geometry)?;
+    }
+    if !collapsed && replacement==2{pages=pages.checked_add(1).ok_or(CommitError::Geometry)?;}
+    if pages!=0{store.reserve_new(pages)?;}
     let mut result=stage_leaf(store,entries)?;
     while let Some((level,mut children,i))=path.pop(){
         children.try_reserve(result.len().saturating_sub(1)).map_err(|_|ImageError::TooLarge)?;
@@ -282,16 +305,26 @@ pub fn verify(store:&mut impl PageStore,root:Option<PageRef>,mut visit:impl FnMu
 #[cfg(test)]
 mod tests{
     use super::*;
-    struct Memory{pages:Vec<Block>,limit:u64}
+    struct Memory{pages:Vec<Block>,limit:u64,reserved:u64,fail_at:Option<u64>}
     impl PageStore for Memory{
         fn block_count(&self)->u64{self.limit}
         fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>{
             *out=*self.pages.get(address as usize).ok_or(CommitError::Io)?;Ok(())
         }
+        fn reserve_new(&mut self,pages:u64)->Result<(),CommitError>{
+            self.reserved=0;
+            if pages>self.limit.saturating_sub(self.pages.len() as u64){
+                return Err(CommitError::Allocation(crate::Error::NoSpace));
+            }
+            self.pages.try_reserve_exact(usize::try_from(pages).map_err(|_|ImageError::TooLarge)?)
+                .map_err(|_|ImageError::TooLarge)?;
+            self.reserved=pages;Ok(())
+        }
         fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
             let at=self.pages.len() as u64;
-            if at>=self.limit{return Err(CommitError::Allocation(crate::Error::NoSpace));}
-            self.pages.push(*page);Ok(at)
+            if self.reserved==0 || at>=self.limit{return Err(CommitError::Allocation(crate::Error::NoSpace));}
+            if self.fail_at==Some(at){return Err(CommitError::Io);}
+            self.reserved-=1;self.pages.push(*page);Ok(at)
         }
         fn sha256(&self,page:&Block)->[u8;32]{
             // Test oracle only: actual authority supplies SHA-256.
@@ -303,10 +336,11 @@ mod tests{
     fn entry(n:u64)->Entry{Entry{key:Key{volume:1,logical:n*2},physical:n+10,blocks:1}}
     #[test]
     fn extent_index_cow_split_preserves_old_root_and_rejects_torn_page(){
-        let mut disk=Memory{pages:Vec::new(),limit:4096};
+        let mut disk=Memory{pages:Vec::new(),limit:4096,reserved:0,fail_at:None};
         let mut root=None;
         for n in 0..(LEAF_MAX as u64+10){
             let e=entry(n);root=edit(&mut disk,root,e.key,Some(e)).unwrap().0;
+            assert_eq!(disk.reserved,0);
         }
         let old=root.unwrap();assert_eq!(old.level,1);
         let mut replacement=entry(3);replacement.physical=999;
@@ -322,9 +356,16 @@ mod tests{
         let mut seen=Vec::new();
         assert_eq!(verify(&mut disk,deleted,|e|{seen.push(e);Ok(())}).unwrap(),old.count-1);
         assert!(seen.windows(2).all(|p|p[0].key<p[1].key));
-        // A failed stage cannot touch any selected ancestor or sibling.
-        disk.limit=disk.pages.len() as u64+1;
+        // ENOSPC in a later path page must be detected before staging.
+        let before=disk.pages.len();
+        disk.limit=before as u64+1;
         assert!(edit(&mut disk,deleted,entry(2).key,Some(Entry{physical:1000,..entry(2)})).is_err());
+        assert_eq!(disk.pages.len(),before);
+        // An I/O error after a successfully staged leaf leaves the old
+        // root and its entire selected path intact.
+        disk.limit=4096;disk.fail_at=Some(before as u64+1);
+        assert!(edit(&mut disk,deleted,entry(2).key,Some(Entry{physical:1000,..entry(2)})).is_err());
+        assert_eq!(disk.pages.len(),before+1);
         assert_eq!(lookup(&mut disk,deleted,entry(2).key).unwrap(),Some(entry(2)));
         let Node::Branch{children,..}=load(&mut disk,deleted.unwrap()).unwrap() else{panic!("branch");};
         disk.pages[children[0].address as usize][20]^=1;
