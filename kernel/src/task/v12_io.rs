@@ -175,7 +175,7 @@ pub(crate) fn mount_secondary() -> bool {
         return true;
     };
     if markers == [FormatMarker::Permissions12; 2] {
-        match sosofs::migration::RestrictedV12::open_streaming(sosofs::CachedBlockDevice::with_capacity(disk, 64), sosofs::migration::KERNEL_STREAM_LIMIT) {
+        match sosofs::migration::RestrictedV12::open_full(sosofs::CachedBlockDevice::with_capacity(disk, 64)) {
             Ok(fs) => {
                 VOLUME.call_once(|| spin::Mutex::new(fs));
                 if cfg!(feature = "v12-test-write") {
@@ -217,8 +217,7 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     // SecondaryDisk still has no Live write or flush arm.
     let mut disk = SecondaryDisk::Root(root);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) { return false; }
-    let Ok(mut fs) = sosofs::migration::RestrictedV12::open_streaming(
-        sosofs::CachedBlockDevice::with_capacity(disk, 64), sosofs::migration::KERNEL_STREAM_LIMIT) else { return false; };
+    let Ok(mut fs) = sosofs::migration::RestrictedV12::open_full(sosofs::CachedBlockDevice::with_capacity(disk, 64)) else { return false; };
     #[cfg(feature = "v12-test-crash")]
     {
         let identity = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
@@ -253,9 +252,7 @@ pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) {
         return false;
     }
-    let Ok(fs) = sosofs::migration::RestrictedV12::open_streaming(
-        sosofs::CachedBlockDevice::with_capacity(disk, 64),
-        sosofs::migration::KERNEL_STREAM_LIMIT) else { return false; };
+    let Ok(fs) = sosofs::migration::RestrictedV12::open_full(sosofs::CachedBlockDevice::with_capacity(disk, 64)) else { return false; };
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
