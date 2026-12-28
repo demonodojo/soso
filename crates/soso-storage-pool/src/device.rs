@@ -9,6 +9,8 @@ use crate::{
     image::MAX_IMAGE_BYTES,
 };
 
+pub mod lease;
+
 pub const PAYLOAD_BLOCKS: u64 = MAX_IMAGE_BYTES.div_ceil(BLOCK_SIZE) as u64;
 pub const SLOT_BLOCKS: u64 = 1 + PAYLOAD_BLOCKS;
 pub const METADATA_BLOCKS: u64 = 2 * SLOT_BLOCKS;
