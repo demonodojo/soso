@@ -91,6 +91,8 @@ fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
 enum DataInput<'a>{
     Bytes(&'a [u8]),
     Relocate(Child),
+    // External authenticated source; never stores plaintext in the plan.
+    Stream{source:usize,offset:u64},
     Patch{old:Option<Child>,within:usize,bytes:&'a [u8]},
 }
 
@@ -296,8 +298,24 @@ impl<D:BlockDevice> Storage<'_,D>{
     }
 
     fn commit_changes(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
-        key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
+        key:&DataKey,items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
         max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>)
+        ->Result<RootPin,Error>
+    {
+        self.commit_changes_stream(authority,graph,key,items,updates,next_inode,max_slots,
+            min_remaining_physical,forbidden_groups,|request,_|{
+                if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
+            })
+    }
+
+    /// Same exact preflight and publication protocol for external
+    /// sources. The callback receives one zeroized plaintext block at
+    /// a time, or None to revalidate the external pin immediately
+    /// before publication. No callback may alter the upper device.
+    fn commit_changes_stream(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
+        max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,
+        mut source:impl FnMut(Option<(usize,u64)>,&mut [u8;BLOCK_SIZE])->Result<(),Error>)
         ->Result<RootPin,Error>
     {
         let old=graph.root();
@@ -366,6 +384,11 @@ impl<D:BlockDevice> Storage<'_,D>{
                     plain
                 },
                 DataInput::Relocate(child)=>self.open_verified_record(graph,key,*child)?,
+                DataInput::Stream{source:id,offset}=>{
+                    let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
+                    source(Some((*id,*offset)),&mut plain)?;
+                    plain
+                },
                 DataInput::Patch{old,within,bytes}=>{
                     let end=within.checked_add(bytes.len()).ok_or(Error::InvalidContext)?;
                     if end>BLOCK_SIZE{return Err(Error::InvalidContext);}
@@ -391,6 +414,10 @@ impl<D:BlockDevice> Storage<'_,D>{
                 kind:block::Kind::Tree},plain),&forbidden_groups)?;
         if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
         let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan)?;
+        {
+            let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
+            source(None,&mut scratch)?;
+        }
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
         self.publish(authority,key,graph,pin,next,max_slots)
