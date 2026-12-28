@@ -1,6 +1,7 @@
-//! Read-only fsck with a disposable disk bitmap and ordered cursors.
-//! Trades repeated searches for bounded auxiliary RAM. The mount's
-//! existing bitmap and B+ traversal stack are still retained in RAM.
+//! Read-only fsck with a disposable disk bitmap and compact reverse index.
+//! The mount's existing bitmap and B+ traversal stack are retained in RAM.
+//! Scratch is trusted, exclusive and disposable; CRCs detect accidental
+//! damage, not hostile substitution.
 use super::*;
 use zerocopy::FromBytes;
 
@@ -21,8 +22,129 @@ impl<W:BlockDevice> Claims<'_,W>{
     }
 }
 
+const INDEX_RECORD:usize=24;
+const INDEX_TRAILER:usize=16;
+const INDEX_PER_PAGE:usize=(BLOCK_SIZE-INDEX_TRAILER)/INDEX_RECORD;
+fn claim_pages(blocks:u64)->u64{blocks.div_ceil(BLOCK_SIZE as u64*8)}
+
+/// Conservative logical capacity from physical geometry, not inode numbers.
+/// Only pages for actual validated inodes are touched. Sparse workspaces
+/// need not allocate this upper bound physically.
 pub fn integrity_workspace_blocks(blocks:u64)->u64{
-    blocks.div_ceil(BLOCK_SIZE as u64*8)
+    claim_pages(blocks).saturating_add(
+        blocks.saturating_mul(LEAF_CAP as u64).div_ceil(INDEX_PER_PAGE as u64))
+}
+
+#[derive(Clone,Copy)]
+struct ReverseRecord{ino:u64,parent:u64,refs:u32,dir:bool,state:u8}
+struct ReverseIndex{base:u64,count:usize}
+impl ReverseIndex{
+    fn pages(&self)->u64{(self.count as u64).div_ceil(INDEX_PER_PAGE as u64)}
+    fn page<W:BlockDevice>(&self,work:&mut W,index:usize)
+        ->Result<(u64,usize,Block),FsError>{
+        if index>=self.count{return Err(FsError::Corrupt);}
+        let page=self.base.checked_add((index/INDEX_PER_PAGE) as u64).ok_or(FsError::NoSpace)?;
+        let mut bytes=[0;BLOCK_SIZE];
+        uncached(work,page,&mut bytes)?;
+        let trailer=BLOCK_SIZE-INDEX_TRAILER;
+        let expected_count=(self.count-index/INDEX_PER_PAGE*INDEX_PER_PAGE).min(INDEX_PER_PAGE);
+        if u64::from_le_bytes(bytes[trailer..trailer+8].try_into().unwrap())!=page
+            || u32::from_le_bytes(bytes[trailer+8..trailer+12].try_into().unwrap()) as usize!=expected_count
+            || crate::crc32c(&bytes[..BLOCK_SIZE-4])!=u32::from_le_bytes(bytes[BLOCK_SIZE-4..].try_into().unwrap())
+            || bytes[expected_count*INDEX_RECORD..trailer].iter().any(|b|*b!=0){
+            return Err(FsError::Corrupt);
+        }
+        Ok((page,index%INDEX_PER_PAGE*INDEX_RECORD,bytes))
+    }
+    fn seal<W:BlockDevice>(work:&mut W,page:u64,bytes:&mut Block)->Result<(),FsError>{
+        let crc=crate::crc32c(&bytes[..BLOCK_SIZE-4]);
+        bytes[BLOCK_SIZE-4..].copy_from_slice(&crc.to_le_bytes());
+        work.write_block(page,bytes).map_err(|_|FsError::Io)?;
+        work.invalidate_block(page);
+        Ok(())
+    }
+    fn initialize<W:BlockDevice>(&self,work:&mut W)->Result<(),FsError>{
+        if self.base.checked_add(self.pages()).ok_or(FsError::NoSpace)?>work.block_count(){
+            return Err(FsError::NoSpace);
+        }
+        for i in 0..self.pages(){
+            let page=self.base+i;
+            let mut bytes=[0;BLOCK_SIZE];
+            let trailer=BLOCK_SIZE-INDEX_TRAILER;
+            let count=(self.count-i as usize*INDEX_PER_PAGE).min(INDEX_PER_PAGE);
+            bytes[trailer..trailer+8].copy_from_slice(&page.to_le_bytes());
+            bytes[trailer+8..trailer+12].copy_from_slice(&(count as u32).to_le_bytes());
+            Self::seal(work,page,&mut bytes)?;
+        }
+        Ok(())
+    }
+    fn read<W:BlockDevice>(&self,work:&mut W,index:usize)->Result<ReverseRecord,FsError>{
+        let (_,off,bytes)=self.page(work,index)?;
+        let r=&bytes[off..off+INDEX_RECORD];
+        let ino=u64::from_le_bytes(r[..8].try_into().unwrap());
+        if ino==0 || r[20]>1 || r[21]>2 || r[22..].iter().any(|b|*b!=0){return Err(FsError::Corrupt);}
+        Ok(ReverseRecord{ino,parent:u64::from_le_bytes(r[8..16].try_into().unwrap()),
+            refs:u32::from_le_bytes(r[16..20].try_into().unwrap()),dir:r[20]!=0,state:r[21]})
+    }
+    fn write<W:BlockDevice>(&self,work:&mut W,index:usize,r:ReverseRecord)->Result<(),FsError>{
+        let (page,off,mut bytes)=self.page(work,index)?;
+        let dst=&mut bytes[off..off+INDEX_RECORD];
+        dst[..8].copy_from_slice(&r.ino.to_le_bytes());
+        dst[8..16].copy_from_slice(&r.parent.to_le_bytes());
+        dst[16..20].copy_from_slice(&r.refs.to_le_bytes());
+        dst[20]=u8::from(r.dir);dst[21]=r.state;
+        Self::seal(work,page,&mut bytes)
+    }
+    fn find<W:BlockDevice>(&self,work:&mut W,ino:u64)->Result<(usize,ReverseRecord),FsError>{
+        let (mut lo,mut hi)=(0,self.count);
+        while lo<hi{
+            let mid=lo+(hi-lo)/2;
+            let r=self.read(work,mid)?;
+            match r.ino.cmp(&ino){
+                core::cmp::Ordering::Less=>lo=mid+1,
+                core::cmp::Ordering::Greater=>hi=mid,
+                core::cmp::Ordering::Equal=>return Ok((mid,r)),
+            }
+        }
+        Err(FsError::Corrupt)
+    }
+    fn reference<W:BlockDevice>(&self,work:&mut W,child:u64,parent:u64)->Result<(),FsError>{
+        let (_,p)=self.find(work,parent)?;
+        if !p.dir || child==ROOT_INODE{return Err(FsError::Corrupt);}
+        let (i,mut r)=self.find(work,child)?;
+        r.refs=r.refs.checked_add(1).ok_or(FsError::Corrupt)?;
+        if r.dir && r.refs!=1{return Err(FsError::Corrupt);}
+        r.parent=parent;
+        self.write(work,i,r)
+    }
+    /// Three-color traversal on disk. A successful chain is marked done
+    /// on a second walk, so each directory is followed at most twice
+    /// across all chains. No path stack proportional to tree depth.
+    fn verify_dirs<W:BlockDevice>(&self,work:&mut W)->Result<(),FsError>{
+        let (root,mut r)=self.find(work,ROOT_INODE)?;
+        if !r.dir || r.refs!=0 || r.parent!=0{return Err(FsError::Corrupt);}
+        r.state=2;self.write(work,root,r)?;
+        for i in 0..self.count{
+            let r=self.read(work,i)?;
+            if !r.dir || r.state==2{continue;}
+            let mut next=r.ino;
+            loop{
+                let (j,mut p)=self.find(work,next)?;
+                if !p.dir{return Err(FsError::Corrupt);}
+                if p.state==2{break;}
+                if p.state!=0 || p.refs!=1 || p.parent==0{return Err(FsError::Corrupt);}
+                next=p.parent;p.state=1;self.write(work,j,p)?;
+            }
+            next=r.ino;
+            loop{
+                let (j,mut p)=self.find(work,next)?;
+                if p.state==2{break;}
+                if !p.dir || p.state!=1{return Err(FsError::Corrupt);}
+                next=p.parent;p.state=2;self.write(work,j,p)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn inode<D:BlockDevice>(fs:&mut Sosofs<D>,ino:u64)->Result<InodeItem,FsError>{
@@ -38,35 +160,18 @@ fn next<D:BlockDevice>(fs:&mut Sosofs<D>,cursor:&mut Option<Key>)
     *cursor=entry.as_ref().and_then(|(key,_)|next_catalog_key(*key));
     Ok(entry)
 }
-/// Reverse references without retaining a map of all directory entries.
-/// Directory hardlinks, root references and reference overflow are
-/// rejected. The repeated scan is intentional until a disk index exists.
-fn references<D:BlockDevice>(fs:&mut Sosofs<D>,ino:u64)->Result<(u32,Option<u64>),FsError>{
-    let mut cursor=Some(Key::MIN);
-    let mut count=0u32;
-    let mut parent=None;
-    while let Some((key,payload))=next(fs,&mut cursor)?{
-        if key.kind!=KIND_DIRENT{continue;}
-        let (entry,_)=DirentItem::read_from_prefix(&payload).map_err(|_|FsError::Corrupt)?;
-        if entry.child.get()==ino{
-            count=count.checked_add(1).ok_or(FsError::Corrupt)?;
-            parent=Some(key.inode);
-        }
-    }
-    Ok((count,parent))
-}
-
 /// Verify an offline v12 volume. Workspace is separate, exclusive and
 /// disposable; it must not alias the inspected device. No repairs.
 /// Same checks as the RAM verifier, but no retained catalog, inode map,
-/// extent list or reverse reference map. Complexity is not yet linear.
+/// extent list or reverse reference map in RAM. Directory name checks
+/// still search the source B+ tree; the reverse index is compact on disk.
 pub fn check_v12_on_disk<D:BlockDevice,W:BlockDevice>(
     dev:D,work:&mut W,limit:usize
 )->Result<IntegrityReport,FsError>{
     let mut fs=Sosofs::mount_format(dev,MAGIC_V12)?;
     if limit==0 || fs.dirty || fs.write_fenced{return Err(FsError::Corrupt);}
     let blocks=fs.block_count();
-    let pages=integrity_workspace_blocks(blocks);
+    let pages=claim_pages(blocks);
     if work.block_count()<pages{return Err(FsError::NoSpace);}
     for page in 0..pages{
         work.write_block(page,&[0;BLOCK_SIZE]).map_err(|_|FsError::Io)?;
@@ -96,7 +201,32 @@ pub fn check_v12_on_disk<D:BlockDevice,W:BlockDevice>(
         }
         Ok(())
     })?;
-    if inode(&mut fs,ROOT_INODE)?.file_type!=FT_DIR{return Err(FsError::Corrupt);}
+    let index=ReverseIndex{base:pages,count:report.inodes};
+    index.initialize(claims.work)?;
+    let mut ordinal=0usize;
+    let mut previous=0u64;
+    walk_inode_payloads(&mut fs,limit,|key,payload|{
+        if key!=Key::inode(key.inode) || key.inode<=previous{return Err(FsError::Corrupt);}
+        let (i,_)=InodeItem::read_from_prefix(payload).map_err(|_|FsError::Corrupt)?;
+        index.write(claims.work,ordinal,ReverseRecord{ino:key.inode,parent:0,refs:0,
+            dir:i.file_type==FT_DIR,state:0})?;
+        ordinal=ordinal.checked_add(1).ok_or(FsError::Corrupt)?;
+        previous=key.inode;
+        Ok(())
+    })?;
+    if ordinal!=index.count{return Err(FsError::Corrupt);}
+    // Scan dirents once, incrementing the compact record of each target.
+    // Missing children, non-directory parents and directory aliases fail.
+    walk_tree(&mut fs,limit,|record|{
+        if let TreeRecord::Item(key,payload)=record{
+            if key.kind==KIND_DIRENT{
+                let (d,_)=DirentItem::read_from_prefix(payload).map_err(|_|FsError::Corrupt)?;
+                index.reference(claims.work,d.child.get(),key.inode)?;
+            }
+        }
+        Ok(())
+    })?;
+    index.verify_dirs(claims.work)?;
     let mut cursor=Some(Key::MIN);
     let mut current=0;
     let mut end=0u64;
@@ -110,25 +240,11 @@ pub fn check_v12_on_disk<D:BlockDevice,W:BlockDevice>(
         }
         match key.kind{
             KIND_INODE=>{
-                let (count,_)=references(&mut fs,key.inode)?;
-                if owner.file_type==FT_DIR{
-                    if key.inode==ROOT_INODE{
-                        if count!=0{return Err(FsError::Corrupt);}
-                    }else{
-                        // A chain longer than the number of inodes must
-                        // contain a cycle. Every parent must be a directory.
-                        let mut parent=key.inode;
-                        let mut steps=0usize;
-                        while parent!=ROOT_INODE{
-                            steps=steps.checked_add(1).ok_or(FsError::Corrupt)?;
-                            if steps>report.inodes{return Err(FsError::Corrupt);}
-                            let (n,p)=references(&mut fs,parent)?;
-                            if n!=1{return Err(FsError::Corrupt);}
-                            parent=p.ok_or(FsError::Corrupt)?;
-                            if inode(&mut fs,parent)?.file_type!=FT_DIR{return Err(FsError::Corrupt);}
-                        }
-                    }
-                }else if count==0 || count!=owner.nlink(){return Err(FsError::Corrupt);}
+                let (_,r)=index.find(claims.work,key.inode)?;
+                if r.dir!=(owner.file_type==FT_DIR) ||
+                    (!r.dir && (r.refs==0 || r.refs!=owner.nlink())) {
+                    return Err(FsError::Corrupt);
+                }
             },
             KIND_DIRENT=>{
                 if owner.file_type!=FT_DIR{return Err(FsError::Corrupt);}
