@@ -1,17 +1,16 @@
 //! Construcción de imágenes sosofs desde un directorio del host (mkfs).
 //! Solo con feature `std`.
 //!
-//! Estrategia: asignación lineal de bloques (bump), items ordenados en un
-//! BTreeMap y árbol construido de abajo arriba con hojas al ~85 % para
-//! dejar hueco a la fase de escritura.
+//! Aquí sólo se recorre el directorio y sus capas; quien escribe el formato es
+//! `image`, el mismo código que usa el instalador dentro de soso.
 
 use crate::layout::*;
-use block_dev::{BLOCK_SIZE, Block, BlockDevice};
+use crate::image::{ImageError, ImageWriter};
+use block_dev::{BLOCK_SIZE, BlockDevice};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-use zerocopy::IntoBytes;
 
 #[derive(Debug)]
 pub enum BuildError {
@@ -24,6 +23,18 @@ pub enum BuildError {
     Layer(String),
     /// A v12 build requires an unused destination and valid permission policy.
     InvalidV12,
+}
+
+impl From<ImageError> for BuildError {
+    fn from(e: ImageError) -> Self {
+        match e {
+            ImageError::Device => BuildError::Device,
+            ImageError::DiskFull => BuildError::DiskFull,
+            ImageError::NameTooLong => BuildError::NameTooLong(String::new()),
+            ImageError::Invalid => BuildError::InvalidV12,
+            ImageError::Source => BuildError::Io(std::io::Error::other("a file changed while it was read")),
+        }
+    }
 }
 
 impl From<std::io::Error> for BuildError {
@@ -40,16 +51,12 @@ pub struct BuildStats {
 }
 
 struct Builder<'d, D: BlockDevice> {
-    dev: &'d mut D,
-    next_block: u64,
-    next_inode: u64,
-    items: BTreeMap<Key, [u8; ITEM_PAYLOAD]>,
+    img: ImageWriter<'d, D>,
     /// Overlay layers: (mount path relative to the image root, host dir).
     layers: Vec<(String, std::path::PathBuf)>,
     /// Directories written so far, by relative path, to check that every
     /// layer ended up mounted.
     dirs: std::collections::BTreeSet<String>,
-    policy: Option<&'d crate::policy::ProductionPolicy>,
 }
 
 pub fn build_image<D: BlockDevice>(src: &Path, dev: &mut D) -> Result<BuildStats, BuildError> {
@@ -97,7 +104,6 @@ fn build_format<D: BlockDevice>(
         }
         validated.push((mount.to_string(), dir.to_path_buf()));
     }
-    let magic = if policy.is_some() { MAGIC_V12 } else { MAGIC };
     let bitmap_blocks = dev.block_count().div_ceil(BLOCK_SIZE as u64 * 8);
     if dev.block_count() < 4 || u32::try_from(bitmap_blocks).is_err() {
         return Err(BuildError::DiskFull);
@@ -117,16 +123,12 @@ fn build_format<D: BlockDevice>(
         dev.flush().map_err(|_| BuildError::Device)?;
     }
     let mut b = Builder {
-        dev,
-        next_block: 2, // tras los superbloques A/B
-        next_inode: ROOT_INODE,
-        items: BTreeMap::new(),
+        img: ImageWriter::new(&mut *dev, policy)?,
         layers: validated,
         dirs: Default::default(),
-        policy,
     };
 
-    let root = b.alloc_inode();
+    let root = b.img.alloc_inode();
     b.add_dir_tree(src, root, "")?;
     for (mount, _) in &b.layers {
         if !b.dirs.contains(mount) {
@@ -135,94 +137,19 @@ fn build_format<D: BlockDevice>(
         }
     }
 
-    let tree_root = b.write_tree()?;
-    let (bitmap_start, bitmap_blocks) = b.write_bitmap()?;
-
-    if policy.is_some() { b.dev.flush().map_err(|_| BuildError::Device)?; }
-    let sb = Superblock {
-        magic,
-        crc: 0.into(),
-        generation: 1.into(),
-        block_count: b.dev.block_count().into(),
-        tree_root: tree_root.into(),
-        bitmap_start: bitmap_start.into(),
-        bitmap_blocks: (bitmap_blocks as u32).into(),
-        next_inode: b.next_inode.into(),
-    };
-    let mut block: Block = [0; BLOCK_SIZE];
-    sb.write_to_block(&mut block);
-    b.dev.write_block(0, &block).map_err(|_| BuildError::Device)?;
-    b.dev.write_block(1, &block).map_err(|_| BuildError::Device)?;
-    b.dev.flush().map_err(|_| BuildError::Device)?;
+    let done = b.img.finish()?;
+    dev.write_block(0, &done.superblock).map_err(|_| BuildError::Device)?;
+    dev.write_block(1, &done.superblock).map_err(|_| BuildError::Device)?;
+    dev.flush().map_err(|_| BuildError::Device)?;
 
     Ok(BuildStats {
-        inodes: b.next_inode - 1,
-        blocks_used: b.next_block,
-        block_count: b.dev.block_count(),
+        inodes: done.inodes,
+        blocks_used: done.blocks_used,
+        block_count: dev.block_count(),
     })
 }
 
 impl<'d, D: BlockDevice> Builder<'d, D> {
-    fn alloc_inode(&mut self) -> u64 {
-        let ino = self.next_inode;
-        self.next_inode += 1;
-        ino
-    }
-
-    fn alloc_blocks(&mut self, n: u64) -> Result<u64, BuildError> {
-        if self.next_block + n > self.dev.block_count() {
-            return Err(BuildError::DiskFull);
-        }
-        let start = self.next_block;
-        self.next_block += n;
-        Ok(start)
-    }
-
-    fn put(&mut self, key: Key, payload: &[u8]) {
-        let mut buf = [0u8; ITEM_PAYLOAD];
-        buf[..payload.len()].copy_from_slice(payload);
-        self.items.insert(key, buf);
-    }
-
-    fn put_inode(&mut self, ino: u64, inode: &InodeItem, rel: &str, executable: bool)
-        -> Result<(), BuildError> {
-        let mut payload = [0; ITEM_PAYLOAD];
-        payload[..inode.as_bytes().len()].copy_from_slice(inode.as_bytes());
-        if let Some(policy) = self.policy {
-            let facts = crate::policy::InodeFacts {
-                paths: vec![format!("/{rel}")], executable,
-            };
-            let perms = policy.permissions_for_facts(&facts, inode)
-                .map_err(|_| BuildError::InvalidV12)?;
-            if !perms.encode(&mut payload) { return Err(BuildError::InvalidV12); }
-        }
-        self.put(Key::inode(ino), &payload);
-        Ok(())
-    }
-
-    fn put_dirent(&mut self, dir: u64, name: &str, child: u64) -> Result<(), BuildError> {
-        if self.policy.is_some() && name == crate::permissions::V12_WHITEOUT_DIR {
-            return Err(BuildError::InvalidV12);
-        }
-        if name.len() > NAME_MAX {
-            return Err(BuildError::NameTooLong(name.into()));
-        }
-        let mut de = DirentItem {
-            child: child.into(),
-            name_len: name.len() as u8,
-            _pad: [0; 7],
-            name: [0; NAME_MAX],
-        };
-        de.name[..name.len()].copy_from_slice(name.as_bytes());
-        // Sondeo lineal por si dos nombres colisionan en el hash.
-        let mut off = name_hash(name.as_bytes());
-        while self.items.contains_key(&Key { inode: dir, kind: KIND_DIRENT, offset: off }) {
-            off = off.wrapping_add(1);
-        }
-        self.put(Key { inode: dir, kind: KIND_DIRENT, offset: off }, de.as_bytes());
-        Ok(())
-    }
-
     fn mtime_of(md: &std::fs::Metadata) -> u64 {
         md.modified()
             .ok()
@@ -255,13 +182,7 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
         let sources = self.sources(base, rel);
         let first = sources.first().ok_or_else(|| BuildError::Layer(format!("{rel}: no source directory")))?;
         let md = std::fs::metadata(first)?;
-        let inode = InodeItem {
-            file_type: FT_DIR,
-            _pad: [0; 7],
-            size: 0.into(),
-            mtime: Self::mtime_of(&md).into(),
-        };
-        self.put_inode(ino, &inode, rel, false)?;
+        self.img.put_dir(ino, rel, Self::mtime_of(&md))?;
         self.dirs.insert(rel.to_string());
 
         // Name -> (host path, file type); later sources override earlier ones.
@@ -294,8 +215,11 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
             if !tipo.is_dir() && !tipo.is_file() && !tipo.is_symlink() {
                 return Err(BuildError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,"unsupported special file")));
             }
-            let child = self.alloc_inode();
-            self.put_dirent(ino, &nombre, child)?;
+            let child = self.img.alloc_inode();
+            self.img.put_dirent(ino, &nombre, child).map_err(|e| match e {
+                ImageError::NameTooLong => BuildError::NameTooLong(nombre.clone()),
+                e => e.into(),
+            })?;
             let ruta = if rel.is_empty() { nombre.clone() } else { format!("{rel}/{nombre}") };
             if tipo.is_dir() {
                 self.add_dir_tree(base, child, &ruta)?;
@@ -308,7 +232,7 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
                     return Err(BuildError::NameTooLong(target.into()));
                 }
                 let md=std::fs::symlink_metadata(&path)?;
-                self.add_bytes(child,FT_SYMLINK,target.as_bytes(),Self::mtime_of(&md),&ruta)?;
+                self.img.put_bytes(child,FT_SYMLINK,&ruta,Self::mtime_of(&md),target.as_bytes())?;
             }
         }
         Ok(())
@@ -317,137 +241,14 @@ impl<'d, D: BlockDevice> Builder<'d, D> {
     fn add_file(&mut self, path: &Path, ino: u64, rel: &str) -> Result<(), BuildError> {
         let md = std::fs::metadata(path)?;
         let mut file = std::fs::File::open(path)?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-
-        self.add_bytes(ino,FT_FILE,&data,Self::mtime_of(&md),rel)
-    }
-
-    fn add_bytes(&mut self,ino:u64,kind:u8,data:&[u8],mtime:u64,rel:&str)->Result<(),BuildError>{
-        let inode = InodeItem {
-            file_type: kind,
-            _pad: [0; 7],
-            size: (data.len() as u64).into(),
-            mtime: mtime.into(),
-        };
-        let executable=kind==FT_FILE && (data.starts_with(b"\x7fELF") || data.starts_with(b"#!"));
-        self.put_inode(ino,&inode,rel,executable)?;
-
-        let max = EXTENT_MAX_BLOCKS as usize * BLOCK_SIZE;
-        for (i, trozo) in data.chunks(max).enumerate() {
-            let nblocks = trozo.len().div_ceil(BLOCK_SIZE) as u64;
-            let start = self.alloc_blocks(nblocks)?;
-            let mut padded = vec![0u8; nblocks as usize * BLOCK_SIZE];
-            padded[..trozo.len()].copy_from_slice(trozo);
-            for (j, bloque) in padded.chunks(BLOCK_SIZE).enumerate() {
-                self.dev
-                    .write_block(start + j as u64, bloque.try_into().unwrap())
-                    .map_err(|_| BuildError::Device)?;
-            }
-            let ext = ExtentItem {
-                start_block: start.into(),
-                block_count: (nblocks as u32).into(),
-                crc: crate::crc32c(&padded).into(),
-            };
-            self.put(
-                Key { inode: ino, kind: KIND_EXTENT, offset: (i * max) as u64 },
-                ext.as_bytes(),
-            );
+        let mut failed = None;
+        let written = self.img.put_file(ino, FT_FILE, rel, Self::mtime_of(&md), md.len(), &mut |out| {
+            file.read_exact(out).map_err(|e| { failed = Some(e); ImageError::Source })
+        });
+        match failed {
+            Some(e) => Err(e.into()),
+            None => Ok(written?),
         }
-        Ok(())
-    }
-
-    // ---- construcción del árbol, de hojas a raíz ----
-
-    fn write_node(
-        &mut self,
-        level: u8,
-        entries: &[(Key, Vec<u8>)],
-        entry_size: usize,
-    ) -> Result<u64, BuildError> {
-        let block = self.alloc_blocks(1)?;
-        let mut buf: Block = [0; BLOCK_SIZE];
-        let hdr = NodeHeader {
-            crc: 0.into(),
-            generation: 1.into(),
-            expected_block: block.into(),
-            level,
-            _pad: 0,
-            nkeys: (entries.len() as u16).into(),
-            _pad2: [0; 8],
-        };
-        buf[..NODE_HEADER_SIZE].copy_from_slice(hdr.as_bytes());
-        for (i, (key, payload)) in entries.iter().enumerate() {
-            let off = NODE_HEADER_SIZE + i * entry_size;
-            buf[off..off + DiskKey::SIZE].copy_from_slice(DiskKey::from_key(*key).as_bytes());
-            buf[off + DiskKey::SIZE..off + DiskKey::SIZE + payload.len()]
-                .copy_from_slice(payload);
-        }
-        let crc = crate::crc32c(&buf[4..]);
-        buf[0..4].copy_from_slice(&crc.to_le_bytes());
-        self.dev.write_block(block, &buf).map_err(|_| BuildError::Device)?;
-        Ok(block)
-    }
-
-    fn write_tree(&mut self) -> Result<u64, BuildError> {
-        // Hojas al ~85 % de capacidad: hueco para inserciones futuras.
-        let leaf_fill = LEAF_CAP * 85 / 100;
-        let int_fill = INT_CAP * 85 / 100;
-
-        let items: Vec<(Key, Vec<u8>)> = self
-            .items
-            .iter()
-            .map(|(k, v)| (*k, v.to_vec()))
-            .collect();
-
-        // Nivel 0.
-        let mut nivel: Vec<(Key, u64)> = Vec::new(); // (clave mínima, bloque)
-        for grupo in items.chunks(leaf_fill.max(1)) {
-            let min_key = grupo[0].0;
-            let block = self.write_node(0, grupo, LEAF_ENTRY)?;
-            nivel.push((min_key, block));
-        }
-        if nivel.is_empty() {
-            let block = self.write_node(0, &[], LEAF_ENTRY)?;
-            return Ok(block);
-        }
-
-        // Niveles internos hasta quedar una sola raíz.
-        let mut level = 1u8;
-        while nivel.len() > 1 {
-            let mut siguiente = Vec::new();
-            let entradas: Vec<(Key, Vec<u8>)> = nivel
-                .iter()
-                .map(|(k, b)| (*k, b.to_le_bytes().to_vec()))
-                .collect();
-            for grupo in entradas.chunks(int_fill.max(2)) {
-                let min_key = grupo[0].0;
-                let block = self.write_node(level, grupo, INT_ENTRY)?;
-                siguiente.push((min_key, block));
-            }
-            nivel = siguiente;
-            level += 1;
-        }
-        Ok(nivel[0].1)
-    }
-
-    fn write_bitmap(&mut self) -> Result<(u64, u64), BuildError> {
-        let block_count = self.dev.block_count();
-        let bitmap_blocks = block_count.div_ceil(BLOCK_SIZE as u64 * 8);
-        let start = self.alloc_blocks(bitmap_blocks)?;
-        // Todo lo asignado hasta ahora (incluido el propio bitmap) está usado.
-        let usados = self.next_block;
-        for b in 0..bitmap_blocks {
-            let mut buf: Block = [0; BLOCK_SIZE];
-            for bit in 0..(BLOCK_SIZE * 8) {
-                let bloque = b * BLOCK_SIZE as u64 * 8 + bit as u64;
-                if bloque < usados {
-                    buf[bit / 8] |= 1 << (bit % 8);
-                }
-            }
-            self.dev.write_block(start + b, &buf).map_err(|_| BuildError::Device)?;
-        }
-        Ok((start, bitmap_blocks))
     }
 }
 

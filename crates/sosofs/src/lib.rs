@@ -26,6 +26,7 @@ pub mod migration;
 pub mod convert;
 pub mod realign;
 pub mod policy;
+pub mod image;
 pub mod uso;
 
 mod cache;
