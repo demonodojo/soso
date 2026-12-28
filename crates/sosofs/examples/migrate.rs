@@ -617,6 +617,21 @@ mod tests {
         // A tail block in use cannot be dropped.
         assert!(realign::Shrunk::new(&mut Image::open(&backup).unwrap(), 3).is_err());
 
+        // A rejected policy must fail before creating the durable
+        // recovery record or touching even the old root headers.
+        {
+            let mut file=OpenOptions::new().read(true).write(true).open(&target).unwrap();
+            let bytes=file.metadata().unwrap().len();
+            let plan=realign::plan(&mut file,bytes,2).unwrap().unwrap();
+            let mut original_image=Image::open(&backup).unwrap();
+            assert!(realign::migrate(file,bytes,&backup,&mut original_image,plan,
+                |_,_|Err(FsError::Corrupt)).is_err());
+        }
+        assert!(!realign::sidecar(&backup).exists());
+        assert_eq!(std::fs::read(&target).unwrap(),disk);
+        assert_eq!(std::fs::read(&backup).unwrap(),original);
+
+
         in_place_selected(&target, &backup, Some(Policy::Locked), Some(2)).unwrap();
         assert!(realign::sidecar(&backup).exists());
         assert_eq!(std::fs::read(&backup).unwrap(), original);
