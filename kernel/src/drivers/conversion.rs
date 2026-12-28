@@ -45,15 +45,18 @@ pub fn resume(root: &mut LiveRootDev) {
         }
         return;
     }
+    // The rollback discards every write made by the trial root, including its
+    // diagnostic marker. Read it while the candidate is still intact.
+    let trial_result = if state == State::Trying { read_trial_result(root) } else { None };
     match convert::roll_back(&mut disk) {
         Ok(generation) => {
             crate::println!("V12_CONVERSION_UNDONE generation={generation}");
             let result = if state == State::Trying {
-                abi::CONVERSION_UNDONE_TRIAL
+                trial_result.unwrap_or_else(|| String::from_utf8_lossy(abi::CONVERSION_UNDONE_TRIAL).into_owned())
             } else {
-                abi::CONVERSION_UNDONE_INTERRUPTED
+                String::from_utf8_lossy(abi::CONVERSION_UNDONE_INTERRUPTED).into_owned()
             };
-            if let Err(e) = record(&mut disk, &String::from_utf8_lossy(result)) {
+            if let Err(e) = record(&mut disk, &result) {
                 crate::println!("V12_CONVERSION_RESULT_WRITE_FAILED: {e:?}");
             }
             crate::arch::power::solicitar(true);
@@ -193,7 +196,14 @@ pub fn check_mounted(coherent: bool) {
     if coherent && crate::task::v12_io::conversion_pending() == Some(true) {
         return crate::println!("V12_CONVERSION_TRIAL_MOUNTED");
     }
-    crate::println!("V12_CONVERSION_TRIAL_REJECTED: vuelvo a v11");
+    if !coherent {
+        let detail = boot_rejection_detail().unwrap_or_else(|| "sin detalle del recuperador".into());
+        let reason = alloc::format!("{}{}\n", abi::CONVERSION_RESULT_INCOHERENT_PREFIX, detail);
+        let _ = crate::task::v12_io::write_conversion_result(&reason);
+    } else {
+        let _ = crate::task::v12_io::write_conversion_result("rejected:root-not-mounted\n");
+    }
+    crate::println!("V12_CONVERSION_TRIAL_REJECTED: coherent={coherent}");
     crate::arch::power::solicitar(true);
 }
 
@@ -202,8 +212,49 @@ pub fn confirm() -> bool {
     if crate::task::v12_io::conversion_pending() != Some(true) { return true; }
     match crate::task::v12_io::confirm_conversion() {
         Ok(_) => { crate::println!("V12_CONVERSION_CONFIRMED"); true }
-        Err(e) => { crate::println!("V12_CONVERSION_CONFIRM_FAILED: {e:?}"); false }
+        Err(e) => {
+            let reason = alloc::format!("rejected:confirmation-{e:?}\n");
+            let _ = crate::task::v12_io::write_conversion_result(&reason);
+            crate::println!("V12_CONVERSION_CONFIRM_FAILED: {e:?}");
+            false
+        }
     }
+}
+
+fn read_trial_result(root: &LiveRootDev) -> Option<String> {
+    let disk = conversion_root(root).ok()?;
+    let mut fs = sosofs::migration::RestrictedV12::open_streaming(
+        sosofs::CachedBlockDevice::with_capacity(disk, 4),
+        sosofs::migration::KERNEL_STREAM_LIMIT).ok()?;
+    let id = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+    let bytes = fs.authorized(id, 0o077).read(abi::CONVERSION_RESULT_PATH).ok()?;
+    if let Some(detail) = bytes.strip_prefix(abi::CONVERSION_RESULT_INCOHERENT_PREFIX.as_bytes()) {
+        let detail = core::str::from_utf8(detail).ok()?.trim();
+        Some(alloc::format!("{}{}\n", abi::CONVERSION_UNDONE_INCOHERENT_PREFIX, detail))
+    } else if bytes == b"rejected:transaction-incoherent\n" {
+        Some(String::from_utf8_lossy(abi::CONVERSION_UNDONE_INCOHERENT).into_owned())
+    } else if bytes == b"rejected:root-not-mounted\n" {
+        Some(String::from_utf8_lossy(abi::CONVERSION_UNDONE_NOT_MOUNTED).into_owned())
+    } else if bytes.starts_with(b"rejected:confirmation-") {
+        Some(String::from_utf8_lossy(abi::CONVERSION_UNDONE_CONFIRMATION).into_owned())
+    } else { None }
+}
+
+/// Keep the concrete boot-recorder rejection across the rollback. The log
+/// ring is the only copy at this point; root v12 is quarantined and logfs has
+/// not been admitted yet.
+fn boot_rejection_detail() -> Option<String> {
+    let mut log = alloc::vec![0; 64 * 1024];
+    let (_, written) = crate::drivers::logbuf::copy_log_into(&mut log);
+    let prefixes: [&[u8]; 2] = [b"V12_OTA_BOOT_REJECTED:", b"V12_OTA_ESP_REJECTED:"];
+    let detail = log[..written].split(|b| *b == b'\n').rev().find_map(|line| {
+        prefixes.iter().find_map(|prefix| {
+            let at = line.windows(prefix.len()).position(|window| window == *prefix)?;
+            let detail = core::str::from_utf8(&line[at + prefix.len()..]).ok()?.trim();
+            (!detail.is_empty() && detail != "unreadable decision").then_some(detail)
+        })
+    })?;
+    Some(detail.chars().take(180).collect())
 }
 
 pub fn describe() -> &'static [u8] {

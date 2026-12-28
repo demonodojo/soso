@@ -841,7 +841,10 @@ impl NativeOtaDecision {
             .map_err(|_| "unsupported OTA decision layout")?;
         let slot = volume.certificar_exclusivo(b"SOSOTXN ", b"BIN",
             layout.size(), part.sectors)
-            .map_err(|_| "uncertified OTA decision slot")?;
+            .map_err(|e| {
+                crate::println!("V12_OTA_ESP_CERTIFY_ERROR: {e:?}");
+                "uncertified OTA decision slot"
+            })?;
         part.checked_lba(slot.data_lba, slot.size as usize)
             .map_err(|_| "OTA slot outside ESP")?;
         let capability = Self { part, slot, layout };
@@ -888,23 +891,31 @@ impl NativeOtaDecision {
         if self.layout==BootLayout::Native {
             // Format 4 is understood only by this A2-capable kernel. A1
             // kernels keep rejecting it through native_readonly.
-            if let Ok(bound)=soso_update_core::txn::bootrec::BoundBootRecord::pick(decision) {
-                let r=bound.decision();
-                if !matches!(r.decision,soso_update_core::txn::bootrec::Decision::Confirmado
-                    |soso_update_core::txn::bootrec::Decision::Revertido) {
-                    return Err("decision or release floor");
+            match soso_update_core::txn::bootrec::BoundBootRecord::pick(decision) {
+                Ok(bound) => {
+                    let r=bound.decision();
+                    if !matches!(r.decision,soso_update_core::txn::bootrec::Decision::Confirmado
+                        |soso_update_core::txn::bootrec::Decision::Revertido) {
+                        return Err("decision or release floor");
+                    }
+                    boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
+                        .map_err(|e|match e {
+                            boot_guard::GuardError::Mailbox=>"native mailbox not idle",
+                            boot_guard::GuardError::Metadata=>"native metadata not idle",
+                            _=>"unreadable decision",
+                        })?;
+                    let release=crate::task::v12_io::boot_native_release()
+                        .map_err(|_|"native root release unreadable")?
+                        .ok_or("native root release unreadable")?;
+                    return boot_guard::native_root_release(Some(r),&release)
+                        .map_err(|_|"decision or release floor");
                 }
-                boot_guard::idle_kernel_pair(&raw_mailbox,&raw_meta)
-                    .map_err(|e|match e {
-                        boot_guard::GuardError::Mailbox=>"native mailbox not idle",
-                        boot_guard::GuardError::Metadata=>"native metadata not idle",
-                        _=>"unreadable decision",
-                    })?;
-                let release=crate::task::v12_io::boot_native_release()
-                    .map_err(|_|"native root release unreadable")?
-                    .ok_or("native root release unreadable")?;
-                return boot_guard::native_root_release(Some(r),&release)
-                    .map_err(|_|"decision or release floor");
+                Err(bound_error) => {
+                    if let Err(record_error)=soso_update_core::txn::bootrec::BootRecord::pick_layout(
+                        BootLayout::Native,decision) {
+                        crate::println!("V12_OTA_BOOT_REJECTED: native decision parse A2={bound_error:?} legacy={record_error:?}");
+                    }
+                }
             }
         }
         let guard=if self.layout==BootLayout::Native {
@@ -918,7 +929,10 @@ impl NativeOtaDecision {
                 Err("decision or release floor"),
             Err(boot_guard::GuardError::Mailbox) => Err("native mailbox not idle"),
             Err(boot_guard::GuardError::Metadata) => Err("native metadata not idle"),
-            Err(_) => Err("unreadable decision"),
+            Err(error) => {
+                crate::println!("V12_OTA_BOOT_REJECTED: native guard {error:?}");
+                Err("unreadable decision")
+            }
         }
     }
 

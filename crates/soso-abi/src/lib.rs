@@ -519,6 +519,12 @@ pub const CONVERSION_STARTED: &[u8] = b"en-curso\n";
 /// A completed rollback identifies the phase that failed to finish.
 pub const CONVERSION_UNDONE_INTERRUPTED: &[u8] = b"revertida: preparacion interrumpida\n";
 pub const CONVERSION_UNDONE_TRIAL: &[u8] = b"revertida: arranque de prueba sin acreditar\n";
+pub const CONVERSION_UNDONE_INCOHERENT: &[u8] = b"revertida: registro de arranque incoherente\n";
+pub const CONVERSION_UNDONE_INCOHERENT_PREFIX: &str = "revertida: registro de arranque incoherente: ";
+pub const CONVERSION_UNDONE_NOT_MOUNTED: &[u8] = b"revertida: raiz v12 no montada\n";
+pub const CONVERSION_UNDONE_CONFIRMATION: &[u8] = b"revertida: fallo al confirmar v12\n";
+pub const CONVERSION_RESULT_PATH: &str = "/var/lib/soso-conversion-result";
+pub const CONVERSION_RESULT_INCOHERENT_PREFIX: &str = "rejected:transaction-incoherent:";
 pub const CONVERSION_REFUSED: &str = "rechazada: ";
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";

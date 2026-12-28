@@ -353,7 +353,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "drv-rtl8169")]
     let _ = drivers::rtl8169::init();
     println!("boot: red");
-    net::ssh::set_v12_boot_allowed(pareja_coherente);
+    net::ssh::set_v12_boot_allowed(pareja_coherente || cfg!(feature = "v12-ssh-rescue"));
     net::ssh::load_v12_boot_credentials();
     net::init();
     #[cfg(feature = "drv-live-disk")]

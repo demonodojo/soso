@@ -277,6 +277,16 @@ pub(crate) fn confirm_conversion() -> Result<bool, sosofs::FsError> {
     VOLUME.get().ok_or(sosofs::FsError::Io)?.lock().confirm_conversion()
 }
 
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn write_conversion_result(text: &str) -> Result<(), sosofs::FsError> {
+    if !installed_root() || failed() || ota_quarantined() { return Err(sosofs::FsError::Io); }
+    let mut volume = VOLUME.get().ok_or(sosofs::FsError::Io)?.lock();
+    let id = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+    volume.authorized(id, 0o077)
+        .replace_or_create_regular(soso_abi::CONVERSION_RESULT_PATH, text.as_bytes(), crate::time::wall_secs(), 0o600)
+        .map_err(|_| sosofs::FsError::Io)
+}
+
 #[cfg(feature="lxdde")]
 static FIRMWARE_ADMITTED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 
