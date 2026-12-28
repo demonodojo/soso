@@ -11,6 +11,7 @@ impl<T> SparseSlots<T>{
     pub(super) fn new()->Self{Self{slots:Vec::new()}}
     fn index(&self,fd:usize)->Result<usize,usize>{self.slots.binary_search_by_key(&fd,|s|s.fd)}
     pub(super) fn len(&self)->usize{self.slots.len()}
+    pub(super) const fn slot_size()->usize{core::mem::size_of::<Slot<T>>()}
     pub(super) fn get_mut(&mut self,fd:usize)->Option<&mut T>{
         let i=self.index(fd).ok()?;Some(&mut self.slots[i].value)
     }
@@ -28,13 +29,17 @@ impl<T> SparseSlots<T>{
     /// Find a free number without scanning the numeric holes.
     pub(super) fn first_free(&self,min:usize,limit:usize)->Result<usize,i64>{
         if min>=limit{return Err(-abi::EMFILE);}
-        let mut next=min;
         let start=self.slots.partition_point(|s|s.fd<min);
-        for slot in &self.slots[start..]{
-            if slot.fd>next{break;}
-            next=next.checked_add(1).ok_or(-abi::EMFILE)?;
-            if next>=limit{return Err(-abi::EMFILE);}
+        // For sorted unique FDs, fd[i] - (i - start) is monotonic.
+        // Binary-search the end of the contiguous occupied prefix.
+        let (mut lo,mut hi)=(start,self.slots.len());
+        while lo<hi{
+            let mid=lo+(hi-lo)/2;
+            let expected=min.checked_add(mid-start).ok_or(-abi::EMFILE)?;
+            if self.slots[mid].fd==expected{lo=mid+1;}else{hi=mid;}
         }
+        let next=min.checked_add(lo-start).ok_or(-abi::EMFILE)?;
+        if next>=limit{return Err(-abi::EMFILE);}
         Ok(next)
     }
     /// Reserve before acquiring an external resource. Reservations
@@ -90,6 +95,19 @@ pub(super) fn diagnostic()->Result<(),&'static str>{
     }
     if slots.take_cloexec().is_some() || slots.remove(high)!=Some(3) || slots.len()!=0{
         return Err("sparse teardown");
+    }
+    // Exercise a contiguous prefix followed by multiple holes, including
+    // starts in the middle and a quota lower than the next available FD.
+    slots.reserve(5).map_err(|_|"sparse prefix reserve")?;
+    for fd in [3usize,4,5,7,9]{
+        slots.install_reserved(fd,high+1,fd as u64,false).map_err(|_|"sparse prefix install")?;
+    }
+    for (min,limit,expected) in [
+        (0,high+1,Ok(0)),(3,high+1,Ok(6)),(4,6,Err(-abi::EMFILE)),
+        (5,high+1,Ok(6)),(6,high+1,Ok(6)),(7,high+1,Ok(8)),
+        (9,high+1,Ok(10)),(10,10,Err(-abi::EMFILE)),
+    ]{
+        if slots.first_free(min,limit)!=expected{return Err("sparse contiguous prefix");}
     }
     Ok(())
 }

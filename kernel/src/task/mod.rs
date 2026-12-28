@@ -306,7 +306,7 @@ impl TablaFds {
     /// quota is bounded by the address/ABI range and the actual heap.
     /// Both are shared by threads and inherited by fork.
     fn default_limits()->(usize,usize){
-        let cost=core::mem::size_of::<Option<Fd>>().saturating_add(1).max(1);
+        let cost=sparse_fds::SparseSlots::<Option<Fd>>::slot_size().max(1);
         let hard=(usize::try_from(crate::mm::heap::heap_mapeado_bytes()).unwrap_or(usize::MAX)/cost)
             .min(FD_NUMBER_BOUND).max(4);
         ((hard/64).max(4),hard)
