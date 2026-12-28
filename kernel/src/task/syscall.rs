@@ -6507,12 +6507,44 @@ fn container_linux_syscall_allowed(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15
         | 20 | 21 | 24 | 32 | 33 | 35 | 39 | 56 | 57 | 59 | 60 | 61 | 62 | 72 | 74 | 77
         | 79 | 80 | 82 | 83 | 86 | 87 | 88 | 89 | 102 | 104 | 107 | 108 | 110
-        | 127 | 158 | 186 | 202 | 217 | 218 | 228 | 230 | 231 | 257 | 262 | 265 | 266
-        | 267 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|269|316|439)
+        | 97 | 127 | 158 | 160 | 186 | 202 | 217 | 218 | 228 | 230 | 231 | 257 | 262 | 265 | 266
+        | 267 | 302 | 318) || (matches!(nr,17|18|76|81|84|90|92|258|260|263|264|268|269|316|439)
         && super::with_current(|p|p.v12_scope.is_some()))
 }
 
 // Explicit Linux x86-64 ABI. Never fall through to native syscall numbers.
+// Linux x86-64 RLIMIT_NOFILE. This only changes the calling process's
+// shared descriptor table, never another task's resource policy.
+fn linux_nofile_limit(resource:u64,new_ptr:u64,old_ptr:u64)->Result<u64,i64>{
+    if resource!=7{return Err(-abi::ENOSYS);}
+    let proposed=if new_ptr!=0{
+        let raw=user_slice(new_ptr,16)?;
+        let soft=u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let hard=u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if soft>hard{return Err(-abi::EINVAL);}
+        Some((usize::try_from(soft).map_err(|_|-abi::EINVAL)?,
+            usize::try_from(hard).map_err(|_|-abi::EINVAL)?))
+    }else{None};
+    if old_ptr!=0 && !user_range_ok(old_ptr,16,true){return Err(-abi::EFAULT);}
+    super::with_current(|p|{
+        let (soft,hard)=p.fds.limits();
+        if let Some((next_soft,next_hard))=proposed{
+            if next_soft>next_hard{return Err(-abi::EINVAL);}
+            if next_hard>hard{return Err(-abi::EPERM);}
+        }
+        // Copy out the previous value before changing the limit. The
+        // new value was copied in before taking the process table lock.
+        if old_ptr!=0{
+            let mut raw=[0u8;16];
+            raw[..8].copy_from_slice(&(soft as u64).to_le_bytes());
+            raw[8..].copy_from_slice(&(hard as u64).to_le_bytes());
+            p.space.as_ref().ok_or(-abi::EFAULT)?.write_user(old_ptr,&raw).ok_or(-abi::EFAULT)?;
+        }
+        if let Some((soft,hard))=proposed{p.fds.set_limits(soft,hard)?;}
+        Ok(0)
+    })
+}
+
 fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
     if super::current_contenedor() != 0 && !container_linux_syscall_allowed(f.nr) {
         return Err(-abi::ENOSYS);
@@ -6581,6 +6613,12 @@ fn dispatch_linux(f:&mut SyscallFrame)->Result<u64,i64> {
         86 => linux_link(a,b),
         88 => linux_symlink(a,b),
         89 => linux_readlink(a,b,c),
+        97 if b!=0 => linux_nofile_limit(a,0,b),
+        97 => Err(-abi::EFAULT),
+        160 if b!=0 => linux_nofile_limit(a,b,0),
+        160 => Err(-abi::EFAULT),
+        302 if a==0 || a==super::linux_group_identity().0 => linux_nofile_limit(b,c,d),
+        302 => Err(-abi::EPERM),
         102 | 107 => Ok(u64::from(super::current_credentials().uid())),
         104 | 108 => Ok(u64::from(super::current_credentials().gid())),
         110 => Ok(super::linux_group_identity().1),
