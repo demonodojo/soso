@@ -200,3 +200,51 @@ pub(super) fn replay(authority:&impl MapAuthority,base_pin:MapPin,base:&Allocato
     }
     Ok(candidate)
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    // Deterministic test oracle only; real authority supplies SHA-256.
+    struct Hash;
+    impl MapAuthority for Hash{
+        fn current(&mut self)->Result<MapPin,CommitError>{Err(CommitError::Conflict)}
+        fn compare_exchange(&mut self,_:MapPin,_:MapPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
+        fn sha256(&self,bytes:&[u8])->[u8;32]{
+            let mut out=[0;32];
+            for (i,b) in bytes.iter().enumerate(){out[i%32]=out[i%32].wrapping_mul(31u8).wrapping_add(*b);}
+            out[0]^=1;out
+        }
+    }
+
+    #[test]
+    fn sparse_edit_does_not_copy_unchanged_extents_and_replays_both_versions(){
+        let mut a=Allocator::new(0,2048).unwrap();
+        a.create_volume(1,4096).unwrap();
+        for n in 0..1000{a.allocate(1,n*3,1,1).unwrap();}
+        a.create_volume(2,1).unwrap();
+        a.create_volume(3,10).unwrap();
+        let old=make_pin(&Hash,[7;32],1,0,&a,usize::MAX).unwrap();
+        let mut b=Allocator::restore(0,2048,&a.snapshot()).unwrap();
+        // Allocate before release to avoid recycling still-selected blocks.
+        b.allocate(1,3500,1,1).unwrap();
+        b.release_range(1,3*550,1).unwrap();
+        b.remove_volume(2).unwrap();
+        b.set_policy(3,Policy{limit:9,guarantee:2}).unwrap();
+        let (next,bytes)=plan(&a,&b).unwrap().finish(&Hash,old,&a,&b,usize::MAX,usize::MAX).unwrap();
+        let (legacy_pin,legacy)=super::super::encode(&Hash,old,&a,&b,usize::MAX,usize::MAX).unwrap();
+        assert_eq!(next,legacy_pin);
+        assert!(bytes.len()<legacy.len()/10);
+        for record in [&bytes,&legacy]{
+            let out=super::super::replay(&Hash,old,&a,next,record,usize::MAX,usize::MAX).unwrap();
+            assert_eq!(out.snapshot(),b.snapshot());
+        }
+        for n in 0..bytes.len(){
+            assert!(super::super::replay_verified_base(&Hash,old,&a,next,&bytes[..n],usize::MAX,usize::MAX).is_err());
+        }
+        let mut extra=bytes.clone();extra.push(0);
+        assert!(super::super::replay(&Hash,old,&a,next,&extra,usize::MAX,usize::MAX).is_err());
+        let mut bad=bytes.clone();bad[PREFIX..PREFIX+8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(super::super::replay(&Hash,old,&a,next,&bad,usize::MAX,usize::MAX).is_err());
+    }
+}
