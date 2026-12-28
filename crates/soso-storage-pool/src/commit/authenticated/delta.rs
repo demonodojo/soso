@@ -5,6 +5,8 @@
 //! an eventual durable delta log; the current two-slot publisher still
 //! writes complete snapshots. No log reclamation is implemented here.
 use super::*;
+pub mod log;
+
 const MAGIC:&[u8;8]=b"SOSPDEL1";
 const HEADER:usize=8+2*PIN_BYTES+16;
 
