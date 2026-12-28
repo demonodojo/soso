@@ -55,7 +55,11 @@ impl<'a> Layers<'a>{
     fn resolve(&mut self,path:&str)->Result<(Stat,Vec<usize>)>{
         self.check()?;
         let parts=components(path)?;
-        let mut active:Vec<usize>=(0..self.layers.len()).collect();
+        let mut active=Vec::new();
+        for i in 0..self.layers.len(){
+            active.push(i);
+            if self.layers[i].opaque_directory("/")?{break;}
+        }
         let mut stat=self.layers[0].stat("/")?;
         let mut prefix=String::new();
         for part in parts{
@@ -73,9 +77,10 @@ impl<'a> Layers<'a>{
                         if first.is_none(){
                             first=Some(found);
                             visible.push(index);
-                            if found.file_type!=layout::FT_DIR{break;}
+                            if found.file_type!=layout::FT_DIR || self.layers[index].opaque_directory(&prefix)?{break;}
                         }else if found.file_type==layout::FT_DIR{
                             visible.push(index);
+                            if self.layers[index].opaque_directory(&prefix)?{break;}
                         }else{
                             // A lower non-directory occludes still lower
                             // entries without replacing the upper dir.
@@ -108,6 +113,15 @@ impl Catalog for Layers<'_>{
             if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
             for i in active{self.layers[i].searchable_directory(path)?;}
             Ok(())
+        })();
+        self.finish(result)
+    }
+    fn opaque_directory(&mut self,path:&str)->Result<bool>{
+        let result=(||{
+            let (stat,active)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            for i in active{if self.layers[i].opaque_directory(path)?{return Ok(true);}}
+            Ok(false)
         })();
         self.finish(result)
     }
