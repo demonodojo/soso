@@ -1683,7 +1683,9 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let listener = sys::tcp_listen(18519);
     if listener < 0 { println!("SEC_RED_FALLO rollback={listener}"); return 1; }
     let _ = sys::close(listener as u64);
-    for copy in copies { let _ = sys::close(copy); }
+    // Close from the tail, avoiding repeated compaction of the occupied
+    // prefix. The test still exhausts the real quota and checks every close.
+    for copy in copies.into_iter().rev() { if sys::close(copy)<0{return 1;} }
     let _ = sys::close(fd as u64);
     // UDP admission is per container and released by close.
     for _ in 0..2 {
@@ -2172,7 +2174,15 @@ fn v12_append() -> u8 {
     if exhausted != -abi::EMFILE {
         println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
     }
-    for copy in copies { if sys::close(copy) < 0 { return 1; } }
+    // Exercise reuse of an interior hole before draining from the tail.
+    let middle=copies.len()/2;
+    if let Some(&hole)=copies.get(middle){
+        if sys::close(hole)<0{return 1;}
+        let replacement=sys::raw4(abi::SYS_DUP,legacy as u64,0,0,0);
+        if replacement!=hole as i64{return 1;}
+    }
+    for copy in copies.into_iter().rev() { if sys::close(copy) < 0 { return 1; } }
+    println!("V12_CREATE_FD_DRAIN_OK");
     if sys::close(legacy as u64) < 0
         || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
     let new = sys::open("/@v12/created", create);
