@@ -35,3 +35,37 @@ macro_rules! registry_impl{
 }
 registry_impl!(AuthenticatedSession;D:DataIo,A:MapAuthority);
 registry_impl!(Rotating;B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority);
+
+use super::encrypted::{EncryptedAllocation,EncryptedDevice};
+use delta::log::data::rotation::RotatingEncryptedDevice;
+pub trait EncryptedPool:RegistryPool{
+    type Device<'a>:BlockDevice where Self:'a;
+    fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)
+        ->Result<EncryptedAllocation,CommitError>;
+    fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>;
+    fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>;
+}
+impl<D:DataIo,A:MapAuthority> EncryptedPool for AuthenticatedSession<D,A>{
+    type Device<'a>=EncryptedDevice<'a,D,A> where Self:'a;
+    fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        AuthenticatedSession::create_encrypted(self,owner,blocks,guarantee,floor)
+    }
+    fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        AuthenticatedSession::encrypted_allocation(self,owner)
+    }
+    fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
+        AuthenticatedSession::borrow_encrypted(self,loc)
+    }
+}
+impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> EncryptedPool for Rotating<B,D,A,S>{
+    type Device<'a>=RotatingEncryptedDevice<'a,B,D,A,S> where Self:'a;
+    fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        Rotating::create_encrypted(self,owner,blocks,guarantee,floor)
+    }
+    fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        Rotating::encrypted_allocation(self,owner)
+    }
+    fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
+        Rotating::borrow_encrypted(self,loc)
+    }
+}

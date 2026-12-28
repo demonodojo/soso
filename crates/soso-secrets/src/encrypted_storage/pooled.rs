@@ -3,8 +3,7 @@
 //! leases. An allocation is not permission to initialize or mount a
 //! catalog. Never recycle it automatically after a partial genesis.
 use super::*;
-use soso_storage_pool::commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority,
-    encrypted::{EncryptedAllocation,EncryptedDevice}}};
+use soso_storage_pool::commit::authenticated::{classified::EncryptedPool,encrypted::EncryptedAllocation};
 
 fn owner(pool:[u8;32],request:GenesisRequest)->[u8;32]{
     use sha2::{Digest,Sha256};
@@ -71,8 +70,8 @@ impl<A:GenesisAuthority> GenesisAuthority for PooledAuthority<'_,A>{
 /// allocation guarantee and the inner CoW floor. They have different
 /// meanings: guarantee reserves total physical headroom; floor limits
 /// inner allocation. An ambiguous genesis leaves the allocation intact.
-pub fn provision<D:DataIo,M:MapAuthority,A:GenesisAuthority>(
-    pool:&mut AuthenticatedSession<D,M>,authority:&mut A,key:&DataKey,
+pub fn provision<P:EncryptedPool,A:GenesisAuthority>(
+    pool:&mut P,authority:&mut A,key:&DataKey,
     request:GenesisRequest,guarantee:u64,floor:u64,permissions:layout::InodePermissions)
     ->Result<(EncryptedAllocation,RootPin),Error>{
     let geometry=validate_floor(request,floor)?;
@@ -90,9 +89,9 @@ pub fn provision<D:DataIo,M:MapAuthority,A:GenesisAuthority>(
 /// Obtain the exact independently authenticated volume incarnation and
 /// its capacity wrapper together. Caller keeps both exclusive borrows,
 /// attaches Storage, and verifies its graph/key before using any data.
-pub fn attach<'p,'r,D:DataIo,M:MapAuthority,A:RootAuthority>(
-    pool:&'p mut AuthenticatedSession<D,M>,authority:&'r mut A,request:GenesisRequest)
-    ->Result<(EncryptedDevice<'p,D,M>,PooledAuthority<'r,A>),Error>{
+pub fn attach<'p,'r,P:EncryptedPool,A:RootAuthority>(
+    pool:&'p mut P,authority:&'r mut A,request:GenesisRequest)
+    ->Result<(P::Device<'p>,PooledAuthority<'r,A>),Error>{
     let pin=authority.current()?;
     if pin.device!=request.device || pin.binding!=request.binding ||
         pin.key_epoch!=request.key_epoch || pin.generation==0{return Err(Error::Authentication);}

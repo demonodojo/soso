@@ -269,3 +269,58 @@ impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,
         (banks.devices,data,authority,banks.selector)
     }
 }
+
+use crate::commit::authenticated::encrypted::EncryptedAllocation;
+impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,S>{
+    pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        let pin=self.pin()?;let birth=pin.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        let mut a=self.candidate()?;
+        let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
+        a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
+        a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        self.apply_inner(pin,a,&[])?;
+        Ok(EncryptedAllocation{pool:pin.binding,owner,birth,volume:id,blocks,floor,guarantee})
+    }
+    pub fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        let pin=self.pin()?;
+        let (&id,v)=self.session.log.active.volumes.iter().find(|(_,v)|v.encrypted.is_some_and(|t|t.owner==owner)).ok_or(CommitError::Corrupt)?;
+        Ok(EncryptedAllocation{pool:pin.binding,owner,birth:v.encrypted.ok_or(CommitError::Corrupt)?.birth,volume:id,blocks:v.capacity,floor:v.encrypted.ok_or(CommitError::Corrupt)?.floor,guarantee:v.policy.guarantee})
+    }
+    pub fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<RotatingEncryptedDevice<'_,B,D,A,S>,CommitError>{
+        if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
+        Ok(RotatingEncryptedDevice{pool:self,loc,failed:false})
+    }
+}
+
+pub struct RotatingEncryptedDevice<'a,B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority>{pool:&'a mut Rotating<B,D,A,S>,loc:EncryptedAllocation,failed:bool}
+impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> RotatingEncryptedDevice<'_,B,D,A,S>{
+    fn ready(&self)->Result<(),CommitError>{
+        if self.failed || self.pool.encrypted_allocation(self.loc.owner)?!=self.loc{return Err(CommitError::Poisoned);}Ok(())
+    }
+    fn write(&mut self,n:u64,bytes:&Block)->Result<(),CommitError>{
+        self.ready()?;let pin=self.pool.pin()?;let mut a=self.pool.candidate()?;
+        let old=a.translate(self.loc.volume,n).map_err(CommitError::Allocation)?;
+        if old.is_some(){
+            // Allocate a replacement from the old free map before release.
+            if a.shared_free_blocks()==0{return Err(CommitError::Allocation(crate::Error::NoSpace));}
+            let physical=*a.free.keys().next().ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
+            a.release_range(self.loc.volume,n,1).map_err(CommitError::Allocation)?;
+            a.restore_extent(self.loc.volume,crate::Extent{logical:n,physical,blocks:1}).map_err(CommitError::Allocation)?;
+        }else{a.allocate(self.loc.volume,n,1,1).map_err(CommitError::Allocation)?;}
+        self.pool.apply_inner(pin,a,&[NewBlock{volume:self.loc.volume,logical:n,data:bytes}])?;Ok(())
+    }
+}
+impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> BlockDevice for RotatingEncryptedDevice<'_,B,D,A,S>{
+    fn block_count(&self)->u64{self.loc.blocks}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{
+        out.fill(0);if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
+        let result=self.ready().and_then(|_|self.pool.session.read_inner(self.loc.volume,n,out));
+        if result.is_err(){out.fill(0);self.failed=true;}result.map_err(|_|BlockError::Io)
+    }
+    fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+        if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
+        let result=self.write(n,bytes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
+}
