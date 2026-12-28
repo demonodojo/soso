@@ -324,7 +324,7 @@ mod tests{
                 self.authorize_empty(r)?;self.pin=Some(pin);Ok(())
             }
         }
-        for cut in [0,1,2]{
+        fn exercise<P:soso_storage_pool::commit::authenticated::classified::EncryptedPool>(mut pool:P,cut:u8){
             let request=GenesisRequest{device:[11;16],binding:[12;32],key_epoch:1,
                 layout:Layout::Pairs,physical_blocks:64};
             let key=DataKey::generate(request.device,request.binding,1).unwrap();
@@ -347,15 +347,6 @@ mod tests{
                 let mut reloc=Relocation::new(j,config).unwrap();
                 reloc.initialize_raw(INITIAL,Relocation::<Nv,BlockSlots<'_,MemBlockDevice>>::prepare_raw(config,pin).unwrap(),pin).unwrap();
             }
-            let mut disk=MemBlockDevice::new(512);
-            let mut map=Nv::new(Domain::PoolMap,MAP);
-            let mut ms=MemBlockDevice::new(2);
-            initialize_pool(&mut disk,&mut map,&mut ms);
-            let g=geometry();
-            let mut map_slots=BlockSlots::new(&mut ms).unwrap();
-            let j=nv_checkpoint::Journal::new(&mut map,&mut map_slots,Domain::PoolMap,MAP).unwrap();
-            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
-                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
             location.fail=cut;
             {
                 let mut slots=BlockSlots::new(&mut ls).unwrap();
@@ -549,6 +540,42 @@ mod tests{
                 assert_eq!(root.current().unwrap(),current);
             }
             assert_eq!(source.data(),source_bytes.as_slice());
+        }
+
+        for cut in [0,1,2]{
+            let mut disk=MemBlockDevice::new(512);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut ms=MemBlockDevice::new(2);
+            initialize_pool(&mut disk,&mut map,&mut ms);
+            let g=geometry();
+            let mut map_slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut map_slots,Domain::PoolMap,MAP).unwrap();
+            let pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            exercise(pool,cut);
+        }
+        // Repeat the same root/location/receipt cuts on SOSPDY04, where
+        // restore uses the address-only admission across historical reads
+        // and transient destination loans.
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        for cut in [0,1,2]{
+            let device=[22;32];let owner=[23;32];
+            let mut disk=MemBlockDevice::new(512);
+            let mut map=Nv::new(Domain::DynamicPool,owner);
+            let mut ms=MemBlockDevice::new(2);
+            let a=Allocator::new(0,512).unwrap();
+            {
+                let mut slots=BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+                let pin=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+                auth.initialize_on_device(&mut disk,INITIAL,digest(&pin.encode().unwrap()),pin,&a).unwrap();
+            }
+            let mut slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
+            exercise(pool,cut);
         }
     }
 
