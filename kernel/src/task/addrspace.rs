@@ -187,6 +187,35 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
         !book.regions.is_empty() || book.regions.capacity()!=allocated{
         return Err("mmap full removal must not grow");
     }
+    // A real private tree. A fresh address space owns one PML4, then
+    // needs three more table frames and one payload for its first leaf.
+    let space=AddrSpace::new().ok_or("page table diagnostic space")?;
+    let va=(1u64<<30)-4096;
+    if space.accounted_pages()!=1 || space.range_table_pages(va,8192)!=Some(5) ||
+        space.range_table_pages(va-4096,8192)!=Some(3){
+        return Err("page table range cost");
+    }
+    if space.ensure_mapped_budgeted(va,UserProt::Rw,3).is_some() ||
+        space.accounted_pages()!=1 || space.is_mapped(va){
+        return Err("page table budget denial");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table first leaf")?;
+    if space.accounted_pages()!=5 || space.paginas()!=1 ||
+        space.range_table_pages(va,8192)!=Some(2){
+        return Err("page table first leaf accounting");
+    }
+    space.ensure_mapped_budgeted(va+4096,UserProt::Rw,3).ok_or("page table boundary leaf")?;
+    if space.accounted_pages()!=8 || space.paginas()!=2 ||
+        space.range_table_pages(va,8192)!=Some(0){
+        return Err("page table boundary accounting");
+    }
+    // Same 2 MiB table: a further leaf needs only its own frame.
+    space.ensure_mapped_budgeted(va+8192,UserProt::Rw,1).ok_or("page table reuse")?;
+    if space.accounted_pages()!=9 || space.paginas()!=3{
+        return Err("page table reuse accounting");
+    }
+    // Never switch CR3 to this disposable tree. Its last Arc tears down
+    // all private tables and frames, including empty intermediates.
     Ok(())
 }
 
