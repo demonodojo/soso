@@ -9,6 +9,7 @@
 //! No classified encrypted/registry mutation yet: their dedicated
 //! protocols require porting to this backend before enabling them.
 use super::*;
+pub mod rotation;
 
 pub struct DataLog<L:BlockDevice,D:BlockDevice,A:MapAuthority>{
     log:Log<L,A>,
