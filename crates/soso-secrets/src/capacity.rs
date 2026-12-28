@@ -704,6 +704,52 @@ mod tests{
     }
 
     #[test]
+    fn automatic_capacity_registration_reuses_or_grows_selected_region(){
+        use block_dev::MemBlockDevice;
+        use crate::nv_checkpoint::BlockSlots;
+        let pool=Pool{identity:[8;32],device_blocks:840,start:2,blocks:800};
+        let arena=RegistryArena::new(pool,802,38,0).unwrap();
+        let initial=[5;32];let binding=[6;32];
+        let mut nv=Nv{domain:Domain::Capacity,binding,value:initial};
+        let mut checkpoint=MemBlockDevice::new(2);
+        let mut disk=MemBlockDevice::new(pool.device_blocks);
+        let registry=Registry::new(pool,(1u8..=44).map(|id|
+            entry(id,2+u64::from(id-1)*6,6,0)).collect()).unwrap();
+        let location=arena.initial_region(44).unwrap();
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            ledger.initialize(initial,digest(&registry.encode().unwrap()),&registry).unwrap();
+        }
+        let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+        for (revision,id) in [(1,45u8),(2,46u8),(3,47u8)]{
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let grant=register_in_arena(journal,arena,&mut lease,revision,
+                entry(id,2+u64::from(id-1)*6,6,0)).unwrap();
+            assert_eq!(grant.revision(),revision+1);
+            let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let (now,region)=arena.current(&mut journal).unwrap();
+            assert_eq!(now,revision+1);
+            if id==45{assert_eq!(region,location);}
+            else{assert_eq!(region.blocks(),4);assert_ne!(region,location);}
+        }
+        let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+        let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+        assert!(register_in_arena(journal,arena,&mut lease,3,entry(48,284,6,0)).is_err());
+        let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+        let (revision,region)=arena.current(&mut journal).unwrap();
+        assert_eq!(revision,4);
+        let mut store=lease.open(region).unwrap();
+        let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+        assert!(ledger.grant([48;16]).is_err());
+        assert_eq!(ledger.grant([47;16]).unwrap().revision(),4);
+    }
+
+    #[test]
     fn protected_reservation_survives_reopen_and_blocks_raw_staging(){
         use block_dev::MemBlockDevice;
         use crate::{block::{DataKey,BlockContext,Kind},encrypted_storage::{Storage,provision_empty_catalog},
