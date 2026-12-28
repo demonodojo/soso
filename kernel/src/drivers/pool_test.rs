@@ -20,12 +20,13 @@ const RECOVER: &[u8] = b"SOSO-POOL-QEMU-RECOVER-v1";
 const VERIFY: &[u8] = b"SOSO-POOL-QEMU-VERIFY-v1";
 const END: &[u8] = b"SOSO-POOL-QEMU-END-v1";
 
-struct TestNvme {
+struct TestNvme<'a> {
+    lease:&'a super::nvme::PoolNamespaceLease,
     bytes: usize,
     sectors: u64,
 }
 
-impl SectorDevice for TestNvme {
+impl SectorDevice for TestNvme<'_> {
     fn sector_bytes(&self) -> usize { self.bytes }
     fn sector_count(&self) -> u64 { self.sectors }
     // Construction is private and checks the advertised atomic evidence.
@@ -35,7 +36,7 @@ impl SectorDevice for TestNvme {
         if sector < per_page || sector >= POOL_END * per_page || out.len() != self.bytes {
             return Err(BlockError::OutOfRange);
         }
-        super::nvme::read_lba_slot(0, sector, out).map_err(|_| BlockError::Io)
+        self.lease.read(sector,out).map_err(|_| BlockError::Io)
     }
     fn write_sector(&mut self, sector: u64, data: &[u8]) -> Result<(), BlockError> {
         let per_page = (BLOCK_SIZE / self.bytes) as u64;
@@ -43,44 +44,45 @@ impl SectorDevice for TestNvme {
         if sector < per_page || sector >= POOL_END * per_page || data.len() != self.bytes {
             return Err(BlockError::OutOfRange);
         }
-        super::nvme::write_lba_slot(0, sector, data).map_err(|_| BlockError::Io)
+        self.lease.write(sector,data).map_err(|_| BlockError::Io)
     }
     fn flush(&mut self) -> Result<(), BlockError> {
-        super::nvme::flush_slot(0).map_err(|_| BlockError::Io)
+        self.lease.flush().map_err(|_| BlockError::Io)
     }
 }
 
 // Constructed only after controller identity, geometry, guards and atomic
 // evidence are checked in probe(). The early-boot fixture is the sole
 // owner of the NVMe; source and pool requests are synchronous and disjoint.
-struct ConversionSource {
+struct ConversionSource<'a> {
+    lease:&'a super::nvme::PoolNamespaceLease,
     per_page: u64,
     writable: bool,
 }
-impl ConversionSource {
+impl ConversionSource<'_> {
     fn lba(&self, block: u64) -> Result<u64, BlockError> {
         if block >= SOURCE_BLOCKS { return Err(BlockError::OutOfRange); }
         Ok((SOURCE_START + block) * self.per_page)
     }
 }
-impl BlockDevice for ConversionSource {
+impl BlockDevice for ConversionSource<'_> {
     fn block_count(&self) -> u64 { SOURCE_BLOCKS }
     fn read_block(&mut self, block: u64, out: &mut Block) -> Result<(), BlockError> {
-        super::nvme::read_lba_slot(0, self.lba(block)?, out).map_err(|_| BlockError::Io)
+        self.lease.read(self.lba(block)?,out).map_err(|_| BlockError::Io)
     }
     fn write_block(&mut self, block: u64, data: &Block) -> Result<(), BlockError> {
         if !self.writable { return Err(BlockError::Io); }
-        super::nvme::write_lba_slot(0, self.lba(block)?, data).map_err(|_| BlockError::Io)
+        self.lease.write(self.lba(block)?,data).map_err(|_| BlockError::Io)
     }
     fn flush(&mut self) -> Result<(), BlockError> {
         if !self.writable { return Err(BlockError::Io); }
-        super::nvme::flush_slot(0).map_err(|_| BlockError::Io)
+        self.lease.flush().map_err(|_| BlockError::Io)
     }
 }
 
-fn verify_legacy_source(per_page: u64) -> Result<u64, &'static str> {
+fn verify_legacy_source(lease:&super::nvme::PoolNamespaceLease,per_page: u64) -> Result<u64, &'static str> {
     use sosofs::convert::{state, State};
-    let mut source = ConversionSource { per_page, writable: false };
+    let mut source = ConversionSource { lease,per_page, writable: false };
     if state(&mut source).map_err(|_| "source state")? != State::Legacy {
         return Err("source is not legacy");
     }
@@ -119,11 +121,15 @@ fn probe() -> Result<(), &'static str> {
     let seed = tagged(&first, SEED);
     let recover = tagged(&first, RECOVER);
     if !seed && !recover && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
-    let legacy_generation = if recover { None } else { Some(verify_legacy_source(per_page)?) };
+    let lease=super::nvme::acquire_pool_test_namespace()?;
+    // The raw path must not race the exclusive fixture.
+    if super::nvme::read_lba_slot(0,0,&mut first).is_ok() ||
+        super::nvme::flush_slot(0).is_ok(){return Err("missing namespace fence");}
+    let legacy_generation = if recover { None } else { Some(verify_legacy_source(&lease,per_page)?) };
     let g = Geometry::from_native_sectors(per_page, (POOL_END - 1) * per_page,
         evidence.namespace_lbas, bytes).map_err(|_| "pool geometry")?;
     if g.data_start() != 1 + METADATA_BLOCKS { return Err("unexpected pool layout"); }
-    let transport = TestNvme { bytes, sectors: evidence.namespace_lbas };
+    let transport = TestNvme { lease:&lease,bytes, sectors: evidence.namespace_lbas };
     let mut adapter = SectorAdapter::new(transport, g).map_err(|_| "pool adapter")?;
     if seed {
         let mut a = Allocator::new(g.data_start(), g.data_blocks()).map_err(|_| "allocator")?;
@@ -152,7 +158,7 @@ fn probe() -> Result<(), &'static str> {
         use sosofs::migration::{check_v12, check_v12_on_disk, geometry_work_limit,
             integrity_workspace_blocks, scratch_geometry};
         let before = s.snapshot().map_err(|_| "pre-workspace snapshot")?;
-        let mut source = ConversionSource { per_page, writable: true };
+        let mut source = ConversionSource { lease:&lease,per_page, writable: true };
         let limit = geometry_work_limit(&source);
         let logical = scratch_geometry(&mut source, limit)
             .map_err(|_| "scratch geometry")?.required_blocks();
@@ -170,11 +176,11 @@ fn probe() -> Result<(), &'static str> {
         }
         // No simultaneous view of the same source, even for this fixture.
         drop(source);
-        if Some(verify_legacy_source(per_page)?) != legacy_generation
+        if Some(verify_legacy_source(&lease,per_page)?) != legacy_generation
             || s.snapshot().map_err(|_| "short workspace snapshot")? != before {
             return Err("short workspace modified source or pool");
         }
-        let mut source = ConversionSource { per_page, writable: true };
+        let mut source = ConversionSource { lease:&lease,per_page, writable: true };
         let report = {
             let mut work = s.workspace(logical, 0).map_err(|_| "conversion workspace")?;
             let report = convert_on_disk(&mut source, &mut work, limit,
@@ -192,12 +198,12 @@ fn probe() -> Result<(), &'static str> {
         {
             let mut work = s.workspace(integrity_workspace_blocks(SOURCE_BLOCKS), 0)
                 .map_err(|_| "integrity workspace")?;
-            let source = ConversionSource { per_page, writable: false };
+            let source = ConversionSource { lease:&lease,per_page, writable: false };
             let checked = check_v12_on_disk(source, &mut work, limit)
                 .map_err(|_| "integrity check")?;
             // Compare against the independent RAM verifier on this
             // deliberately tiny fixture, including unreferenced blocks.
-            let expected = check_v12(ConversionSource { per_page, writable: false }, limit)
+            let expected = check_v12(ConversionSource { lease:&lease,per_page, writable: false }, limit)
                 .map_err(|_| "reference integrity check")?;
             if checked.generation != report.candidate_generation || checked != expected {
                 return Err("integrity report mismatch");
@@ -207,7 +213,7 @@ fn probe() -> Result<(), &'static str> {
         if s.snapshot().map_err(|_| "post-workspace snapshot")? != before {
             return Err("workspace modified committed pool");
         }
-        let mut source = ConversionSource { per_page, writable: true };
+        let mut source = ConversionSource { lease:&lease,per_page, writable: true };
         begin_trial(&mut source).map_err(|_| "begin conversion trial")?;
         if state(&mut source).map_err(|_| "trial state")? != State::Trying {
             return Err("conversion not trying");
@@ -217,13 +223,13 @@ fn probe() -> Result<(), &'static str> {
         crate::println!("POOL_NVME_WORKSPACE_CONVERSION_OK sector={bytes}");
     } else if recover {
         use sosofs::convert::{roll_back, state, State};
-        let mut source = ConversionSource { per_page, writable: true };
+        let mut source = ConversionSource { lease:&lease,per_page, writable: true };
         if state(&mut source).map_err(|_| "reopen trial state")? != State::Trying {
             return Err("trial state not durable");
         }
         let restored = roll_back(&mut source).map_err(|_| "conversion rollback")?;
         drop(source);
-        if verify_legacy_source(per_page)? != restored {
+        if verify_legacy_source(&lease,per_page)? != restored {
             return Err("rollback changed source generation");
         }
         crate::println!("POOL_NVME_WORKSPACE_ROLLBACK_OK sector={bytes}");
