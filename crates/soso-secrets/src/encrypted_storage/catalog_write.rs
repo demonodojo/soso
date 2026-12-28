@@ -59,9 +59,9 @@ fn dirent_index(items:&[Item],parent:u64,name:&str)->Option<usize>{
 fn dirent_key(items:&[Item],parent:u64,name:&str)->Result<Key,Error>{
     if dirent_index(items,parent,name).is_some(){return Err(Error::InvalidContext);}
     let mut offset=layout::name_hash(name.as_bytes());
-    for _ in 0..=items.len(){
+    for _ in 0..items.len().saturating_add(2){
         let key=Key{inode:parent,kind:layout::KIND_DIRENT,offset};
-        if items.binary_search_by_key(&key,|i|i.key).is_err(){return Ok(key);}
+        if offset!=u64::MAX && items.binary_search_by_key(&key,|i|i.key).is_err(){return Ok(key);}
         offset=offset.wrapping_add(1);
     }
     Err(Error::InvalidContext)
