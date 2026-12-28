@@ -6,7 +6,6 @@
 use super::*;
 use crate::encrypted_storage::read_view::{ReadView,ViewError,MAX_PATH_BYTES,MAX_COMPONENTS,MAX_READ_BYTES};
 use sosofs::permissions::{self,Access,Identity};
-use zeroize::Zeroizing;
 use alloc::string::String;
 
 fn map_view(e:ViewError)->Error{
@@ -705,8 +704,8 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// into a new opaque upper destination and hide its source in one
     /// root publication. Refuse mixed trees that still merge with the
     /// lower, rather than silently dropping their inherited children.
-    /// Lower-only tree copies are bounded to 256 nodes and 256 KiB of
-    /// aggregate file content, with no symlink or special-mode copying.
+    /// Lower-only trees are bounded to 256 nodes and the upper physical
+    /// capacity; data streams block by block and preserves sparse holes.
     pub fn overlay_rename_directory<LD:BlockDevice,LA:RootAuthority>(
         &mut self,authority:&mut impl RootAuthority,key:&DataKey,
         lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
@@ -726,7 +725,10 @@ impl<D:BlockDevice> Storage<'_,D>{
                 destination,identity,lower,mtime)?;
             if dirent_index(&items,dst,target).is_some(){return Err(Error::InvalidContext);}
             if dst_visible{no_lower_destination(lower,destination)?;}
-            let mut file_data:Vec<(u64,Zeroizing<Vec<u8>>)>=Vec::new();
+            let record_limit=usize::try_from(max_slots.min(self.geometry.record_capacity()))
+                .map_err(|_|Error::InvalidContext)?;
+            let mut sources:Vec<(String,u64)>=Vec::new();
+            let mut updates=Vec::new();
             if let Some(i)=dirent_index(&items,src,name){
                 let Value::Dirent{child,..}=&items[i].value else{return Err(Error::InvalidContext);};
                 let child=*child;
@@ -761,7 +763,6 @@ impl<D:BlockDevice> Storage<'_,D>{
                 let mut pending=Vec::new();
                 pending.push((String::from(source),dst,String::from(target),true));
                 let mut nodes=0usize;
-                let mut total=0usize;
                 while let Some((path,parent,name,root))=pending.pop(){
                     nodes+=1;
                     if nodes>256 || path.len()>MAX_PATH_BYTES{return Err(Error::InvalidContext);}
@@ -795,33 +796,34 @@ impl<D:BlockDevice> Storage<'_,D>{
                             pending.push((child_path,ino,name,false));
                         }
                     }else{
-                        let len=usize::try_from(stat.size).map_err(|_|Error::InvalidContext)?;
-                        total=total.checked_add(len).ok_or(Error::InvalidContext)?;
-                        if total>MAX_READ_BYTES{return Err(Error::InvalidContext);}
-                        let mut bytes=Zeroizing::new(Vec::new());
-                        bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
-                        bytes.resize(len,0);
-                        if lower.read(&path,0,&mut bytes[..]).map_err(map_view)?!=len{
-                            return Err(Error::Authentication);
+                        let remaining=record_limit.checked_sub(updates.len()).ok_or(Error::InvalidContext)?;
+                        let offsets=lower.copy_offsets(&path,remaining).map_err(map_view)?;
+                        let source=sources.len();
+                        sources.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        sources.push((path,stat.size));
+                        updates.try_reserve(offsets.len()).map_err(|_|Error::InvalidContext)?;
+                        for offset in offsets{
+                            updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset},
+                                input:DataInput::Stream{source,offset}});
                         }
-                        file_data.try_reserve(1).map_err(|_|Error::InvalidContext)?;
-                        file_data.push((ino,bytes));
                     }
                 }
             }
             touch_dir(&mut items,src,mtime)?;
             touch_dir(&mut items,dst,mtime)?;
-            let mut updates=Vec::new();
-            for (ino,bytes) in &file_data{
-                updates.try_reserve(bytes.len().div_ceil(BLOCK_SIZE)).map_err(|_|Error::InvalidContext)?;
-                for (i,chunk) in bytes.chunks(BLOCK_SIZE).enumerate(){
-                    updates.push(DataUpdate{key:Key{inode:*ino,kind:layout::KIND_EXTENT,
-                        offset:i as u64*BLOCK_SIZE as u64},input:DataInput::Bytes(chunk)});
-                }
-            }
-            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
-            let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
-                max_slots,min_remaining_physical,&BTreeSet::new())?;
+            let upper_pin=self.active_pin;
+            lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
+            let pin=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
+                max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
+                    lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
+                    let Some((id,offset))=request else{return Ok(());};
+                    let (path,size)=sources.get(id).ok_or(Error::InvalidContext)?;
+                    let n=size.saturating_sub(offset).min(BLOCK_SIZE as u64) as usize;
+                    if n==0 || lower.read(path,offset,&mut plain[..n]).map_err(map_view)?!=n{
+                        return Err(Error::Authentication);
+                    }
+                    Ok(())
+                })?;
             lower.check_overlay_source(identity,pin).map_err(map_view)?;
             Ok(pin)
         })();
