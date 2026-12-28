@@ -1,5 +1,5 @@
 //! Offline writable upper layer over one independently verified lower
-//! scope. Only regular files and existing upper parent directories.
+//! scope. Materialize missing merge-directory ancestors transactionally.
 //! All name/data/whiteout changes publish in one upper root CAS;
 //! the lower is borrowed read-only for the complete exclusive lease.
 //! No syscall, multi-writer, recursive directory copy-up or cross-mount rename.
@@ -7,6 +7,7 @@ use super::*;
 use crate::encrypted_storage::read_view::{ReadView,ViewError,MAX_PATH_BYTES,MAX_COMPONENTS,MAX_READ_BYTES};
 use sosofs::permissions::{self,Access,Identity};
 use zeroize::Zeroizing;
+use alloc::string::String;
 
 fn map_view(e:ViewError)->Error{
     match e{ViewError::Storage(e)=>e,ViewError::Denied=>Error::Authentication,
@@ -47,6 +48,62 @@ fn parent<'a>(items:&[Item],scope:u64,path:&'a str,id:Identity<'_>)
     }
     Err(Error::InvalidContext)
 }
+/// Walk upper ancestors, materializing only directories that are visible
+/// in the lower. All new nodes remain in the in-memory candidate until
+/// the enclosing operation publishes. Never consume a whiteout during
+/// implicit parent creation. Preserve ordinary ownership and mode.
+fn materialize_parent<'a,D:BlockDevice,A:RootAuthority>(
+    items:&mut Vec<Item>,next:&mut u64,scope:u64,path:&'a str,
+    id:Identity<'_>,lower:&mut ReadView<'_,'_,'_,D,A>,mtime:u64
+)->Result<(u64,&'a str,layout::InodePermissions),Error>{
+    if path.len()>MAX_PATH_BYTES || !path.starts_with('/') || path=="/"{
+        return Err(Error::InvalidContext);
+    }
+    let mut parts=path[1..].split('/').peekable();
+    let mut ino=scope;
+    let mut prefix=String::new();
+    let mut count=0;
+    while let Some(name)=parts.next(){
+        count+=1;
+        if count>MAX_COMPONENTS{return Err(Error::InvalidContext);}
+        check_name(name)?;
+        let (kind,p)=metadata(items,ino)?;
+        if kind!=layout::FT_DIR || !permissions::permits(id,p,Access::SEARCH){
+            return Err(Error::Authentication);
+        }
+        if parts.peek().is_none(){
+            if !permissions::permits(id,p,Access::CHANGE_DIRECTORY){
+                return Err(Error::Authentication);
+            }
+            return Ok((ino,name,p));
+        }
+        prefix.push('/');prefix.push_str(name);
+        if let Some(index)=dirent_index(items,ino,name){
+            let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+            ino=*child;
+            continue;
+        }
+        if !permissions::permits(id,p,Access::CHANGE_DIRECTORY){
+            return Err(Error::Authentication);
+        }
+        let stat=lower.stat(&prefix).map_err(map_view)?;
+        if stat.file_type!=layout::FT_DIR || stat.permissions.mode & !0o1777!=0
+            || !permissions::permits(id,stat.permissions,Access::SEARCH)
+        {return Err(Error::Authentication);}
+        let child=*next;
+        *next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+        let key=dirent_key(items,ino,name)?;
+        items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+        touch_dir(items,ino,mtime)?;
+        items.push(Item{key,value:Value::Dirent{child,name:name.as_bytes().to_vec()}});
+        items.push(Item{key:Key::inode(child),value:Value::Inode{file_type:layout::FT_DIR,
+            size:0,mtime:stat.mtime,nlink:1,permissions:stat.permissions}});
+        items.sort_by_key(|i|i.key);
+        ino=child;
+    }
+    Err(Error::InvalidContext)
+}
+
 fn no_lower_destination<D:BlockDevice,A:RootAuthority>(
     lower:&mut ReadView<'_,'_,'_,D,A>,path:&str)->Result<(),Error>
 {
@@ -76,8 +133,8 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// the upper, optionally replacing its contents or renaming it as
     /// part of the same publication. Source and destination are absolute
     /// paths relative to their respective authorized scopes. For now
-    /// every upper parent must already exist, and destination cannot
-    /// overwrite a visible name. Special mode bits are not copied.
+    /// missing merge-directory ancestors are materialized atomically;
+    /// the destination cannot overwrite a visible name. Special mode bits are not copied.
     /// The caller must exclusively own both volume leases, and must
     /// reacquire views after publication. No lower writes.
     pub fn overlay_copy_up<LD:BlockDevice,LA:RootAuthority>(
@@ -90,7 +147,8 @@ impl<D:BlockDevice> Storage<'_,D>{
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
-            let (src_parent,src_name,src_permissions)=parent(&items,upper_scope,source,identity)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (src_parent,src_name,src_permissions)=materialize_parent(&mut items,&mut next,upper_scope,source,identity,lower,mtime)?;
             // A live upper entry or a negative entry already shadows the
             // lower. Never copy a hidden file into the namespace.
             if dirent_index(&items,src_parent,src_name).is_some(){return Err(Error::InvalidContext);}
@@ -108,7 +166,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             if renaming && !permissions::permits_remove(identity,src_permissions,stat.permissions){
                 return Err(Error::Authentication);
             }
-            let (dst_parent,dst_name,_)=parent(&items,upper_scope,target,identity)?;
+            let (dst_parent,dst_name,_)=materialize_parent(&mut items,&mut next,upper_scope,target,identity,lower,mtime)?;
             if renaming{
                 if dirent_index(&items,dst_parent,dst_name).is_some(){return Err(Error::InvalidContext);}
                 no_lower_destination(lower,target)?;
@@ -120,8 +178,8 @@ impl<D:BlockDevice> Storage<'_,D>{
                 return Err(Error::Authentication);
             }
             let data=replacement.unwrap_or(&bytes[..]);
-            let ino=graph.next_inode().ok_or(Error::Authentication)?;
-            let next=ino.checked_add(1).ok_or(Error::InvalidContext)?;
+            let ino=next;
+            next=next.checked_add(1).ok_or(Error::InvalidContext)?;
             let dst_key=dirent_key(&items,dst_parent,dst_name)?;
             items.try_reserve(3).map_err(|_|Error::InvalidContext)?;
             if renaming{
@@ -159,8 +217,8 @@ impl<D:BlockDevice> Storage<'_,D>{
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
-            let (parent,name,p)=parent(&items,upper_scope,path,identity)?;
-            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             let entry=if let Some(index)=dirent_index(&items,parent,name){
                 let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
                 let (kind,victim)=metadata(&items,*child)?;
@@ -241,7 +299,8 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let (src,name,p)=parent(&items,upper_scope,source,identity)?;
-            let (dst,target,_)=parent(&items,upper_scope,destination,identity)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (dst,target,_)=materialize_parent(&mut items,&mut next,upper_scope,destination,identity,lower,mtime)?;
             let index=dirent_index(&items,src,name).ok_or(Error::InvalidContext)?;
             let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
             let child=*child;
@@ -257,7 +316,6 @@ impl<D:BlockDevice> Storage<'_,D>{
             touch_dir(&mut items,src,mtime)?;
             touch_dir(&mut items,dst,mtime)?;
             items.push(Item{key:k,value:Value::Dirent{child,name:target.as_bytes().to_vec()}});
-            let next=graph.next_inode().ok_or(Error::Authentication)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let pin=self.commit_catalog_file(authority,&graph,key,items,child,&[],next,max_slots,min_remaining_physical)?;
             lower.check_overlay_source(identity,pin).map_err(map_view)?;
