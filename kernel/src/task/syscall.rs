@@ -5342,7 +5342,8 @@ fn sys_shm_grant(id: u64, pid_vista: u64) -> Result<u64, i64> {
     let target = procs.iter().find(|q| q.pid == target_pid && q.contenedor == p.contenedor)
         .ok_or(-abi::ESRCH)?;
     let target_as = target.space.as_ref().ok_or(-abi::ESRCH)?.id();
-    super::shm::grant(id, caller, target_as, p.contenedor)?;
+    let available=super::memoria_disponible(&procs,p.contenedor,p.mem_tope_paginas,None);
+    super::shm::grant(id, caller, target_as, p.contenedor,available)?;
     Ok(0)
 }
 
