@@ -65,6 +65,14 @@ pub fn encode(authority:&impl MapAuthority,old:MapPin,base:&Allocator,next:&Allo
     if make_pin(authority,old.binding,old.generation,usize::from(old.slot),base,map_capacity)?!=old{
         return Err(CommitError::Conflict);
     }
+    encode_verified_base(authority,old,base,next,map_capacity,record_capacity)
+}
+
+// Private to the authenticated backends. The caller must own the
+// exact verified base map under its exclusive authority lease.
+pub(super) fn encode_verified_base(authority:&impl MapAuthority,old:MapPin,base:&Allocator,next:&Allocator,
+    map_capacity:usize,record_capacity:usize)->Result<(MapPin,Vec<u8>),CommitError>{
+    old.encode()?;
     validate_transition(base,next)?;
     let generation=old.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
     let pin=make_pin(authority,old.binding,generation,1-usize::from(old.slot),next,map_capacity)?;
@@ -86,14 +94,24 @@ pub fn encode(authority:&impl MapAuthority,old:MapPin,base:&Allocator,next:&Allo
 
 pub fn replay(authority:&impl MapAuthority,base_pin:MapPin,base:&Allocator,expected:MapPin,
     bytes:&[u8],map_capacity:usize,record_capacity:usize)->Result<Allocator,CommitError>{
+    if make_pin(authority,base_pin.binding,base_pin.generation,usize::from(base_pin.slot),base,map_capacity)?!=base_pin{
+        return Err(CommitError::Conflict);
+    }
+    replay_verified_base(authority,base_pin,base,expected,bytes,map_capacity,record_capacity)
+}
+
+// Internal chain replay only. Every predecessor must have been
+// authenticated by a base decode or the previous successful replay.
+// Still authenticate the complete successor and validate ownership.
+pub(super) fn replay_verified_base(authority:&impl MapAuthority,base_pin:MapPin,base:&Allocator,expected:MapPin,
+    bytes:&[u8],map_capacity:usize,record_capacity:usize)->Result<Allocator,CommitError>{
     if bytes.len()<HEADER || bytes.len()>record_capacity || &bytes[..8]!=MAGIC{
         return Err(CommitError::Corrupt);
     }
     let old=MapPin::decode(&bytes[8..8+PIN_BYTES])?;
     let next=MapPin::decode(&bytes[8+PIN_BYTES..8+2*PIN_BYTES])?;
     if old!=base_pin || next!=expected || old.binding!=next.binding ||
-        old.generation.checked_add(1)!=Some(next.generation) ||
-        make_pin(authority,old.binding,old.generation,usize::from(old.slot),base,map_capacity)?!=old{
+        old.generation.checked_add(1)!=Some(next.generation){
         return Err(CommitError::Conflict);
     }
     let count=usize::try_from(read_u64(&bytes[HEADER-16..HEADER-8])).map_err(|_|CommitError::Corrupt)?;

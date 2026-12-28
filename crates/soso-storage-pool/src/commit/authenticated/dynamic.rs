@@ -234,7 +234,7 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
             .map_err(|_|ImageError::TooLarge)?;
         all.extend(previous.extents.values().copied());all.extend(runs);
         reserve(&mut candidate,id,old_pin.device,METADATA_BIRTH,&all,total)?;
-        let (map,delta)=super::delta::encode(&HashOnly(authority),old_pin.map,old,&candidate,
+        let (map,delta)=super::delta::encode_verified_base(&HashOnly(authority),old_pin.map,old,&candidate,
             usize::MAX,usize::MAX)?;
         let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(delta.len())).ok_or(CommitError::Geometry)?;
         let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
@@ -321,7 +321,7 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:
         pending.push((predecessor,pin,bytes,locations));pin=predecessor;
     };
     while let Some((previous,next,record,locations))=pending.pop(){
-        let a=super::delta::replay(&HashOnly(authority),previous.map,&active,next.map,
+        let a=super::delta::replay_verified_base(&HashOnly(authority),previous.map,&active,next.map,
             &record[8+PIN_SIZE..],usize::MAX,record.len())?;
         verify_locations(&a,next,&locations)?;
         // Every preceding page remains mapped to exactly the same
