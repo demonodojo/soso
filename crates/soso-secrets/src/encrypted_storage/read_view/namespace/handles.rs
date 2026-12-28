@@ -30,7 +30,7 @@ type HResult<T>=core::result::Result<T,HandleError>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind{File,Directory}
-struct Entry{serial:u64,path:String,kind:Kind,cursor:u64,dir_cursor:Option<String>}
+struct Entry{serial:u64,path:String,anchor:Option<u64>,kind:Kind,cursor:u64,dir_cursor:Option<String>}
 
 pub struct Table<'a>{
     namespace:Namespace<'a>,
@@ -91,12 +91,12 @@ impl<'a> Table<'a>{
         if self.entries[index].kind!=kind{return Err(HandleError::WrongKind);}
         Ok(())
     }
-    fn insert(&mut self,path:String,kind:Kind)->HResult<Handle>{
+    fn insert(&mut self,path:String,anchor:Option<u64>,kind:Kind)->HResult<Handle>{
         if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
         let serial=self.next;
         self.next=serial.checked_add(1).ok_or(HandleError::Limit)?;
         self.entries.try_reserve(1).map_err(|_|HandleError::Limit)?;
-        self.entries.push(Entry{serial,path,kind,cursor:0,dir_cursor:None});
+        self.entries.push(Entry{serial,path,anchor,kind,cursor:0,dir_cursor:None});
         Ok(Handle{session:self.session,serial})
     }
     fn validate_path(path:&str)->HResult<()>{
@@ -109,6 +109,10 @@ impl<'a> Table<'a>{
         self.check(owner)?;
         Self::validate_path(path)?;
         if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
+        let anchor=self.namespace.direct_anchor(path,kind==Kind::Directory);
+        if let Some(ino)=self.finish(anchor)?{
+            return self.insert(String::new(),Some(ino),kind);
+        }
         let result=match kind{
             // A zero-length read still resolves the path, checks regular
             // file type, READ permission and the independent root pins.
@@ -117,7 +121,7 @@ impl<'a> Table<'a>{
             Kind::Directory=>self.namespace.listable_directory(path),
         };
         self.finish(result)?;
-        self.insert(String::from(path),kind)
+        self.insert(String::from(path),None,kind)
     }
 
     /// Strict relative lookup. No absolute path, dot or dot-dot, even
@@ -130,6 +134,13 @@ impl<'a> Table<'a>{
         self.kind(i,Kind::Directory)?;
         if relative_path.is_empty() || relative_path.starts_with('/') ||
             relative_path.len()>MAX_PATH_BYTES{return Err(ViewError::InvalidPath.into());}
+        if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
+        if let Some(ino)=self.entries[i].anchor{
+            let result=self.namespace.with_direct(|catalog|
+                catalog.direct_relative(ino,relative_path,kind==Kind::Directory));
+            let anchor=self.finish(result)?;
+            return self.insert(String::new(),Some(anchor),kind);
+        }
         let result=self.namespace.searchable_directory(&self.entries[i].path);
         self.finish(result)?;
         let base=&self.entries[i].path;
@@ -146,7 +157,9 @@ impl<'a> Table<'a>{
     pub fn stat(&mut self,owner:TaskOwner,handle:Handle)->HResult<Stat>{
         self.check(owner)?;
         let i=self.index(handle)?;
-        let result=self.namespace.stat(&self.entries[i].path);
+        let result=if let Some(ino)=self.entries[i].anchor{
+            self.namespace.with_direct(|catalog|catalog.direct_stat(ino))
+        }else{self.namespace.stat(&self.entries[i].path)};
         self.finish(result)
     }
     pub fn pread(&mut self,owner:TaskOwner,handle:Handle,offset:u64,out:&mut [u8])->HResult<usize>{
@@ -155,7 +168,9 @@ impl<'a> Table<'a>{
             self.check(owner)?;
             let i=self.index(handle)?;
             self.kind(i,Kind::File)?;
-            let result=self.namespace.read(&self.entries[i].path,offset,out);
+            let result=if let Some(ino)=self.entries[i].anchor{
+                self.namespace.with_direct(|catalog|catalog.direct_read(ino,offset,out))
+            }else{self.namespace.read(&self.entries[i].path,offset,out)};
             self.finish(result)
         })();
         if result.is_err(){out.fill(0);}
@@ -168,7 +183,9 @@ impl<'a> Table<'a>{
             let i=self.index(handle)?;
             self.kind(i,Kind::File)?;
             let offset=self.entries[i].cursor;
-            let result=self.namespace.read(&self.entries[i].path,offset,out);
+            let result=if let Some(ino)=self.entries[i].anchor{
+                self.namespace.with_direct(|catalog|catalog.direct_read(ino,offset,out))
+            }else{self.namespace.read(&self.entries[i].path,offset,out)};
             let n=self.finish(result)?;
             self.entries[i].cursor=offset.checked_add(n as u64).ok_or(HandleError::Limit)?;
             Ok(n)
@@ -190,7 +207,9 @@ impl<'a> Table<'a>{
         self.check(owner)?;
         let i=self.index(handle)?;
         self.kind(i,Kind::Directory)?;
-        let result=self.namespace.next_name(&self.entries[i].path,self.entries[i].dir_cursor.as_deref());
+        let result=if let Some(ino)=self.entries[i].anchor{
+            self.namespace.direct_next_name(ino,self.entries[i].dir_cursor.as_deref())
+        }else{self.namespace.next_name(&self.entries[i].path,self.entries[i].dir_cursor.as_deref())};
         let next=self.finish(result)?;
         if let Some(name)=&next{
             let mut cursor=String::new();
