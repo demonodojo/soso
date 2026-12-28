@@ -375,8 +375,24 @@ impl<D:BlockDevice> Storage<'_,D>{
             }
         }
 
+        // Stream at most one Packed physical group of ciphertext.
+        // The layout determines this buffer size, not file length.
+        // Plaintext remains a single zeroized scratch block.
+        let packed=self.geometry.layout()==Layout::Packed;
+        let mut pending=Vec::new();let mut pending_group=None;
+        if packed{
+            pending.try_reserve_exact(data_count.min(RECORDS_PER_GROUP as usize))
+                .map_err(|_|Error::InvalidContext)?;
+        }
         for (index,update) in updates.iter().enumerate(){
             let slot=plan.slots[index];
+            if packed{
+                let group=self.geometry.group(slot)?;
+                if pending_group!=Some(group){
+                    self.flush_packed_payloads(&mut pending)?;
+                    pending_group=Some(group);
+                }
+            }
             let plain=match &update.input{
                 DataInput::Bytes(chunk)=>{
                     let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
@@ -400,12 +416,16 @@ impl<D:BlockDevice> Storage<'_,D>{
                 },
             };
             let logical=update.key.offset/BLOCK_SIZE as u64;
-            let record=self.stage(authority,graph,key,BlockContext{device:old.device,key_epoch:old.key_epoch,
-                generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data},&plain)?;
+            let context=BlockContext{device:old.device,key_epoch:old.key_epoch,
+                generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data};
+            let record=if packed{
+                self.stage_inner(authority,graph,key,context,&plain,Some(&mut pending))?
+            }else{self.stage(authority,graph,key,context,&plain)?};
             let index=items.binary_search_by_key(&update.key,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
             items[index].value=Value::Extent(encrypted_catalog::DataRef{
                 slot:record.physical,generation:record.generation,digest:record.digest});
         }
+        if packed{self.flush_packed_payloads(&mut pending)?;}
         let mut slots=tree_slots.iter().copied();
         let (tree,actual_retained)=self.build_catalog_tree(graph,key,&items,next_inode,
             |storage,logical,plain|storage.stage(authority,graph,key,BlockContext{

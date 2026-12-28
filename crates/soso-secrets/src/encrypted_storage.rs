@@ -369,6 +369,11 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
         ->Result<(),Error>
     {
+        self.stage_record_inner(slot,bytes,None)
+    }
+
+    fn stage_record_inner(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES],
+        pending:Option<&mut Vec<(u64,Block)>>)->Result<(),Error>{
         let result=(|| {
             self.check()?;
             if self.root_staged {return Err(Error::Authentication);}
@@ -391,8 +396,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                 Layout::Packed=>{
                     let group=self.geometry.group(slot)?;
                     let first:&Block=bytes[block::NONCE_END..block::TAG_START].try_into().unwrap();
-                    self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
-                    self.device.invalidate_block(start);
+                    if let Some(pending)=pending{
+                        // The caller streams one physical Packed group at
+                        // a time. Only ciphertext is retained between reads.
+                        pending.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        pending.push((start,*first));
+                    }else{
+                        self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                        self.device.invalidate_block(start);
+                    }
                     let sidecar=self.sidecars.entry(group).or_insert_with(||{
                         let mut b=[0;BLOCK_SIZE];
                         b[..8].copy_from_slice(TAG_MAGIC);
@@ -408,6 +420,24 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         })();
         if result.is_err(){self.fenced=true;}
         result
+    }
+
+    /// Stage a group of already sealed ciphertext payloads together.
+    /// No root publication may occur until the caller has drained this
+    /// private queue; the shared sidecar is still published by the
+    /// separate flush_records barrier. An uncertain batch fences storage.
+    fn flush_packed_payloads(&mut self,pending:&mut Vec<(u64,Block)>)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if self.root_staged || self.geometry.layout()!=Layout::Packed{return Err(Error::Authentication);}
+            if pending.is_empty(){return Ok(());}
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(pending.len()).map_err(|_|Error::InvalidContext)?;
+            writes.extend(pending.iter().map(|(n,bytes)|(*n,bytes)));
+            self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
+            for (n,_) in writes{self.device.invalidate_block(n);}
+            pending.clear();Ok(())
+        })();if result.is_err(){self.fenced=true;}result
     }
 
     /// Reconstruct authenticated ownership before using this adapter as
@@ -621,8 +651,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         key:&DataKey,context:BlockContext,
         plain:&[u8;block::PLAINTEXT_BYTES])->Result<RecordRef,Error>
     {
+        self.stage_inner(authority,graph,key,context,plain,None)
+    }
+
+    fn stage_inner(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES],
+        pending:Option<&mut Vec<(u64,Block)>>)->Result<RecordRef,Error>{
         let result=(|| {
             self.check()?;
+            if pending.is_some() && self.geometry.layout()!=Layout::Packed{return Err(Error::InvalidContext);}
             if authority.current()?!=self.active_pin || self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
                 || graph.is_occupied(context.physical)
                 || self.staged.contains_key(&context.physical)
@@ -641,7 +678,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             let bytes=block::seal_block(key,context,plain)?;
             let record=RecordRef{physical:context.physical,logical:context.logical,
                 generation:context.generation,digest:digest(&bytes)};
-            self.stage_record(context.physical,&bytes)?;
+            self.stage_record_inner(context.physical,&bytes,pending)?;
             self.staged.insert(context.physical,Child{kind:context.kind,owner:context.owner,record});
             Ok(record)
         })();
