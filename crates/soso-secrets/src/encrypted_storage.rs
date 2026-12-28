@@ -12,6 +12,7 @@ use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
 
 mod catalog_write;
 mod bitmap_tree;
+pub mod pooled;
 pub mod read_view;
 
 pub const MAGIC: &[u8;8] = b"SOSOFSE1";
