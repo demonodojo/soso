@@ -422,20 +422,33 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         result
     }
 
-    /// Stage a group of already sealed ciphertext payloads together.
-    /// No root publication may occur until the caller has drained this
-    /// private queue; the shared sidecar is still published by the
-    /// separate flush_records barrier. An uncertain batch fences storage.
-    fn flush_packed_payloads(&mut self,pending:&mut Vec<(u64,Block)>)->Result<(),Error>{
+    /// Stage the entire new Packed group in one device transaction:
+    /// ciphertext plus its complete sidecar. Retained groups never enter
+    /// this path. Root publication still flushes and verifies all records.
+    /// An uncertain batch fences storage; no sidecar or payload retries.
+    fn flush_packed_group(&mut self,pending:&mut Vec<(u64,Block)>,group:Option<u64>)->Result<(),Error>{
         let result=(||{
             self.check()?;
             if self.root_staged || self.geometry.layout()!=Layout::Packed{return Err(Error::Authentication);}
-            if pending.is_empty(){return Ok(());}
+            if pending.is_empty(){
+                if group.is_some() || !self.sidecars.is_empty(){return Err(Error::Authentication);}
+                return Ok(());
+            }
+            let group=group.ok_or(Error::Authentication)?;
+            let sidecar_at=self.geometry.sidecar(group)?;
+            let start=sidecar_at-RECORDS_PER_GROUP;
+            if self.sidecars.len()!=1 || pending.iter().any(|(n,_)|*n<start || *n>=sidecar_at) ||
+                pending.len()>RECORDS_PER_GROUP as usize{
+                return Err(Error::Authentication);
+            }
+            let sidecar=self.sidecars.get(&group).ok_or(Error::Authentication)?;
             let mut writes=Vec::new();
-            writes.try_reserve_exact(pending.len()).map_err(|_|Error::InvalidContext)?;
+            writes.try_reserve_exact(pending.len()+1).map_err(|_|Error::InvalidContext)?;
             writes.extend(pending.iter().map(|(n,bytes)|(*n,bytes)));
+            writes.push((sidecar_at,sidecar));
             self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
             for (n,_) in writes{self.device.invalidate_block(n);}
+            self.sidecars.remove(&group);
             pending.clear();Ok(())
         })();if result.is_err(){self.fenced=true;}result
     }
@@ -450,7 +463,12 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         }
         let group=self.geometry.group(context.physical)?;
         if *pending_group!=Some(group){
-            self.flush_packed_payloads(pending)?;
+            // The complete allocation prefix is strictly increasing.
+            // Never reopen a drained group with a fresh partial sidecar.
+            if pending_group.is_some_and(|previous|previous>=group){
+                self.fenced=true;return Err(Error::Authentication);
+            }
+            self.flush_packed_group(pending,*pending_group)?;
             *pending_group=Some(group);
         }
         self.stage_inner(authority,graph,key,context,plain,Some(pending))
@@ -771,8 +789,10 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             for (&group,sidecar) in &self.sidecars{
                 writes.push((self.geometry.sidecar(group)?,sidecar));
             }
-            self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
-            for (location,_) in writes{self.device.invalidate_block(location);}
+            if !writes.is_empty(){
+                self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
+                for (location,_) in writes{self.device.invalidate_block(location);}
+            }
             self.device.flush().map_err(|_|Error::Authentication)
         })();
         if result.is_err(){self.fenced=true;}
@@ -1537,9 +1557,9 @@ mod tests {
             let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
             s.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),1,&content,60,0).unwrap().0
         };
-        // One free Packed group: two data records, tree, bitmap. Its
-        // sidecar is still staged separately before root publication.
-        assert_eq!(trace.batches,alloc::vec![alloc::vec![32,33,34,35],alloc::vec![61]]);
+        // One free Packed group: two data records, tree, bitmap and
+        // its complete sidecar share one pool-map publication.
+        assert_eq!(trace.batches,alloc::vec![alloc::vec![32,33,34,35,61]]);
         assert_eq!(trace.single,alloc::vec![1]);
         let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
         let graph=s.verify_current(&key,60).unwrap();

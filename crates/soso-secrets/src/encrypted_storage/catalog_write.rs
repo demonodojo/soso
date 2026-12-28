@@ -462,7 +462,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 kind:block::Kind::Tree},plain,&mut pending,&mut pending_group),&forbidden_groups)?;
         if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
         let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan,&mut pending,&mut pending_group)?;
-        if packed{self.flush_packed_payloads(&mut pending)?;}
+        if packed{self.flush_packed_group(&mut pending,pending_group)?;}
         {
             let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
             source(None,&mut scratch)?;
