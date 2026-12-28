@@ -920,19 +920,39 @@ impl<D: BlockDevice> RestrictedV12<D> {
         use crate::shared_policy::journal;
         let (old,current)=journal::recover(store,expected_volume)?;
         if old.revision!=expected_revision {return Err(FsError::Corrupt);}
-        for entry in current.entries() {
+        Self::update_authenticated_shared_policy_offline(dev,limit,current,next,|candidate|{
+            journal::publish(store,expected_volume,expected_revision,candidate,|_|Ok(()))?;
+            Ok(())
+        })
+    }
+
+    /// Trusted offline maintenance for independently authenticated
+    /// registry profiles. The caller must authenticate current and
+    /// successor, bind them to the actual volume and hold exclusive
+    /// filesystem, registry and authority leases. Publish must stage,
+    /// commit and recover the exact candidate before returning success.
+    /// No writable handle is returned on validation or publication error.
+    pub fn update_authenticated_shared_policy_offline(dev:D,limit:usize,
+        current:crate::shared_policy::SharedVolumePolicy,
+        next:&crate::shared_policy::SharedVolumePolicy,
+        publish:impl FnOnce(&crate::shared_policy::SharedVolumePolicy)->Result<(),FsError>)
+        ->Result<Self,FsError>{
+        if current.volume_id!=next.volume_id ||
+            current.revision.checked_add(1)!=Some(next.revision){
+            return Err(FsError::Corrupt);
+        }
+        for entry in current.entries(){
             let index=next.entries().binary_search_by_key(&entry.root_inode,|e|e.root_inode)
                 .map_err(|_|FsError::ReadOnly)?;
-            if next.entries()[index].owner_uid!=entry.owner_uid {return Err(FsError::ReadOnly);}
+            if next.entries()[index].owner_uid!=entry.owner_uid{return Err(FsError::ReadOnly);}
         }
         let mut mounted=Self::open_streaming(dev,limit)?;
         crate::permissions::restore_shared_policy(&mut mounted.0,current)?;
-        journal::publish(store,expected_volume,expected_revision,next,|candidate| {
-            // Validate actual committed contents, not a caller-provided
-            // usage estimate. No handle escapes if validation or publish fails.
-            mounted.0.shared_policy=None;
-            crate::permissions::restore_shared_policy(&mut mounted.0,candidate.clone())
-        })?;
+        // Validate real committed ownership, aliases and usage against
+        // the successor before allowing the independent publication.
+        mounted.0.shared_policy=None;
+        crate::permissions::restore_shared_policy(&mut mounted.0,next.clone())?;
+        publish(next)?;
         Ok(mounted)
     }
     /// Total and free 4 KiB blocks.
