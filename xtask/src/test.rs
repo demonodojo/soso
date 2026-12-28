@@ -7374,6 +7374,17 @@ pub fn run_storage_pool_nvme() {
         std::fs::write(&image, &recovered).unwrap();
         launch("verify", "soso-pool-test-only", 33, &format!("POOL_NVME_VERIFY_OK sector={bytes}"));
         assert_eq!(std::fs::read(&image).unwrap(), recovered);
+
+        // A separate blank fixture explicitly selects SOSPDY04, never
+        // interprets the previous legacy map as a dynamic pool.
+        let mut dynamic = raw.clone();
+        dynamic[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-DYNAMIC-v1"));
+        std::fs::write(&image, &dynamic).unwrap();
+        launch("dynamic", "soso-pool-test-only", 33, &format!("POOL_NVME_DYNAMIC_OK sector={bytes}"));
+        let after = std::fs::read(&image).unwrap();
+        assert_eq!(&after[..PAGE], &dynamic[..PAGE]);
+        assert_eq!(&after[POOL_END*PAGE..], &dynamic[POOL_END*PAGE..]);
+        assert_ne!(&after[PAGE..POOL_END*PAGE], &dynamic[PAGE..POOL_END*PAGE]);
     }
     println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
 }
