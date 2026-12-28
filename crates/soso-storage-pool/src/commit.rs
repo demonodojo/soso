@@ -6,6 +6,8 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use crate::{Allocator, Extent, VolumeId, image::{self, ImageError}};
 
+pub mod authenticated;
+
 pub const MARKER_BYTES: usize = 32;
 const MAGIC: &[u8; 8] = b"SOSPCK01";
 pub type Marker = [u8; MARKER_BYTES];
