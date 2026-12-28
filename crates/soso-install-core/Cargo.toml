@@ -1,0 +1,19 @@
+[package]
+name = "soso-install-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Instalación de soso con raíz v12 desde el live: plan, particiones, arranque, archivos y verificación, sobre un disco abstracto"
+
+[features]
+default = []
+std = ["sosofs/std"]
+
+[dependencies]
+block-dev = { path = "../block-dev" }
+espfat-core = { path = "../espfat-core" }
+gptdisk = { path = "../gptdisk" }
+sosofs = { path = "../sosofs" }
+sosomfs = { path = "../sosomfs" }
+soso-red-core = { path = "../soso-red-core" }
+soso-update-core = { path = "../soso-update-core", default-features = false, features = ["txn"] }

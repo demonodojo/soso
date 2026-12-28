@@ -11,6 +11,8 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+mod nuevo;
+
 pub const SECTOR: usize = 512;
 const ENTRADA: usize = 32;
 /// Marca de entrada de directorio borrada.

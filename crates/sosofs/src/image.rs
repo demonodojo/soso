@@ -264,3 +264,17 @@ impl<'d, D: BlockDevice> ImageWriter<'d, D> {
         Ok(FinishedImage { superblock, inodes: self.next_inode - 1, blocks_used: self.next_block })
     }
 }
+
+/// Read one file of a volume of either format, for the installer to carry
+/// over a setting of the installation it replaces. Offline: no permissions.
+pub fn read_config<D: BlockDevice>(mut dev: D, path: &str, max: usize) -> Result<Vec<u8>, crate::FsError> {
+    let mut head: Block = [0; BLOCK_SIZE];
+    dev.read_block(0, &mut head).map_err(|_| crate::FsError::Io)?;
+    let magic = if head.starts_with(&MAGIC_V12) { MAGIC_V12 } else { MAGIC };
+    let mut fs = crate::Sosofs::mount_format(dev, magic)?;
+    let ino = fs.resolve(path)?;
+    if fs.stat_inode(ino)?.size.get() > max as u64 {
+        return Err(crate::FsError::NoSpace);
+    }
+    fs.read_file(ino)
+}
