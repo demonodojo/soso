@@ -5,8 +5,6 @@
 //! The table owns the namespace and its exclusive volume leases.
 use super::*;
 
-pub const MAX_HANDLES:usize=64;
-
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct TaskOwner{
     pub pid:u64,
@@ -32,7 +30,7 @@ type HResult<T>=core::result::Result<T,HandleError>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind{File,Directory}
-struct Entry{serial:u64,path:String,kind:Kind,cursor:u64}
+struct Entry{serial:u64,path:String,kind:Kind,cursor:u64,dir_cursor:Option<String>}
 
 pub struct Table<'a>{
     namespace:Namespace<'a>,
@@ -48,7 +46,7 @@ impl<'a> Table<'a>{
     /// tokens across tables, and serials are never reused within a table.
     pub fn new(mut namespace:Namespace<'a>,owner:TaskOwner,limit:usize)->HResult<Self>{
         if !owner.valid(){return Err(HandleError::Owner);}
-        if limit==0 || limit>MAX_HANDLES{return Err(HandleError::Limit);}
+        if limit==0{return Err(HandleError::Limit);}
         namespace.ready()?;
         let mut session=[0;16];
         crate::random(&mut session).map_err(|e|HandleError::View(ViewError::Storage(e)))?;
@@ -98,7 +96,7 @@ impl<'a> Table<'a>{
         let serial=self.next;
         self.next=serial.checked_add(1).ok_or(HandleError::Limit)?;
         self.entries.try_reserve(1).map_err(|_|HandleError::Limit)?;
-        self.entries.push(Entry{serial,path,kind,cursor:0});
+        self.entries.push(Entry{serial,path,kind,cursor:0,dir_cursor:None});
         Ok(Handle{session:self.session,serial})
     }
     fn validate_path(path:&str)->HResult<()>{
@@ -116,7 +114,7 @@ impl<'a> Table<'a>{
             // file type, READ permission and the independent root pins.
             Kind::File=>self.namespace.read(path,0,&mut []).map(|_|()),
             // A directory handle supports listing AND relative lookup.
-            Kind::Directory=>self.namespace.list(path,MAX_DIR_ENTRIES).map(|_|()),
+            Kind::Directory=>self.namespace.listable_directory(path),
         };
         self.finish(result)?;
         self.insert(String::from(path),kind)
@@ -186,26 +184,27 @@ impl<'a> Table<'a>{
         Ok(offset)
     }
 
-    /// No cached plaintext directory listing survives a call. Names
-    /// are sorted by Namespace and immutable for the pinned generation.
-    /// On revocation even a previously enumerated entry cannot be read.
+    /// Keep only the last returned name, not a cached directory.
+    /// A sealed namespace makes the lexical cursor stable.
     pub fn read_dir(&mut self,owner:TaskOwner,handle:Handle)->HResult<Option<String>>{
         self.check(owner)?;
         let i=self.index(handle)?;
         self.kind(i,Kind::Directory)?;
-        let result=self.namespace.list(&self.entries[i].path,MAX_DIR_ENTRIES);
-        let names=self.finish(result)?;
-        let cursor=usize::try_from(self.entries[i].cursor).map_err(|_|HandleError::Limit)?;
-        if cursor>=names.len(){return Ok(None);}
-        let name=names.into_iter().nth(cursor).ok_or(HandleError::InvalidHandle)?;
-        self.entries[i].cursor+=1;
-        Ok(Some(name))
+        let result=self.namespace.next_name(&self.entries[i].path,self.entries[i].dir_cursor.as_deref());
+        let next=self.finish(result)?;
+        if let Some(name)=&next{
+            let mut cursor=String::new();
+            cursor.try_reserve_exact(name.len()).map_err(|_|HandleError::Limit)?;
+            cursor.push_str(name);
+            self.entries[i].dir_cursor=Some(cursor);
+        }
+        Ok(next)
     }
     pub fn rewind_dir(&mut self,owner:TaskOwner,handle:Handle)->HResult<()>{
         self.check(owner)?;
         let i=self.index(handle)?;
         self.kind(i,Kind::Directory)?;
-        self.entries[i].cursor=0;
+        self.entries[i].dir_cursor=None;
         Ok(())
     }
     /// Close does not depend on a functioning authority. Cleanup cannot
