@@ -129,7 +129,15 @@ fn read<S: Sectores>(vol: &mut Volumen<S>, name: &[u8; 8], ext: &[u8; 3], size: 
 
 fn clean<S: Sectores>(vol: &mut Volumen<S>) -> Result<(), &'static str> {
     let mut map = vec![0; vol.bytes_mapa()];
-    let changed = vol.sanear(&mut map).map_err(|_| "la partición de arranque está dañada")?;
+    let changed = vol.sanear(&mut map).map_err(|e| {
+        let name_ptr = core::ptr::addr_of!(espfat_core::SANEAR_LAST_NAME);
+        let name = unsafe { core::str::from_utf8_unchecked(&*name_ptr) };
+        crate::println!("V12_ESP_FAT_ERROR: {e:?} cluster={} dir={} name={:?}",
+            espfat_core::SANEAR_LAST_CLUSTER.load(core::sync::atomic::Ordering::Relaxed),
+            espfat_core::SANEAR_LAST_DIR.load(core::sync::atomic::Ordering::Relaxed),
+            name);
+        "la partición de arranque está dañada"
+    })?;
     if changed > 0 { crate::println!("V12_ESP_FAT_REPAIRED sectors={changed}"); }
     Ok(())
 }
