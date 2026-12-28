@@ -24,6 +24,14 @@ impl<L:BlockDevice,D:BlockDevice,A:MapAuthority> DataLog<L,D,A>{
     pub fn pin(&self)->Result<MapPin,CommitError>{self.log.pin()}
     pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{self.log.snapshot()}
     pub fn used_log_blocks(&self)->Result<u64,CommitError>{self.log.used_blocks()}
+    /// Shadow compaction of metadata only, retaining the exact same
+    /// exclusive data device. No mapped block is copied or reclaimed.
+    pub fn compact_into<T:BlockDevice>(self,target:T)->Result<(DataLog<T,D,A>,L),CommitError>{
+        self.check()?;
+        let Self{log,data}=self;
+        let (log,previous)=log.compact_into(target)?;
+        Ok((DataLog{log,data},previous))
+    }
     fn check(&self)->Result<(),CommitError>{
         self.log.pin()?;
         if self.data.block_count()!=self.log.active.total{return Err(CommitError::Geometry);}

@@ -139,6 +139,25 @@ impl<D:BlockDevice,A:MapAuthority> Log<D,A>{
     }
     pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{self.pin()?;Ok(self.active.snapshot())}
     pub fn used_blocks(&self)->Result<u64,CommitError>{self.pin()?;Ok(self.end)}
+    /// Compact onto a separately provisioned, blank, disjoint region.
+    /// Both regions must be covered by the same exclusive maintenance
+    /// lease. The old region is never written here. Both logs represent
+    /// the identical independently pinned map, so no NV advance occurs.
+    /// The caller must durably admit the new region before reclaiming
+    /// the old one; this primitive alone is not a location selector.
+    /// Consumes the session: an ambiguous failure requires reopening.
+    pub fn compact_into<T:BlockDevice>(self,mut target:T)->Result<(Log<T,A>,D),CommitError>{
+        let expected=self.pin()?;
+        let Self{dev,mut authority,active,map_capacity,..}=self;
+        let (start,blocks)=(active.start,active.total);
+        if authority.current()?!=expected{return Err(CommitError::Conflict);}
+        seed(&mut target,&mut authority,&active,map_capacity)?;
+        let replacement=Log::open(target,authority,expected.binding,start,blocks,map_capacity)?;
+        if replacement.pin()!=Ok(expected) || replacement.active.snapshot()!=active.snapshot(){
+            return Err(CommitError::Corrupt);
+        }
+        Ok((replacement,dev))
+    }
     /// Append the changed volume records only. The physical log space
     /// is the limit; the base is never overwritten. Until compaction is
     /// integrated the caller must provision a fresh log explicitly.

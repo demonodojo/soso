@@ -1325,6 +1325,50 @@ mod tests {
     }
 
     #[test]
+    fn incremental_data_log_shadow_compaction_keeps_exact_nv_and_data(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        let cap=image::MAX_IMAGE_BYTES;
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+        nv.pin=Some(pin);
+        let mut metadata=MemBlockDevice::new(8);
+        log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+        let data=MemBlockDevice::new(100);
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        let mut pin=pin;
+        for i in 0..3{
+            let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            a.allocate(1,i,1,1).unwrap();
+            pin=s.publish(pin,a,&[NewBlock{volume:1,logical:i,data:&[i as u8+1;DATA_BLOCK_BYTES]}]).unwrap();
+        }
+        assert_eq!(s.used_log_blocks().unwrap(),8);
+        let (metadata,data,nv)=s.into_parts();
+        let old_bytes=metadata.data().to_vec();
+        let s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        let (mut s,old)=s.compact_into(MemBlockDevice::new(8)).unwrap();
+        assert_eq!(old.data(),old_bytes.as_slice());
+        assert_eq!(s.pin().unwrap(),pin);
+        assert_eq!(s.used_log_blocks().unwrap(),2);
+        let mut out=[0;DATA_BLOCK_BYTES];
+        for i in 0..3{
+            s.read(1,i,&mut out).unwrap();assert_eq!(out,[i as u8+1;DATA_BLOCK_BYTES]);
+        }
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        a.allocate(1,3,1,1).unwrap();
+        let next=s.publish(pin,a,&[NewBlock{volume:1,logical:3,data:&[4;DATA_BLOCK_BYTES]}]).unwrap();
+        let (metadata,data,nv)=s.into_parts();
+        // An old bank is not a fallback for a newer independently
+        // selected generation, even though its previous prefix is valid.
+        assert!(log::Log::open(old,nv,MAP_BINDING,8,100,cap).is_err());
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        assert_eq!(s.pin().unwrap(),next);
+        s.read(1,3,&mut out).unwrap();assert_eq!(out,[4;DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
     fn incremental_data_log_rejects_full_log_before_writing_data(){
         use authenticated::delta::log::{self,data::DataLog};
         use block_dev::MemBlockDevice;
