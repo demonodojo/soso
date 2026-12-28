@@ -7,6 +7,30 @@ use alloc::vec::Vec;
 use core::cell::{Cell,RefCell};
 use block_dev::BlockError;
 
+/// Independent physical geometry of a rotating incremental pool.
+/// The two bank ranges may differ in size; all coordinates are 4 KiB
+/// blocks on the same independently identified namespace.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct IncrementalGeometry{
+    device_blocks:u64,banks:[(u64,u64);2],data:(u64,u64),
+}
+impl IncrementalGeometry{
+    pub fn new(device_blocks:u64,banks:[(u64,u64);2],data:(u64,u64))->Result<Self,CommitError>{
+        if banks.iter().any(|&(_,n)|n<2){return Err(CommitError::Geometry);}
+        let ranges=[banks[0],banks[1],data];
+        for (i,&(s,n)) in ranges.iter().enumerate(){
+            let end=s.checked_add(n).ok_or(CommitError::Geometry)?;
+            if n==0 || end>device_blocks || ranges[..i].iter().any(|&(p,m)|s<p+m && p<end){
+                return Err(CommitError::Geometry);
+            }
+        }
+        Ok(Self{device_blocks,banks,data})
+    }
+    pub fn data_start(self)->u64{self.data.0}
+    pub fn data_blocks(self)->u64{self.data.1}
+    pub fn device_blocks(self)->u64{self.device_blocks}
+    pub fn ranges(self)->[(u64,u64);3]{[self.banks[0],self.banks[1],self.data]}
+}
 pub struct DeviceLease<'d,D>{dev:RefCell<&'d mut D>,blocks:u64,failed:Cell<bool>}
 pub struct Region<'a,'d,D>{lease:&'a DeviceLease<'d,D>,start:u64,end:u64,absolute:bool}
 impl<'d,D:BlockDevice> DeviceLease<'d,D>{
@@ -14,6 +38,32 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
         if expected_blocks==0 || dev.block_count()!=expected_blocks{return Err(CommitError::Geometry);}
         dev.invalidate_all();
         Ok(Self{dev:RefCell::new(dev),blocks:expected_blocks,failed:Cell::new(false)})
+    }
+    /// One exclusive split for both metadata banks, local-coordinate
+    /// data, checkpoint slots and optional migration source regions.
+    /// No raw parent handle is returned. Every region shares fencing.
+    pub fn split_incremental(&mut self,geometry:IncrementalGeometry,extra:&[(u64,u64)])
+        ->Result<([Region<'_,'d,D>;2],Region<'_,'d,D>,Vec<Region<'_,'d,D>>),CommitError>{
+        if self.failed.get(){return Err(CommitError::Poisoned);}
+        if geometry.device_blocks!=self.blocks{return Err(CommitError::Geometry);}
+        let fixed=geometry.ranges();
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(extra.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for &(s,n) in extra{
+            let end=s.checked_add(n).ok_or(CommitError::Geometry)?;
+            if n==0 || end>self.blocks ||
+                fixed.iter().any(|&(p,m)|s<p+m && p<end) ||
+                ranges.iter().any(|&(p,e)|s<e && p<end){
+                return Err(CommitError::Geometry);
+            }
+            ranges.push((s,end));
+        }
+        let local=|s:u64,e:u64|Region{lease:&*self,start:s,end:e,absolute:false};
+        let bank=|i:usize|local(fixed[i].0,fixed[i].0+fixed[i].1);
+        let mut views=Vec::new();
+        views.try_reserve_exact(ranges.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for (s,e) in ranges{views.push(local(s,e));}
+        Ok(([bank(0),bank(1)],local(fixed[2].0,fixed[2].0+fixed[2].1),views))
     }
     /// The pool view uses absolute block coordinates; the remaining
     /// views use local coordinates (including two-block NV slots).

@@ -6,9 +6,22 @@
 //! of the same physical extents.
 use super::*;
 use crate::pool_records::{Records,Selected};
-use soso_storage_pool::{device::Geometry,commit::authenticated::classified::RegistryPool};
+use soso_storage_pool::{device::{Geometry,lease::IncrementalGeometry},commit::authenticated::classified::RegistryPool};
 
-pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool,geometry:Geometry}
+#[derive(Clone,Copy)]
+enum Placement{Legacy(Geometry),Incremental(IncrementalGeometry)}
+impl Placement{
+    fn data_start(self)->u64{match self{Self::Legacy(g)=>g.data_start(),Self::Incremental(g)=>g.data_start()}}
+    fn data_blocks(self)->u64{match self{Self::Legacy(g)=>g.data_blocks(),Self::Incremental(g)=>g.data_blocks()}}
+    fn overlaps(self,start:u64,end:u64)->bool{
+        match self{
+            Self::Legacy(g)=>{let r=g.region();start<r.end && r.start<end},
+            Self::Incremental(g)=>g.ranges().iter().any(|&(s,n)|start<s+n && s<end),
+        }
+    }
+}
+
+pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool,geometry:Placement}
 impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
     /// Same independently authenticated physical coordinate space for
     /// both pools. Geometry must be the full provisioned geometry of the
@@ -21,7 +34,16 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
             (region.start<end && reservations.start<region.end){
             return Err(Error::InvalidContext);
         }
-        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry})
+        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry:Placement::Legacy(geometry)})
+    }
+    pub fn new_incremental(journal:nv_checkpoint::Journal<'a,N,S>,pool_binding:[u8;32],
+        reservations:Pool,geometry:IncrementalGeometry)->Result<Self,Error>{
+        let end=reservations.end()?;
+        let placement=Placement::Incremental(geometry);
+        if geometry.device_blocks()!=reservations.device_blocks || placement.overlaps(reservations.start,end){
+            return Err(Error::InvalidContext);
+        }
+        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry:placement})
     }
     fn check_geometry(&self,pool:&impl RegistryPool)->Result<(),Error>{
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
@@ -61,10 +83,9 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         let old=self.records.legacy_checkpoint()?;
         if old.revision!=expected_revision{return Err(Error::Authentication);}
         let loc=external::located_region(arena,&old)?;
-        let region=self.geometry.region();
         if loc.pool()!=self.reservations || loc.quota_volume().is_some() ||
-            source.location()!=Some(loc) || (loc.start()<region.end &&
-                region.start<loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?){
+            source.location()!=Some(loc) || self.geometry.overlaps(loc.start(),
+                loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?){
             return Err(Error::Authentication);
         }
         let bytes=external::recover(source,&old)?;
