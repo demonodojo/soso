@@ -157,6 +157,36 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
     if book.regions.len()!=capacity || book.regions.capacity()<=capacity{
         return Err("mmap admitted growth preserves entries");
     }
+
+    // Overlapping regions are legal (the last region wins). A protection
+    // edit may split MORE than two entries; charge the exact worst growth.
+    let base=soso_abi::MMAP_BASE;
+    let mut book=MmapBook{regions:Vec::new(),next:base,revision:0};
+    book.reserve_regions(3,1).map_err(|_|"mmap split fixture reserve")?;
+    for inode in [1,2,3]{
+        book.regions.push(MmapRegion{virt_start:base,len:3*4096,inode,file_offset:4096,
+            file_len:4*4096,writable:true,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:false});
+    }
+    let extra=mmap::edit_growth(&book.regions,base+4096,4096,true).ok_or("mmap split growth")?;
+    if extra!=6{return Err("mmap split underestimated overlap");}
+    if book.reserve_regions(extra,0)!=Err(-soso_abi::ENOMEM) || book.regions.len()!=3{
+        return Err("mmap split denial");
+    }
+    book.reserve_regions(extra,1).map_err(|_|"mmap split admission")?;
+    let allocated=book.regions.capacity();
+    if !mmap::split_prot(&mut book.regions,base+4096,4096,false,false,false) ||
+        book.regions.len()!=9 || book.regions.capacity()!=allocated{
+        return Err("mmap split allocation");
+    }
+    let selected=mmap::find_region(&book.regions,base+4096).ok_or("mmap overlap lost")?;
+    if selected.inode!=3 || selected.writable || selected.file_offset!=8192{
+        return Err("mmap overlap semantics");
+    }
+    if mmap::edit_growth(&book.regions,base,3*4096,false)!=Some(0) ||
+        !mmap::remove_region(&mut book.regions,base,3*4096) ||
+        !book.regions.is_empty() || book.regions.capacity()!=allocated{
+        return Err("mmap full removal must not grow");
+    }
     Ok(())
 }
 
