@@ -256,6 +256,7 @@ struct AddrSpaceInner {
     linux_abi: AtomicBool,
     v12_executable: AtomicBool,
     elf_tls: Mutex<Option<super::elf::tls::Layout>>,
+    tls_metadata_pages:AtomicU64,
     runtime_libraries: Mutex<super::elf::RuntimeLibraries>,
 }
 
@@ -409,6 +410,7 @@ impl AddrSpace {
                 linux_abi: AtomicBool::new(false),
                 v12_executable: AtomicBool::new(false),
                 elf_tls: Mutex::new(None),
+                tls_metadata_pages:AtomicU64::new(0),
                 runtime_libraries: Mutex::new(super::elf::RuntimeLibraries::new()),
                 paginas: AtomicU64::new(0),
             }),
@@ -446,18 +448,29 @@ impl AddrSpace {
         let mut state = self.inner.elf_tls.lock();
         if state.is_some() { return None; }
         *state = Some(layout);
-        state.as_mut()?.allocate(self)
+        let layout=state.as_mut()?;
+        let result=layout.allocate(self);
+        self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
+        result
     }
 
-    pub fn new_thread_tls(&self, inherited: u64) -> Option<u64> {
-        self.new_thread_tls_budgeted(inherited,u64::MAX)
-    }
-
-    pub(super) fn new_thread_tls_budgeted(&self,inherited:u64,available:u64)->Option<u64>{
+    pub(super) fn new_thread_tls_budgeted(&self,tid:u64,inherited:u64,available:u64)->Option<u64>{
         let mut state=self.inner.elf_tls.lock();
         match state.as_mut(){
-            Some(layout)=>layout.allocate_budgeted(self,available),
+            Some(layout)=>{
+                let result=layout.allocate_thread(self,tid,available);
+                self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
+                result
+            },
             None=>Some(inherited),
+        }
+    }
+
+    pub(super) fn release_thread_tls(&self,tid:u64){
+        let mut state=self.inner.elf_tls.lock();
+        if let Some(layout)=state.as_mut(){
+            layout.release_thread(self,tid);
+            self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
         }
     }
 
@@ -552,6 +565,7 @@ impl AddrSpace {
     pub(super) fn accounted_pages(&self)->u64{
         self.paginas().saturating_add(self.inner.mmap_pages.load(Ordering::Acquire))
             .saturating_add(self.inner.table_pages.load(Ordering::Acquire))
+            .saturating_add(self.inner.tls_metadata_pages.load(Ordering::Acquire))
     }
 
     /// Exact additional frames for a missing leaf, under page_tables lock.

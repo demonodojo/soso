@@ -1254,7 +1254,9 @@ fn finish_death_locked(procs: &mut Vec<Process>, idx: usize, code: u8) {
     syscall::soltar_fds(&mut procs[idx].fds, pid);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
-        // Un hilo no se espera: se retira y suelta su referencia al espacio.
+        // The task is no longer executing. Kernel-owned TLS may now
+        // enter deferred retirement, independently of the user's FS base.
+        if let Some(space)=procs[idx].space.as_ref(){space.release_thread_tls(pid);}
         procs.remove(idx);
         retire_v12_overlay_if_last(procs,overlay_namespace);
         return;
@@ -3400,7 +3402,7 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
         // Charge the actual TLS payload and missing tables instead of
         // requiring the former worst-case 257 pages for every thread.
         let available=memoria_disponible(&procs,contenedor,mem_tope,None);
-        let tls_base=space.new_thread_tls_budgeted(tls_base,available).ok_or(-abi::ENOMEM)?;
+        let tls_base=space.new_thread_tls_budgeted(tid,tls_base,available).ok_or(-abi::ENOMEM)?;
         recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
         let presupuesto = procs.iter().find(|p| p.pid == parent)
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
@@ -3562,22 +3564,17 @@ pub fn exit_current(code: u8) -> ! {
             // Clear a Linux TID while the page tables are protected by PROCS.
             let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
                 sp.write_user(join_uaddr,&0u32.to_le_bytes()).is_some());
+            // Complete the native join store before detaching its TLS.
+            let joined=!linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
+                sp.write_user(join_uaddr,&1u32.to_le_bytes()).is_some());
+            if let Some(space)=procs[idx].space.as_ref(){space.release_thread_tls(pid);}
             syscall::soltar_fds(&mut procs[idx].fds, pid);
             space = procs.remove(idx).space;
             retire_v12_overlay_if_last(&procs,overlay_namespace);
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
-            if cleared {
+            if cleared || joined {
                 if let Some(pml4)=join_pml4{futex::wake(pml4,join_uaddr,1);}
-            } else if !linux && join_uaddr != 0 {
-                if let Some(ref sp) = space {
-                    let one = 1u32.to_le_bytes();
-                    if sp.write_user(join_uaddr, &one).is_some() {
-                        if let Some(pml4) = join_pml4 {
-                            futex::wake(pml4, join_uaddr, 1);
-                        }
-                    }
-                }
             }
             drop(space);
             schedule();
