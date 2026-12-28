@@ -1995,6 +1995,154 @@ mod tests {
     }
 
     #[test]
+    fn catalog_overlay_nested_copy_up_and_sparse_partial_writes_keep_unaffected_extents(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(17,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(18,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let file=layout::InodePermissions{mode:0o640,..p};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let a={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"a",p,1,128,0).unwrap().0
+        };
+        let b={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,a,"b",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,b,"file",file,1,
+                &alloc::vec![3u8;3*BLOCK_SIZE],128,0).unwrap();
+        }
+        let lower_original=lower.clone();
+        let lower_pin=la.current().unwrap();
+        let old=ua.current().unwrap();
+        let original=upper.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                // No parent or inode may become durable if capacity fails.
+                assert!(s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"AB",2,128,96).is_err());
+            }
+            assert_eq!(upper.data(),original.data());
+            assert_eq!(ua.current().unwrap(),old);
+            let ino={
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let (ino,pin)=s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"AB",2,128,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+                ino
+            };
+            let retained;
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.next_inode(),Some(ino+1));
+                retained=g.references().values().find(|c|c.kind==block::Kind::Data &&
+                    c.owner==ino && c.record.logical==2).unwrap().record;
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,BLOCK_SIZE as u64-2,&mut out).unwrap(),4);
+                assert_eq!(out,[3,b'A',b'B',3]);
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"XY",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&retained.physical).unwrap().record,retained);
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,BLOCK_SIZE as u64-2,&mut out).unwrap(),4);
+                assert_eq!(out,[3,b'X',b'Y',3]);
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    8*BLOCK_SIZE as u64+2,b"Z",4,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&retained.physical).unwrap().record,retained);
+                assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),4);
+                let mut out=[9;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,7*BLOCK_SIZE as u64,&mut out).unwrap(),4);
+                assert_eq!(out,[0;4]);
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,8*BLOCK_SIZE as u64,&mut out).unwrap(),3);
+                assert_eq!(out,[0,0,b'Z',0]);
+                let pin=ua.current().unwrap();
+                assert_eq!(s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    u64::MAX,b"",4,128,0).unwrap(),pin);
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_create_file(&mut ua,&uk,&mut lv,id,scope,"/a/b/new",0o666,0o027,
+                    b"new",5,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+                let stat=uv.stat("/a/b/new").unwrap();
+                assert_eq!(stat.permissions,layout::InodePermissions{uid:1000,gid:100,mode:0o640});
+                assert_eq!(uv.stat("/a/b").unwrap().permissions,p);
+                assert_eq!(uv.stat("/missing"),Err(ViewError::NotFound));
+            }
+        }
+        assert_eq!(lower.data(),lower_original.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_directory_materialization_denial_is_atomic(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(19,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(20,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let a={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"a",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,a,"denied",
+                layout::InodePermissions{uid:2000,gid:200,mode:0o700},1,128,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let original=upper.clone();
+        let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+        let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_materialize_directory(&mut ua,&uk,&mut lv,id,scope,
+                "/a/denied",2,128,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let (_,pin)=s.overlay_materialize_directory(&mut ua,&uk,&mut lv,id,scope,
+                "/a",2,128,0).unwrap();
+            assert_eq!(pin.generation,old.generation+1);
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+        assert_eq!(uv.stat("/a").unwrap().permissions,p);
+        assert_eq!(uv.stat("/a/denied"),Err(ViewError::NotFound));
+        assert!(uv.list("/a",0).unwrap().is_empty());
+    }
+
+    #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
