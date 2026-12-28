@@ -209,6 +209,89 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         }
         Ok((ino,stat))
     }
+    // Inode anchors are private to the sealed direct-volume adapter.
+    // Never admit a caller-supplied inode. The original lookup proves
+    // scope; subsequent relative traversal uses only verified dirents.
+    fn direct_anchor(&mut self,path:&str,directory:bool)->Result<Option<u64>>{
+        if !self.mounts.is_empty(){return Ok(None);}
+        let result=(||{
+            let (ino,stat)=self.resolve(path)?;
+            self.anchor_access(stat,directory)?;
+            Ok(Some(ino))
+        })();
+        self.finish(result)
+    }
+    fn anchor_access(&self,stat:Stat,directory:bool)->Result<()>{
+        if directory{
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
+                return Err(ViewError::Denied);
+            }
+        }else{
+            if stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
+            if !permissions::permits(self.identity,stat.permissions,Access::READ){
+                return Err(ViewError::Denied);
+            }
+        }
+        Ok(())
+    }
+    fn direct_relative(&mut self,mut ino:u64,relative:&str,directory:bool)->Result<u64>{
+        let result=(||{
+            self.check()?;
+            if !self.mounts.is_empty() || relative.is_empty() || relative.len()>MAX_PATH_BYTES{
+                return Err(ViewError::InvalidPath);
+            }
+            let mut stat=self.inode(ino)?;
+            for part in relative.split('/'){
+                if part.is_empty() || part=="." || part==".." || part==".socker-ocultos"
+                    || part.len()>layout::NAME_MAX || part.as_bytes().contains(&0){
+                    return Err(ViewError::InvalidPath);
+                }
+                if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+                if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                    return Err(ViewError::Denied);
+                }
+                let mut found=None;
+                self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
+                    if name==part.as_bytes(){found=Some(child);return Ok(false);}
+                    Ok(true)
+                })?;
+                ino=found.ok_or(ViewError::NotFound)?;
+                if ino==0{return Err(ViewError::Whiteout);}
+                stat=self.inode(ino)?;
+                if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+            }
+            self.anchor_access(stat,directory)?;
+            Ok(ino)
+        })();
+        self.finish(result)
+    }
+    fn direct_stat(&mut self,ino:u64)->Result<Stat>{
+        let result=(||{self.check()?;self.inode(ino)})();
+        self.finish(result)
+    }
+    fn direct_read(&mut self,ino:u64,offset:u64,out:&mut [u8])->Result<usize>{
+        out.fill(0);
+        let result=(||{
+            self.check()?;
+            let stat=self.inode(ino)?;
+            self.anchor_access(stat,false)?;
+            Ok(self.storage.read_catalog_file(self.authority,&self.graph,self.key,ino,offset,out)?)
+        })();
+        let result=self.finish(result);
+        if result.is_err(){out.fill(0);}
+        result
+    }
+    fn direct_next(&mut self,ino:u64,after:Option<&str>)->Result<Option<(String,bool)>>{
+        let result=(||{
+            self.check()?;
+            let stat=self.inode(ino)?;
+            self.anchor_access(stat,true)?;
+            self.next_inode_entry(ino,after)
+        })();
+        self.finish(result)
+    }
+
     fn finish<T>(&mut self,result:Result<T>)->Result<T>{
         if matches!(&result,Err(ViewError::Storage(_))){self.storage.fenced=true;return result;}
         self.check()?;
@@ -335,6 +418,12 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
             if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
                 return Err(ViewError::Denied);
             }
+            self.next_inode_entry(ino,after)
+        })();
+        self.finish(result)
+    }
+
+    fn next_inode_entry(&mut self,ino:u64,after:Option<&str>)->Result<Option<(String,bool)>>{
             let mut best:Option<(String,bool)>=None;
             self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
                 let name=core::str::from_utf8(name).map_err(|_|Error::InvalidEnvelope)?;
@@ -349,8 +438,6 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
                 Ok(true)
             })?;
             Ok(best)
-        })();
-        self.finish(result)
     }
 
     pub fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
