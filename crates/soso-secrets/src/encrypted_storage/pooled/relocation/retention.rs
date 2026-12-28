@@ -7,6 +7,8 @@ const MAGIC:&[u8;8]=b"SOSOOR01";
 const BYTES:usize=248;
 mod receipt;
 pub use receipt::{RestoreReceipt,RestoreOutcome};
+#[cfg(feature="a2-rollback")]
+pub mod a2;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct RetainedRoot{
