@@ -7,7 +7,7 @@
 
 use super::addrspace::{BRK_MAX, USER_MAX};
 use super::pipe;
-use super::{Context, Fd, MAX_FDS, State};
+use super::{Context, Fd, FD_NUMBER_BOUND, State};
 use crate::arch::gdt;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -527,10 +527,10 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_OPEN => {
             // glibc `close` es la syscall 3 de Linux. Aquí el 3 es
             // `open` (puntero, longitud, flags). Un descriptor cabe
-            // en `MAX_FDS`; una ruta no vive en esas direcciones.
+            // bajo el rango de direcciones nativas de código/usuario.
             // Sin esto, cerrar el objeto recién creado se leía como
             // `open` y `user_str` respondía ENAMETOOLONG.
-            if a1 < MAX_FDS as u64 {
+            if a1 < FD_NUMBER_BOUND as u64 {
                 sys_close(a1)
             } else {
                 sys_open(a1, a2, a3)
@@ -1160,21 +1160,13 @@ fn with_fd<R>(fd: u64, f: impl FnOnce(&mut Fd) -> Result<R, i64>) -> Result<R, i
     })
 }
 
-fn alloc_fd(p: &mut super::Process, fd: Fd) -> Result<u64, i64> {
-    match p.fds.iter().position(|s| s.is_none()) {
-        Some(i) => {
-            p.fds[i] = Some(fd);
-            p.fds.set_legacy_cloexec(i, false);
-            Ok(i as u64)
-        }
-        None if p.fds.len() < MAX_FDS => {
-            let index = p.fds.len();
-            p.fds.push(Some(fd));
-            p.fds.set_legacy_cloexec(index, false);
-            Ok(index as u64)
-        }
-        None => Err(-abi::EMFILE),
-    }
+fn alloc_fd(p:&mut super::Process,fd:Fd)->Result<u64,i64>{
+    let limit=p.fds.limit();
+    let index=p.fds.iter().take(limit).position(|s|s.is_none()).unwrap_or(p.fds.len());
+    p.fds.reserve_through(index.checked_add(1).ok_or(-abi::EMFILE)?)?;
+    if index==p.fds.len(){p.fds.push(Some(fd));}else{p.fds[index]=Some(fd);}
+    p.fds.set_legacy_cloexec(index,false);
+    Ok(index as u64)
 }
 
 pub(crate) fn alloc_fd_for_process(p: &mut super::Process, fd: Fd) -> Option<u64> {
@@ -1384,6 +1376,8 @@ impl ChildStdio {
         Ok(())
     }
 
+    pub(crate) fn slot_count(&self)->usize{self.fds.len()}
+
     pub fn into_fds(mut self) -> alloc::vec::Vec<Option<Fd>> {
         self.committed = true;
         self.taken.clear();
@@ -1411,9 +1405,12 @@ impl Drop for ChildStdio {
                     continue;
                 };
                 if parent_slot >= p.fds.len() {
-                    while p.fds.len() <= parent_slot {
-                        p.fds.push(None);
+                    if p.fds.reserve_storage(parent_slot+1).is_err(){
+                        let cuota=alloc::sync::Arc::new((p.disco_tope_bytes,p.raiz.clone()));
+                        defer_exec_close(p,fd,&cuota);
+                        continue;
                     }
+                    p.fds.resize_with(parent_slot+1,||None);
                 }
                 // A sibling may have reused the slot while spawn was in
                 // progress. Do not overwrite that descriptor or its flags.
@@ -1688,6 +1685,7 @@ pub(super) fn defer_exec_close(p: &super::Process, fd: Fd, cuota: &alloc::sync::
 
 // Only sockets without file publication use the no-quota queue path.
 fn aplazar_cierre(fd: Fd, pid: u64) { queue_fd_close(fd, pid, None); }
+pub(super) fn defer_uninstalled_tcp(slot:usize,pid:u64){aplazar_cierre(Fd::Tcp{slot},pid);}
 
 fn queue_fd_close(fd: Fd, owner_pid: u64, cuota: Option<alloc::sync::Arc<CuotaDisco>>) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -2356,13 +2354,9 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloe
                 || space.id() != owner.epoch || p.credentials != credentials {
                 return Err(-abi::EACCES);
             }
-            let slot = if let Some(i) = p.fds.iter().position(|f| f.is_none()) {
-                i
-            } else {
-                if p.fds.len() >= MAX_FDS { return Err(-abi::EMFILE); }
-                p.fds.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
-                p.fds.len()
-            };
+            let slot=p.fds.iter().take(p.fds.limit()).position(|f|f.is_none())
+                .unwrap_or(p.fds.len());
+            p.fds.reserve_through(slot.checked_add(1).ok_or(-abi::EMFILE)?)?;
             let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope, nofollow)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
             if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
@@ -2379,9 +2373,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
     // Reject an already-full table before allocating cache data, copying up
     // a layer or publishing a create. Final FD admission remains authoritative;
     // a concurrent thread may still consume the last slot after this check.
-    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
-        return Err(-abi::EMFILE);
-    }
+    super::with_current(|p|p.fds.reserve_free(1))?;
     if super::v12_io::reserved(raw) {
         // A reserved v12 path must never fall back to legacy VFS, even if
         // routing could not supply an authenticated request.
@@ -3410,9 +3402,7 @@ fn user_read_u64(addr: u64) -> Result<u64, i64> {
 
 fn sys_pipe() -> Result<u64, i64> {
     super::with_current(|p| {
-        let available = p.fds.iter().filter(|s| s.is_none()).count()
-            + MAX_FDS.saturating_sub(p.fds.len());
-        if available < 2 { return Err(-abi::EMFILE); }
+        p.fds.reserve_free(2)?;
         let id = pipe::alloc_pipe(p.contenedor)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
@@ -4917,9 +4907,7 @@ fn sys_tcp_accept(f: &mut SyscallFrame, listener_fd: u64, timeout_ms: u64, flags
             _ => return Err(-abi::EBADF),
         })
     })?;
-    if super::with_current(|p| p.fds.len() >= MAX_FDS && p.fds.iter().all(|fd| fd.is_some())) {
-        return Err(-abi::EMFILE);
-    }
+    super::with_current(|p|p.fds.reserve_free(1))?;
     match crate::net::tcp_accept_wake(listener_slot, super::current_pid()) {
         Ok(None) => return Ok(listener_fd),
         Ok(Some(server_slot)) => {
@@ -5696,18 +5684,14 @@ fn sys_dup(oldfd: u64) -> Result<u64, i64> {
         }
         // Hueco antes de copiar: `clone_fd` sube contadores (tuberías,
         // sockets) que un `EMFILE` posterior dejaría colgando.
-        if p.fds.iter().all(|s| s.is_some()) && p.fds.len() >= MAX_FDS {
-            return Err(-abi::EMFILE);
-        }
-        let copia = clone_fd(old);
+        p.fds.reserve_free(1)?;
+        let copia=clone_fd(p.fds.get(oldfd as usize).and_then(|s|s.as_ref()).ok_or(-abi::EBADF)?);
         alloc_fd(p, copia)
     })
 }
 
 fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
-    if newfd >= MAX_FDS as u64 {
-        return Err(-abi::EBADF);
-    }
+    if newfd >= FD_NUMBER_BOUND as u64 {return Err(-abi::EBADF);}
     // Cuota C4: conservar el volcado de ficheros bajo PROCS, pero los
     // sockets y el maestro PTY tienen cierres que toman NET/PROCS.
     let cuota = cuota_syscall();
@@ -5729,9 +5713,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // dup2(fd, fd) must not close, publish or clone the descriptor.
         if oldfd == newfd { return Ok((newfd, None)); }
-        while p.fds.len() <= newfd as usize {
-            p.fds.push(None);
-        }
+        if newfd>=p.fds.limit() as u64{return Err(-abi::EBADF);}
+        p.fds.reserve_through(newfd as usize+1)?;
+        if p.fds.len()<=newfd as usize{p.fds.resize_with(newfd as usize+1,||None);}
         let mut close_outside = None;
         if let Some(prev) = p.fds.get_mut(newfd as usize).and_then(|s| s.take()) {
             match prev {
@@ -6640,7 +6624,7 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
     if cmd == 0 || cmd == 1030 {
         return super::with_current(|p| {
             let old = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
-            if arg >= MAX_FDS as u64 { return Err(-abi::EINVAL); }
+            if arg >= p.fds.limit() as u64 { return Err(-abi::EINVAL); }
             let Fd::V12Read { lease, pos, .. } = old else {
                 // Buffered writers share the cursor and cached inode. Other
                 // legacy file cursors and stream/PTY ownership are not ready.
@@ -6655,12 +6639,9 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
                 let start = arg as usize;
                 let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
                     .unwrap_or(p.fds.len().max(start));
-                if index >= MAX_FDS { return Err(-abi::EMFILE); }
+                if index >= p.fds.limit() { return Err(-abi::EMFILE); }
                 // Reserve before cloning: clone_fd bumps pipe/socket counts.
-                if index >= p.fds.len() {
-                    let extra = index + 1 - p.fds.len();
-                    p.fds.try_reserve(extra).map_err(|_| -abi::ENOMEM)?;
-                }
+                p.fds.reserve_through(index+1)?;
                 let copia = clone_fd(p.fds[fd as usize].as_ref().ok_or(-abi::EBADF)?);
                 if index >= p.fds.len() { p.fds.resize_with(index + 1, || None); }
                 p.fds[index] = Some(copia);
@@ -6673,13 +6654,10 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
             let start = arg as usize;
             let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
                 .unwrap_or(p.fds.len().max(start));
-            if index >= MAX_FDS { return Err(-abi::EMFILE); }
+            if index >= p.fds.limit() { return Err(-abi::EMFILE); }
             let duplicate = Fd::V12Read { lease: lease.clone(), pos: pos.clone(), cloexec: cmd == 1030 };
-            if index >= p.fds.len() {
-                let extra = index + 1 - p.fds.len();
-                p.fds.try_reserve(extra).map_err(|_| -abi::ENOMEM)?;
-                p.fds.resize_with(index + 1, || None);
-            }
+            p.fds.reserve_through(index+1)?;
+            if index>=p.fds.len(){p.fds.resize_with(index+1,||None);}
             p.fds[index] = Some(duplicate);
             p.fds.set_legacy_cloexec(index, false);
             Ok(index as u64)
