@@ -141,7 +141,7 @@ fn temporary_image(dir:&Path,kind:&str,blocks:u64)->Result<(Temp,Image)>{
     }
 }
 
-fn scratch_image(source:&mut Image,default_dir:&Path,limit:usize)->Result<(Temp,Image)>{
+fn scratch_image<D:BlockDevice>(source:&mut D,default_dir:&Path,limit:usize)->Result<(Temp,Image)>{
     let geometry=scratch_geometry(source,limit).map_err(fs_error)?;
     let dir=std::env::var_os("SOSO_MIGRATION_SCRATCH_DIR").map(PathBuf::from);
     temporary_image(dir.as_deref().unwrap_or(default_dir),"scratch",geometry.required_blocks())
