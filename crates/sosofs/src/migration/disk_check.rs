@@ -312,3 +312,79 @@ pub fn check_v12_on_disk<D:BlockDevice,W:BlockDevice>(
     }
     Ok(report)
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use block_dev::MemBlockDevice;
+
+    #[test]
+    fn reverse_index_sparse_inodes_multiple_pages_and_reuse(){
+        let count=INDEX_PER_PAGE*2+3;
+        let index=ReverseIndex{base:1,count};
+        let mut work=MemBlockDevice::new(index.base+index.pages());
+        work.data_mut().fill(0xa5);
+        // Keep the claims bitmap independent from the reverse index.
+        index.initialize(&mut work).unwrap();
+        assert_eq!(&work.data()[..BLOCK_SIZE],&[0xa5;BLOCK_SIZE]);
+        let id=|i:usize| ROOT_INODE+i as u64*1_000_003;
+        for i in 0..count{
+            index.write(&mut work,i,ReverseRecord{ino:id(i),parent:0,refs:0,
+                dir:i<count-1,state:0}).unwrap();
+        }
+        // Parents have larger inode numbers than children: this forces
+        // a long first traversal, not merely already verified parents.
+        for i in 1..count-2{index.reference(&mut work,id(i),id(i+1)).unwrap();}
+        index.reference(&mut work,id(count-2),ROOT_INODE).unwrap();
+        index.reference(&mut work,id(count-1),id(1)).unwrap();
+        index.reference(&mut work,id(count-1),id(count-2)).unwrap();
+        assert!(index.find(&mut work,ROOT_INODE+1).is_err());
+        index.verify_dirs(&mut work).unwrap();
+        for i in 0..count-1{assert_eq!(index.find(&mut work,id(i)).unwrap().1.state,2);}
+        assert_eq!(index.find(&mut work,id(count-1)).unwrap().1.refs,2);
+        // A second initialization must not inherit previous references,
+        // states or CRCs from scratch reused by another verification.
+        index.initialize(&mut work).unwrap();
+        assert!(index.find(&mut work,id(1)).is_err());
+        assert_eq!(&work.data()[..BLOCK_SIZE],&[0xa5;BLOCK_SIZE]);
+    }
+
+    #[test]
+    fn reverse_index_refuses_cycles_aliases_missing_children_and_corruption(){
+        let index=ReverseIndex{base:1,count:4};
+        let mut short=MemBlockDevice::new(1);
+        assert!(matches!(index.initialize(&mut short),Err(FsError::NoSpace)));
+        let mut work=MemBlockDevice::new(2);
+        let reset=|work:&mut MemBlockDevice|{
+            index.initialize(work).unwrap();
+            for i in 0..4{
+                index.write(work,i,ReverseRecord{ino:ROOT_INODE+i as u64,parent:0,refs:0,
+                    dir:i<3,state:0}).unwrap();
+            }
+        };
+        let a=ROOT_INODE+1;let b=ROOT_INODE+2;let file=ROOT_INODE+3;
+        reset(&mut work);
+        assert!(index.reference(&mut work,ROOT_INODE,a).is_err());
+        assert!(index.reference(&mut work,a,file).is_err());
+        assert!(index.reference(&mut work,file+1,a).is_err());
+        index.reference(&mut work,a,b).unwrap();
+        index.reference(&mut work,b,a).unwrap();
+        assert!(index.verify_dirs(&mut work).is_err());
+        reset(&mut work);
+        index.reference(&mut work,a,ROOT_INODE).unwrap();
+        assert!(index.reference(&mut work,a,b).is_err());
+        // Unreachable directory is not accepted.
+        assert!(index.verify_dirs(&mut work).is_err());
+        reset(&mut work);
+        work.data_mut()[BLOCK_SIZE+8]^=1;
+        assert!(index.read(&mut work,0).is_err());
+        // A copied page with a valid CRC but wrong position is invalid.
+        let index=ReverseIndex{base:0,count:INDEX_PER_PAGE+1};
+        index.initialize(&mut work).unwrap();
+        let mut page=[0;BLOCK_SIZE];
+        work.read_block(0,&mut page).unwrap();
+        work.write_block(1,&page).unwrap();
+        assert!(index.page(&mut work,INDEX_PER_PAGE).is_err());
+    }
+}
