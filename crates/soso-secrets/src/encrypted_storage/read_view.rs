@@ -278,6 +278,35 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.finish(result)
     }
 
+    /// Internal tree-copy enumeration, not a userspace readdir request.
+    /// The caller supplies the remaining destination catalog budget.
+    /// The authenticated source graph bounds traversal work; negative
+    /// entries and opacity are not copied as visible names.
+    pub(super) fn copy_child_names(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
+        let result=(||{
+            let (ino,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
+                return Err(ViewError::Denied);
+            }
+            let mut names=Vec::new();
+            self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
+                if child==0{return Ok(true);}
+                if names.len()==limit{return Err(ViewError::Limit);}
+                let name=core::str::from_utf8(name).map_err(|_|Error::InvalidEnvelope)?;
+                let mut owned=String::new();
+                owned.try_reserve_exact(name.len()).map_err(|_|ViewError::Limit)?;
+                owned.push_str(name);
+                names.try_reserve(1).map_err(|_|ViewError::Limit)?;
+                names.push(owned);
+                Ok(true)
+            })?;
+            names.sort_unstable();
+            Ok(names)
+        })();
+        self.finish(result)
+    }
+
     pub fn stat(&mut self,path:&str)->Result<Stat>{
         let result=self.resolve(path).map(|(_,stat)|stat);
         self.finish(result)
