@@ -2157,6 +2157,78 @@ mod tests {
     }
 
     #[test]
+    fn catalog_overlay_rmdir_proves_merged_emptiness_and_prevents_resurrection(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(23,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(24,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let dir={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"dir",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,dir,"child",p,1,b"lower",128,0).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            let before=upper.clone();
+            let old=ua.current().unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/dir",2,128,0).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/dir/child",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/dir",4,128,0).unwrap();
+            }
+            let old=ua.current().unwrap();
+            let before=upper.clone();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/dir",
+                    0o777,0o027,5,128,0).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/new",
+                    0o777,0o027,6,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+                assert_eq!(uv.stat("/dir"),Err(ViewError::Whiteout));
+                assert_eq!(uv.stat("/dir/child"),Err(ViewError::Whiteout));
+                assert_eq!(uv.stat("/new").unwrap().permissions,
+                    layout::InodePermissions{uid:1000,gid:100,mode:0o750});
+                assert_eq!(uv.list("/",1).unwrap(),alloc::vec![alloc::string::String::from("new")]);
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/new",7,128,0).unwrap();
+            }
+            assert_eq!(lv.stat("/dir/child").unwrap().size,5);
+        }
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
     fn catalog_overlay_directory_materialization_denial_is_atomic(){
         use super::read_view::{ReadView,ViewError};
         use sosofs::permissions::Identity;
