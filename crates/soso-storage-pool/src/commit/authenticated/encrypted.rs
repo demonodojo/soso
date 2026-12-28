@@ -52,7 +52,14 @@ pub(super) fn prepare_batch(a:&mut Allocator,id:VolumeId,writes:&[(u64,&Block)])
         }
     }
     let count=u64::try_from(replacements.len()).map_err(|_|CommitError::InvalidDataWrite)?;
-    if count>a.shared_free_blocks(){return Err(CommitError::Allocation(crate::Error::ReservedSpace));}
+    // A replacement may transiently borrow its OWN unused guarantee,
+    // because the old mapping will be retired by the same atomic map
+    // publication. It cannot consume another volume's guarantee.
+    // The exclusive candidate is never visible mid-transaction.
+    let own=a.usage(id).map_err(CommitError::Allocation)?;
+    let available=a.shared_free_blocks().checked_add(own.policy.guarantee.saturating_sub(own.used))
+        .ok_or(CommitError::Allocation(crate::Error::InvalidPolicy))?;
+    if count>available{return Err(CommitError::Allocation(crate::Error::ReservedSpace));}
     let mut targets=Vec::new();
     targets.try_reserve_exact(replacements.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
     for (&start,&len) in &a.free{
@@ -100,4 +107,36 @@ impl<D:DataIo,A:MapAuthority> BlockDevice for EncryptedDevice<'_,D,A>{
         let result=self.write_batch(writes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
     }
     fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn encrypted_batch_can_borrow_only_its_own_unused_guarantee(){
+        let mut a=Allocator::new(0,12).unwrap();
+        a.create_volume(1,8).unwrap();a.create_volume(2,4).unwrap();
+        a.set_policy(1,crate::Policy{limit:8,guarantee:8}).unwrap();
+        a.set_policy(2,crate::Policy{limit:4,guarantee:4}).unwrap();
+        a.allocate(1,0,4,1).unwrap();
+        let old=Allocator::restore(0,12,&a.snapshot()).unwrap();
+        assert_eq!(a.shared_free_blocks(),0);
+        let before=a.translate(1,0).unwrap();
+        // One new hole and two replacements; all can use the unused
+        // guarantee of volume 1, but volume 2 remains fully reserved.
+        prepare_batch(&mut a,1,&[(0,&[1;DATA_BLOCK_BYTES]),(1,&[2;DATA_BLOCK_BYTES]),
+            (4,&[3;DATA_BLOCK_BYTES])]).unwrap();
+        assert_ne!(a.translate(1,0).unwrap(),before);
+        assert_eq!(a.usage(1).unwrap().used,5);
+        assert_eq!(a.reserved_free_blocks(),7);
+        assert_eq!(a.shared_free_blocks(),0);
+        validate_transition(&old,&a).unwrap();
+        let mut b=Allocator::restore(0,12,&a.snapshot()).unwrap();
+        // Three remaining guaranteed blocks belong to volume 1, not
+        // volume 2; the latter cannot spend them as CoW headroom.
+        b.allocate(2,0,4,1).unwrap();
+        assert_eq!(b.shared_free_blocks(),0);
+        assert_eq!(prepare_batch(&mut b,2,&[(0,&[4;DATA_BLOCK_BYTES])]),
+            Err(CommitError::Allocation(crate::Error::ReservedSpace)));
+    }
 }

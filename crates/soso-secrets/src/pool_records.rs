@@ -579,6 +579,69 @@ mod tests{
     }
 
     #[test]
+    fn dynamic_pool_classified_registries_and_encrypted_cow_share_map(){
+        use soso_storage_pool::commit::authenticated::{
+            dynamic::{self,Dynamic},RegistryAllocation,
+            classified::{RegistryPool,EncryptedPool}};
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(96);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let a=Allocator::new(0,96).unwrap();
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let pin=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&pin.encode().unwrap()),pin,&a).unwrap();
+        }
+        let registry;let encrypted;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,96).unwrap();
+            let pin=pool.pin().unwrap();
+            let forged=RegistryAllocation{pool:POOL,owner:device,birth:1,
+                volume:pin.bank_volume,blocks:pin.bank_blocks};
+            assert!(RegistryPool::read_registry(&mut pool,forged,1).is_err());
+            assert!(RegistryPool::stage_registry(&mut pool,device,b"metadata").is_err());
+            assert!(RegistryPool::reclaim_registries(&mut pool,device,None).is_err());
+            assert!(EncryptedPool::create_encrypted(&mut pool,device,8,2,0).is_err());
+            let dead=RegistryPool::stage_registry(&mut pool,QUOTA,b"old").unwrap();
+            registry=RegistryPool::stage_registry(&mut pool,QUOTA,b"new").unwrap();
+            assert_eq!(RegistryPool::reclaim_registries(&mut pool,QUOTA,Some(registry)).unwrap(),dead.blocks);
+            assert!(RegistryPool::read_registry(&mut pool,dead,3).is_err());
+            encrypted=EncryptedPool::create_encrypted(&mut pool,[12;32],32,12,2).unwrap();
+            let before=RegistryPool::pin(&pool).unwrap();
+            {
+                let mut dev=EncryptedPool::borrow_encrypted(&mut pool,encrypted).unwrap();
+                dev.write_block_batch(&[(0,&[0x41;BLOCK_SIZE]),(1,&[0x42;BLOCK_SIZE])]).unwrap();
+            }
+            assert_eq!(RegistryPool::pin(&pool).unwrap().generation,before.generation+1);
+            let mut out=[0;BLOCK_SIZE];
+            assert!(pool.read(encrypted.volume,0,&mut out).is_err());
+            assert!(pool.read(registry.volume,0,&mut out).is_err());
+            let pin=pool.pin().unwrap();
+            let mut a=Allocator::restore(0,96,&pool.snapshot().unwrap()).unwrap();
+            a.release_range(encrypted.volume,0,1).unwrap();
+            assert!(pool.publish(pin,a,&[]).is_err());
+            assert_eq!(pool.pin().unwrap(),pin);
+        }
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,96).unwrap();
+            assert_eq!(RegistryPool::read_registry(&mut pool,registry,3).unwrap(),b"new");
+            let mut dev=EncryptedPool::borrow_encrypted(&mut pool,encrypted).unwrap();
+            let mut out=[0;BLOCK_SIZE];
+            dev.read_block(0,&mut out).unwrap();assert_eq!(out,[0x41;BLOCK_SIZE]);
+            dev.read_block(1,&mut out).unwrap();assert_eq!(out,[0x42;BLOCK_SIZE]);
+        }
+    }
+
+    #[test]
     fn dynamic_pool_location_nv_grows_reuses_and_recovers_exact_bank(){
         use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
         use soso_storage_pool::device::lease::DeviceLease;
