@@ -2157,13 +2157,17 @@ fn v12_append() -> u8 {
     if legacy < 0 { println!("V12_CREATE_LEGACY_OPEN_FAILED {legacy}"); return 1; }
     let mut copies = alloc::vec::Vec::new();
     loop {
+        if copies.try_reserve(1).is_err() {
+            println!("V12_CREATE_DUP_BOOKKEEPING_FAILED {}", copies.len()); return 1;
+        }
         let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
         if copy == -abi::EMFILE { break; }
-        if copy < 0 || copies.len() >= 256 {
+        if copy < 0 {
             println!("V12_CREATE_DUP_FAILED {copy}"); return 1;
         }
         copies.push(copy as u64);
     }
+    println!("V12_CREATE_FD_EXHAUST_OK duplicates={}", copies.len());
     let exhausted = sys::open("/@v12/no-slot", create);
     if exhausted != -abi::EMFILE {
         println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
