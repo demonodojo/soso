@@ -84,9 +84,21 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         if old.revision!=expected_revision{return Err(Error::Authentication);}
         let loc=external::located_region(arena,&old)?;
         if loc.pool()!=self.reservations || loc.quota_volume().is_some() ||
-            source.location()!=Some(loc) || self.geometry.overlaps(loc.start(),
-                loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?){
+            source.location()!=Some(loc){
             return Err(Error::Authentication);
+        }
+        // Keep the entire legacy arena and its two NV checkpoint slots
+        // disjoint from all destination regions, not just the active
+        // source record. Geometry and device identity are trusted setup.
+        match self.geometry{
+            Placement::Legacy(g)=>{
+                let r=g.region();
+                arena.check_migration_regions(self.reservations.device_blocks,
+                    &[(r.start,r.end-r.start)])?;
+            },
+            Placement::Incremental(g)=>{
+                arena.check_migration_regions(g.device_blocks(),&g.ranges())?;
+            },
         }
         let bytes=external::recover(source,&old)?;
         let registry=Registry::decode(self.reservations,&bytes)?;
