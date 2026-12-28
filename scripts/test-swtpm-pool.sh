@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Disposable, opt-in host transport/NV persistence fixture. No real TPM.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+for tool in swtpm tpm2_nvdefine tpm2_nvextend cargo; do
+    command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 1; }
+done
+dir="$(mktemp -d /tmp/soso-swtpm.XXXXXXXX)"
+pid=""
+stop() {
+    if [[ -n "$pid" ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" || true
+        pid=""
+    fi
+}
+cleanup() { stop; rm -rf -- "$dir"; }
+trap cleanup EXIT
+mkdir "$dir/state"
+for name in identity auth-a auth-b init-a init-b; do
+    head -c 32 /dev/urandom > "$dir/$name"
+done
+start() {
+    rm -f -- "$dir/tpm.sock" "$dir/tpm.sock.ctrl"
+    swtpm socket --tpm2 --tpmstate "dir=$dir/state" \
+      --server "type=unixio,path=$dir/tpm.sock" \
+      --ctrl "type=unixio,path=$dir/tpm.sock.ctrl" \
+      --flags not-need-init,startup-clear >"$dir/swtpm.log" 2>&1 &
+    pid=$!
+    for _ in $(seq 1 200); do
+        kill -0 "$pid" || { cat "$dir/swtpm.log" >&2; exit 1; }
+        if [[ -S "$dir/tpm.sock" && -S "$dir/tpm.sock.ctrl" ]]; then return; fi
+        sleep 0.05
+    done
+    cat "$dir/swtpm.log" >&2
+    exit 1
+}
+start
+# Every command explicitly addresses the private emulator; never default
+# to a resource-manager device or discover hardware from the host.
+tcti="swtpm:path=$dir/tpm.sock"
+for role in a b; do
+    case "$role" in a) index=0x01501234;; b) index=0x01501235;; esac
+    auth="hex:$(od -An -v -tx1 "$dir/auth-$role" | tr -d ' \n')"
+    tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
+        -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
+    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-$role" "$index"
+done
+export SOSO_SWTPM_FIXTURE_DIR="$dir"
+SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm \
+    swtpm_independent_nv_journals_survive_restart -- --ignored --test-threads=1
+stop
+start
+SOSO_SWTPM_FIXTURE_PHASE=recover cargo test --locked -p soso-secrets --features host-tpm \
+    swtpm_independent_nv_journals_survive_restart -- --ignored --test-threads=1

@@ -353,3 +353,8 @@ mod tests{
         assert_eq!(client.transport.calls,1);
     }
 }
+
+// Host-only opt-in fixture. No raw-auth constructor is exposed to
+// production code, and no path discovers or opens a physical TPM.
+#[cfg(all(test,feature="host-tpm",target_os="linux"))]
+mod swtpm_fixture;
