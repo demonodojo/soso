@@ -6,6 +6,7 @@
 //! mount both; never reclaim the source merely because a copy exists.
 //! Not wired into installed boot or the legacy raw mount dispatcher.
 use super::*;
+pub mod retention;
 use crate::nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots};
 const MAGIC:&[u8;8]=b"SOSOVL01";
 const BYTES:usize=200;
