@@ -882,6 +882,17 @@ impl<D: BlockDevice> RestrictedV12<D> {
         self.1.set_limits(limits);
     }
 
+    /// Aggregate descriptor budget across all processes in one admitted
+    /// overlay namespace. Lowering a budget leaves live descriptors valid;
+    /// no new open/dup is admitted until usage drops below it.
+    pub fn set_overlay_descriptor_limit(&mut self,namespace:u64,limit:Option<usize>)
+        ->Result<(),crate::permissions::AuthorizationError>{
+        self.1.set_overlay_descriptor_limit(namespace,limit)
+    }
+    pub fn overlay_descriptor_usage(&self,namespace:u64)->Result<usize,crate::permissions::AuthorizationError>{
+        self.1.overlay_descriptor_usage(namespace)
+    }
+
     /// Experimental policy-aware mount. The trusted caller must load an
     /// authenticated external registry and independently verify the real
     /// device identity and policy revision. No writable view is returned

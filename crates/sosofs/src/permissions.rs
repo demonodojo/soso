@@ -3349,6 +3349,8 @@ pub(crate) struct DescriptorTable{
 struct LiveOverlay{
     table:OverlayMountTable,
     retired:bool,
+    descriptor_limit:Option<usize>,
+    descriptor_count:usize,
 }
 #[derive(Clone)]
 struct OverlayDirAnchor{
@@ -3363,9 +3365,23 @@ impl DescriptorTable{
             overlay_dirs:RegistrySlots::new(),last_overlay_id:0,limits:RegistryLimits::default()}
     }
     pub(crate) fn set_limits(&mut self,limits:RegistryLimits){self.limits=limits;}
-    fn reserve_descriptor(&mut self)->Result<()>{
+    pub(crate) fn set_overlay_descriptor_limit(&mut self,namespace:u64,limit:Option<usize>)->Result<()>{
+        let entry=self.overlays.get_mut(&namespace).ok_or(AuthorizationError::Denied)?;
+        if entry.retired{return Err(AuthorizationError::Denied);}
+        entry.descriptor_limit=limit;Ok(())
+    }
+    pub(crate) fn overlay_descriptor_usage(&self,namespace:u64)->Result<usize>{
+        Ok(self.overlays.get(&namespace).ok_or(AuthorizationError::Denied)?.descriptor_count)
+    }
+    fn reserve_descriptor(&mut self,namespace:u64)->Result<()>{
         if self.limits.descriptors.is_some_and(|n|self.entries.len()>=n)
             || self.next.checked_add(1).is_none(){return Err(FsError::NoSpace.into());}
+        if let Some(entry)=self.overlays.get(&namespace){
+            if entry.retired{return Err(AuthorizationError::Denied);}
+            if entry.descriptor_count==usize::MAX || entry.descriptor_limit.is_some_and(|n|entry.descriptor_count>=n){
+                return Err(FsError::NoSpace.into());
+            }
+        }
         self.entries.reserve()
     }
     fn reserve_namespace(&mut self)->Result<()>{
@@ -3413,7 +3429,7 @@ impl DescriptorTable{
         }
         install_image_guards(fs,&guards)?;
         fs.physical_limits=limits;
-        self.overlays.insert_reserved(namespace,LiveOverlay{table,retired:false});
+        self.overlays.insert_reserved(namespace,LiveOverlay{table,retired:false,descriptor_limit:None,descriptor_count:0});
         self.last_overlay_id=namespace;
         Ok(())
     }
@@ -3487,7 +3503,7 @@ impl DescriptorTable{
         let mut live=Vec::new();
         let mut dead=Vec::new();
         for (&namespace,entry) in self.overlays.iter() {
-            if entry.retired && !self.entries.values().any(|e|e.owner.namespace==namespace) {
+            if entry.retired && entry.descriptor_count==0 && !self.entries.values().any(|e|e.owner.namespace==namespace) {
                 dead.try_reserve(1).map_err(|_|FsError::NoSpace)?;
                 dead.push(namespace);
             } else {
@@ -3519,10 +3535,11 @@ impl DescriptorTable{
         owner.process != 0 && owner.epoch != 0
     }
     fn insert(&mut self, entry: DescriptorEntry) -> Result<u64> {
-        self.reserve_descriptor()?;
+        self.reserve_descriptor(entry.owner.namespace)?;
         let id = self.next;
         self.next = id.checked_add(1).ok_or(FsError::NoSpace)?;
         self.entries.insert_reserved(id,entry);
+        if let Some(overlay)=self.overlays.get_mut(&entry.owner.namespace){overlay.descriptor_count+=1;}
         Ok(id)
     }
     pub(crate) fn open<D: BlockDevice>(&mut self, fs: &mut Sosofs<D>, owner: DescriptorOwner,
@@ -3720,7 +3737,7 @@ impl DescriptorTable{
             || !matches!(mode,FileAccess::Write|FileAccess::WritePositioned|FileAccess::ReadWrite|FileAccess::ReadWriteAppend) {
             return Err(AuthorizationError::Denied);
         }
-        self.reserve_descriptor()?;
+        self.reserve_descriptor(owner.namespace)?;
         let upper=topology.upper();
         let lowers=topology.lowers();
         let path=overlay_canonical(fs,id,upper,lowers,path,!nofollow&&!exclusive,create)?;
@@ -3781,7 +3798,7 @@ impl DescriptorTable{
         scope:Option<NamespaceRoot>)->Result<u64> {
         if !Self::valid(owner) || scope.is_some()!=(owner.namespace!=0) {return Err(AuthorizationError::Denied);}
         self.require_plain_namespace(owner.namespace)?;
-        self.reserve_descriptor()?;
+        self.reserve_descriptor(owner.namespace)?;
         let mut view=match scope {
             Some(root)=>AuthorizedV12::scoped(fs,identity,umask,root)?,
             None=>AuthorizedV12::new(fs,identity,umask),
@@ -3819,7 +3836,7 @@ impl DescriptorTable{
             return Err(AuthorizationError::Denied);
         }
         self.require_plain_namespace(owner.namespace)?;
-        self.reserve_descriptor()?;
+        self.reserve_descriptor(owner.namespace)?;
         let mut view = match scope {
             Some(root) => AuthorizedV12::scoped(fs, identity, umask, root)?,
             None => AuthorizedV12::new(fs, identity, umask),
@@ -3928,12 +3945,20 @@ impl DescriptorTable{
     pub(crate) fn close(&mut self, owner: DescriptorOwner, id: u64, identity: Identity<'_>) -> Result<()> {
         self.entry(owner, id, identity)?;
         self.entries.remove(&id);
+        if let Some(overlay)=self.overlays.get_mut(&owner.namespace){
+            overlay.descriptor_count=overlay.descriptor_count.checked_sub(1).expect("descriptor accounting");
+        }
         self.overlay_dirs.remove(&id);
         Ok(())
     }
     /// Trusted lifecycle hook for process exit or identity replacement.
     pub(crate) fn revoke(&mut self, owner: DescriptorOwner) {
+        let before=self.entries.len();
         self.entries.retain(|_, entry| entry.owner != owner);
+        let removed=before-self.entries.len();
+        if let Some(overlay)=self.overlays.get_mut(&owner.namespace){
+            overlay.descriptor_count=overlay.descriptor_count.checked_sub(removed).expect("descriptor accounting");
+        }
         self.overlay_dirs.retain(|id,_|self.entries.contains_key(id));
     }
 }
