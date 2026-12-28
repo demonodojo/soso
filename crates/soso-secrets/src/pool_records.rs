@@ -359,6 +359,7 @@ mod tests{
                 let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
                 let mut reloc=Relocation::new(j,config).unwrap();
                 assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                assert!(reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],pin).is_err());
                 {
                     let SelectedMount::Frozen(mut dev,mut frozen)=reloc.open_selected(
                         &mut pool,Some((&mut source,config.source)),&mut root,&key).unwrap()
@@ -386,6 +387,15 @@ mod tests{
                 reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
             }
             assert!(reloc.check_raw(config.source,pin).is_err());
+            let anchor=reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],pin).unwrap();
+            let commitment=anchor.commitment().unwrap();
+            reloc.verify_ota_anchor(&mut pool,&mut root,&key,anchor,commitment).unwrap();
+            let mut changed=anchor;changed.transaction=[16;32];
+            assert!(reloc.verify_ota_anchor(&mut pool,&mut root,&key,changed,commitment).is_err());
+            let mut changed=anchor;changed.location[0]^=1;
+            assert!(reloc.verify_ota_anchor(&mut pool,&mut root,&key,changed,changed.commitment().unwrap()).is_err());
+            let mut stale=pin;stale.generation+=1;
+            assert!(reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],stale).is_err());
             let SelectedMount::Pooled(mut dev,mut root)=reloc.open_selected(
                 &mut pool,None::<(&mut MemBlockDevice,[u8;32])>,&mut root,&key).unwrap()
                 else{panic!("committed location must select pool");};

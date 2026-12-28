@@ -130,6 +130,32 @@ pub enum SelectedMount<'p,'r,P:EncryptedPool+'p,D:BlockDevice,A:RootAuthority>{
     Pooled(P::Device<'p>,PooledAuthority<'r,A>),
 }
 
+/// Read-only evidence for binding a future OTA transaction to the
+/// exact relocated rootfs incarnation. This is NOT a rollback point,
+/// write authorization, signed manifest or proof of a retained kernel.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct OtaAnchor{
+    pub transaction:[u8;32],
+    pub location:[u8;32],
+    pub root:RootPin,
+}
+impl OtaAnchor{
+    pub fn commitment(self)->Result<[u8;32],Error>{
+        if self.transaction==[0;32] || self.location==[0;32] ||
+            self.root.device==[0;16] || self.root.binding==[0;32] ||
+            self.root.key_epoch==0 || self.root.generation==0 || self.root.digest==[0;32]{
+            return Err(Error::InvalidContext);
+        }
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"soso encrypted ota storage anchor v1\0");
+        h.update(self.transaction);h.update(self.location);h.update(self.root.device);
+        h.update(self.root.binding);h.update(self.root.key_epoch.to_le_bytes());
+        h.update(self.root.generation.to_le_bytes());h.update(self.root.digest);
+        Ok(h.finalize().into())
+    }
+}
+
 pub struct Relocation<'a,N,S>{
     journal:nv_checkpoint::Journal<'a,N,S>,config:Config,fenced:bool,
 }
@@ -296,6 +322,44 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
         }
         if self.selected()?.0!=before || root.current()?!=pin{return Err(Error::Authentication);}
         Ok(SelectedMount::Frozen(dev,root))
+    }
+    /// Verify the current pooled graph and bind it to an independently
+    /// supplied A2 transaction-metadata digest. Frozen raw sources and
+    /// unavailable/ambiguous selectors cannot serve as OTA targets.
+    /// No kernel/mailbox writes, root advances or rollback promises.
+    pub fn ota_anchor<P:EncryptedPool,A:RootAuthority>(&mut self,pool:&mut P,
+        authority:&mut A,key:&DataKey,transaction:[u8;32],expected_root:RootPin)
+        ->Result<OtaAnchor,Error>{
+        if transaction==[0;32]{return Err(Error::InvalidContext);}
+        let (before,selected)=self.selected()?;
+        if selected.allocation.is_none() || authority.current()?!=expected_root{
+            return Err(Error::Authentication);
+        }
+        let geometry=validate_floor(self.config.request,self.config.floor)?;
+        {
+            let (mut dev,mut root)=self.attach_pooled(pool,authority)?;
+            let mut storage=Storage::attach_current(&mut dev,&mut root)?;
+            if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog ||
+                root.current()?!=expected_root{return Err(Error::Authentication);}
+            storage.verify_current(key,geometry.slots())?;
+        }
+        if self.selected()?.0!=before || authority.current()?!=expected_root{
+            return Err(Error::Authentication);
+        }
+        let anchor=OtaAnchor{transaction,location:digest(&before.payload),root:expected_root};
+        anchor.commitment()?;Ok(anchor)
+    }
+    /// Recompute from both independent authorities, not a local record
+    /// or cached receipt. expected_commitment must come from a trusted
+    /// signed/authorized transaction record. Use only at the exact
+    /// phase whose root was pinned; a later root needs a new binding.
+    pub fn verify_ota_anchor<P:EncryptedPool,A:RootAuthority>(&mut self,pool:&mut P,
+        authority:&mut A,key:&DataKey,expected:OtaAnchor,expected_commitment:[u8;32])
+        ->Result<(),Error>{
+        if expected.commitment()?!=expected_commitment ||
+            self.ota_anchor(pool,authority,key,expected.transaction,expected.root)?!=expected{
+            return Err(Error::Authentication);
+        }Ok(())
     }
     /// Only a committed pooled selection permits the migrated attach.
     /// Later root revisions may advance normally; never accept an older
