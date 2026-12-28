@@ -2165,6 +2165,39 @@ mod tests {
     }
 
     #[test]
+    fn catalog_slot_cursor_matches_full_prefix_and_floor_in_both_layouts(){
+        use super::catalog_write::CatalogSlotCursor;
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=large_stream_fixture(56,layout);
+            // Move the tree/bitmap away from their genesis group; retained
+            // data and metadata occupy nontrivial groups in the new graph.
+            let file={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,
+                    &alloc::vec![3u8;32*BLOCK_SIZE],512,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.replace_catalog_file(&mut authority,&key,file,2,
+                    &alloc::vec![4u8;16*BLOCK_SIZE],512,0).unwrap();
+            }
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=s.verify_current(&key,512).unwrap();
+            let floor=match layout{Layout::Pairs=>4,Layout::Packed=>GROUP_BLOCKS};
+            for prefix in [0,1,7,28,29,30]{
+                let base=s.plan_free_records(&mut authority,&graph,prefix,floor).unwrap();
+                let mut cursor=CatalogSlotCursor::new(s.geometry(),&base,floor).unwrap();
+                let mut slots=base.slots.clone();
+                while let Ok(slot)=cursor.take(&graph){
+                    slots.push(slot);
+                    assert_eq!(s.plan_free_records(&mut authority,&graph,slots.len(),floor).unwrap().slots,slots);
+                }
+                assert!(s.plan_free_records(&mut authority,&graph,slots.len()+1,floor).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn catalog_merged_dirfd_walk_exceeds_absolute_path_budget(){
         use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers,handles::{Table,TaskOwner,Kind,HandleError}}};
         use sosofs::permissions::Identity;
