@@ -40,6 +40,10 @@ pub(super) fn prepare_batch(a:&mut Allocator,id:VolumeId,writes:&[(u64,&Block)])
     let mut logical=Vec::new();
     logical.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
     logical.extend(writes.iter().map(|(n,_)|*n));
+    prepare_addresses(a,id,logical)
+}
+pub(super) fn prepare_addresses(a:&mut Allocator,id:VolumeId,mut logical:Vec<u64>)
+    ->Result<(),CommitError>{
     logical.sort_unstable();
     if logical.windows(2).any(|p|p[0]==p[1]){return Err(CommitError::InvalidDataWrite);}
     let mut replacements=Vec::new();

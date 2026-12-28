@@ -751,11 +751,16 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
     }
     pub fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<DynamicEncryptedDevice<'_,D,A>,CommitError>{
         if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
-        Ok(DynamicEncryptedDevice{pool:self,loc,failed:false})
+        Ok(DynamicEncryptedDevice{pool:self,loc,failed:false,sequence:None})
     }
 }
 
-pub struct DynamicEncryptedDevice<'a,D:BlockDevice,A:LocationAuthority>{pool:&'a mut Dynamic<D,A>,loc:EncryptedAllocation,failed:bool}
+struct ExpectedBatch{addresses:Vec<u64>,prior:LocationPin,next:LocationPin}
+struct Sequence{pending:Vec<ExpectedBatch>,final_pin:LocationPin}
+
+pub struct DynamicEncryptedDevice<'a,D:BlockDevice,A:LocationAuthority>{
+    pool:&'a mut Dynamic<D,A>,loc:EncryptedAllocation,failed:bool,sequence:Option<Sequence>,
+}
 impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
     fn ready(&self)->Result<(),CommitError>{
         if self.failed || self.pool.encrypted_allocation(self.loc.owner)?!=self.loc{return Err(CommitError::Poisoned);}Ok(())
@@ -767,6 +772,7 @@ impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
     /// No persistent reservation or guarantee against hardware failure.
     pub fn write_sequence(&mut self,batches:&[&[(u64,&Block)]])->Result<(),CommitError>{
         self.ready()?;
+        if self.sequence.is_some(){return Err(CommitError::Conflict);}
         let initial=self.pool.pin()?;
         let mut prior=initial;
         let mut active=clone_map(&self.pool.active)?;
@@ -803,15 +809,66 @@ impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
         if result.is_err(){self.failed=true;self.pool.fenced=true;}
         result
     }
+    fn admit_addresses(&mut self,batches:&[&[u64]])->Result<(),CommitError>{
+        self.ready()?;
+        if self.sequence.is_some(){return Err(CommitError::Conflict);}
+        let initial=self.pool.pin()?;
+        if self.pool.authority.current()?!=initial{
+            self.failed=true;self.pool.fenced=true;return Err(CommitError::Conflict);
+        }
+        let mut active=clone_map(&self.pool.active)?;
+        let mut prior=initial;
+        let mut pending=Vec::new();
+        pending.try_reserve_exact(batches.len()).map_err(|_|ImageError::TooLarge)?;
+        for &batch in batches{
+            if batch.is_empty(){continue;}
+            if batch.iter().any(|&n|n>=self.loc.blocks){return Err(CommitError::InvalidDataWrite);}
+            let mut addresses=Vec::new();
+            addresses.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
+            addresses.extend_from_slice(batch);
+            let mut logical=Vec::new();
+            logical.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
+            logical.extend_from_slice(batch);
+            let mut candidate=clone_map(&active)?;
+            super::encrypted::prepare_addresses(&mut candidate,self.loc.volume,logical)?;
+            let (next,map,_)=plan_transaction(&self.pool.authority,prior,&active,candidate,Some(self.loc.volume))?;
+            pending.push(ExpectedBatch{addresses,prior,next});
+            prior=next;active=map;
+        }
+        pending.reverse();
+        self.sequence=Some(Sequence{pending,final_pin:prior});
+        Ok(())
+    }
+    fn close_sequence(&mut self)->Result<(),CommitError>{
+        self.ready()?;
+        if let Some(seq)=&self.sequence{
+            if !seq.pending.is_empty() || self.pool.pin()?!=seq.final_pin ||
+                self.pool.authority.current()?!=seq.final_pin{return Err(CommitError::Conflict);}
+        }
+        self.sequence=None;
+        Ok(())
+    }
     fn write_batch(&mut self,writes:&[(u64,&Block)])->Result<(),CommitError>{
         self.ready()?;
         if writes.is_empty(){return Ok(());}
-        let pin=self.pool.pin()?;let mut a=clone_map(&self.pool.active)?;
+        let pin=self.pool.pin()?;
+        let expected=if let Some(seq)=&self.sequence{
+            let batch=seq.pending.last().ok_or(CommitError::Conflict)?;
+            if batch.prior!=pin || !batch.addresses.iter().copied().eq(writes.iter().map(|(n,_)|*n)){
+                return Err(CommitError::Conflict);
+            }
+            Some(batch.next)
+        }else{None};
+        let mut a=clone_map(&self.pool.active)?;
         crate::commit::authenticated::encrypted::prepare_batch(&mut a,self.loc.volume,writes)?;
         let mut blocks=Vec::new();
         blocks.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
         for &(n,data) in writes{blocks.push(NewBlock{volume:self.loc.volume,logical:n,data});}
-        self.pool.apply_inner(pin,a,&blocks,Some(self.loc.volume))?;Ok(())
+        let planned=plan_transaction(&self.pool.authority,pin,&self.pool.active,a,Some(self.loc.volume))?;
+        if expected.is_some_and(|next|planned.0!=next){return Err(CommitError::Conflict);}
+        self.pool.commit_planned(pin,planned,&blocks)?;
+        if let Some(seq)=&mut self.sequence{seq.pending.pop();}
+        Ok(())
     }
 }
 impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'_,D,A>{
@@ -830,6 +887,14 @@ impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'
         let result=self.write_batch(writes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
     }
     fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
+    fn begin_write_sequence(&mut self,batches:&[&[u64]])->Result<bool,BlockError>{
+        self.admit_addresses(batches).map(|_|true).map_err(|_|BlockError::Io)
+    }
+    fn finish_write_sequence(&mut self)->Result<(),BlockError>{
+        let result=self.close_sequence();
+        if result.is_err(){self.failed=true;}
+        result.map_err(|_|BlockError::Io)
+    }
 }
 
 
