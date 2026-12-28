@@ -3,6 +3,7 @@
 //! leases. An allocation is not permission to initialize or mount a
 //! catalog. Never recycle it automatically after a partial genesis.
 use super::*;
+pub mod relocation;
 use soso_storage_pool::commit::authenticated::{classified::EncryptedPool,encrypted::EncryptedAllocation};
 
 fn owner(pool:[u8;32],request:GenesisRequest)->[u8;32]{
