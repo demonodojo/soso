@@ -401,6 +401,78 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn external_registry_exceeds_inline_capacity_and_rejects_replayed_payload(){
+        use block_dev::MemBlockDevice;
+        use crate::nv_checkpoint::BlockSlots;
+        let pool=Pool{identity:[8;32],device_blocks:602,start:2,blocks:600};
+        let entries:Vec<_>=(1u8..=80).map(|id|entry(id,2+u64::from(id-1)*6,6,0)).collect();
+        let registry=Registry::new(pool,entries).unwrap();
+        let bytes=registry.encode().unwrap();
+        assert!(bytes.len()>nv_checkpoint::MAX_PAYLOAD);
+        assert_eq!(Registry::decode(pool,&bytes).unwrap(),registry);
+        let initial=[5;32];
+        let binding=[6;32];
+        let store_id=[7;32];
+        let mut nv=Nv{domain:Domain::Capacity,binding,value:initial};
+        let mut checkpoint=MemBlockDevice::new(2);
+        let blocks=registry_blocks_for_entries(90).unwrap();
+        let mut medium=MemBlockDevice::new(blocks);
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut medium,store_id).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            ledger.initialize(initial,digest(&bytes),&registry).unwrap();
+            assert_eq!(ledger.grant([80;16]).unwrap().reservation(),registry.entries()[79]);
+        }
+        let old_medium=medium.clone();
+        let old_checkpoint=checkpoint.clone();
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut medium,store_id).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            let old=ledger.grant([1;16]).unwrap();
+            ledger.register(1,entry(81,482,6,0)).unwrap();
+            assert_eq!(ledger.grant([81;16]).unwrap().revision(),2);
+            assert!(ledger.verify_grant(old).is_err());
+            assert!(ledger.register(2,entry(82,482,6,0)).is_err());
+        }
+        // Losing or replaying the external slots never permits recovery
+        // through a prior, otherwise valid registry.
+        let mut replay=old_medium;
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut replay,store_id).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert!(ledger.grant([1;16]).is_err());
+        }
+        {
+            let mut old=old_checkpoint;
+            let mut slots=BlockSlots::new(&mut old).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut medium,store_id).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert!(ledger.grant([81;16]).is_err());
+        }
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut medium,[9;32]).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert!(ledger.grant([81;16]).is_err());
+        }
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut store=BlockRegistry::new(&mut medium,store_id).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert_eq!(ledger.grant([81;16]).unwrap().reservation(),entry(81,482,6,0));
+        }
+    }
+
+    #[test]
     fn protected_reservation_survives_reopen_and_blocks_raw_staging(){
         use block_dev::MemBlockDevice;
         use crate::{block::{DataKey,BlockContext,Kind},encrypted_storage::{Storage,provision_empty_catalog},
