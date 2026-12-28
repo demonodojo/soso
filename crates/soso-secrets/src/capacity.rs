@@ -578,6 +578,99 @@ mod tests{
     }
 
     #[test]
+    fn located_registry_grows_atomically_and_recovers_ambiguous_nv_commit(){
+        use block_dev::MemBlockDevice;
+        use crate::nv_checkpoint::BlockSlots;
+        use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+        struct Ambiguous{inner:Nv,fail_after:bool}
+        impl WireNvDigest for Ambiguous{
+            fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{self.inner.read_authenticated()}
+            fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],sosofs::FsError>{
+                let result=self.inner.extend_once(old,commitment)?;
+                if self.fail_after{return Err(sosofs::FsError::Io);}
+                Ok(result)
+            }
+        }
+        impl NvDigest for Ambiguous{
+            fn domain(&self)->Domain{self.inner.domain}
+            fn binding(&self)->[u8;32]{self.inner.binding}
+        }
+        let pool=Pool{identity:[8;32],device_blocks:840,start:2,blocks:800};
+        let arena=RegistryArena::new(pool,802,38,0).unwrap();
+        assert!(RegistryArena::new(pool,801,38,0).is_err());
+        assert!(RegistryArena::new(pool,802,39,0).is_err());
+        assert!(RegistryArena::new(pool,802,38,802).is_err());
+        let registry=Registry::new(pool,(1u8..=45).map(|id|
+            entry(id,2+u64::from(id-1)*6,6,0)).collect()).unwrap();
+        let initial=[5;32];let binding=[6;32];
+        let mut nv=Ambiguous{inner:Nv{domain:Domain::Capacity,binding,value:initial},fail_after:false};
+        let mut checkpoint=MemBlockDevice::new(2);
+        let mut disk=MemBlockDevice::new(pool.device_blocks);
+        disk.data_mut().fill(0xa5);
+        let first=arena.initial_region(45).unwrap();
+        assert_eq!(first.blocks(),2);
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+            let mut store=lease.open(first).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            ledger.initialize(initial,digest(&registry.encode().unwrap()),&registry).unwrap();
+        }
+        let old_checkpoint=checkpoint.clone();
+        let old_disk=disk.clone();
+        let target;
+        nv.fail_after=true;
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            assert_eq!(arena.current(&mut journal).unwrap(),(1,first));
+            let (revision,source,next)=arena.plan_growth(&mut journal,46).unwrap();
+            assert_eq!(source,first);assert_eq!(next.blocks(),4);target=next;
+            assert!(arena.plan_growth(&mut journal,45).is_err());
+            assert!(arena.plan_growth(&mut journal,10_000).is_err());
+            let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+            assert!(lease.relocation(first,first).is_err());
+            let (mut from,mut to)=lease.relocation(source,target).unwrap();
+            let ledger=Ledger::new_external(journal,pool,&mut from).unwrap();
+            assert!(ledger.register_relocated(revision,entry(46,272,6,0),&mut to).is_err());
+        }
+        // Ambiguous error after extend is resolved by a new journal, not
+        // by retrying CAS or by reopening the old region.
+        nv.fail_after=false;
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            assert_eq!(arena.current(&mut journal).unwrap(),(2,target));
+            let other=RegistryArena::new(pool,803,37,0).unwrap();
+            assert!(other.current(&mut journal).is_err());
+            let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+            let mut store=lease.open(target).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert_eq!(ledger.grant([46;16]).unwrap().reservation(),entry(46,272,6,0));
+            assert_eq!(ledger.grant([1;16]).unwrap().revision(),2);
+        }
+        let old_start=first.start() as usize*4096;
+        let old_end=old_start+first.blocks() as usize*4096;
+        assert_eq!(&disk.data()[old_start..old_end],&old_disk.data()[old_start..old_end]);
+        assert_eq!(&disk.data()[..802*4096],&old_disk.data()[..802*4096]);
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut disk).unwrap();
+            let mut store=lease.open(first).unwrap();
+            let mut ledger=Ledger::new_external(journal,pool,&mut store).unwrap();
+            assert!(ledger.grant([1;16]).is_err());
+        }
+        {
+            let mut replay=old_checkpoint;
+            let mut slots=BlockSlots::new(&mut replay).unwrap();
+            let mut journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Capacity,binding).unwrap();
+            assert!(arena.current(&mut journal).is_err());
+        }
+    }
+
+    #[test]
     fn protected_reservation_survives_reopen_and_blocks_raw_staging(){
         use block_dev::MemBlockDevice;
         use crate::{block::{DataKey,BlockContext,Kind},encrypted_storage::{Storage,provision_empty_catalog},
