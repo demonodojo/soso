@@ -443,6 +443,20 @@ pub const SYS_CAP_REQUEST: u64 = 141;
 /// lo tiene abierto o mapeado, o si hay una importación en curso. Sólo en
 /// raíces v12 (`ENOSYS` en las demás).
 pub const SYS_SOM_REMOVE: u64 = 142;
+/// Lo escrito con `SYS_DISK_WRITE` en un disco tiene que sobrevivir a un corte
+/// de luz: `(id) → 0`.
+pub const SYS_DISK_FLUSH: u64 = 143;
+/// Da de baja la raíz v12 de un NVMe para poder reinstalar encima:
+/// `(id, *guid_del_disco[16], nota, len) → 0`. Sus dos superbloques pasan a
+/// «instalación sin terminar», con la nota del instalador (hasta
+/// `DISK_RETIRE_NOTE_MAX`) dentro, y el disco deja de estar protegido. Sólo desde un live
+/// arrancado por USB (`EPERM`), nunca en el disco de arranque (`EBUSY`), y sólo
+/// si el GUID es el del disco que hay ahora (`ESTALE`). `EINVAL` si no tiene
+/// una raíz v12 o a medio convertir.
+pub const SYS_DISK_RETIRE: u64 = 144;
+/// La nota va en el segundo bloque, tras su primer sector.
+pub const DISK_RETIRE_NOTE_AT: usize = 4096 + 512;
+pub const DISK_RETIRE_NOTE_MAX: usize = 4096 - 512;
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura
@@ -1296,6 +1310,8 @@ pub struct DiskInfo {
 // ---- errnos (el kernel devuelve -errno) ----
 
 pub const EPERM: i64 = 1;
+/// Lo que se nombró ya no es lo que hay.
+pub const ESTALE: i64 = 116;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;

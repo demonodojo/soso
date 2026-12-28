@@ -179,6 +179,7 @@ dependencies = [
  "gptdisk",
  "libsoso",
  "soso-fondo",
+ "soso-install-core",
  "soso-update-core",
  "sosofs",
  "sosomfs",
@@ -1431,6 +1432,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "soso-install-core"
+version = "0.1.0"
+dependencies = [
+ "block-dev",
+ "espfat-core",
+ "gptdisk",
+ "soso-red-core",
+ "soso-update-core",
+ "sosofs",
+ "sosomfs",
 ]
 
 [[package]]

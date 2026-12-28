@@ -264,6 +264,88 @@ pub fn write(id: u32, lba: u64, buf: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
+/// A disk this boot may install on, whatever is on it.
+fn target(id: u64) -> Result<(RawId, usize), i64> {
+    let id = u32::try_from(id).ok().and_then(RawId::from_u32).ok_or(-soso_abi::EINVAL)?;
+    if is_boot(id) {
+        return Err(-soso_abi::EBUSY);
+    }
+    let slot = match id {
+        RawId::Nvme0 => 0,
+        RawId::Nvme1 => 1,
+        _ => return Err(-soso_abi::EROFS),
+    };
+    if crate::task::v12_io::root_test() {
+        return Err(-soso_abi::EROFS);
+    }
+    Ok((id, slot))
+}
+
+pub fn flush(id: u64) -> Result<(), i64> {
+    let (_id, _slot) = target(id)?;
+    #[cfg(feature = "drv-nvme")]
+    return crate::drivers::nvme::flush_slot(_slot).map_err(|_| -soso_abi::EIO);
+    #[cfg(not(feature = "drv-nvme"))]
+    Err(-soso_abi::ENOENT)
+}
+
+/// The one way past the protection of a v12 root: replace both superblocks
+/// with the mark of an unfinished installation, which nothing mounts and
+/// `write` accepts. Everything else on the disk stays as it was.
+///
+/// `note` is what the installer must not lose if it is cut before its first
+/// write; it travels inside the mark.
+///
+/// Only from a USB live, so that an installed system can never do it to
+/// another disk of the machine, and only on the very disk the person was
+/// shown, named by its GUID.
+pub fn retire(id: u64, disk_guid: &[u8; 16], note: &[u8]) -> Result<(), i64> {
+    use sosofs::layout::{FormatMarker, MAGIC_V10, format_marker};
+    let (id, _) = target(id)?;
+    if boot_source() != Some(RawId::Usb) {
+        return Err(-soso_abi::EPERM);
+    }
+    let mut sec = [0u8; SECTOR];
+    read_sector(id, 1, &mut sec)?;
+    if &sec[..8] != b"EFI PART" {
+        return Err(-soso_abi::EINVAL);
+    }
+    if sec[56..72] != disk_guid[..] {
+        return Err(-soso_abi::ESTALE);
+    }
+    let field = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().unwrap_or([0; 8]));
+    let entries = field(&sec, 72);
+    read_sector(id, entries, &mut sec)?;
+    let (first, last) = (field(&sec, 128 + 32), field(&sec, 128 + 40));
+    const PER_BLOCK: u64 = (block_dev::BLOCK_SIZE / SECTOR) as u64;
+    if first <= entries || first.checked_add(2 * PER_BLOCK).is_none_or(|end| end > last) {
+        return Err(-soso_abi::EINVAL);
+    }
+    let mut protected = false;
+    for slot in 0..2 {
+        read_sector(id, first + slot * PER_BLOCK, &mut sec)?;
+        match format_marker(&sec) {
+            FormatMarker::Permissions12 | FormatMarker::Migrating => protected = true,
+            // Not a format this kernel knows: not ours to retire.
+            FormatMarker::UnknownSosofs => return Err(-soso_abi::EINVAL),
+            _ => {}
+        }
+    }
+    if !protected {
+        return Err(-soso_abi::EINVAL);
+    }
+    let mut both = alloc::vec![0u8; 2 * block_dev::BLOCK_SIZE];
+    for sb in both.chunks_exact_mut(block_dev::BLOCK_SIZE) {
+        sb[..8].copy_from_slice(&MAGIC_V10);
+    }
+    let at = soso_abi::DISK_RETIRE_NOTE_AT;
+    both.get_mut(at..at + note.len()).ok_or(-soso_abi::EINVAL)?.copy_from_slice(note);
+    write_range(id, first, &both)?;
+    flush(id as u64)?;
+    crate::println!("V12_ROOT_RETIRED: {id:?} LBA {first}, a petición del instalador");
+    Ok(())
+}
+
 fn is_boot(id: RawId) -> bool {
     boot_source() == Some(id)
 }

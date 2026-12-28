@@ -28,7 +28,7 @@ mod target;
 
 pub use boot::{KERNEL_LONG, KERNEL_SHORT};
 pub use plan::{ESP_SECTORS, Layout, PlanError, Range, plan};
-pub use target::{State, Target, inspect};
+pub use target::{FENCE_NOTE, State, Target, inspect};
 
 use alloc::string::String;
 use alloc::vec;
@@ -142,13 +142,28 @@ pub fn install<S: Disk, T: Disk>(
 ) -> Result<Installed, Failure> {
     let mut rng = gptdisk::Rng::new(own.seed);
     progress(Step::Table, 0, 0);
-    fence(disk, layout)?;
+    fence(disk, layout, &own.wifi)?;
     let esp_guid = plan::write_table(disk, layout, &mut rng)?;
 
     progress(Step::Boot, 0, 0);
     let boot = boot::write(live, from, disk, layout, own, &esp_guid, rng.next_u64() as u32)?;
 
-    let files = root::write(live, from, disk, layout, own, &mut |done, total| progress(Step::Files, done, total))?;
+    // The live keeps running. Whoever writes to its root could reuse blocks
+    // that are being read, so a copy only counts if nothing was published.
+    let mut before = superblocks(live, from)?;
+    let mut attempts = 0;
+    let files = loop {
+        let files = root::write(live, from, disk, layout, own, &mut |done, total| progress(Step::Files, done, total));
+        let after = superblocks(live, from)?;
+        if after == before {
+            break files?;
+        }
+        attempts += 1;
+        if attempts == 3 {
+            return Err("el sistema del live no deja de cambiar; cierra programas y repite");
+        }
+        before = after;
+    };
 
     if let (Some(src), Some(dst), false) = (from.models, layout.models, layout.keep_models) {
         copy(live, src, disk, dst.first, &mut |done, total| progress(Step::Models, done, total))?;
@@ -166,15 +181,25 @@ pub fn install<S: Disk, T: Disk>(
 }
 
 /// Recognised by the installer as its own and by nobody as a root: no loader
-/// or kernel mounts the format before v11.
-fn fence<T: Disk>(disk: &mut T, layout: &Layout) -> Result<(), Failure> {
+/// or kernel mounts the format before v11. It carries the networks, which for a
+/// moment are nowhere else on the disk.
+fn fence<T: Disk>(disk: &mut T, layout: &Layout, wifi: &str) -> Result<(), Failure> {
     let mut both = vec![0u8; 2 * block_dev::BLOCK_SIZE];
     for sb in both.chunks_exact_mut(block_dev::BLOCK_SIZE) {
         sb[..8].copy_from_slice(&sosofs::layout::MAGIC_V10);
     }
+    if let Some(note) = both[target::FENCE_NOTE..].get_mut(..wifi.len()) {
+        note.copy_from_slice(wifi.as_bytes());
+    }
     disk.write(layout.root.first, &both)
         .and_then(|()| disk.flush())
         .map_err(|_| "no pude escribir en el disco")
+}
+
+fn superblocks<S: Disk>(live: &mut S, from: &Source) -> Result<Vec<u8>, Failure> {
+    let mut both = vec![0u8; 2 * block_dev::BLOCK_SIZE];
+    live.read(from.root.first, &mut both).map_err(|_| "no puedo leer el sistema del live")?;
+    Ok(both)
 }
 
 fn copy<S: Disk, T: Disk>(

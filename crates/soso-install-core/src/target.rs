@@ -25,6 +25,10 @@ pub enum State {
     Unknown,
 }
 
+/// Where the mark of an unfinished installation keeps the networks: the same
+/// place as `DISK_RETIRE_NOTE_AT`.
+pub const FENCE_NOTE: usize = BLOCK_SIZE + SECTOR;
+
 pub struct Target {
     pub state: State,
     pub disk_guid: Option<Guid>,
@@ -80,6 +84,10 @@ pub fn inspect<D: Disk>(disk: &mut D) -> Target {
     // The boot partition first: it is the copy the kernel uses. It may be
     // damaged, and then the root still has one.
     out.wifi = range_of(&hdr, &entries, 0).map(|esp| esp_wifi(disk, esp)).unwrap_or_default();
+    if out.wifi.is_empty() && out.state == State::Unfinished {
+        let note = &head[FENCE_NOTE..];
+        out.wifi = clean(&note[..note.iter().position(|&b| b == 0).unwrap_or(note.len())]);
+    }
     if out.wifi.is_empty() {
         out.wifi = root_wifi(disk, root).unwrap_or_default();
     }
