@@ -71,6 +71,12 @@ pub(crate) fn protected_root() -> bool {
     PROTECTED_ROOT.load(Ordering::Acquire)
 }
 
+/// The boot disk is a live medium: a USB stick, or virtio standing in for one.
+/// What is installed on a machine is always on NVMe.
+pub(crate) fn live_medium() -> bool {
+    matches!(backend(), Some(LiveBackend::Usb | LiveBackend::Virtio0))
+}
+
 /// Legacy geometry, partition and absolute-sector writers must obey the
 /// discovery-time fence even before native mount succeeds.
 fn legacy_writes_blocked() -> bool {
@@ -192,11 +198,21 @@ fn read_certified_table(backend: LiveBackend, sectors: u64, lba: u64)
 /// ring3 fixture layout: p2 alone, no ESP/models, on a controller whose
 /// raw access is already blocked by the root-test guard.
 pub(crate) fn validate_v12_geometry(root: &LiveRootDev) -> Result<bool, &'static str> {
-    validate_v12_partition(root, false, true).map(|(_, fixture)| fixture)
+    validate_v12_partition(root, Admission::Any, true).map(|(_, fixture)| fixture)
+}
+
+/// What a v12 root is admitted as, besides having a coherent table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Any,
+    #[cfg_attr(not(feature = "v12-installed-root"), allow(dead_code))]
+    Installed,
+    #[cfg_attr(not(feature = "v12-installed-root"), allow(dead_code))]
+    Live,
 }
 
 /// `aligned` is false only for the v11 root that a conversion will move first.
-fn validate_v12_partition(root: &LiveRootDev, installed: bool, aligned: bool) -> Result<(LivePart,bool), &'static str> {
+fn validate_v12_partition(root: &LiveRootDev, admission: Admission, aligned: bool) -> Result<(LivePart,bool), &'static str> {
     let part = root.part().ok_or("missing cached root")?;
     let sectors = backend_sectors(root.backend).ok_or("unknown disk capacity")?;
     let final_lba = sectors.checked_sub(1).ok_or("empty disk")?;
@@ -219,11 +235,15 @@ fn validate_v12_partition(root: &LiveRootDev, installed: bool, aligned: bool) ->
     }
     let fixture = gptdisk::used_count(&entries, &a) == 1
         && matches!(root.backend, LiveBackend::Virtio0 | LiveBackend::Nvme(0));
-    if installed {
-        // NVMe only, in any slot: the raw disk ABI already protects this
-        // controller for mounted v12, and its flush is a real NVMe command.
-        if root.backend.nvme_slot().is_none() || fixture {
-            return Err("unsupported installed v12 backend/layout");
+    if admission != Admission::Any {
+        // Installed is NVMe only, in any slot: the raw disk ABI already protects
+        // this controller for mounted v12, and its flush is a real NVMe command.
+        let expected = match admission {
+            Admission::Live => live_medium(),
+            _ => root.backend.nvme_slot().is_some(),
+        };
+        if !expected || fixture {
+            return Err("unsupported v12 backend/layout");
         }
         let esp = gptdisk::entry(&entries, &a, GPT_ESP).ok_or("missing ESP entry")?;
         let esp_type = gptdisk::Guid::parse("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
@@ -566,7 +586,7 @@ pub(crate) fn installed_v12_root(root: &LiveRootDev) -> Result<InstalledV12RootD
 
 #[cfg(feature = "v12-installed-root")]
 fn installed_root_part(root: &LiveRootDev, aligned: bool) -> Result<LivePart, &'static str> {
-    let (part, _) = validate_v12_partition(root, true, aligned)?;
+    let (part, _) = validate_v12_partition(root, Admission::Installed, aligned)?;
     if !super::modo::instalado_declarado() {
         return Err("installed identity missing or belongs to another ESP");
     }
@@ -582,6 +602,12 @@ impl BlockDevice for InstalledV12RootDev {
 
     fn read_block(&mut self, b:u64, out:&mut Block) -> Result<(),BlockError> {
         read_block_512(&self.part,b,out)
+    }
+
+    fn max_blocks_per_request(&self) -> usize { request_blocks(self.part.backend) }
+
+    fn read_blocks(&mut self, b:u64, out:&mut [u8]) -> Result<(),BlockError> {
+        read_blocks_512(&self.part,b,out)
     }
 
     fn write_block(&mut self, b:u64, data:&Block) -> Result<(),BlockError> {
@@ -630,6 +656,63 @@ impl BlockDevice for InstalledV12RootDev {
             return result.map_err(|_|BlockError::Io);
         }
         crate::drivers::nvme::flush_slot(slot).map_err(|_| BlockError::Io)
+    }
+}
+
+/// The v12 root of a live medium. Like the installed one it is pinned to its
+/// partition; unlike it, there is no update to protect it from, and the disk
+/// is a USB stick.
+#[cfg(feature = "v12-installed-root")]
+pub(crate) struct LiveV12RootDev { part: LivePart }
+
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn live_v12_root(root: &LiveRootDev) -> Result<LiveV12RootDev, &'static str> {
+    let (part, _) = validate_v12_partition(root, Admission::Live, true)?;
+    if super::modo::instalado_declarado() {
+        return Err("an installed system does not boot from a live medium");
+    }
+    Ok(LiveV12RootDev { part })
+}
+
+#[cfg(feature = "v12-installed-root")]
+impl BlockDevice for LiveV12RootDev {
+    fn block_count(&self) -> u64 { self.part.sectors / (BLOCK_SIZE / SECTOR) as u64 }
+
+    fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
+        read_block_512(&self.part, b, out)
+    }
+
+    fn max_blocks_per_request(&self) -> usize { request_blocks(self.part.backend) }
+
+    fn read_blocks(&mut self, b: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        read_blocks_512(&self.part, b, out)
+    }
+
+    fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
+        if !crate::task::v12_io::live_root() { return Err(BlockError::Io); }
+        let relative = b.checked_mul((BLOCK_SIZE / SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
+        let absolute = self.part.checked_lba(relative, BLOCK_SIZE)?;
+        range_writer(self.part.backend, absolute, data).map_err(|_| BlockError::Io)
+    }
+
+    /// An error here would freeze the whole root until the next boot. Sticks
+    /// that never answer this command are common, and what is at stake is the
+    /// last seconds of a medium that can be written again.
+    fn flush(&mut self) -> Result<(), BlockError> {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if disk_flush().is_err() && !TOLD.swap(true, Ordering::Relaxed) {
+            crate::println!("live: el pendrive no confirma el vaciado; apaga con «halt» antes de quitarlo");
+        }
+        Ok(())
+    }
+}
+
+/// Largest read worth asking for in one go.
+#[cfg(feature = "v12-installed-root")]
+fn request_blocks(backend: LiveBackend) -> usize {
+    match backend.nvme_slot() {
+        Some(slot) => crate::drivers::nvme::max_blocks4k_slot(slot).clamp(1, sosomfs::MAX_REQ_BLOCKS),
+        None => sosomfs::MAX_REQ_BLOCKS,
     }
 }
 
@@ -1845,7 +1928,8 @@ pub(crate) struct CandidateModelsDev { part:LivePart }
 pub(crate) fn candidate_models_dev()->Result<CandidateModelsDev,&'static str>{
     if !crate::task::v12_io::root_candidate(){return Err("no candidate root");}
     let root=root_dev().ok_or("no installed root")?;
-    let (root_part,_)=validate_v12_partition(&root,true,true)?;
+    let admission=if live_medium() {Admission::Live} else {Admission::Installed};
+    let (root_part,_)=validate_v12_partition(&root,admission,true)?;
     let sectors=backend_sectors(root_part.backend).ok_or("unknown capacity")?;
     let (a,entries)=read_certified_table(root_part.backend,sectors,1)?;
     let (b,backup)=read_certified_table(root_part.backend,sectors,sectors.checked_sub(1).ok_or("empty disk")?)?;
@@ -1881,7 +1965,7 @@ impl BlockDevice for CandidateModelsDev {
         read_blocks_512(&self.part,b,out)
     }
     fn max_blocks_per_request(&self)->usize {
-        crate::drivers::nvme::max_blocks4k_slot(self.part.backend.nvme_slot().unwrap_or(0)).clamp(1,sosomfs::MAX_REQ_BLOCKS)
+        request_blocks(self.part.backend)
     }
     fn write_block(&mut self,_:u64,_:&Block)->Result<(),BlockError>{Err(BlockError::Io)}
     fn flush(&mut self)->Result<(),BlockError>{Err(BlockError::Io)}
@@ -1900,12 +1984,11 @@ pub(crate) fn candidate_models_writer()->Result<CandidateModelsWriter,&'static s
 
 #[cfg(feature="v12-installed-root")]
 impl CandidateModelsWriter {
-    fn slot(&self)->Result<u8,BlockError>{
+    fn backend(&self)->Result<LiveBackend,BlockError>{
         if crate::task::v12_io::ota_quarantined() || current_part(GPT_MODELS)!=Some(self.dev.part) {
             return Err(BlockError::Io);
         }
-        let LiveBackend::Nvme(slot)=self.dev.part.backend else {return Err(BlockError::Io);};
-        Ok(slot)
+        Ok(self.dev.part.backend)
     }
 }
 
@@ -1914,15 +1997,16 @@ impl BlockDevice for CandidateModelsWriter {
     fn block_count(&self)->u64{self.dev.block_count()}
     fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.dev.read_block(b,out)}
     fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{
-        let slot=self.slot()?;
+        let backend=self.backend()?;
         let relative=b.checked_mul((BLOCK_SIZE/SECTOR) as u64).ok_or(BlockError::OutOfRange)?;
         // The whole block is checked before its first sector is written. An
         // OTA in progress holds the namespace and makes this fail.
         let absolute=self.dev.part.checked_lba(relative,BLOCK_SIZE)?;
-        nvme_write_sectors(slot,absolute,data).map_err(|_|BlockError::Io)
+        range_writer(backend,absolute,data).map_err(|_|BlockError::Io)
     }
     fn flush(&mut self)->Result<(),BlockError>{
-        crate::drivers::nvme::flush_slot(self.slot()? as usize).map_err(|_|BlockError::Io)
+        self.backend()?;
+        disk_flush()
     }
 }
 
@@ -2086,8 +2170,13 @@ pub fn esp_read_sectors(lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
 pub fn esp_write_sectors(lba: u64, buf: &[u8]) -> Result<(), BlockError> {
     // Never let early legacy FAT provisioning, log or mailbox writers
     // alter the ESP of a discovered v12/interrupted/unknown root, even
-    // if mount or GPT certification fails later in this boot.
-    if protected_root() || super::updslot::native_layout_detected() { return Err(BlockError::Io); }
+    // if mount or GPT certification fails later in this boot. A live medium
+    // has no update to protect: its log, WiFi networks and requests to the
+    // shim live there, whatever its root is.
+    let live = cfg!(feature = "v12-installed-root") && live_medium()
+        && !super::updslot::native_layout_detected();
+    if !live && legacy_writes_blocked() { return Err(BlockError::Io); }
     let part = LIVE_ESP.lock().ok_or(BlockError::Io)?;
-    part.write_sectors(lba, buf)
+    let start = part.checked_lba(lba, buf.len())?;
+    range_writer(part.backend, start, buf).map_err(|_| BlockError::Io)
 }

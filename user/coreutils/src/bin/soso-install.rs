@@ -44,6 +44,9 @@ fn main(args: &[String]) -> u8 {
         help();
         return 0;
     }
+    if let Some(codigo) = con_permiso(args) {
+        return codigo;
+    }
     if parts.first() == Some(&"list") {
         return cmd_list();
     }
@@ -107,6 +110,33 @@ fn main(args: &[String]) -> u8 {
     };
 
     cmd_install(dst, yes, force, borrar_modelos)
+}
+
+/// En un live v12 la sesión no llega a los discos: el kernel lo permite sólo a
+/// este programa, y al lanzarlo. `None` si ya tiene permiso.
+fn con_permiso(args: &[String]) -> Option<u8> {
+    use libsoso::abi::{CAP_DISK_READ, CAP_DISK_WRITE, CAP_LOG_WRITE, CAP_SYSTEM_UPDATE, EACCES, EPERM};
+    if sys::disk_list(&mut [DiskInfo::default(); 1]) != -EPERM {
+        return None;
+    }
+    let mut argv = vec!["soso-install"];
+    argv.extend(args.iter().map(String::as_str));
+    let caps = CAP_DISK_READ | CAP_DISK_WRITE | CAP_SYSTEM_UPDATE | CAP_LOG_WRITE;
+    Some(match libsoso::permisos::relanzar("/bin/soso-install", &argv, caps) {
+        Ok(codigo) => codigo,
+        Err(e) if e == -EPERM => {
+            println!("soso-install: sólo root puede instalar");
+            1
+        }
+        Err(e) if e == -EACCES => {
+            println!("soso-install: este programa no es el que venía con el kernel; no le deja tocar los discos");
+            1
+        }
+        Err(e) => {
+            println!("soso-install: no pude pedir permiso para los discos (errno {})", -e);
+            1
+        }
+    })
 }
 
 fn help() {

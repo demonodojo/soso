@@ -36,6 +36,10 @@ pub(crate) fn run() -> Result<(), String> {
     let out = install(&pc, &live, &disk, "nueva",
         "soso-install list\nsoso-install 3\nsoso-install 2 --yes\nsoso-install status")?;
     want(&out, &["particiones de otro sistema", "nada: el disco está vacío", "raíz v12, verificada", "INSTALL "])?;
+    let booted = std::fs::read_to_string(dir.join("boot-instalador-nueva.log")).map_err(|e| e.to_string())?;
+    if !booted.contains("V12_LIVE_ROOT_MOUNTED") {
+        return Err("el live no arrancó de una raíz v12".into());
+    }
     let first_guids = check_disk(&pc, &disk, LIVE_WIFI)?;
     if guids(&live).iter().any(|g| first_guids.contains(g)) {
         return Err("el disco repite un GUID del live".into());

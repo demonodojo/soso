@@ -89,6 +89,7 @@ fn main(args: &[String]) -> u8 {
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
+                println!("  (un live no se actualiza: se graba uno nuevo)");
                 mostrar_conversion();
                 return 0;
             }

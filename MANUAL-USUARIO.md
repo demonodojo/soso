@@ -1501,7 +1501,7 @@ Solo tiene sentido arrancando desde el pendrive live. Ver
 [Instalar soso en un disco](#instalar-soso-en-un-disco-dual-boot-uefi).
 
 El disco instalado usa **SosoFS v12**: permisos por programa y actualizaciones
-que se deshacen solas si no arrancan. El pendrive sigue en v11 por dentro; no
+que se deshacen solas si no arrancan. El pendrive live también es v12; no
 hace falta convertir nada después.
 
 **Reinstalar** conserva los modelos y las redes WiFi. Todo lo demás se borra:
@@ -1510,9 +1510,8 @@ cuya partición de arranque está dañada o que se quedó a medio convertir.
 
 Tres cosas que puede rechazar, y por qué:
 
-- **Una actualización a medias en el live.** Su kernel y sus archivos podrían no
-  ser de la misma versión. Reinicia para terminarla, o deshazla con
-  `soso-update revertir`.
+- **Una actualización a medias en el live** (sólo en pendrives grabados con la
+  0.5.2 o anterior; los de ahora no se actualizan, se graba uno nuevo).
 - **Falta de sitio delante de los modelos.** Si los que hay no dejan espacio para
   el sistema, lo dice y ofrece `--borrar-modelos`.
 - **Un destino que no sea NVMe**, o el propio disco de arranque. Con otro
@@ -1529,7 +1528,10 @@ soso-resize              # cuánto ocupa rootfs/modelos y cuánto se puede mover
 soso-resize rootfs +8G   # roba 8 GiB del margen libre de modelos
 ```
 
-Solo funciona en pendrive live o instalación GPT (no en QEMU virtio sin tabla
+En un disco o un pendrive con SosoFS v12 no hace falta ni funciona: la partición
+del sistema nace con su tamaño definitivo.
+
+Solo funciona en pendrive live o instalación GPT con raíz v11 (no en QEMU virtio sin tabla
 GPT: ahí el rootfs ya crece solo al arrancar si `SOSO_ROOTFS_SIZE` es mayor que
 el empaquetado).
 
@@ -2395,6 +2397,9 @@ Lo que no se puede (todavía):
 - Ficheros de más de 4 GiB (límite de FAT).
 
 ### El pendrive del live
+
+Con una raíz SosoFS v12 (el pendrive live y los discos instalados con él)
+`/media` todavía no está disponible.
 
 Si arrancaste desde el **pendrive live**, ése no se monta en `/media`: es el
 disco del sistema. Si se sale, lo que se lea o escriba en el sistema falla
@@ -3337,17 +3342,11 @@ Qué hace `soso-install`:
 `soso-install status` enseña el estado de esa petición: `INSTALL <guid>`
 mientras está pendiente y `DONE Boot0007 soso` cuando el shim la ha atendido.
 
-### Opción B — desde Linux (cargo)
+Copiar el pendrive a un disco desde Linux (`install-disk`, `install-soso.sh`) ya
+no sirve: el live arranca de una raíz v12 propia, y una copia no tiene ni claves
+ni arranque de instalación. Los dos lo avisan y no escriben nada.
 
-```sh
-lsblk                                        # identifica el disco vacío
-cargo xtask install-disk /dev/nvme1n1 --yes
-```
-
-Añade además `/etc/grub.d/41_soso` (chainload a `BOOTX64.EFI`) y ejecuta
-`update-grub`. Con `--no-grub` deja el snippet en `target/install-disk/41_soso`.
-
-### Opción C — USB live con instalador (sin cargo en el equipo destino)
+### Grabar el pendrive live
 
 ```sh
 # En la máquina de desarrollo:
@@ -3374,9 +3373,6 @@ SOSO_LIVE_CAPACITY=64G cargo xtask package-usb-live
 # Tras el primer flash: actualizar solo kernel/rootfs (sin reescribir modelos):
 # cargo xtask flash-usb-live /dev/sdX --yes --skip-models
 
-# Instalar en disco interno desde Linux (USB conectado):
-lsblk
-sudo /media/$USER/SOSOINSTALL/install-soso.sh /dev/nvme1n1 --yes
 ```
 
 ### Si tu firmware ignora la entrada nueva

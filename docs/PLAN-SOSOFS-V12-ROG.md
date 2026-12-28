@@ -2554,7 +2554,9 @@ prueba) con la raíz p3 en v12 escribible. Arranca el init de la distribución
 copia verificada y existe un camino de vuelta probado.
 
 **No entra, al menos al principio:** la partición de modelos (p5) sigue como
-está, la migración automática no existe y el live USB no se migra.
+está y la migración automática no existe. (El live USB sí es v12 desde el
+2026-12-28: raíz propia, escrita sólo en su partición, y se instala con
+`soso-install`.)
 
 ## Dónde estamos
 

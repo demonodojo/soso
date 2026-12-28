@@ -265,13 +265,19 @@ impl<'d, D: BlockDevice> ImageWriter<'d, D> {
     }
 }
 
-/// Read one file of a volume of either format, for the installer to carry
-/// over a setting of the installation it replaces. Offline: no permissions.
-pub fn read_config<D: BlockDevice>(mut dev: D, path: &str, max: usize) -> Result<Vec<u8>, crate::FsError> {
+/// A volume of either format, for the installer to read from. Offline: no
+/// permissions are checked.
+pub fn mount_any<D: BlockDevice>(mut dev: D) -> Result<crate::Sosofs<D>, crate::FsError> {
     let mut head: Block = [0; BLOCK_SIZE];
     dev.read_block(0, &mut head).map_err(|_| crate::FsError::Io)?;
     let magic = if head.starts_with(&MAGIC_V12) { MAGIC_V12 } else { MAGIC };
-    let mut fs = crate::Sosofs::mount_format(dev, magic)?;
+    crate::Sosofs::mount_format(dev, magic)
+}
+
+/// Read one file of a volume of either format, to carry over a setting of the
+/// installation being replaced.
+pub fn read_config<D: BlockDevice>(dev: D, path: &str, max: usize) -> Result<Vec<u8>, crate::FsError> {
+    let mut fs = mount_any(dev)?;
     let ino = fs.resolve(path)?;
     if fs.stat_inode(ino)?.size.get() > max as u64 {
         return Err(crate::FsError::NoSpace);

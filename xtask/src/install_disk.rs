@@ -53,6 +53,14 @@ pub fn run(args: &[String]) {
         usage();
     };
 
+    if package_live::live_root_is_v12(&package_live::live_driver_profile()) {
+        eprintln!(
+            "install-disk: el live arranca de una raíz SosoFS v12 propia y copiarlo no es instalar.\n\
+             Graba el pendrive (cargo xtask flash-usb-live), arráncalo y usa «soso-install»."
+        );
+        exit(1);
+    }
+
     let write_only = crate::as_user::device_io_phase();
     if !crate::as_user::is_root() {
         validate_device(&dev, yes, None, DeviceConfirm::WipeDisk, false);
@@ -164,7 +172,8 @@ fn usage() -> ! {
            cargo xtask install-disk /dev/nvme1n1 --yes\n\
          \n\
          Escribe soso-live.img en el disco indicado y añade una entrada GRUB \"soso\".\n\
-         Requiere UEFI, sgdisk, dd, blkid y permisos root para GRUB."
+         Requiere UEFI, sgdisk, dd, blkid y permisos root para GRUB.\n\
+         Sólo para perfiles con raíz v11 (SOSO_DRIVERS=…); lo normal es soso-install."
     );
     exit(2);
 }

@@ -209,6 +209,10 @@ struct Files {
 
 /// What package-usb-live makes, in small.
 fn live() -> (Mem, Files) {
+    live_with_root(true)
+}
+
+fn live_with_root(v12: bool) -> (Mem, Files) {
     let mut disk = Mem::new(4 * GIB);
     let esp = Range { first: 2048, last: 2048 + GIB / 2 - 1 };
     let root = Range { first: esp.last + 1, last: esp.last + GIB / 4 };
@@ -247,7 +251,11 @@ fn live() -> (Mem, Files) {
     w("var/log/kernel.log", b"ruido");
     w("var/lib/soso-update/x/y", b"historial");
     std::os::unix::fs::symlink("init", dir.join("bin/enlace")).unwrap();
-    sosofs::builder::build_image(&dir, &mut Part(&mut disk, root)).unwrap();
+    if v12 {
+        sosofs::builder::build_v12_image_with_layers(&dir, &[], &mut Part(&mut disk, root), &ProductionPolicy::default()).unwrap();
+    } else {
+        sosofs::builder::build_image(&dir, &mut Part(&mut disk, root)).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
     models(&mut disk, extra, 0x11);
     disk.settle();
@@ -400,6 +408,15 @@ fn an_empty_disk_gets_v12_with_the_models_of_the_live() {
     let again = run(&mut live, &mut disk);
     assert!(again.layout.keep_models && again.layout == r.layout);
     check(&mut disk, &again, &files, "ssid=live\npsk=clave-del-live\n");
+}
+
+/// The live of the profiles whose kernel has no v12 root.
+#[test]
+fn a_v11_live_installs_the_same() {
+    let (mut live, files) = live_with_root(false);
+    let mut disk = Mem::new(8 * GIB);
+    let r = run(&mut live, &mut disk);
+    check(&mut disk, &r, &files, "ssid=live\npsk=clave-del-live\n");
 }
 
 #[test]

@@ -65,6 +65,21 @@ const POLITICA: &[Entrada] = &[
         sha256: option_env!("SOSO_CAPA_SOSO_HF_SHA256"),
         capacidades: 1 << Capability::ModelStore as u8,
     },
+    // Instalador: discos en crudo, la petición de arranque al shim y la pausa
+    // de los logs mientras copia. Desde un sistema instalado `raw_disk` sigue
+    // sin dejarle leer ni escribir: sólo sirve en un live.
+    Entrada {
+        nombre: "soso-install",
+        sha256: option_env!("SOSO_CAPA_SOSO_INSTALL_SHA256"),
+        capacidades: 1 << Capability::DiskRead as u8 | 1 << Capability::DiskWrite as u8
+            | 1 << Capability::SystemUpdate as u8 | 1 << Capability::LogWrite as u8,
+    },
+    // La orden `wifi` es de la propia shell. Lo que ésta lance no lo hereda.
+    Entrada {
+        nombre: "sosh",
+        sha256: option_env!("SOSO_CAPA_SOSH_SHA256"),
+        capacidades: 1 << Capability::Wifi as u8,
+    },
     Entrada {
         nombre: "halt",
         sha256: option_env!("SOSO_CAPA_HALT_SHA256"),
@@ -121,7 +136,10 @@ fn permitidas_por_firma(data: &[u8]) -> (u64, &'static str) {
 /// máquina para todos sus usuarios.
 const SOLO_ROOT: u64 = 1 << Capability::SystemUpdate as u8
     | 1 << Capability::Shutdown as u8
-    | 1 << Capability::ModelStore as u8;
+    | 1 << Capability::ModelStore as u8
+    | 1 << Capability::DiskRead as u8
+    | 1 << Capability::DiskWrite as u8
+    | 1 << Capability::Wifi as u8;
 
 const SECURITY_ADMIN: u64 = 1 << Capability::SecurityAdmin as u8;
 

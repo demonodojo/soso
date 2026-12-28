@@ -160,6 +160,8 @@ pub fn run(test_v12: bool) {
     }
 
     let live = preparar_live(&root);
+    // El live lleva una raíz v12; el disco de partida es de los antiguos.
+    let live_v11 = crate::package_live::classic_live_copy(&dir);
     let live_p1 = gpt_part_lba(&live, 1).expect("ESP del live");
 
     let Some((ovmf_code, ovmf_vars_src)) = crate::ovmf_paths() else {
@@ -190,7 +192,7 @@ pub fn run(test_v12: bool) {
 
     // --- 1. un disco como los de los instaladores hasta la 0.5.2 -----------
     let guids_antes = guids(&live);
-    let hecho = clonar_como_antes(&live, &target, target_bytes)
+    let hecho = clonar_como_antes(&live_v11, &target, target_bytes)
         .and_then(|()| pedir_al_shim(&live, live_p1, "INSTALL", &target));
     match hecho {
         Ok(()) => marca("instalación v11 fabricada desde el PC", true),
@@ -1358,7 +1360,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     let serial=dir.join("boot-v12-installed.log");
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
     esperar_en_fichero(&serial,layout_mark,Duration::from_secs(240))?;
-    esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
+    // Without A1 the ESP keeps the classic layout: its decision must be settled,
+    // and nothing in it is certified for writing.
+    let admitted=if a1 {"V12_OTA_ESP_CERTIFIED"} else {"V12_OTA_V12_CLASSIC_ESP_ADMITTED"};
+    esperar_en_fichero(&serial,admitted,Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;

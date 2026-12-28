@@ -221,7 +221,19 @@ Syscalls: `disk_list=37`, `disk_read=38`, `disk_write=39` (512 B/LBA;
 `bootreq_write=41` / `bootreq_read=42` (solo el fichero pre-creado),
 `disk_flush=143`, `disk_retire=144`.
 
-Host alternativo: `cargo xtask install-disk /dev/nvmeXn1 --yes` (GRUB).
+**Raíz del live (v12).** Con `v12-installed-root` en el perfil, p2 es SosoFS v12:
+`target/soso-live-root.img`, creada con el tamaño exacto de la partición (v12 no
+crece al montar) y cortada en el último bloque ocupado. En el kernel es
+`v12_io::live_root()`, distinta de `installed_root()`: medio USB (o virtio en
+QEMU), escritura sólo en su partición, ESP escribible, sin A2. Las sesiones no
+tienen capacidades: `soso-install` y `wifi` se relanzan solos
+(`libsoso::permisos`) y el kernel los admite por digest (`elevacion.rs`), así que
+kernel y raíz van juntos: no mezclar `--only kernel` con una raíz vieja.
+`deck` y los `SOSO_DRIVERS` a medida siguen en v11. Los pendrives de datos
+(`/media`) aún no se ven desde una raíz v12.
+
+`cargo xtask install-disk` e `install-soso.sh` sin `--grub-only` se niegan con un
+live v12: copiarlo no es instalar.
 
 E2E: `cargo xtask test-installer` (disco vacío, arranque solo, actualización y
 reinstalación sobre un v12 con la ESP dañada). `cargo xtask test-install` parte de

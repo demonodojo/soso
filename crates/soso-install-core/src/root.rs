@@ -8,7 +8,7 @@ use block_dev::BLOCK_SIZE;
 use sosofs::image::{FinishedImage, ImageError, ImageWriter};
 use sosofs::layout::{FT_DIR, FT_FILE, FT_SYMLINK, ROOT_INODE};
 use sosofs::policy::ProductionPolicy;
-use sosofs::{CachedBlockDevice, FsError, Sosofs};
+use sosofs::{CachedBlockDevice, FsError};
 
 /// Of the live, or of the machine it was started on; not of the system.
 const NOT_INSTALLED: &[&str] = &[
@@ -36,7 +36,7 @@ pub(crate) fn write<S: Disk, T: Disk>(
 ) -> Result<FinishedImage, Failure> {
     let policy = ProductionPolicy::default();
     let source = CachedBlockDevice::with_capacity(Blocks::new(live, from.root), 1024);
-    let mut fs = Sosofs::mount(source).map_err(|_| "no puedo leer el sistema del live")?;
+    let mut fs = sosofs::image::mount_any(source).map_err(|_| "no puedo leer el sistema del live")?;
     let mut blocks = Blocks::new(disk, layout.root);
     let mut img = ImageWriter::new(&mut blocks, Some(&policy)).map_err(told)?;
     let total = from.root_used_sectors * crate::SECTOR as u64;

@@ -7518,6 +7518,13 @@ impl Drop for SshSessionGuard {
 pub fn run_usb() {
     let root = super::project_root();
     let report = Arc::new(Report::new());
+    // Los pendrives de datos se montan en `/media`, que una raíz v12 aún no
+    // tiene. Va lo primero: rehace la imagen de datos que copian los demás.
+    let filtro = std::env::args().nth(2);
+    let live_v11 = filtro.as_deref().is_none_or(|f| f == "hotplug").then(|| {
+        super::package_live::ensure_live_image();
+        super::package_live::classic_live_copy(&root.join("target"))
+    });
 
     let img = std::thread::scope(|scope| {
         scope.spawn(super::build_user);
@@ -7586,7 +7593,6 @@ pub fn run_usb() {
     ];
 
     // `cargo xtask test-usb <id>`: sólo ese escenario (qemu, nec, kbd, hub, hotplug).
-    let filtro = std::env::args().nth(2);
     let escenarios: Vec<UsbTestScenario> = escenarios
         .into_iter()
         .filter(|e| filtro.as_deref().is_none_or(|f| f == e.id))
@@ -7610,6 +7616,7 @@ pub fn run_usb() {
             let data = data.clone();
             let models = models.clone();
             let root = root.clone();
+            let live_v11 = live_v11.clone().filter(|_| esc.hotplug);
             scope.spawn(move || {
                 let _permit = pool.acquire();
                 let serial = root.join(esc.log);
@@ -7617,8 +7624,10 @@ pub fn run_usb() {
                 let bios = copiar_imagen(&img, esc.id, super::firmware_kind(&img));
                 let data_img = copiar_imagen(&data, esc.id, "data");
                 let models_img = copiar_imagen(&models, esc.id, "models");
-                let live_src = super::package_live::live_image_path();
-                super::package_live::ensure_live_image();
+                let live_src = live_v11.unwrap_or_else(|| {
+                    super::package_live::ensure_live_image();
+                    super::package_live::live_image_path()
+                });
                 let live_img = copiar_imagen(&live_src, esc.id, "live");
                 let nombre = format!("USB: {}", esc.name);
                 let ok = report
@@ -7710,6 +7719,13 @@ fn run_usb_scenario(
     let serie = std::fs::read_to_string(serial).map_err(|e| e.to_string())?;
     if !serie.contains("sync_cache=Verified") {
         return Err("USB sin SYNCHRONIZE CACHE(10) (falta sync_cache=Verified)".into());
+    }
+
+    let raiz = if esc.hotplug { "fs: sosofs live (" } else { "V12_LIVE_ROOT_MOUNTED" };
+    if !serie.contains(raiz) || serie.contains("no confirma el vaciado") {
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        return Err(format!("el live no arrancó con su raíz (falta «{raiz}») o su vaciado falla"));
     }
 
     if let Some(patron) = esc.extra_serial {

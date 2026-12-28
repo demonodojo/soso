@@ -353,7 +353,7 @@ Details: [`docs/L6-native-autonomy.md`](docs/L6-native-autonomy.md),
 | `cargo xtask check` | Pre-commit: host tests, builds, iwl/GSP/ath11k hostchecks, hw-matrix parser |
 | `cargo xtask hw-matrix show` | Hardware validation matrix |
 | `cargo xtask sosolog [--drv]` | Read `SOSOLOG.TXT` / `SOSODRV.TXT` from the live ESP |
-| `cargo xtask install-disk /dev/nvmeXn1 --yes` | Dual-boot: write the live image and a GRUB entry |
+| `cargo xtask install-disk /dev/nvmeXn1 --yes` | Classic (v11) profiles only: write the live image and a GRUB entry. Normal installs use `soso-install` from the live |
 | `cargo xtask lx-build [port\|all]` | Build `liblxdde.a` (spike, testdrv, e1000e, nouveau, iwlwifi, ath11k) |
 | `cargo xtask bench-llm` | Decode tok/s under configurable SMP |
 | `cargo xtask test-distributed-llm` | Two-QEMU distributed LLM smoke test |
