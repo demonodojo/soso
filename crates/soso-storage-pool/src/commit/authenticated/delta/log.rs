@@ -143,6 +143,27 @@ impl<D:BlockDevice,A:MapAuthority> Log<D,A>{
     /// integrated the caller must provision a fresh log explicitly.
     pub fn publish(&mut self,expected:MapPin,candidate:Allocator)->Result<MapPin,CommitError>{
         if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
+        // This stand-alone publisher has no data staging protocol.
+        // Do not allow mapped data to be introduced, moved or released;
+        // classified allocations are also immutable here. Only changes
+        // to ordinary empty volumes/policies are legal until integration.
+        for (&id,old) in &self.active.volumes{
+            if let Some(new)=candidate.volumes.get(&id){
+                if old.extents!=new.extents || old.registry!=new.registry || old.encrypted!=new.encrypted ||
+                    ((old.registry.is_some() || old.encrypted.is_some()) &&
+                        (old.policy!=new.policy || old.capacity!=new.capacity)){
+                    return Err(CommitError::RetainedExtent);
+                }
+            }else if old.used!=0 || old.registry.is_some() || old.encrypted.is_some(){
+                return Err(CommitError::RetainedExtent);
+            }
+        }
+        for (&id,new) in &candidate.volumes{
+            if !self.active.volumes.contains_key(&id) &&
+                (new.used!=0 || new.registry.is_some() || new.encrypted.is_some()){
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
         let (next,bytes)=super::encode(&self.authority,expected,&self.active,&candidate,
             self.map_capacity,available(self.end,self.blocks)?)?;
         self.fenced=true;

@@ -353,6 +353,56 @@ mod tests{
     }
 
     #[test]
+    fn pooled_quota_arena_migration_requires_exact_signed_successor(){
+        use crate::{capacity::{ArenaLease,RegistryArena},quota_registry::QuotaRegistry};
+        let mut disk=MemBlockDevice::new(512);
+        let mut old_disk=MemBlockDevice::new(512);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let mut map_slots=MemBlockDevice::new(2);
+        let mut quota_slots=MemBlockDevice::new(2);
+        initialize_pool(&mut disk,&mut map,&mut map_slots);
+        let arena=RegistryArena::new_quota(Pool{blocks:300,..reservations()},428,20,448,ID).unwrap();
+        let p=policy(1,101);
+        let location;
+        {
+            let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+            location=legacy.initial_region(101).unwrap();
+            let sig=signed(&p);
+            let auth=legacy.prepare_initial(location,sig.clone(),&p).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut old_disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            legacy.initialize(INITIAL,auth,location,sig,&p,&mut store).unwrap();
+        }
+        let old=old_disk.data().to_vec();
+        let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
+        {
+            let g=geometry();
+            let mut ms=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut old_disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            let before=pool.pin().unwrap();
+            let changed=policy(2,101);
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&changed),&changed).is_err());
+            assert_eq!(pool.pin().unwrap(),before);
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&p),&next).is_err());
+            assert_eq!(pool.pin().unwrap(),before);
+            assert_eq!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&next),&next).unwrap(),2);
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,next.clone()));
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&next),&next).is_err());
+        }
+        assert_eq!(old_disk.data(),old.as_slice());
+    }
+
+    #[test]
     fn pooled_capacity_arena_migration_uses_same_nv_and_keeps_source(){
         use crate::capacity::{ArenaLease,Ledger,RegistryArena};
         use soso_storage_pool::device::lease::DeviceLease;

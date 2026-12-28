@@ -1276,6 +1276,50 @@ mod tests {
     }
 
     #[test]
+    fn incremental_map_log_reopens_authoritative_prefix_and_reuses_abandoned_tail(){
+        use authenticated::delta::log::{self,Log};
+        use block_dev::MemBlockDevice;
+        for cut in [0,1,2]{
+            let cap=image::MAX_IMAGE_BYTES;
+            let mut a=Allocator::new(8,1000).unwrap();
+            for id in 1..=128{a.create_volume(id,100).unwrap();}
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut disk=MemBlockDevice::new(32);
+            log::seed(&mut disk,&mut nv,&a,cap).unwrap();
+            assert!(log::seed(&mut disk,&mut nv,&a,cap).is_err());
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            let base_blocks=session.used_blocks().unwrap();
+            let mut candidate=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+            candidate.allocate(1,0,1,1).unwrap();
+            assert_eq!(session.publish(pin,candidate),Err(CommitError::RetainedExtent));
+            a.set_policy(128,crate::Policy{limit:50,guarantee:10}).unwrap();
+            let next=session.publish(pin,a).unwrap();
+            assert_eq!(session.used_blocks().unwrap(),base_blocks+2);
+            let (disk,mut nv)=session.into_parts();nv.cut=cut;
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            let mut a=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+            a.create_volume(129,100).unwrap();
+            assert_eq!(session.publish(next,a).is_ok(),cut==0);
+            if cut!=0{assert_eq!(session.pin(),Err(CommitError::Poisoned));}
+            let (disk,mut nv)=session.into_parts();nv.cut=0;
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            assert_eq!(session.pin().unwrap().generation,if cut==1{2}else{3});
+            assert_eq!(session.snapshot().unwrap().volumes.len(),if cut==1{128}else{129});
+            if cut==1{
+                let mut a=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+                a.create_volume(130,100).unwrap();
+                session.publish(next,a).unwrap();
+                let (disk,nv)=session.into_parts();
+                let session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+                assert_eq!(session.used_blocks().unwrap(),base_blocks+4);
+                assert_eq!(session.snapshot().unwrap().volumes.last().unwrap().id,130);
+            }
+        }
+    }
+
+    #[test]
     fn authenticated_delta_replays_only_changed_volumes_and_rejects_wrong_pins(){
         let mut base=Allocator::new(8,1000).unwrap();
         for id in 1..=128{base.create_volume(id,100).unwrap();}
