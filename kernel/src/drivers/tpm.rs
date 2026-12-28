@@ -34,7 +34,7 @@ impl tpm::crb::CrbIo for MmioFifo {
 /// Boot BSP only, after ACPI discovery and TSC calibration. No driver
 /// instance or raw TPM access is published to userspace.
 pub(crate) fn probe() {
-    let Some(lease)=TPM_LEASE.try_lock() else{return;};
+    let Some(mut lease)=TPM_LEASE.try_lock() else{return;};
     if *lease{return;}
     let Some(table)=crate::arch::acpi::tabla_bytes(b"TPM2") else {
         crate::klogln!("tpm: no ACPI TPM2 table");
@@ -56,7 +56,7 @@ pub(crate) fn probe() {
                 .and_then(|n|tpm::verify_family(&response[..n]));
             match result {
                 Ok(())=>crate::klogln!("tpm: TPM 2.0 FIFO GetCapability OK"),
-                Err(e)=>crate::klogln!("tpm: FIFO probe failed: {:?}",e),
+                Err(e)=>{*lease=true;crate::klogln!("tpm: FIFO probe failed: {:?}",e);},
             }
         }
         Ok(Interface::Crb{control})=>{
@@ -74,7 +74,7 @@ pub(crate) fn probe() {
                 .and_then(|n|tpm::verify_family(&response[..n]));
             match result {
                 Ok(())=>crate::klogln!("tpm: TPM 2.0 CRB GetCapability OK"),
-                Err(e)=>crate::klogln!("tpm: CRB probe failed: {:?}",e),
+                Err(e)=>{*lease=true;crate::klogln!("tpm: CRB probe failed: {:?}",e);},
             }
         }
         Ok(Interface::Unsupported{method})=>crate::klogln!("tpm: unsupported ACPI start method {}",method),
@@ -124,4 +124,5 @@ impl soso_secrets::tpm_authority::Transport for StorageTransport{
         if result.is_err(){*self.lease=true;}
         result.map_err(|_|Error::Authentication)
     }
+    fn fence(&mut self){*self.lease=true;}
 }
