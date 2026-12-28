@@ -238,7 +238,8 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
         // successor. Reservation fixed-point retries do not serialize
         // the complete canonical map.
         let patch=super::delta::extent_delta::plan(old,&candidate)?;
-        let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(patch.record_len().ok()?))
+        let record_len=patch.record_len()?;
+        let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(record_len))
             .ok_or(CommitError::Geometry)?;
         let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
         if required!=pages{

@@ -211,7 +211,7 @@ mod tests{
         fn current(&mut self)->Result<MapPin,CommitError>{Err(CommitError::Conflict)}
         fn compare_exchange(&mut self,_:MapPin,_:MapPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
         fn sha256(&self,bytes:&[u8])->[u8;32]{
-            let mut out=[0;32];
+            let mut out=[0u8;32];
             for (i,b) in bytes.iter().enumerate(){out[i%32]=out[i%32].wrapping_mul(31u8).wrapping_add(*b);}
             out[0]^=1;out
         }
@@ -229,7 +229,7 @@ mod tests{
         // Allocate before release to avoid recycling still-selected blocks.
         b.allocate(1,3500,1,1).unwrap();
         b.release_range(1,3*550,1).unwrap();
-        b.remove_volume(2).unwrap();
+        assert!(b.volumes.remove(&2).is_some()); // empty test volume
         b.set_policy(3,Policy{limit:9,guarantee:2}).unwrap();
         let (next,bytes)=plan(&a,&b).unwrap().finish(&Hash,old,&a,&b,usize::MAX,usize::MAX).unwrap();
         let (legacy_pin,legacy)=super::super::encode(&Hash,old,&a,&b,usize::MAX,usize::MAX).unwrap();
