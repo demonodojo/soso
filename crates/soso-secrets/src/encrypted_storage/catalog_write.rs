@@ -2,6 +2,7 @@
 //! node reuse avoid rewriting unrelated metadata. Full namespace validation
 //! remains linear; this is not a kernel filesystem writer or a DAC API.
 use super::*;
+mod overlay_write;
 
 #[cfg(test)]
 fn tree_nodes(items:usize)->Result<usize,Error>{
@@ -31,7 +32,7 @@ fn branch_child(upper:Key,record:RecordRef)->encrypted_catalog::BranchChild{
 }
 
 fn check_name(name:&str)->Result<(),Error>{
-    if name.is_empty() || name.len()>layout::NAME_MAX || name=="." || name==".."
+    if name.is_empty() || name.len()>layout::NAME_MAX || name=="." || name==".." || name==".socker-ocultos"
         || name.as_bytes().contains(&0) || name.as_bytes().contains(&b'/')
     {return Err(Error::InvalidContext);}
     Ok(())
@@ -50,7 +51,7 @@ fn require_dir(items:&[Item],ino:u64)->Result<(),Error>{
 
 fn dirent_index(items:&[Item],parent:u64,name:&str)->Option<usize>{
     items.iter().position(|i|i.key.inode==parent &&
-        matches!(&i.value,Value::Dirent{name:n,..} if n.as_slice()==name.as_bytes()))
+        matches!(&i.value,Value::Dirent{name:n,..}|Value::Whiteout{name:n} if n.as_slice()==name.as_bytes()))
 }
 
 /// Allocate a dirent key without assuming deletion closes a collision
@@ -64,6 +65,17 @@ fn dirent_key(items:&[Item],parent:u64,name:&str)->Result<Key,Error>{
         offset=offset.wrapping_add(1);
     }
     Err(Error::InvalidContext)
+}
+
+/// Creating a new name explicitly consumes a negative entry; a live
+/// entry remains a conflict. The old marker never disappears separately
+/// from the new inode/name transaction.
+fn create_dirent_key(items:&mut Vec<Item>,parent:u64,name:&str)->Result<Key,Error>{
+    if let Some(i)=dirent_index(items,parent,name){
+        if !matches!(&items[i].value,Value::Whiteout{..}){return Err(Error::InvalidContext);}
+        return Ok(items.remove(i).key);
+    }
+    dirent_key(items,parent,name)
 }
 
 fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
@@ -430,7 +442,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             require_dir(&items,parent)?;
-            let key_dirent=dirent_key(&items,parent,name)?;
+            let key_dirent=create_dirent_key(&mut items,parent,name)?;
             touch_dir(&mut items,parent,mtime)?;
             items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
             items.push(Item{key:key_dirent,
@@ -458,7 +470,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             require_dir(&items,parent)?;
-            let key_dirent=dirent_key(&items,parent,name)?;
+            let key_dirent=create_dirent_key(&mut items,parent,name)?;
             touch_dir(&mut items,parent,mtime)?;
             items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
             items.push(Item{key:key_dirent,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
@@ -484,7 +496,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let next_inode=graph.next_inode().ok_or(Error::Authentication)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             require_dir(&items,parent)?;
-            let key_dirent=dirent_key(&items,parent,name)?;
+            let key_dirent=create_dirent_key(&mut items,parent,name)?;
             let index=inode_index(&items,ino)?;
             let Value::Inode{file_type,nlink,..}=&mut items[index].value else{
                 return Err(Error::InvalidEnvelope);
@@ -525,7 +537,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let links=*nlink;
             if child==layout::ROOT_INODE || links==0{return Err(Error::InvalidContext);}
             if kind==layout::FT_DIR && items.iter().any(|i|i.key.inode==child &&
-                matches!(&i.value,Value::Dirent{..}))
+                matches!(&i.value,Value::Dirent{..}|Value::Whiteout{..}))
             {return Err(Error::InvalidContext);}
             if links>1{
                 if kind!=layout::FT_FILE{return Err(Error::InvalidEnvelope);}
