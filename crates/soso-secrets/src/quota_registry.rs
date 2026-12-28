@@ -11,6 +11,9 @@ use crate::{digest,Error,capacity::{ArenaLease,RegistryArena,RegistryLocation,Re
 use sosofs::shared_policy::{SharedVolumePolicy,journal::{PolicyAnchor,journal_blocks_for_entries,
     authority::{SignedAnchor,ANCHOR_BYTES,HYBRID_SIGNATURE_BYTES}}};
 use block_dev::{BlockDevice,BLOCK_SIZE};
+mod pooled;
+pub use pooled::PoolQuota;
+
 const MAGIC:&[u8;8]=b"SOSOQL01";
 const HEADER:usize=96;
 const PAYLOAD_BYTES:usize=HEADER+ANCHOR_BYTES+HYBRID_SIGNATURE_BYTES;

@@ -1,0 +1,92 @@
+//! Capacity registry whose bytes live in the authenticated dynamic pool.
+//! The existing Reservation format still describes exclusive raw encrypted
+//! volume ranges. Until encrypted volume allocation is unified, those
+//! ranges must be outside the ENTIRE dynamic pool (including metadata)
+//! under independently verified geometry. This is not a second allocator
+//! of the same physical extents.
+use super::*;
+use crate::pool_records::{Records,Selected};
+use soso_storage_pool::commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority}};
+
+pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool}
+impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
+    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,pool_binding:[u8;32],reservations:Pool)
+        ->Result<Self,Error>{
+        reservations.end()?;
+        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations})
+    }
+    fn check_geometry<D:DataIo,A:MapAuthority>(&self,pool:&AuthenticatedSession<D,A>)->Result<(),Error>{
+        let map=pool.snapshot().map_err(|_|Error::Authentication)?;
+        let end=map.start.checked_add(map.blocks).ok_or(Error::InvalidContext)?;
+        // Defense in depth: caller also excludes pool metadata, NV
+        // checkpoint ranges and authenticates actual backing device(s).
+        if map.start<self.reservations.end()? && self.reservations.start<end{
+            return Err(Error::InvalidContext);
+        }
+        Ok(())
+    }
+    fn current<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+        ->Result<(Selected,Registry),Error>{
+        self.check_geometry(pool)?;
+        let (s,bytes)=self.records.recover(pool)?;
+        if !s.authorization.is_empty(){return Err(Error::Authentication);}
+        Ok((s,Registry::decode(self.reservations,&bytes)?))
+    }
+    pub fn prepare_initial(&self,registry:&Registry)->Result<[u8;32],Error>{
+        if registry.pool!=self.reservations{return Err(Error::InvalidContext);}
+        Ok(self.records.genesis_digest(&registry.encode()?,&[]))
+    }
+    pub fn initialize<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        initial:[u8;32],authorized:[u8;32],registry:&Registry)->Result<(),Error>{
+        self.check_geometry(pool)?;
+        if self.prepare_initial(registry)?!=authorized{return Err(Error::Authentication);}
+        self.records.initialize(pool,initial,authorized,&registry.encode()?,&[])?;
+        Ok(())
+    }
+    pub fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+        ->Result<(u64,Registry),Error>{
+        let (s,r)=self.current(pool)?;Ok((s.revision,r))
+    }
+    pub fn grant<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,device:[u8;16])
+        ->Result<Grant,Error>{
+        let (s,r)=self.current(pool)?;
+        let reservation=*r.entries.iter().find(|e|e.device==device).ok_or(Error::Authentication)?;
+        Ok(Grant{pool:self.reservations,revision:s.revision,reservation})
+    }
+    pub fn register<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        expected_revision:u64,entry:Reservation)->Result<Grant,Error>{
+        let (old,mut r)=self.current(pool)?;
+        if old.revision!=expected_revision{return Err(Error::Authentication);}
+        r.entries.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+        r.entries.push(entry);r.entries.sort_by_key(|e|e.device);
+        let r=Registry::new(self.reservations,r.entries)?;
+        let next=self.records.publish(pool,&old,&r.encode()?,&[])?;
+        Ok(Grant{pool:self.reservations,revision:next.revision,reservation:entry})
+    }
+    pub fn change_floor<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        grant:Grant,authority:&mut impl RootAuthority,graph:&VerifiedGraph,floor:u64)->Result<(),Error>{
+        if self.grant(pool,grant.reservation.device)?!=grant{return Err(Error::Authentication);}
+        let pin=authority.current()?;
+        let root=graph.root();
+        let r=grant.reservation;
+        if !r.matches_root(root,r.blocks) || !r.matches_pin(pin) ||
+            pin.generation!=root.generation || pin.digest!=digest(&root.encode()?){
+            return Err(Error::Authentication);
+        }
+        let geometry=Geometry::with_layout(r.blocks,r.layout)?;
+        if floor>geometry.capacity(graph)?.allocatable_physical_blocks{return Err(Error::InvalidContext);}
+        let (old,mut registry)=self.current(pool)?;
+        if old.revision!=grant.revision{return Err(Error::Authentication);}
+        registry.entries.iter_mut().find(|e|e.device==r.device).ok_or(Error::Authentication)?.floor=floor;
+        let registry=Registry::new(self.reservations,registry.entries)?;
+        self.records.publish(pool,&old,&registry.encode()?,&[])?;
+        Ok(())
+    }
+    /// Reclaim predecessors/orphans only after recovering the exact
+    /// committed registry and validating its canonical reservation set.
+    pub fn reclaim<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+        ->Result<u64,Error>{
+        let (current,_)=self.current(pool)?;
+        self.records.reclaim(pool,&current)
+    }
+}
