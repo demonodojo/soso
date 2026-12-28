@@ -258,7 +258,7 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     // A provisional adapter never escapes this function. Stage only the
     // planned records in the verified blank geometry.
     let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
-        root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+        root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
     storage.stage_record(2,&tree_bytes)?;
     for (slot,bytes) in &bitmap_records{storage.stage_record(*slot,bytes)?;}
     storage.flush_records()?;
@@ -1547,25 +1547,50 @@ mod tests {
 
     #[test]
     fn packed_catalog_batches_data_tree_and_bitmap_together(){
-        struct Trace{device:MemBlockDevice,batches:Vec<Vec<u64>>,single:Vec<u64>}
+        struct Trace{device:MemBlockDevice,batches:Vec<Vec<u64>>,single:Vec<u64>,expected:Vec<Vec<u64>>,finished:bool,reject:bool}
         impl BlockDevice for Trace{
             fn block_count(&self)->u64{self.device.block_count()}
             fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.device.read_block(n,out)}
             fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+                if self.expected.pop()!=Some(alloc::vec![n]){return Err(BlockError::Io);}
                 self.single.push(n);self.device.write_block(n,bytes)
             }
             fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),BlockError>{
-                self.batches.push(writes.iter().map(|(n,_)|*n).collect());
+                let batch:Vec<_>=writes.iter().map(|(n,_)|*n).collect();
+                if self.expected.pop().as_ref()!=Some(&batch){return Err(BlockError::Io);}
+                self.batches.push(batch);
                 for &(n,bytes) in writes{self.device.write_block(n,bytes)?;}
                 Ok(())
             }
             fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+            fn begin_write_sequence(&mut self,batches:&[&[u64]])->Result<bool,BlockError>{
+                if self.reject{return Err(BlockError::Io);}
+                assert!(self.expected.is_empty());
+                self.expected=batches.iter().rev().map(|b|b.to_vec()).collect();
+                Ok(true)
+            }
+            fn finish_write_sequence(&mut self)->Result<(),BlockError>{
+                if !self.expected.is_empty(){return Err(BlockError::Io);}
+                self.finished=true;Ok(())
+            }
         }
         let (mut device,key,mut authority)=genesis_fixture(Layout::Packed);
         let request=authority.request;
         provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
-        let mut trace=Trace{device,batches:Vec::new(),single:Vec::new()};
+        let mut trace=Trace{device,batches:Vec::new(),single:Vec::new(),expected:Vec::new(),finished:false,reject:true};
         let content=[41u8;5000];
+        // A lower-device admission failure must precede every data or
+        // metadata write, including the inactive root slot.
+        let old=authority.current().unwrap();
+        let original=trace.device.data().to_vec();
+        {
+            let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
+            assert!(s.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),1,&content,60,0).is_err());
+        }
+        assert_eq!(trace.device.data(),original.as_slice());
+        assert_eq!(authority.current().unwrap(),old);
+        assert!(trace.batches.is_empty() && trace.single.is_empty());
+        trace.reject=false;
         let ino={
             let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
             s.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),1,&content,60,0).unwrap().0
@@ -1574,6 +1599,7 @@ mod tests {
         // its complete sidecar share one pool-map publication.
         assert_eq!(trace.batches,alloc::vec![alloc::vec![32,33,34,35,61]]);
         assert_eq!(trace.single,alloc::vec![1]);
+        assert!(trace.finished && trace.expected.is_empty());
         let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
         let graph=s.verify_current(&key,60).unwrap();
         let mut out=[0u8;5000];
