@@ -38,6 +38,9 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
     }
 }
 impl<D:BlockDevice> Region<'_,'_,D>{
+    /// Keep the same bounded region but use whole-device coordinates.
+    /// Useful for authenticated legacy locators; no access outside it.
+    pub fn into_absolute(mut self)->Self{self.absolute=true;self}
     fn physical(&self,n:u64)->Result<u64,BlockError>{
         let p=if self.absolute{n}else{self.start.checked_add(n).ok_or(BlockError::OutOfRange)?};
         if p<self.start || p>=self.end{return Err(BlockError::OutOfRange);}

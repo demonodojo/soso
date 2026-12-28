@@ -1735,6 +1735,20 @@ mod tests {
         assert_eq!(ns.list("/layers/dir",1),Err(ViewError::Limit));
         assert_eq!(ns.read("/layers/dir/b",0,&mut out).unwrap(),1);
         assert_eq!(out[0],b'B');
+        use super::read_view::namespace::handles::{Table,TaskOwner,Kind,HandleError};
+        let owner=TaskOwner{pid:1,space:2};
+        let mut table=Table::new(ns,owner,8).unwrap();
+        let upper=table.open(owner,"/layers/same",Kind::File).unwrap();
+        let lower=table.open(owner,"/layers/lower-only",Kind::File).unwrap();
+        assert_eq!(table.read(owner,upper,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"upper");
+        assert_eq!(table.read(owner,lower,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"only");
+        assert!(matches!(table.open(owner,"/layers/secret",Kind::File),Err(HandleError::View(ViewError::Denied))));
+        let merged=table.open(owner,"/layers/dir",Kind::Directory).unwrap();
+        let b=table.open_at(owner,merged,"b",Kind::File).unwrap();
+        assert_eq!(table.read(owner,b,&mut out).unwrap(),1);assert_eq!(out[0],b'B');
+        assert!(table.open_at(owner,merged,"../same",Kind::File).is_err());
     }
 
     #[test]
