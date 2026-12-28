@@ -3030,6 +3030,10 @@ pub fn spawn_console_io_cwd(
     if candidate_wm && V12_WM_PID.load(Ordering::Acquire) != 0 { return Err(-abi::EBUSY); }
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
+    if let Some((parent,_))=source{
+        // A spawn cannot escape the parent's resource policy.
+        fds.0.2.set(parent.fds.limits());
+    }
     fds.reserve_through(stdio_fds.slot_count())?;
     stdio_fds.reissue_v12(source,target,child_credentials)?;
     if let Some(candidate)=prepared_overlay.take() {
@@ -5026,6 +5030,38 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
 /// looks like that, and refusing its root would also refuse to roll it back.
 pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<Option<&'static str>, &'static str> {
     // Exercise the same allocation primitive without mutating live counters.
+    // Exercise the real table/flag implementation beyond the former
+    // fixed 256-entry ceiling. No real file or socket is acquired.
+    {
+        let mut table=TablaFds::nueva(Vec::new());
+        let hard=table.limits().1;
+        if hard<320{return Err("insufficient heap for FD scalability fixture");}
+        table.set_limits(320,hard).map_err(|_|"fd policy")?;
+        table.reserve_free(320).map_err(|_|"fd allocation")?;
+        table.resize_with(320,||Some(Fd::Tty));
+        table.set_legacy_cloexec(319,true);
+        let mut shared=table.compartir();
+        if !shared.legacy_cloexec(319) || shared.id()!=table.id(){
+            return Err("shared high fd flag lost");
+        }
+        shared.set_legacy_cloexec(319,false);
+        if table.legacy_cloexec(319){return Err("shared flag not updated");}
+        table.set_legacy_cloexec(319,true);
+        table.set_limits(128,hard).map_err(|_|"fd limit lowering")?;
+        if table.available()!=0 || table.reserve_free(1).is_ok() || table[319].is_none(){
+            return Err("fd quota invalidated an existing descriptor");
+        }
+        if table.set_limits(320,hard+1).is_ok(){return Err("fd hard limit escalation");}
+        let mut child=table.fork_empty().map_err(|_|"fd fork reserve")?;
+        if child.limits()!=table.limits() || child.len()!=320 || child.id()==table.id(){
+            return Err("fd fork quota or identity lost");
+        }
+        child[319]=Some(Fd::Tty);
+        child.set_legacy_cloexec(319,table.legacy_cloexec(319));
+        if !child.legacy_cloexec(319){return Err("high fd fork flag lost");}
+        child.set_legacy_cloexec(319,false);
+        if !table.legacy_cloexec(319){return Err("fork shared flags");}
+    }
     let probe = AtomicU64::new(u64::MAX - 1);
     if allocate_identity(&probe) != Some(u64::MAX - 1)
         || allocate_identity(&probe).is_some()
