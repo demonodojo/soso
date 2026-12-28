@@ -510,6 +510,138 @@ mod tests{
     }
 
     #[test]
+    fn rotating_pool_quota_arena_migration_recovers_three_authorities(){
+        use crate::{capacity::{ArenaLease,RegistryArena,RegistrySlots},quota_registry::QuotaRegistry};
+        use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
+            commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
+        for cut in 0..=6{
+        let mut disk=MemBlockDevice::new(180);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut selector=Nv::new(Domain::PoolLog,[9;32]);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let layout=IncrementalGeometry::new(180,[(0,8),(8,8)],(16,128)).unwrap();
+        let raw=Pool{identity:[7;32],device_blocks:180,start:150,blocks:10};
+        let arena=RegistryArena::new_quota(raw,160,16,148,ID).unwrap();
+        let p=policy(1,101);
+        let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
+        let binding=[10;32];
+
+        let location;
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (mut banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let mut ma=Authority::new(j,POOL).unwrap();
+            let a=Allocator::new(16,128).unwrap();
+            let pin=commit::authenticated::initial_pin(&ma,POOL,&a,4096).unwrap();
+            ma.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+            log::seed(&mut banks[0],&mut ma,&a,4096).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let first=BankPin{binding,revision:1,bank:0,base:pin};
+            ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+            
+            {
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+                location=legacy.initial_region(101).unwrap();
+                let sig=signed(&p);
+                let auth=legacy.prepare_initial(location,sig.clone(),&p).unwrap();
+                let mut store=source_lease.open(location).unwrap();
+                legacy.initialize(INITIAL,auth,location,sig,&p,&mut store).unwrap();
+
+            }
+
+            // Fill the active log with ordinary allocations, so staging
+            // the migrated registry must first rotate the metadata bank.
+            for id in 1..=3{
+                let pin=pool.pin().unwrap();
+                let mut a=Allocator::restore(16,128,&pool.snapshot().unwrap()).unwrap();
+                a.create_volume(id,8).unwrap();
+                pool.publish(pin,a,&[]).unwrap();
+            }
+            assert_eq!(pool.bank().unwrap().revision,1);
+        }
+        let source_bytes=disk.data()[160*BLOCK_SIZE..176*BLOCK_SIZE].to_vec();
+        // 1/2 = selector CAS, 3/4 = map CAS, 5/6 = quota CAS.
+        if cut<=2{selector.fail=cut;}else if cut<=4{map.fail=cut-2;}else{quota.fail=cut-4;}
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let ma=Authority::new(j,POOL).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            let mut store=source_lease.open(location).unwrap();
+            assert_eq!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).is_ok(),cut==0,"cut={cut}");
+            if cut!=0{assert!(ledger.reclaim(&mut pool).is_err());}
+        }
+        selector.fail=0;map.fail=0;quota.fail=0;
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let ma=Authority::new(j,POOL).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+
+            let mut store=source_lease.open(location).unwrap();
+            if !matches!(cut,0|6){
+                // Old quota NV must still select the legacy arena.
+                {
+                    let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                    let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+                    assert_eq!(legacy.recover(&mut store).unwrap().1,p);
+                }
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                assert_eq!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                    1,&signed(&next),&next).unwrap(),2);
+            }
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,next.clone()));
+            ledger.reclaim(&mut pool).unwrap();
+            assert_eq!(owner_count(&pool.snapshot().unwrap(),QUOTA),1);
+            assert!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).is_err());
+        }
+        assert_eq!(&disk.data()[160*BLOCK_SIZE..176*BLOCK_SIZE],source_bytes.as_slice());
+        }
+    }
+
+    #[test]
     fn pooled_encrypted_catalog_uses_independent_root_nv_and_map_floor(){
         use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
             block::DataKey};
