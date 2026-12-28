@@ -366,9 +366,18 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:
             return Err(CommitError::Corrupt);
         }
         pending.try_reserve(1).map_err(|_|ImageError::TooLarge)?;
-        pending.push((predecessor,pin,bytes,locations));pin=predecessor;
+        // Retain only the authenticated locator, not all record payloads
+        // and their address lists. This deliberately exchanges a second
+        // fresh read of each delta for substantially lower peak RAM.
+        pending.push(pin);pin=predecessor;
     };
-    while let Some((previous,next,record,locations))=pending.pop(){
+    let mut previous=pin;
+    while let Some(next)=pending.pop(){
+        let (record,locations)=read_record(dev,authority,next)?;
+        if record.get(..8)!=Some(DELTA_MAGIC.as_slice()) ||
+            LocationPin::decode(record.get(8..8+PIN_SIZE).ok_or(CommitError::Corrupt)?)?!=previous{
+            return Err(CommitError::Corrupt);
+        }
         let a=super::delta::replay_verified_base(&HashOnly(authority),previous.map,&active,next.map,
             &record[8+PIN_SIZE..],usize::MAX,record.len())?;
         verify_locations(&a,next,&locations)?;
@@ -379,8 +388,9 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:
         if v.extents.values().any(|e|new.extents.get(&e.logical)!=Some(e)){
             return Err(CommitError::Corrupt);
         }
-        active=a;bytes=record;
+        active=a;bytes=record;previous=next;
     }
+    if previous!=selected{return Err(CommitError::Corrupt);}
     Ok((active,bytes))
 }
 // On append the current map was already reconstructed and authenticated
