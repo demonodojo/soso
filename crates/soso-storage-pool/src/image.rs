@@ -30,14 +30,31 @@ pub enum ImageError {
     Geometry,
 }
 
+// Castagnoli reflected polynomial. Generate once at compile time, so
+// encoding and decoding large maps need one table lookup per byte
+// rather than eight polynomial steps. The wire checksum is unchanged.
+const fn crc32c_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+static CRC32C_TABLE: [u32; 256] = crc32c_table();
+
 pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     !crc
 }
@@ -278,6 +295,27 @@ mod tests {
         let end = bytes.len() - CHECKSUM;
         let crc = crc32c(&bytes[..end]);
         bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn crc_table_matches_bitwise_for_every_prefix() {
+        fn bitwise(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = 0u32.wrapping_sub(crc & 1);
+                    crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+                }
+            }
+            !crc
+        }
+        let bytes: Vec<u8> = (0..4096).map(|i| (i ^ (i >> 5)) as u8).collect();
+        for n in 0..=256 {
+            assert_eq!(crc32c(&bytes[..n]), bitwise(&bytes[..n]));
+        }
+        assert_eq!(crc32c(&bytes), bitwise(&bytes));
+        assert_eq!(crc32c(&[]), 0);
     }
 
     #[test]
