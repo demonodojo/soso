@@ -116,30 +116,21 @@ fn validate_transition(old: &Allocator, new: &Allocator) -> Result<(), CommitErr
     if old.start != new.start || old.total != new.total {
         return Err(CommitError::Geometry);
     }
-    let mut ranges: BTreeMap<u64, (VolumeId, Extent)> = BTreeMap::new();
-    for (&id, v) in &old.volumes {
-        for &e in v.extents.values() {
-            ranges.insert(e.physical, (id, e));
-        }
-    }
+    // The old allocator already partitions physical space into allocated
+    // extents and disjoint free runs. A successor extent must either
+    // preserve a fragment of one old mapping or fit wholly in one free
+    // run. No temporary physical index or clone of old extents is needed.
     for (&id, v) in &new.volumes {
         for &e in v.extents.values() {
-            if let Some((_, &(owner, previous))) = ranges.range(..=e.physical).next_back() {
-                if previous.physical + previous.blocks > e.physical {
-                    if owner == id
-                        && e.physical + e.blocks <= previous.physical + previous.blocks
-                        && previous.logical + (e.physical - previous.physical) == e.logical
-                    {
-                        continue;
-                    }
-                    return Err(CommitError::RetainedExtent);
-                }
+            if unchanged(old, id, e) {
+                continue;
             }
-            if let Some((&next, _)) = ranges.range(e.physical..).next() {
-                if next < e.physical + e.blocks {
-                    return Err(CommitError::RetainedExtent);
-                }
+            if old.free.range(..=e.physical).next_back().is_some_and(|(&start, &len)| {
+                e.physical + e.blocks <= start + len
+            }) {
+                continue;
             }
+            return Err(CommitError::RetainedExtent);
         }
     }
     Ok(())
@@ -1058,6 +1049,36 @@ impl<D: DataIo> block_dev::BlockDevice for StreamingVolume<'_, D> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transition_checks_existing_free_runs_without_reindexing() {
+        let mut old = Allocator::new(0, 32).unwrap();
+        old.create_volume(1, 32).unwrap();
+        old.create_volume(2, 32).unwrap();
+        old.allocate(1, 0, 4, 1).unwrap();
+        old.allocate(1, 4, 4, 1).unwrap();
+        let mut next = Allocator::restore(0, 32, &old.snapshot()).unwrap();
+        next.release_range(1, 1, 2).unwrap();
+        next.allocate(2, 0, 3, 8).unwrap();
+        assert_eq!(validate_transition(&old, &next), Ok(()));
+
+        // Allocator accepts these maps in isolation, but neither may be
+        // published while the predecessor is still selected.
+        let mut reused = Allocator::new(0, 32).unwrap();
+        reused.create_volume(2, 32).unwrap();
+        reused.allocate(2, 0, 1, 1).unwrap();
+        assert_eq!(validate_transition(&old, &reused), Err(CommitError::RetainedExtent));
+
+        let mut merged = Allocator::new(0, 32).unwrap();
+        merged.create_volume(1, 32).unwrap();
+        merged.allocate(1, 0, 8, 1).unwrap();
+        assert_eq!(validate_transition(&old, &merged), Err(CommitError::RetainedExtent));
+
+        let mut shifted = Allocator::new(0, 32).unwrap();
+        shifted.create_volume(1, 32).unwrap();
+        shifted.allocate(1, 1, 4, 1).unwrap();
+        assert_eq!(validate_transition(&old, &shifted), Err(CommitError::RetainedExtent));
+    }
+
     use super::*;
 
     #[derive(Clone, Default)]
