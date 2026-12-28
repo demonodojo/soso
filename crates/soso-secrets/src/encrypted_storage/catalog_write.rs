@@ -443,6 +443,82 @@ impl<D:BlockDevice> Storage<'_,D>{
         self.publish(authority,key,graph,pin,next,max_slots)
     }
 
+    /// Offline recovery of authenticated historical contents, never of the
+    /// historical counter. The caller must exclusively hold both incarnations
+    /// and authorize the exact source and current destination pins.
+    pub(super) fn restore_catalog_from<S:BlockDevice>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        source:&mut Storage<'_,S>,source_authority:&mut impl RootAuthority,
+        historical:RootPin,expected:RootPin,max_slots:u64,min_remaining_physical:u64,
+    )->Result<RootPin,Error>{
+        let result=(||{
+            if authority.current()?!=expected || source_authority.current()?!=historical ||
+                historical.device!=expected.device || historical.binding!=expected.binding ||
+                historical.key_epoch!=expected.key_epoch || historical.generation>=expected.generation ||
+                self.geometry!=source.geometry{return Err(Error::Authentication);}
+            let live=self.write_base(authority,key,max_slots)?;
+            let retained=source.write_base(source_authority,key,max_slots)?;
+            let mut next=live.next_inode().ok_or(Error::Authentication)?
+                .max(retained.next_inode().ok_or(Error::Authentication)?);
+            // Preserve continuously live identities. A deleted inode must
+            // acquire a fresh identity, including all its hardlinks.
+            let mut remap=BTreeMap::new();
+            for &ino in retained.inodes(){
+                let id=if live.inodes().contains(&ino){ino}else{
+                    let id=next;next=next.checked_add(1).ok_or(Error::InvalidContext)?;id
+                };
+                remap.insert(ino,id);
+            }
+            if remap.get(&layout::ROOT_INODE)!=Some(&layout::ROOT_INODE){
+                return Err(Error::Authentication);
+            }
+            let mut items=Vec::new();
+            let mut updates=Vec::new();
+            let mut children=Vec::new();
+            let historical_items=source.collect_catalog_items(&retained,key)?;
+            items.try_reserve(historical_items.len()).map_err(|_|Error::InvalidContext)?;
+            for mut item in historical_items{
+                let old_ino=item.key.inode;
+                item.key.inode=*remap.get(&old_ino).ok_or(Error::Authentication)?;
+                match &mut item.value{
+                    Value::Dirent{child,..}=>{
+                        *child=*remap.get(child).ok_or(Error::Authentication)?;
+                    },
+                    Value::Extent(extent)=>{
+                        let child=*retained.references().get(&extent.slot).ok_or(Error::Authentication)?;
+                        if child.kind!=block::Kind::Data || child.owner!=old_ino ||
+                            child.record.logical!=item.key.offset/BLOCK_SIZE as u64 ||
+                            child.record.generation!=extent.generation || child.record.digest!=extent.digest{
+                            return Err(Error::Authentication);
+                        }
+                        children.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        updates.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        updates.push(DataUpdate{key:item.key,input:DataInput::Stream{
+                            source:children.len(),offset:0}});
+                        children.push(child);
+                        continue;
+                    },
+                    _=>{},
+                }
+                items.push(item);
+            }
+            self.commit_changes_stream(authority,&live,key,items,&updates,next,max_slots,
+                min_remaining_physical,&BTreeSet::new(),|request,out|{
+                    if source_authority.current()?!=historical{return Err(Error::Authentication);}
+                    if let Some((id,offset))=request{
+                        if offset!=0{return Err(Error::InvalidContext);}
+                        let child=*children.get(id).ok_or(Error::Authentication)?;
+                        let plain=source.open_verified_record(&retained,key,child)?;
+                        out.copy_from_slice(&plain[..]);
+                    }else{
+                        source.verify_current(key,max_slots)?;
+                        if source_authority.current()?!=historical{return Err(Error::Authentication);}
+                    }
+                    Ok(())
+                })
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Evacuate selected live packed groups, retaining all other
     /// unchanged records where possible. Refuses a plan that cannot
     /// release the selected groups and improve total free physical space.
