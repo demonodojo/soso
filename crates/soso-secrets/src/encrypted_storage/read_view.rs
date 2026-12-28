@@ -7,10 +7,6 @@ use alloc::string::String;
 use sosofs::permissions::{self,Access,Identity};
 
 pub const MAX_PATH_BYTES:usize=4096;
-pub const MAX_COMPONENTS:usize=128;
-pub const MAX_READ_BYTES:usize=256*1024;
-pub const MAX_DIR_ENTRIES:usize=4096;
-pub const MAX_MOUNTS:usize=63;
 
 pub mod namespace;
 
@@ -34,8 +30,7 @@ fn components(path:&str)->Result<impl Iterator<Item=&str>>{
         return Err(ViewError::InvalidPath);
     }
     let rest=&path[1..];
-    if !rest.is_empty() && (rest.split('/').count()>MAX_COMPONENTS ||
-        rest.split('/').any(|p|p.is_empty() || p=="." || p==".." || p.len()>layout::NAME_MAX)){
+    if !rest.is_empty() && (rest.split('/').any(|p|p.is_empty() || p=="." || p==".." || p.len()>layout::NAME_MAX)){
         return Err(ViewError::InvalidPath);
     }
     Ok(rest.split('/').filter(|p|!p.is_empty()))
@@ -123,7 +118,7 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     /// userspace operation or an authorization to accept inode IDs from it.
     pub fn mount_directory(&mut self,destination:&str,scope:u64)->Result<()>{
         let result=(||{
-            if destination=="/" || self.mounts.len()>=MAX_MOUNTS ||
+            if destination=="/" ||
                 components(destination)?.any(|p|p==".socker-ocultos"){
                 return Err(ViewError::InvalidPath);
             }
@@ -311,43 +306,56 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         let result=self.resolve(path).map(|(_,stat)|stat);
         self.finish(result)
     }
-    /// Return names only, bounded by the caller's limit and a fixed
-    /// ceiling. Never return partial listing after an authentication error.
+    /// Full listing with an explicit caller-supplied result budget.
+    /// No fixed ceiling on the directory itself; use next_entry for
+    /// incremental enumeration instead of allocating the entire list.
     pub fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
-        if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
-        let entries=self.directory_entries(path,MAX_DIR_ENTRIES)?;
-        let visible:Vec<_>=entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect();
-        if visible.len()>limit{return Err(ViewError::Limit);}
-        Ok(visible)
+        self.copy_child_names(path,limit)
     }
 
-    // Negative entries are not visible names. Only the private layer
-    // resolver may inspect them; account for them in the work limit.
-    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{
+    fn listable_directory(&mut self,path:&str)->Result<()>{
         let result=(||{
-            if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
+            let (_,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
+                return Err(ViewError::Denied);
+            }
+            Ok(())
+        })();
+        self.finish(result)
+    }
+
+    // One lexical successor, including negative entries for the overlay
+    // resolver. The authenticated B+ directory is keyed by name hash,
+    // so scan it with bounded memory rather than cache every name.
+    fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>{
+        let result=(||{
             let (ino,stat)=self.resolve(path)?;
             if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
             if !permissions::permits(self.identity,stat.permissions,Access::LIST_DIRECTORY){
                 return Err(ViewError::Denied);
             }
-            let mut names=Vec::new();
+            let mut best:Option<(String,bool)>=None;
             self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
-                if names.len()==limit{return Err(ViewError::Limit);}
                 let name=core::str::from_utf8(name).map_err(|_|Error::InvalidEnvelope)?;
-                names.try_reserve(1).map_err(|_|ViewError::Limit)?;
-                names.push((String::from(name),child==0));
+                if after.is_some_and(|p|name<=p) ||
+                    best.as_ref().is_some_and(|(p,_)|name>=p.as_str()){
+                    return Ok(true);
+                }
+                let mut owned=String::new();
+                owned.try_reserve_exact(name.len()).map_err(|_|ViewError::Limit)?;
+                owned.push_str(name);
+                best=Some((owned,child==0));
                 Ok(true)
             })?;
-            names.sort_unstable_by(|a,b|a.0.cmp(&b.0));
-            Ok(names)
+            Ok(best)
         })();
         self.finish(result)
     }
+
     pub fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
         out.fill(0);
         let result=(||{
-            if out.len()>MAX_READ_BYTES{return Err(ViewError::Limit);}
             let (ino,stat)=self.resolve(path)?;
             if stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
             if !permissions::permits(self.identity,stat.permissions,Access::READ){
