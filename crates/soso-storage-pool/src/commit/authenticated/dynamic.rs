@@ -193,8 +193,14 @@ fn check_bank(a:&Allocator,pin:LocationPin)->Result<(),CommitError>{
 /// Growing the deterministic prefix can only add extent records;
 /// repeat until the exact encoded size fits. No arbitrary attempt cap:
 /// each iteration grows the requested physical pages or terminates.
-fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generation:u64,
-    old:&Allocator,mut candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+struct BasePlan{candidate:Allocator,id:VolumeId,blocks:u64,len:usize}
+struct DeltaPlan{candidate:Allocator,id:VolumeId,pages:u64,total:u64,len:usize,patch:super::delta::extent_delta::Patch}
+enum LayoutPlan{Base(BasePlan),Delta(DeltaPlan)}
+
+// Both layouts must be admitted against the same physical headroom.
+// Neither needs to encode or hash its complete map until selected.
+fn plan_base(device:[u8;32],old:&Allocator,mut candidate:Allocator,headroom:u64)
+    ->Result<BasePlan,CommitError>{
     let id=free_id(&candidate)?;
     let mut blocks=1;
     let len=loop{
@@ -208,6 +214,11 @@ fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generatio
         blocks=required;
     };
     validate_transition(old,&candidate)?;
+    Ok(BasePlan{candidate,id,blocks,len})
+}
+fn finish_base(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generation:u64,
+    plan:BasePlan)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+    let BasePlan{candidate,id,blocks,len}=plan;
     let bytes=image::encode_with_capacity(&candidate,generation,usize::MAX)?;
     if bytes.len()!=len{return Err(CommitError::Corrupt);}
     let pin=LocationPin{device,start:candidate.start,blocks:candidate.total,
@@ -217,6 +228,10 @@ fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generatio
             digest:authority.sha256(&bytes)},head_digest:chain_digest(&candidate,id,0,&bytes,authority)?};
     pin.encode()?;check_bank(&candidate,pin)?;
     Ok((pin,candidate,bytes))
+}
+fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generation:u64,
+    old:&Allocator,candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+    finish_base(authority,device,pool,generation,plan_base(device,old,candidate,headroom)?)
 }
 // Reuse the canonical delta codec and its endpoint validation without
 // giving it access to the actual monotonic location authority.
@@ -229,8 +244,8 @@ impl<A:LocationAuthority> MapAuthority for HashOnly<'_,A>{
         self.0.sha256_image(a,generation,capacity)
     }
 }
-fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Allocator,
-    mut candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+fn plan_delta(old_pin:LocationPin,old:&Allocator,
+    mut candidate:Allocator,headroom:u64)->Result<DeltaPlan,CommitError>{
     let id=old_pin.bank_volume;
     let previous=old.volumes.get(&id).ok_or(CommitError::Corrupt)?;
     let mut pages=1;
@@ -256,6 +271,16 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
             candidate.remove_registry(id).map_err(CommitError::Allocation)?;
             pages=required;continue;
         }
+        validate_transition(old,&candidate)?;
+        // A sparse delta still binds the entire canonical map; refuse an
+        // unrepresentable successor even if the delta itself is tiny.
+        image::encoded_len(&candidate,usize::MAX)?;
+        return Ok(DeltaPlan{candidate,id,pages,total,len,patch});
+    }
+}
+fn finish_delta(authority:&impl LocationAuthority,old_pin:LocationPin,old:&Allocator,
+    plan:DeltaPlan)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+        let DeltaPlan{candidate,id,total,len,patch,..}=plan;
         let (map,delta)=patch.finish(&HashOnly(authority),old_pin.map,old,&candidate,usize::MAX,usize::MAX)?;
         let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
         bytes.extend_from_slice(DELTA_MAGIC);bytes.extend_from_slice(&old_pin.encode()?);
@@ -264,8 +289,7 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
             bank_start:physical(&candidate,id,old_pin.bank_blocks)?,bank_blocks:total,bank_volume:id,
             len:len as u64,map,head_digest:chain_digest(&candidate,id,old_pin.bank_blocks,&bytes,authority)?};
         pin.encode()?;old_pin.successor(pin)?;check_bank(&candidate,pin)?;
-        return Ok((pin,candidate,bytes));
-    }
+        Ok((pin,candidate,bytes))
 }
 // Pure planning shared by single publication and sequence admission.
 // No authority reads/CAS, device writes or fallback on corruption.
@@ -288,19 +312,25 @@ fn plan_transaction<A:LocationAuthority>(authority:&A,expected:LocationPin,old:&
         // delta would not save writes or its retained prefix exceeds
         // twice a fresh base. This is a soft compaction policy, not a
         // capacity limit: if only the delta fits, use it instead.
-        let full=build(authority,expected.device,expected.map.binding,
-            generation,old,clone_map(&candidate)?,headroom);
-        let delta=build_delta(authority,expected,old,candidate,headroom);
-        let (next,candidate,bytes)=match (full,delta){
+        let full=plan_base(expected.device,old,clone_map(&candidate)?,headroom);
+        let delta=plan_delta(expected,old,candidate,headroom);
+        let selected=match (full,delta){
             (Ok(full),Ok(delta))=>{
-                if delta.0.record_blocks()<full.0.record_blocks() &&
-                    delta.0.bank_blocks<=full.0.bank_blocks.saturating_mul(2){delta}else{full}
+                if delta.pages<full.blocks && delta.total<=full.blocks.saturating_mul(2){
+                    LayoutPlan::Delta(delta)
+                }else{LayoutPlan::Base(full)}
             },
-            (Ok(full),Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)))=>full,
-            (Ok(full),Err(CommitError::Image(ImageError::TooLarge)))=>full,
-            (Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)),Ok(delta))=>delta,
-            (Err(CommitError::Image(ImageError::TooLarge)),Ok(delta))=>delta,
+            (Ok(full),Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)))=>LayoutPlan::Base(full),
+            (Ok(full),Err(CommitError::Image(ImageError::TooLarge)))=>LayoutPlan::Base(full),
+            (Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)),Ok(delta))=>LayoutPlan::Delta(delta),
+            (Err(CommitError::Image(ImageError::TooLarge)),Ok(delta))=>LayoutPlan::Delta(delta),
             (Err(e),_)|(_,Err(e))=>return Err(e),
+        };
+        // Drop the losing allocator before encoding/hashing. Any failure
+        // finalizing the selected layout still occurs before device I/O.
+        let (next,candidate,bytes)=match selected{
+            LayoutPlan::Base(plan)=>finish_base(authority,expected.device,expected.map.binding,generation,plan)?,
+            LayoutPlan::Delta(plan)=>finish_delta(authority,expected,old,plan)?,
         };
         expected.successor(next)?;
         Ok((next,candidate,bytes))
