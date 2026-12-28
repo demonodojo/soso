@@ -1944,7 +1944,7 @@ fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayM
         entries.try_reserve_exact(policy.entries().len()).map_err(|_|FsError::NoSpace)?;
         entries.extend_from_slice(policy.entries());
     }
-    let mut ancestry_budget=1usize<<20;
+    let mut ancestry_budget=catalog_ancestry_budget(fs);
     let mut reference_budget=catalog_ancestry_budget(fs);
     for entry in &entries {
         let ino=entry.root_inode;
