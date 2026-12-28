@@ -44,7 +44,7 @@ jobs:
         run: cargo test --locked -p soso-update-core --features std
       - name: Check optional guest kernel
         run: |
-          (cd kernel && cargo check --locked --features storage-pool-nvme-test)
+          (cd kernel && cargo check --locked --features storage-pool-nvme-test,tpm-storage-pool)
           cargo check --locked -p xtask
 
   pool-qemu:

@@ -6,6 +6,10 @@ use soso_hw::tpm::{self,FifoIo,Interface};
 #[cfg(feature = "tpm-nv")]
 mod nv;
 
+// One nonblocking owner of the TPM locality, including diagnostics.
+// A transport error is ambiguous; quarantine the locality until reboot.
+static TPM_LEASE:spin::Mutex<bool>=spin::Mutex::new(false);
+
 struct MmioFifo { base:u64 }
 impl FifoIo for MmioFifo {
     fn read8(&mut self,reg:u16)->u8 {
@@ -30,6 +34,8 @@ impl tpm::crb::CrbIo for MmioFifo {
 /// Boot BSP only, after ACPI discovery and TSC calibration. No driver
 /// instance or raw TPM access is published to userspace.
 pub(crate) fn probe() {
+    let Some(lease)=TPM_LEASE.try_lock() else{return;};
+    if *lease{return;}
     let Some(table)=crate::arch::acpi::tabla_bytes(b"TPM2") else {
         crate::klogln!("tpm: no ACPI TPM2 table");
         return;
@@ -73,5 +79,49 @@ pub(crate) fn probe() {
         }
         Ok(Interface::Unsupported{method})=>crate::klogln!("tpm: unsupported ACPI start method {}",method),
         Err(e)=>crate::klogln!("tpm: invalid ACPI TPM2 table: {:?}",e),
+    }
+}
+
+
+/// Experimental bridge to the common custody-backed authenticated NV
+/// client. No provisioning, no raw command entrypoint from userspace,
+/// no installed boot caller. Setup must independently authenticate
+/// the physical TPM identity and its pinned NV definitions before
+/// handing this transport to the common client.
+#[cfg(feature="tpm-storage-pool")]
+pub(crate) struct StorageTransport{
+    io:MmioFifo,
+    crb:bool,
+    lease:spin::MutexGuard<'static,bool>,
+}
+#[cfg(feature="tpm-storage-pool")]
+impl StorageTransport{
+    pub(crate) fn acquire()->Result<Self,soso_secrets::Error>{
+        use soso_secrets::Error;
+        let lease=TPM_LEASE.try_lock().ok_or(Error::Authentication)?;
+        if *lease || !crate::arch::tsc::ready(){return Err(Error::Authentication);}
+        let table=crate::arch::acpi::tabla_bytes(b"TPM2").ok_or(Error::InvalidContext)?;
+        let crb=match tpm::discover(table).map_err(|_|Error::InvalidContext)?{
+            Interface::Fifo{base} if base==tpm::FIFO_FIXED_BASE=>false,
+            Interface::Crb{control} if control==tpm::FIFO_FIXED_BASE+0x40=>true,
+            _=>return Err(Error::InvalidContext),
+        };
+        let base=tpm::FIFO_FIXED_BASE;
+        crate::mm::ensure_mmio_mapped(base,tpm::LOCALITY_BYTES);
+        Ok(Self{io:MmioFifo{base:crate::mm::phys_to_virt(base).as_u64()},crb,lease})
+    }
+}
+#[cfg(feature="tpm-storage-pool")]
+impl soso_secrets::tpm_authority::Transport for StorageTransport{
+    fn exchange(&mut self,command:&[u8],response:&mut [u8])->Result<usize,soso_secrets::Error>{
+        use soso_secrets::Error;
+        if *self.lease{return Err(Error::Authentication);}
+        let result=if self.crb{
+            tpm::crb::transmit(&mut self.io,command,response,2_000_000,50_000)
+        }else{
+            tpm::transmit(&mut self.io,command,response,2_000_000,50_000)
+        };
+        if result.is_err(){*self.lease=true;}
+        result.map_err(|_|Error::Authentication)
     }
 }

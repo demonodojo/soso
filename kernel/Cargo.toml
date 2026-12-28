@@ -10,6 +10,8 @@ build = "build.rs"
 tpm-probe = []
 # Explicit experimental authenticated NV path; no default boot writes.
 tpm-nv = ["tpm-probe"]
+# Common authenticated NV transport; no production caller or provisioner.
+tpm-storage-pool = ["tpm-nv", "dep:soso-secrets"]
 # Disposable RAM-only QEMU fixture; never a release or installed-root profile.
 v12-test-encrypted-ram = ["dep:soso-secrets"]
 default = ["drv-all"]
