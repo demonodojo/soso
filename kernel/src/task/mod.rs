@@ -446,7 +446,7 @@ impl TablaFds {
         let mut child=Self::nueva(Vec::new());
         child.0.1.set(self.limits());
         child.set_memory_room(available_pages);
-        child.reserve_memory(self.len())?;
+        child.reserve_memory(self.len()).map_err(|_|-soso_abi::ENOMEM)?;
         if child.storage_pages()>available_pages{return Err(-soso_abi::ENOMEM);}
         Ok(child)
     }
@@ -5193,13 +5193,13 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         // budget. The shared handle observes the same backing storage.
         let mut budget=TablaFds::nueva(Vec::new());
         budget.set_memory_room(0);
-        if budget.reserve_free(1)!=Err(-soso_abi::ENOMEM){return Err("fd memory zero budget");}
+        if budget.reserve_free(1)!=Err(-soso_abi::EMFILE){return Err("fd memory zero budget");}
         budget.set_memory_room(1);
         let n=4096/sparse_fds::SparseSlots::<Option<Fd>>::slot_size();
         budget.reserve_free(n).map_err(|_|"fd page budget")?;
         for fd in 0..n{budget.replace_reserved(fd,Some(Fd::Tty));}
         let mut peer=budget.compartir();
-        if peer.storage_pages()!=1 || peer.reserve_free(1)!=Err(-soso_abi::ENOMEM){
+        if peer.storage_pages()!=1 || peer.reserve_free(1)!=Err(-soso_abi::EMFILE){
             return Err("fd shared memory budget");
         }
         peer.take(0);

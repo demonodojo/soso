@@ -15,14 +15,16 @@ impl<T> SparseSlots<T>{
     pub(super) fn allocated_bytes(&self)->usize{
         self.slots.capacity().saturating_mul(Self::slot_size())
     }
-    /// Exact growth for a memory-capped container. No geometric over-
-    /// allocation can consume another task's remaining page budget.
+    /// Geometric growth bounded by the actual remaining page budget.
+    /// No fixed descriptor count and no quadratic one-slot reallocations.
+    /// Policy exhaustion is EMFILE; allocator failure remains ENOMEM.
     pub(super) fn reserve_bounded(&mut self,count:usize,maximum:usize)->Result<(),i64>{
         let required=self.slots.len().checked_add(count).ok_or(-abi::ENOMEM)?;
         if required<=self.slots.capacity(){return Ok(());}
-        if required>maximum{return Err(-abi::ENOMEM);}
+        if required>maximum{return Err(-abi::EMFILE);}
         if maximum==usize::MAX{return self.reserve(count);}
-        self.slots.try_reserve_exact(count).map_err(|_|-abi::ENOMEM)
+        let target=required.max(self.slots.capacity().saturating_mul(2)).min(maximum);
+        self.slots.try_reserve_exact(target-self.slots.len()).map_err(|_|-abi::ENOMEM)
     }
     pub(super) fn count_below(&self,limit:usize)->usize{self.slots.partition_point(|s|s.fd<limit)}
     pub(super) const fn slot_size()->usize{core::mem::size_of::<Slot<T>>()}
