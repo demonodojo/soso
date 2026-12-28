@@ -977,6 +977,36 @@ impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'
 #[cfg(test)]
 mod headroom_tests {
     use super::*;
+    struct CountingHash{images:core::cell::Cell<usize>}
+    impl LocationAuthority for CountingHash{
+        fn current(&mut self)->Result<LocationPin,CommitError>{Err(CommitError::Conflict)}
+        fn compare_exchange(&mut self,_:LocationPin,_:LocationPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
+        fn sha256(&self,bytes:&[u8])->[u8;32]{
+            if bytes.starts_with(b"SOSPIMG1"){self.images.set(self.images.get()+1);}
+            // Deterministic nonzero planning oracle, not cryptography.
+            let mut out=[1u8;32];
+            for (i,&b) in bytes.iter().enumerate(){out[i%32]=out[i%32].wrapping_mul(17).wrapping_add(b);}
+            out[0]|=1;out
+        }
+    }
+    #[test]
+    fn dynamic_layout_hashes_only_the_selected_canonical_map(){
+        for volumes in [1u64,240]{
+            let hash=CountingHash{images:core::cell::Cell::new(0)};
+            let mut empty=Allocator::new(0,512).unwrap();
+            for id in 1..=volumes{empty.create_volume(id,4).unwrap();}
+            let (pin,old,_)=build(&hash,[3;32],[4;32],1,&empty,clone_map(&empty).unwrap(),
+                empty.shared_free_blocks()).unwrap();
+            let mut candidate=clone_map(&old).unwrap();
+            candidate.allocate(1,0,1,1).unwrap();
+            hash.images.set(0);
+            let (next,map,record)=plan_transaction(&hash,pin,&old,candidate,None).unwrap();
+            assert_eq!(hash.images.get(),1);
+            assert_eq!(next.record_offset()!=0,volumes>1);
+            assert_eq!(record.starts_with(DELTA_MAGIC),volumes>1);
+            assert_eq!(next.map.digest,hash.sha256(&image::encode_with_capacity(&map,2,usize::MAX).unwrap()));
+        }
+    }
     #[test]
     fn dynamic_metadata_headroom_accounts_for_data_and_own_loan() {
         let mut old=Allocator::new(0,12).unwrap();
