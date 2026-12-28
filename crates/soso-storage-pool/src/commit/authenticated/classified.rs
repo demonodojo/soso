@@ -4,6 +4,7 @@
 use super::*;
 use block_dev::BlockDevice;
 use delta::log::data::rotation::{BankAuthority,Rotating};
+use dynamic::{Dynamic,LocationAuthority,DynamicEncryptedDevice};
 
 mod sealed{
     pub trait Sealed{}
@@ -36,6 +37,21 @@ macro_rules! registry_impl{
 registry_impl!(AuthenticatedSession;D:DataIo,A:MapAuthority);
 registry_impl!(Rotating;B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority);
 
+impl<D:BlockDevice,A:LocationAuthority> sealed::Sealed for Dynamic<D,A>{}
+impl<D:BlockDevice,A:LocationAuthority> RegistryPool for Dynamic<D,A>{
+    fn pin(&self)->Result<MapPin,CommitError>{Ok(Dynamic::pin(self)?.map)}
+    fn snapshot(&self)->Result<crate::Snapshot,CommitError>{Dynamic::snapshot(self)}
+    fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])->Result<RegistryAllocation,CommitError>{
+        Dynamic::stage_registry(self,owner,bytes)
+    }
+    fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+        Dynamic::read_registry(self,loc,len)
+    }
+    fn reclaim_registries(&mut self,owner:[u8;32],keep:Option<RegistryAllocation>)->Result<u64,CommitError>{
+        Dynamic::reclaim_registries(self,owner,keep)
+    }
+}
+
 use super::encrypted::{EncryptedAllocation,EncryptedDevice};
 use delta::log::data::rotation::RotatingEncryptedDevice;
 pub trait EncryptedPool:RegistryPool{
@@ -67,5 +83,18 @@ impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> EncryptedPool f
     }
     fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
         Rotating::borrow_encrypted(self,loc)
+    }
+}
+
+impl<D:BlockDevice,A:LocationAuthority> EncryptedPool for Dynamic<D,A>{
+    type Device<'a>=DynamicEncryptedDevice<'a,D,A> where Self:'a;
+    fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        Dynamic::create_encrypted(self,owner,blocks,guarantee,floor)
+    }
+    fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        Dynamic::encrypted_allocation(self,owner)
+    }
+    fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
+        Dynamic::borrow_encrypted(self,loc)
     }
 }

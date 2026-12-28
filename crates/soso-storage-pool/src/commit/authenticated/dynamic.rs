@@ -4,8 +4,8 @@
 //! or fallback for the fixed-bank incremental profile.
 //!
 //! The metadata bank is an immutable classified allocation in the
-//! selected map. Only this module may replace it; no RegistryPool API
-//! is exposed. Source/destination share the general free extent map.
+//! selected map. Only this module may replace it; the classified pool
+//! interface cannot address its reserved owner or genesis incarnation.
 //! Immutable delta records reuse the selected prefix; compaction writes
 //! a fresh base. Migration from the fixed-bank selector is future work.
 use super::*;
@@ -13,7 +13,10 @@ use block_dev::{Block,BlockDevice,BLOCK_SIZE};
 
 // v2 authenticates each fragment before following its next pointer.
 // v1 was an experimental contiguous bank and is not implicitly opened.
-const MAGIC:&[u8;8]=b"SOSPDY03";
+const MAGIC:&[u8;8]=b"SOSPDY04";
+// Metadata owns the genesis incarnation permanently. Its physical
+// location and freshness are selected by LocationPin, not this tag.
+const METADATA_BIRTH:u64=1;
 const DELTA_MAGIC:&[u8;8]=b"SOSPDYD1";
 const PAGE_HEADER:usize=40;
 const PAGE_PAYLOAD:usize=BLOCK_SIZE-PAGE_HEADER;
@@ -147,11 +150,13 @@ fn chain_digest(a:&Allocator,id:VolumeId,offset:u64,bytes:&[u8],authority:&impl 
 }
 fn check_bank(a:&Allocator,pin:LocationPin)->Result<(),CommitError>{
     let v=a.volumes.get(&pin.bank_volume).ok_or(CommitError::Corrupt)?;
-    if v.registry!=Some(crate::RegistryTag{owner:pin.device,birth:pin.map.generation}) ||
+    if v.registry!=Some(crate::RegistryTag{owner:pin.device,birth:METADATA_BIRTH}) ||
         v.encrypted.is_some() || v.capacity!=pin.bank_blocks || v.used!=pin.bank_blocks ||
         v.policy!=(crate::Policy{limit:pin.bank_blocks,guarantee:0}) ||
         physical(a,pin.bank_volume,pin.record_offset())?!=pin.bank_start ||
-        a.volumes.iter().any(|(&id,v)|id!=pin.bank_volume && (v.registry.is_some() || v.encrypted.is_some())){
+        a.volumes.iter().any(|(&id,v)|id!=pin.bank_volume &&
+            (v.registry.is_some_and(|t|t.owner==pin.device || t.birth==METADATA_BIRTH) ||
+             v.encrypted.is_some_and(|t|t.owner==pin.device || t.birth==METADATA_BIRTH))){
         return Err(CommitError::Corrupt);
     }
     Ok(())
@@ -166,7 +171,7 @@ fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generatio
     let mut blocks=1;
     let len=loop{
         let runs=joint_runs(old,&candidate,blocks)?;
-        reserve(&mut candidate,id,device,generation,&runs,blocks)?;
+        reserve(&mut candidate,id,device,METADATA_BIRTH,&runs,blocks)?;
         let len=image::encoded_len(&candidate,usize::MAX)?;
         let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
         if required==blocks{break len;}
@@ -195,7 +200,6 @@ impl<A:LocationAuthority> MapAuthority for HashOnly<'_,A>{
 }
 fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Allocator,
     mut candidate:Allocator)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
-    let generation=old_pin.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
     let id=old_pin.bank_volume;
     let previous=old.volumes.get(&id).ok_or(CommitError::Corrupt)?;
     let mut pages=1;
@@ -207,7 +211,7 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
         all.try_reserve_exact(previous.extents.len().checked_add(runs.len()).ok_or(CommitError::Geometry)?)
             .map_err(|_|ImageError::TooLarge)?;
         all.extend(previous.extents.values().copied());all.extend(runs);
-        reserve(&mut candidate,id,old_pin.device,generation,&all,total)?;
+        reserve(&mut candidate,id,old_pin.device,METADATA_BIRTH,&all,total)?;
         let (map,delta)=super::delta::encode(&HashOnly(authority),old_pin.map,old,&candidate,
             usize::MAX,usize::MAX)?;
         let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(delta.len())).ok_or(CommitError::Geometry)?;
@@ -355,8 +359,8 @@ pub fn seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,authorize
     write_map(dev,authority,authorized,&candidate,&bytes)
 }
 
-/// A sole exclusive local-coordinate device lease. Only ordinary
-/// volumes are supported in this profile. No raw handles or metadata
+/// A sole exclusive local-coordinate device lease. Ordinary and typed
+/// classified volumes are supported. No raw handles or metadata
 /// bytes are exposed; snapshots include the private reservation so
 /// publication can verify ownership and account for actual free space.
 pub struct Dynamic<D:BlockDevice,A:LocationAuthority>{dev:D,authority:A,pin:LocationPin,active:Allocator,fenced:bool}
@@ -380,6 +384,12 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
     pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{self.pin()?;Ok(self.active.snapshot())}
     pub fn read(&mut self,id:VolumeId,n:u64,out:&mut Block)->Result<(),CommitError>{
         out.fill(0);self.pin()?;
+        let v=self.active.volumes.get(&id).ok_or(CommitError::InvalidDataWrite)?;
+        if v.registry.is_some() || v.encrypted.is_some(){return Err(CommitError::InvalidDataWrite);}
+        self.read_inner(id,n,out)
+    }
+    fn read_inner(&mut self,id:VolumeId,n:u64,out:&mut Block)->Result<(),CommitError>{
+        out.fill(0);self.pin()?;
         if id==self.pin.bank_volume{return Err(CommitError::InvalidDataWrite);}
         if let Some(p)=self.active.translate(id,n).map_err(CommitError::Allocation)?{
             if let Err(e)=fresh(&mut self.dev,p-self.pin.start,out){self.fenced=true;return Err(e);}
@@ -389,7 +399,25 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
     /// flush/readback, then atomically commit the location AND digest.
     /// Old bank/data remain untouched until this transition is durable.
     /// Reopen resolves ambiguous CAS using only the selected locator.
-    pub fn publish(&mut self,expected:LocationPin,mut candidate:Allocator,writes:&[NewBlock<'_>])
+    pub fn publish(&mut self,expected:LocationPin,candidate:Allocator,writes:&[NewBlock<'_>])
+        ->Result<LocationPin,CommitError>{
+        if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
+        for (&id,v) in &self.active.volumes{
+            if v.registry.is_some() || v.encrypted.is_some(){
+                let n=candidate.volumes.get(&id).ok_or(CommitError::RetainedExtent)?;
+                if n.registry!=v.registry || n.encrypted!=v.encrypted || n.policy!=v.policy ||
+                    n.capacity!=v.capacity || n.extents!=v.extents{return Err(CommitError::RetainedExtent);}
+            }
+        }
+        for (&id,v) in &candidate.volumes{
+            if (v.registry.is_some() && self.active.volumes.get(&id).and_then(|v|v.registry)!=v.registry) ||
+                (v.encrypted.is_some() && self.active.volumes.get(&id).and_then(|v|v.encrypted)!=v.encrypted){
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
+        self.apply_inner(expected,candidate,writes)
+    }
+    fn apply_inner(&mut self,expected:LocationPin,mut candidate:Allocator,writes:&[NewBlock<'_>])
         ->Result<LocationPin,CommitError>{
         if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
         check_bank(&candidate,expected)?;
@@ -457,6 +485,121 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         if self.authority.current()?!=next{return Err(CommitError::Conflict);}
         self.active=candidate;self.pin=next;self.fenced=false;Ok(next)
     }
+    fn check_registry(&self,loc:RegistryAllocation)->Result<(),CommitError>{
+        self.pin()?;
+        if loc.owner==self.pin()?.device || loc.volume==self.pin()?.bank_volume ||
+            loc.pool!=self.pin()?.map.binding || loc.birth>self.pin()?.map.generation{
+            return Err(CommitError::Conflict);
+        }
+        let v=self.active.volumes.get(&loc.volume).ok_or(CommitError::Corrupt)?;
+        if v.registry!=Some(crate::RegistryTag{owner:loc.owner,birth:loc.birth}) ||
+            v.capacity!=loc.blocks || v.used!=loc.blocks{
+            return Err(CommitError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Allocate a new immutable blob from the general free extent map.
+    /// No fixed reserve or physical contiguity requirement. Preserve all
+    /// persistent guarantees; do not free any predecessor here. Each
+    /// allocation has a fresh monotonic birth even if its ID was reused.
+    /// The caller must commit its own independently authenticated locator
+    /// after verifying this blob, and fence all consumers on ambiguity.
+    pub fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])
+        ->Result<RegistryAllocation,CommitError>{
+        if owner==[0;32] || owner==self.pin()?.device || bytes.is_empty(){return Err(CommitError::InvalidDataWrite);}
+        let expected=self.pin()?;
+        let birth=expected.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        let blocks=u64::try_from(bytes.len().div_ceil(DATA_BLOCK_BYTES))
+            .map_err(|_|CommitError::InvalidDataWrite)?;
+        let mut a=clone_map(&self.active)?;
+        if blocks>a.shared_free_blocks(){return Err(CommitError::Allocation(crate::Error::ReservedSpace));}
+        let mut id=1u64;
+        for &used in a.volumes.keys(){
+            if used>id{break;}
+            if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}
+        }
+        a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
+        let mut logical=0;
+        while logical<blocks{
+            let run=*a.free.values().next().ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
+            let n=run.min(blocks-logical);
+            a.allocate(id,logical,n,1).map_err(CommitError::Allocation)?;
+            logical+=n;
+        }
+        a.mark_registry(id,crate::RegistryTag{owner,birth}).map_err(CommitError::Allocation)?;
+        let mut pages=Vec::new();
+        pages.try_reserve_exact(bytes.len().div_ceil(DATA_BLOCK_BYTES))
+            .map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for chunk in bytes.chunks(DATA_BLOCK_BYTES){
+            let mut page=[0;DATA_BLOCK_BYTES];page[..chunk.len()].copy_from_slice(chunk);pages.push(page);
+        }
+        let mut writes=Vec::new();
+        writes.try_reserve_exact(pages.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for (i,page) in pages.iter().enumerate(){
+            writes.push(NewBlock{volume:id,logical:i as u64,data:page});
+        }
+        self.apply_inner(expected,a,&writes)?;
+        let loc=RegistryAllocation{pool:expected.map.binding,owner,birth,volume:id,blocks};
+        self.check_registry(loc)?;
+        if self.read_registry(loc,bytes.len())?!=bytes{
+            self.fenced=true;return Err(CommitError::Corrupt);
+        }
+        Ok(loc)
+    }
+
+    /// Read only the exact allocated registry incarnation. The caller
+    /// must verify its content against the independent registry pin.
+    pub fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+        self.check_registry(loc)?;
+        if len==0 || u64::try_from(len.div_ceil(DATA_BLOCK_BYTES)).ok()!=Some(loc.blocks){
+            return Err(CommitError::Corrupt);
+        }
+        let mut out=Vec::new();
+        out.try_reserve_exact(len).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        let mut page=[0;DATA_BLOCK_BYTES];
+        for i in 0..loc.blocks{
+            self.read_inner(loc.volume,i,&mut page)?;
+            let used=(len-out.len()).min(DATA_BLOCK_BYTES);
+            out.extend_from_slice(&page[..used]);
+            if page[used..].iter().any(|b|*b!=0){return Err(CommitError::Corrupt);}
+        }
+        Ok(out)
+    }
+
+    /// Trusted offline reclamation. The owner is the independently
+    /// provisioned registry NV binding. The caller MUST authenticate the
+    /// current registry selection and its contents while holding both
+    /// exclusive leases, or prove explicit unused genesis when keep=None.
+    /// Do not call on an ambiguous or unavailable registry authority.
+    /// No other owner, normal volume or selected incarnation is freed.
+    pub fn reclaim_registries(&mut self,owner:[u8;32],keep:Option<RegistryAllocation>)
+        ->Result<u64,CommitError>{
+        if owner==[0;32] || owner==self.pin()?.device{return Err(CommitError::Corrupt);}
+        if let Some(loc)=keep{
+            if loc.owner!=owner{return Err(CommitError::Corrupt);}
+            self.check_registry(loc)?;
+        }
+        let expected=self.pin()?;
+        let mut a=clone_map(&self.active)?;
+        let mut dead=Vec::new();
+        for (&id,v) in &a.volumes{
+            if v.registry.is_some_and(|t|t.owner==owner) &&
+                !keep.is_some_and(|k|k.volume==id){
+                dead.try_reserve(1).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+                dead.push(id);
+            }
+        }
+        if dead.is_empty(){return Ok(0);}
+        let mut blocks=0;
+        for id in dead{
+            blocks+=a.used_blocks(id).map_err(CommitError::Allocation)?;
+            a.remove_registry(id).map_err(CommitError::Allocation)?;
+        }
+        self.apply_inner(expected,a,&[])?;
+        Ok(blocks)
+    }
+
     #[cfg(test)]
     pub(crate) fn into_parts(self)->(D,A){(self.dev,self.authority)}
 }
@@ -471,4 +614,63 @@ impl<'a,'d,D:BlockDevice,A:LocationAuthority> Dynamic<crate::device::lease::Regi
         if !dev.matches_local(device_blocks,start,blocks){return Err(CommitError::Geometry);}
         Self::open(dev,authority,device,pool,start,blocks)
     }
+}
+
+use super::encrypted::EncryptedAllocation;
+use block_dev::BlockError;
+impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
+    pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        let pin=self.pin()?;if owner==pin.device{return Err(CommitError::InvalidDataWrite);}
+        let birth=pin.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        let mut a=clone_map(&self.active)?;
+        let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
+        a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
+        a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        self.apply_inner(pin,a,&[])?;
+        Ok(EncryptedAllocation{pool:pin.map.binding,owner,birth,volume:id,blocks,floor,guarantee})
+    }
+    pub fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        let pin=self.pin()?;if owner==pin.device{return Err(CommitError::InvalidDataWrite);}
+        let (&id,v)=self.active.volumes.iter().find(|(_,v)|v.encrypted.is_some_and(|t|t.owner==owner)).ok_or(CommitError::Corrupt)?;
+        Ok(EncryptedAllocation{pool:pin.map.binding,owner,birth:v.encrypted.ok_or(CommitError::Corrupt)?.birth,volume:id,blocks:v.capacity,floor:v.encrypted.ok_or(CommitError::Corrupt)?.floor,guarantee:v.policy.guarantee})
+    }
+    pub fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<DynamicEncryptedDevice<'_,D,A>,CommitError>{
+        if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
+        Ok(DynamicEncryptedDevice{pool:self,loc,failed:false})
+    }
+}
+
+pub struct DynamicEncryptedDevice<'a,D:BlockDevice,A:LocationAuthority>{pool:&'a mut Dynamic<D,A>,loc:EncryptedAllocation,failed:bool}
+impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
+    fn ready(&self)->Result<(),CommitError>{
+        if self.failed || self.pool.encrypted_allocation(self.loc.owner)?!=self.loc{return Err(CommitError::Poisoned);}Ok(())
+    }
+    fn write_batch(&mut self,writes:&[(u64,&Block)])->Result<(),CommitError>{
+        self.ready()?;
+        if writes.is_empty(){return Ok(());}
+        let pin=self.pool.pin()?;let mut a=clone_map(&self.pool.active)?;
+        crate::commit::authenticated::encrypted::prepare_batch(&mut a,self.loc.volume,writes)?;
+        let mut blocks=Vec::new();
+        blocks.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for &(n,data) in writes{blocks.push(NewBlock{volume:self.loc.volume,logical:n,data});}
+        self.pool.apply_inner(pin,a,&blocks)?;Ok(())
+    }
+}
+impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'_,D,A>{
+    fn block_count(&self)->u64{self.loc.blocks}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{
+        out.fill(0);if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
+        let result=self.ready().and_then(|_|self.pool.read_inner(self.loc.volume,n,out));
+        if result.is_err(){out.fill(0);self.failed=true;}result.map_err(|_|BlockError::Io)
+    }
+    fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+        if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
+        self.write_block_batch(&[(n,bytes)])
+    }
+    fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),BlockError>{
+        if writes.iter().any(|(n,_)|*n>=self.loc.blocks){return Err(BlockError::OutOfRange);}
+        let result=self.write_batch(writes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
 }
