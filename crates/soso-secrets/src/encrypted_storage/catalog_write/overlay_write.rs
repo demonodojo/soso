@@ -776,7 +776,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                     let required=items.len().checked_add(updates.len())
                         .and_then(|n|pending.len().checked_add(1)
                             .and_then(|p|p.checked_mul(2)).and_then(|p|n.checked_add(p)))
-                        .and_then(|n|n.checked_add(usize::from(root)))
+                        .and_then(|n|n.checked_add(if root{1}else{0}))
                         .ok_or(Error::InvalidContext)?;
                     if required>item_limit{return Err(Error::InvalidContext);}
                     let stat=lower.stat(&path).map_err(map_view)?;
