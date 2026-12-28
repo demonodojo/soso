@@ -334,6 +334,39 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
     }
 }
 
+/// Register in the located capacity profile, deriving the required
+/// region from the authenticated current registry, not from caller
+/// estimates. One NV publication even when growth is needed. The
+/// trusted caller owns the NV, arena and volume leases and drains I/O
+/// before reopening after an ambiguous error. No legacy fallback.
+pub fn register_in_arena<N:NvDigest,S:Slots,D:BlockDevice>(
+    mut journal:nv_checkpoint::Journal<'_,N,S>,arena:RegistryArena,
+    lease:&mut ArenaLease<'_,D>,expected_revision:u64,entry:Reservation)->Result<Grant,Error>{
+    let (revision,source)=arena.current(&mut journal)?;
+    if revision!=expected_revision{return Err(Error::Authentication);}
+    let checkpoint=journal.current()?;
+    if checkpoint.revision!=revision{return Err(Error::Authentication);}
+    let pool=source.pool();
+    let required={
+        let mut store=lease.open(source)?;
+        let bytes=external::recover(&mut store,&checkpoint)?;
+        let registry=Registry::decode(pool,&bytes)?;
+        registry_blocks_for_entries(registry.entries.len().checked_add(1).ok_or(Error::InvalidContext)?)?
+    };
+    if required<=source.blocks(){
+        let mut store=lease.open(source)?;
+        let mut ledger=Ledger::new_external(journal,pool,&mut store)?;
+        ledger.register(revision,entry)?;
+        ledger.grant(entry.device)
+    }else{
+        let target=arena.growth_target(source,required)?;
+        let (mut from,mut to)=lease.relocation(source,target)?;
+        let ledger=Ledger::new_external(journal,pool,&mut from)?;
+        let mut ledger=ledger.register_relocated(revision,entry,&mut to)?;
+        ledger.grant(entry.device)
+    }
+}
+
 /// Bounded physical slice of the independently identified pool. Never
 /// exposes a neighbouring volume; caller owns the physical device lease.
 pub struct VolumeDevice<'a,D>{device:&'a mut D,grant:Grant}

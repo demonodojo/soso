@@ -6,11 +6,11 @@
 //! fence writers until they reload the confirmed policy.
 extern crate alloc;
 use alloc::vec::Vec;
-use crate::{digest,Error,capacity::{RegistryArena,RegistryLocation,RegistrySlots},
+use crate::{digest,Error,capacity::{ArenaLease,RegistryArena,RegistryLocation,RegistrySlots},
     nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
 use sosofs::shared_policy::{SharedVolumePolicy,journal::{PolicyAnchor,journal_blocks_for_entries,
     authority::{SignedAnchor,ANCHOR_BYTES,HYBRID_SIGNATURE_BYTES}}};
-use block_dev::BLOCK_SIZE;
+use block_dev::{BlockDevice,BLOCK_SIZE};
 const MAGIC:&[u8;8]=b"SOSOQL01";
 const HEADER:usize=96;
 const PAYLOAD_BYTES:usize=HEADER+ANCHOR_BYTES+HYBRID_SIGNATURE_BYTES;
@@ -172,6 +172,34 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> QuotaRegistry<'a,N,S,V>{
         }
         Ok(next)
     }
+    /// Recover the current policy without trusting a caller-selected
+    /// location or scanning arbitrary candidate regions.
+    pub fn recover_auto<D:BlockDevice>(&mut self,lease:&mut ArenaLease<'_,D>)
+        ->Result<(Selection,SharedVolumePolicy),Error>{
+        let selected=self.current()?;
+        let mut store=lease.open(selected.location)?;
+        self.recover(&mut store)
+    }
+
+    /// Choose in-place update or disjoint growth from the authenticated
+    /// current location and the actual encoded policy size. The caller
+    /// still authorizes the exact successor and validates filesystem state.
+    pub fn publish_auto<D:BlockDevice>(&mut self,expected:&Selection,lease:&mut ArenaLease<'_,D>,
+        signed:SignedAnchor,policy:&SharedVolumePolicy,
+        validate:impl FnOnce(&SharedVolumePolicy)->Result<(),Error>)->Result<Selection,Error>{
+        let old=self.current()?;
+        if &old!=expected{return Err(Error::Authentication);}
+        let required=journal_blocks_for_entries(policy.entries().len()).map_err(|_|Error::InvalidContext)?;
+        if required<=old.location.blocks(){
+            let mut store=lease.open(old.location)?;
+            self.publish(&old,&mut store,signed,policy,validate)
+        }else{
+            let target=self.arena.growth_target(old.location,required)?;
+            let (mut from,mut to)=lease.relocation(old.location,target)?;
+            self.publish_grown(&old,&mut from,&mut to,signed,policy,validate)
+        }
+    }
+
     /// Regular update, inactive slot only. The validation callback must
     /// check the actual locked filesystem (usage, owner, aliases, identity).
     pub fn publish(&mut self,expected:&Selection,store:&mut dyn RegistrySlots,
