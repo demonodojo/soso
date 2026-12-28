@@ -44,7 +44,8 @@ impl<S: Sectores> Volumen<S> {
         b[64] = 0x80;
         b[66] = 0x29;
         b[67..71].copy_from_slice(&serie.to_le_bytes());
-        b[71..82].copy_from_slice(b"SOSO       ");
+        // Sin etiqueta: con otro nombre haría falta también su entrada en la raíz.
+        b[71..82].copy_from_slice(b"NO NAME    ");
         b[82..90].copy_from_slice(b"FAT32   ");
         b[510..].copy_from_slice(&[0x55, 0xAA]);
         let p = Params::parse(&b)?;
