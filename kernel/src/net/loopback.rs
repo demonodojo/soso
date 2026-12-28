@@ -27,14 +27,23 @@ pub struct LoopPair {
     fin_server: bool,
     client_pid: u64,
     server_pid: u64,
+    _client_buffer:super::memory::Charge,
+    _server_buffer:super::memory::Charge,
 }
 
 impl LoopPair {
-    pub(crate) fn new() -> Self {
-        Self {
-            c2s: Vec::new(),
+    fn new(client:u64,server:u64)->Result<Self,i64>{
+        // Reserve the existing maximum per direction once. The pair
+        // owns both allocations until BOTH endpoints close.
+        let mut c2s=Vec::new();let mut s2c=Vec::new();
+        c2s.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
+        s2c.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
+        let client_buffer=super::memory::Charge::new(client,c2s.capacity()).map_err(|_|-soso_abi::ENOMEM)?;
+        let server_buffer=super::memory::Charge::new(server,s2c.capacity()).map_err(|_|-soso_abi::ENOMEM)?;
+        Ok(Self {
+            c2s,
             c2s_read: 0,
-            s2c: Vec::new(),
+            s2c,
             s2c_read: 0,
             closed_client: false,
             closed_server: false,
@@ -42,7 +51,9 @@ impl LoopPair {
             fin_server: false,
             client_pid: 0,
             server_pid: 0,
-        }
+            _client_buffer:client_buffer,
+            _server_buffer:server_buffer,
+        })
     }
 
     pub fn set_client_pid(pair: &mut LoopPair, pid: u64) {
@@ -89,15 +100,14 @@ pub fn is_loopback_addr(addr: &[u8; 4]) -> bool {
     addr[0] == 127
 }
 
-pub fn alloc_pair() -> usize {
-    let mut st = LOOP.lock();
-    if let Some(i) = st.pairs.iter().position(|p| p.is_none()) {
-        st.pairs[i] = Some(LoopPair::new());
-        return i;
+pub fn alloc_pair(client:u64,server:u64)->Result<usize,i64>{
+    let pair=LoopPair::new(client,server)?;
+    let mut st=LOOP.lock();
+    if let Some(i)=st.pairs.iter().position(|p|p.is_none()){
+        st.pairs[i]=Some(pair);return Ok(i);
     }
-    let id = st.pairs.len();
-    st.pairs.push(Some(LoopPair::new()));
-    id
+    st.pairs.try_reserve(1).map_err(|_|-soso_abi::ENOMEM)?;
+    let id=st.pairs.len();st.pairs.push(Some(pair));Ok(id)
 }
 
 pub fn bind_client_pid(pair_id: usize, pid: u64) {
@@ -264,4 +274,18 @@ pub fn close_side(pair_id: usize, side: LoopSide) {
     if pair.closed_client && pair.closed_server {
         st.pairs[pair_id] = None;
     }
+}
+
+#[cfg(feature="v12-test-root")]
+pub(crate) fn budget_diagnostic()->Result<(),&'static str>{
+    let client=u64::MAX;let server=u64::MAX-1;
+    let a=super::memory::reserved_pages(client);let b=super::memory::reserved_pages(server);
+    let pair=alloc_pair(client,server).map_err(|_|"loopback pair allocation")?;
+    let ca=super::memory::reserved_pages(client);let cb=super::memory::reserved_pages(server);
+    close_side(pair,LoopSide::Client);
+    let retained=super::memory::reserved_pages(client)==ca && super::memory::reserved_pages(server)==cb;
+    close_side(pair,LoopSide::Server);
+    if !retained || ca<a+16 || cb<b+16 || super::memory::reserved_pages(client)!=a ||
+        super::memory::reserved_pages(server)!=b{return Err("loopback memory lifetime");}
+    Ok(())
 }

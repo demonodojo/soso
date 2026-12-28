@@ -11,7 +11,10 @@ mod tcp_user;
 mod memory;
 pub(crate) use memory::reserved_pages as reserved_buffer_pages;
 #[cfg(feature="v12-test-root")]
-pub(crate) use memory::diagnostic as buffer_budget_diagnostic;
+pub(crate) fn buffer_budget_diagnostic()->Result<(),&'static str>{
+    memory::diagnostic()?;
+    loopback::budget_diagnostic()
+}
 mod udp_user;
 #[cfg(feature = "lxdde")]
 pub mod wifi_wpa;
@@ -1570,7 +1573,7 @@ fn tcp_connect_a(
         || !n.user_tcp.can_allocate(cont_destino, if cont_origen == cont_destino { 2 } else { 1 }) {
         return Err(-soso_abi::EMFILE);
     }
-    let pair_id = loopback::alloc_pair();
+    let pair_id = loopback::alloc_pair(cont_origen,cont_destino)?;
     let client_slot = match {
         let NetStack { sockets, user_tcp, .. } = &mut *n;
         user_tcp.alloc_loopback(sockets,tcp_user::TcpRole::Connected,pair_id,
@@ -2358,17 +2361,23 @@ pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
     let slot = user_udp.bind(sockets, addr_efectiva, local.port, contenedor, solo_local)?;
     if solo_local {
         if let Some(host_port) = publication {
-            let rx = smoltcp::socket::udp::PacketBuffer::new(
-                alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64], alloc::vec![0u8; 64 * 1024]);
-            let tx = smoltcp::socket::udp::PacketBuffer::new(
-                alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 64], alloc::vec![0u8; 16 * 1024]);
-            let h = sockets.add(smoltcp::socket::udp::Socket::new(rx, tx));
+            let (socket,charge)=match udp_user::socket_with_buffers(contenedor){
+                Ok(value)=>value,
+                Err(e)=>{
+                    udp_user::REFERENCIAS[slot].store(0,core::sync::atomic::Ordering::Release);
+                    user_udp.free(sockets,slot);return Err(e);
+                }
+            };
+            let h=sockets.add(socket);
             if sockets.get_mut::<smoltcp::socket::udp::Socket>(h).bind(host_port).is_err() {
                 sockets.remove(h);
+                udp_user::REFERENCIAS[slot].store(0,core::sync::atomic::Ordering::Release);
                 user_udp.free(sockets, slot);
                 return Err(-soso_abi::EADDRINUSE);
             }
-            user_udp.entries[slot].as_mut().unwrap().publicado = Some((h, host_port, None));
+            let e=user_udp.entries[slot].as_mut().unwrap();
+            e.publicado=Some((h,host_port,None));
+            e.publication_charge=Some(charge);
         }
     }
     Ok(slot)
@@ -2559,7 +2568,7 @@ pub fn udp_try_recv(
         crate::task::uaccess::copy_to_space(space, origen_out, bytes)?;
         Ok(Some(k as u64))
     };
-    if let Some((origen, datos)) = e.cola.pop_front() {
+    if let Some((origen, datos, _charge)) = e.cola.pop_front() {
         return copiar(&datos, origen);
     }
     let Some(h) = e.handle else { return Ok(None) };

@@ -2,7 +2,6 @@
 
 use crate::arch::pit;
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Interface, SocketHandle};
 use smoltcp::socket::tcp;
