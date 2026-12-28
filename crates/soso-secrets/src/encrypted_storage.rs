@@ -2006,6 +2006,78 @@ mod tests {
     }
 
     #[test]
+    fn catalog_large_directory_and_descriptor_quota_are_not_fixed_constants(){
+        use super::read_view::{ReadView,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let blocks=1802;
+        let request=GenesisRequest{device:[35;16],binding:[36;32],key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        let p=root_permissions();
+        provision_empty_catalog(&mut device,&mut authority,&key,request,1024,p).unwrap();
+        let count=4100;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.seed_empty_files_for_test(&mut authority,&key,1,count,p,1024).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,1024).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let names=ns.list("/",count).unwrap();
+        assert_eq!(names.len(),count);
+        assert_eq!(names.last().unwrap(),"file-04099");
+        assert_eq!(ns.next_name("/",Some("file-04098")).unwrap().as_deref(),Some("file-04099"));
+        assert_eq!(ns.next_name("/",Some("file-04099")).unwrap(),None);
+        let owner=TaskOwner{pid:42,space:99};
+        let mut table=Table::new(ns,owner,70).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00000"));
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00001"));
+        table.rewind_dir(owner,dir).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00000"));
+        let mut handles=Vec::new();
+        for _ in 0..69{
+            handles.push(table.open_at(owner,dir,"file-04099",Kind::File).unwrap());
+        }
+        assert_eq!(table.open_at(owner,dir,"file-04099",Kind::File),Err(HandleError::Limit));
+        for h in handles{table.close(owner,h).unwrap();}
+        table.close(owner,dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_overlay_large_io_is_bounded_by_capacity_not_256_kib(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(37,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(38,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let content=alloc::vec![0x51u8;65*BLOCK_SIZE+1];
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_create_file(&mut ua,&uk,&mut lv,id,1,"/large",0o600,0,
+                    &content,1,512,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,1,"/large",0,
+                    &content,2,512,0).unwrap();
+            }
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut v=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+        let mut out=alloc::vec![0;content.len()];
+        assert_eq!(v.read("/large",0,&mut out).unwrap(),content.len());
+        assert_eq!(out,content);
+    }
+
+    #[test]
     fn catalog_overlay_stream_tree_has_no_fixed_256_node_ceiling(){
         use super::read_view::{ReadView,ViewError};
         use sosofs::permissions::Identity;
