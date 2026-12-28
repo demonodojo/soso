@@ -425,6 +425,40 @@ mod tests{
     }
 
     #[test]
+    fn extent_index_multilevel_edit_and_root_collapse(){
+        let n=(LEAF_MAX*BRANCH_MAX+1) as u64;
+        let mut a=Allocator::new(0,n+128).unwrap();
+        a.create_volume(1,n*2).unwrap();
+        for i in 0..n{a.allocate(1,i*2,1,1).unwrap();}
+        let mut disk=Memory{pages:Vec::new(),limit:4096,reserved:0,fail_at:None};
+        let root=build_from_allocator(&mut disk,&a).unwrap().unwrap();
+        assert_eq!(root.level,2);
+        let k=Key{volume:1,logical:0};
+        let old=lookup(&mut disk,Some(root),k).unwrap().unwrap();
+        let before=disk.pages.len();
+        let changed=Entry{physical:n+1,..old};
+        let (next,prior)=edit(&mut disk,Some(root),k,Some(changed)).unwrap();
+        assert_eq!(prior,Some(old));assert_eq!(disk.pages.len()-before,3);
+        assert_eq!(disk.reserved,0);
+        assert_eq!(lookup(&mut disk,next,k).unwrap(),Some(changed));
+        assert_eq!(lookup(&mut disk,Some(root),k).unwrap(),Some(old));
+
+        // Construct a small valid branch with two sparse leaves. Deleting
+        // either sole leaf collapses the root without staging any page.
+        let mut small=Memory{pages:Vec::new(),limit:16,reserved:0,fail_at:None};
+        small.reserve_new(3).unwrap();
+        let x=stage(&mut small,Node::Leaf(alloc::vec![entry(0)])).unwrap();
+        let y=stage(&mut small,Node::Leaf(alloc::vec![entry(1)])).unwrap();
+        let r=stage(&mut small,Node::Branch{level:1,children:alloc::vec![x,y]}).unwrap();
+        let (new,old)=edit(&mut small,Some(r),entry(0).key,None).unwrap();
+        assert_eq!(new,Some(y));assert_eq!(old,Some(entry(0)));
+        assert_eq!(small.pages.len(),3);
+        assert_eq!(edit(&mut small,new,entry(1).key,None).unwrap().0,None);
+        assert_eq!(small.pages.len(),3);
+        assert_eq!(verify(&mut small,Some(r),|_|Ok(())).unwrap(),2);
+    }
+
+    #[test]
     fn extent_index_cow_split_preserves_old_root_and_rejects_torn_page(){
         let mut disk=Memory{pages:Vec::new(),limit:4096,reserved:0,fail_at:None};
         let mut root=None;
