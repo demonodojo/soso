@@ -272,6 +272,35 @@ mod tests {
     }
 
     #[test]
+    fn registry_tag_v2_roundtrip_and_rejects_relabelled_or_future_birth(){
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,2).unwrap();
+        a.allocate(1,0,2,1).unwrap();
+        a.mark_registry(1,RegistryTag{owner:[7;32],birth:2}).unwrap();
+        assert!(encode(&a,1).is_err());
+        let bytes=encode(&a,2).unwrap();
+        assert_eq!(&bytes[8..12],&REGISTRY_VERSION.to_le_bytes());
+        let (_,roundtrip)=decode(&bytes,8,100).unwrap();
+        assert_eq!(roundtrip.snapshot(),a.snapshot());
+        assert_eq!(encode(&roundtrip,2).unwrap(),bytes);
+        let mut bad=bytes.clone();
+        bad[HEADER+VOLUME..HEADER+VOLUME+32].fill(0);
+        repair_crc(&mut bad);
+        assert!(decode(&bad,8,100).is_err());
+        let mut bad=bytes.clone();
+        bad[HEADER+VOLUME+32..HEADER+VOLUME+40].copy_from_slice(&3u64.to_le_bytes());
+        repair_crc(&mut bad);
+        assert!(decode(&bad,8,100).is_err());
+        let mut bad=bytes.clone();
+        bad[HEADER+VOLUME..HEADER+VOLUME+REGISTRY_FIELDS].fill(0);
+        repair_crc(&mut bad);
+        assert!(decode(&bad,8,100).is_err());
+        a.create_volume(2,1).unwrap();
+        a.allocate(2,0,1,1).unwrap();
+        assert!(a.mark_registry(2,RegistryTag{owner:[8;32],birth:2}).is_err());
+    }
+
+    #[test]
     fn canonical_roundtrip() {
         let a = sample();
         let image = encode(&a, 42).unwrap();

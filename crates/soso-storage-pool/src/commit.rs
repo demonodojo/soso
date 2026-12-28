@@ -529,6 +529,18 @@ impl<D: DataIo> DataSession<D> {
         -> Result<u64, CommitError>
     {
         self.check()?;
+        if self.active.allocator.volumes.values().any(|v|v.registry.is_some()) ||
+            candidate.volumes.values().any(|v|v.registry.is_some()){
+            return Err(CommitError::RetainedExtent);
+        }
+        self.apply_map(expected,candidate,writes)
+    }
+
+    // The authenticated child module alone can publish classified
+    // allocations after checking protected ownership and incarnation.
+    fn apply_map(&mut self, expected:u64,candidate:Allocator,writes:&[NewBlock<'_>])
+        ->Result<u64,CommitError>{
+        self.check()?;
         if expected != self.active.generation {
             return Err(CommitError::StaleGeneration);
         }
@@ -1223,6 +1235,33 @@ mod tests {
         a.allocate(1,1,1,1).unwrap();
         a.release_range(1,0,1).unwrap();
         a
+    }
+
+    #[test]
+    fn authenticated_registry_allocations_are_immutable_and_incarnation_checked(){
+        let mut s=authenticated_initial();
+        let loc=s.stage_registry([9;32],&[7;DATA_BLOCK_BYTES+1]).unwrap();
+        assert_eq!(loc.blocks,2);
+        let mut out=[0;DATA_BLOCK_BYTES];
+        assert_eq!(s.read(loc.volume,0,&mut out),Err(CommitError::InvalidDataWrite));
+        let pin=s.pin().unwrap();
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        a.release_range(loc.volume,0,1).unwrap();
+        assert_eq!(s.apply(pin,a,&[]),Err(CommitError::RetainedExtent));
+        let a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        assert_eq!(s.apply(pin,a,&[NewBlock{volume:loc.volume,logical:0,data:&out}]),
+            Err(CommitError::InvalidDataWrite));
+        assert!(s.reclaim_registries([8;32],Some(loc)).is_err());
+        assert_eq!(s.reclaim_registries([8;32],None).unwrap(),0);
+        let next=s.stage_registry([9;32],&[8;DATA_BLOCK_BYTES]).unwrap();
+        assert_eq!(s.reclaim_registries([9;32],Some(next)).unwrap(),2);
+        let reused=s.stage_registry([9;32],&[9;DATA_BLOCK_BYTES+1]).unwrap();
+        assert_eq!(reused.volume,loc.volume);
+        assert_ne!(reused.birth,loc.birth);
+        assert!(s.read_registry(loc,DATA_BLOCK_BYTES+1).is_err());
+        assert_eq!(s.read_registry(reused,DATA_BLOCK_BYTES+1).unwrap(),vec![9;DATA_BLOCK_BYTES+1]);
+        let (io,_)=s.into_parts();
+        assert!(matches!(DataSession::open(io,8,100),Err(CommitError::RetainedExtent)));
     }
 
     #[test]

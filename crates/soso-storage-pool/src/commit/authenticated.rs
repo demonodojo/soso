@@ -313,7 +313,7 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
         let (start,blocks)=(old.start,old.total);
         self.fenced=true;
         if self.authority.current()?!=expected{return Err(CommitError::Conflict);}
-        let actual=self.session.apply(expected.generation,candidate,writes)?;
+        let actual=self.session.apply_map(expected.generation,candidate,writes)?;
         if actual!=generation{return Err(CommitError::Conflict);}
         read_pinned(&mut self.session.io,&self.authority,next,start,blocks)?;
         self.authority.compare_exchange(expected,next)?;
