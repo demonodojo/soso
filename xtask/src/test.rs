@@ -7279,7 +7279,8 @@ pub fn run_encrypted_catalog_ram() {
     assert_eq!(result, Some(33), "encrypted RAM fixture; logs: {}", dir.display());
     let output = std::fs::read_to_string(&serial).expect("guest serial log");
     for marker in ["V12_ENCRYPTED_RAM_PAIRS_OK", "V12_ENCRYPTED_RAM_PACKED_OK",
-        "V12_ENCRYPTED_RAM_MULTI_VOLUME_OK", "V12_ENCRYPTED_RAM_HANDLES_OK"] {
+        "V12_ENCRYPTED_RAM_MULTI_VOLUME_OK", "V12_ENCRYPTED_RAM_HANDLES_OK",
+        "V12_ENCRYPTED_RAM_COPY_UP_OK"] {
         assert!(output.contains(marker), "missing {marker}; logs: {}", dir.display());
     }
     println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
