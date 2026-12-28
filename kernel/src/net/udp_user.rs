@@ -6,7 +6,6 @@
 //! como «todavía nada», igual que TCP: ver el abrazo mortal red/procesos.
 
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::SocketHandle;
@@ -53,21 +52,46 @@ pub struct UserUdp {
     /// (127.x y la IP de la interfaz) sólo cruza dentro del mismo.
     pub contenedor: u64,
     /// Datagramas locales pendientes: (remitente, datos).
-    pub cola: VecDeque<(soso_abi::SockAddr, Vec<u8>)>,
+    pub(super) cola: VecDeque<(soso_abi::SockAddr, Vec<u8>, super::memory::Charge)>,
+    _queue_slots: super::memory::Charge,
+    _handle_charge: Option<super::memory::Charge>,
+    nat_charge: Option<super::memory::Charge>,
+    pub(super) publication_charge: Option<super::memory::Charge>,
 }
 
 impl UserUdp {
     fn enqueue(&mut self, origen: soso_abi::SockAddr, datos: &[u8]) {
         if self.cola.len() >= PAQUETES { return; }
-        let used: usize = self.cola.iter().map(|(_, data)| data.len()).sum();
-        if datos.len() > LOCAL_QUEUE_BYTES.saturating_sub(used) { return; }
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(datos.len()).is_err() || self.cola.try_reserve(1).is_err() {
-            return;
-        }
+        let used: usize = self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
+        if datos.len()>LOCAL_QUEUE_BYTES.saturating_sub(used){return;}
+        let mut copy=Vec::new();
+        if copy.try_reserve_exact(datos.len()).is_err() ||
+            copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used){return;}
+        let Ok(charge)=super::memory::Charge::new(self.contenedor,copy.capacity()) else{return;};
         copy.extend_from_slice(datos);
-        self.cola.push_back((origen, copy));
+        self.cola.push_back((origen,copy,charge));
     }
+}
+
+/// Fallible buffers and their actual retained capacities, including
+/// smoltcp's packet metadata. The token must outlive the socket.
+pub(super) fn socket_with_buffers(owner:u64)
+    ->Result<(udp::Socket<'static>,super::memory::Charge),i64>{
+    fn alloc<T:Clone>(count:usize,value:T)->Result<Vec<T>,i64>{
+        let mut v=Vec::new();
+        v.try_reserve_exact(count).map_err(|_|-soso_abi::ENOMEM)?;
+        v.resize(count,value);Ok(v)
+    }
+    let rx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
+    let tx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
+    let rx=alloc(RX_BYTES,0u8)?;let tx=alloc(TX_BYTES,0u8)?;
+    let bytes=rx_meta.capacity().checked_add(tx_meta.capacity())
+        .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
+        .and_then(|n|n.checked_add(rx.capacity()))
+        .and_then(|n|n.checked_add(tx.capacity())).ok_or(-soso_abi::ENOMEM)?;
+    let charge=super::memory::Charge::new(owner,bytes).map_err(|_|-soso_abi::ENOMEM)?;
+    Ok((udp::Socket::new(udp::PacketBuffer::new(rx_meta,rx),
+        udp::PacketBuffer::new(tx_meta,tx)),charge))
 }
 
 pub struct UdpTable {
@@ -150,12 +174,16 @@ impl UdpTable {
         } else {
             puerto
         };
-        let handle = if ip[0] == 127 || solo_local {
-            None
+        let mut cola=VecDeque::new();
+        cola.try_reserve_exact(PAQUETES).map_err(|_|-soso_abi::ENOMEM)?;
+        let slot_bytes=cola.capacity().checked_mul(core::mem::size_of::<(
+            soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>()).ok_or(-soso_abi::ENOMEM)?;
+        let queue_slots=super::memory::Charge::new(contenedor,slot_bytes).map_err(|_|-soso_abi::ENOMEM)?;
+        let (handle,handle_charge) = if ip[0] == 127 || solo_local {
+            (None,None)
         } else {
-            let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; RX_BYTES]);
-            let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; TX_BYTES]);
-            let h = sockets.add(udp::Socket::new(rx, tx));
+            let (socket,charge)=socket_with_buffers(contenedor)?;
+            let h = sockets.add(socket);
             // The authorised address must reach the NIC socket, not just
             // the userspace table. Wildcard binds alone may receive on all IPs.
             let endpoint = if ip == [0; 4] {
@@ -167,7 +195,7 @@ impl UdpTable {
                 sockets.remove(h);
                 return Err(-soso_abi::EADDRINUSE);
             }
-            Some(h)
+            (Some(h),Some(charge))
         };
         REFERENCIAS[slot].store(1, Ordering::Release);
         self.entries[slot] = Some(UserUdp {
@@ -178,7 +206,11 @@ impl UdpTable {
             ip,
             puerto,
             contenedor,
-            cola: VecDeque::new(),
+            cola,
+            _queue_slots:queue_slots,
+            _handle_charge:handle_charge,
+            nat_charge:None,
+            publication_charge:None,
         });
         Ok(slot)
     }
@@ -208,17 +240,17 @@ impl UdpTable {
         if let Some((h, _)) = self.entries.get(slot).and_then(|e| e.as_ref()).and_then(|e| e.nat) {
             return Ok(h);
         }
-        self.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?;
+        let owner=self.entries.get(slot).and_then(|e| e.as_ref()).ok_or(-soso_abi::EBADF)?.contenedor;
         let puerto = self.efimero().ok_or(-soso_abi::EADDRINUSE)?;
-        let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; RX_BYTES]);
-        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; PAQUETES], vec![0u8; TX_BYTES]);
-        let h = sockets.add(udp::Socket::new(rx, tx));
+        let (socket,charge)=socket_with_buffers(owner)?;
+        let h = sockets.add(socket);
         if sockets.get_mut::<udp::Socket>(h).bind(puerto).is_err() {
             sockets.remove(h);
             return Err(-soso_abi::EADDRINUSE);
         }
         if let Some(e) = self.entries.get_mut(slot).and_then(|e| e.as_mut()) {
             e.nat = Some((h, puerto));
+            e.nat_charge=Some(charge);
         }
         Ok(h)
     }

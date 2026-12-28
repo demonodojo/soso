@@ -7256,9 +7256,44 @@ impl Drop for QemuVivo {
 /// Real NVMe command-path smoke test of the experimental pool, using
 /// exclusively fresh regular-file images. No installed root, OTA or
 /// caller-supplied disk path. A second boot must be byte-for-byte read-only.
+/// Disposable kernel fixture, no data disk or physical TPM attached.
+pub fn run_encrypted_catalog_ram() {
+    let root = super::project_root();
+    let dir = root.join(format!("target/test-v12-encrypted-ram-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::preset_qemu(), false, &["v12-test-encrypted-ram"]);
+    let serial = dir.join("serial.log");
+    let stderr = std::fs::File::create(dir.join("qemu.err")).expect("QEMU log");
+    let mut qemu = Command::new("qemu-system-x86_64");
+    qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+    super::apply_qemu_accel(&mut qemu);
+    super::apply_firmware_named(&mut qemu, &boot, "OVMF_VARS-v12-encrypted-ram.fd");
+    qemu.args(["-drive", &format!("format=raw,file={},snapshot=on", boot.display())])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .args(["-serial", &format!("file:{}", serial.display()), "-display", "none", "-no-reboot"])
+        .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+    let mut guest = QemuVivo(qemu.spawn().expect("launch encrypted RAM QEMU"));
+    let result = espera_salida(&mut guest.0, Duration::from_secs(240));
+    drop(guest);
+    assert_eq!(result, Some(33), "encrypted RAM fixture; logs: {}", dir.display());
+    let output = std::fs::read_to_string(&serial).expect("guest serial log");
+    for marker in ["V12_ENCRYPTED_RAM_PAIRS_OK", "V12_ENCRYPTED_RAM_PACKED_OK",
+        "V12_ENCRYPTED_RAM_MULTI_VOLUME_OK", "V12_ENCRYPTED_RAM_HANDLES_OK",
+        "V12_ENCRYPTED_RAM_COPY_UP_OK", "V12_ENCRYPTED_RAM_SPARSE_WRITE_OK",
+        "V12_ENCRYPTED_RAM_OPAQUE_RENAME_OK",
+        "V12_ENCRYPTED_RAM_STREAM_COPY_OK"] {
+        assert!(output.contains(marker), "missing {marker}; logs: {}", dir.display());
+    }
+    println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
+}
+
 pub fn run_storage_pool_nvme() {
     const PAGE: usize = 4096;
-    const PAGES: usize = 1024;
+    const POOL_END: usize = 1023;
+    const SOURCE_START: usize = POOL_END + 1;
+    const SOURCE_BLOCKS: usize = 128;
+    const PAGES: usize = SOURCE_START + SOURCE_BLOCKS + 1;
     fn guard(tag: &[u8]) -> [u8; PAGE] {
         let mut page = [0; PAGE];
         page[..tag.len()].copy_from_slice(tag);
@@ -7269,10 +7304,19 @@ pub fn run_storage_pool_nvme() {
     std::fs::create_dir(&dir).expect("unique pool fixture directory");
     let boot = super::build_image_with_extra_features(
         &super::drivers::preset_qemu(), false, &["storage-pool-nvme-test"]);
+    // Prepare a v11 filesystem independent of the pool. The guest sees two
+    // disjoint ranges on one disposable NVMe with a guard between them.
+    let source_dir = dir.join("legacy-source");
+    std::fs::create_dir(&source_dir).unwrap();
+    std::fs::write(source_dir.join("original"), b"pool workspace conversion fixture").unwrap();
+    let mut source = block_dev::MemBlockDevice::new(SOURCE_BLOCKS as u64);
+    sosofs::builder::build_image(&source_dir, &mut source).expect("v11 source fixture");
     for bytes in [512, 4096] {
         let image = dir.join(format!("pool-{bytes}.img"));
         let mut raw = vec![0; PAGES * PAGE];
         raw[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SEED-v1"));
+        raw[POOL_END * PAGE..SOURCE_START * PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-SOURCE-v1"));
+        raw[SOURCE_START * PAGE..(PAGES - 1) * PAGE].copy_from_slice(source.data());
         raw[(PAGES - 1) * PAGE..].copy_from_slice(&guard(b"SOSO-POOL-QEMU-END-v1"));
         std::fs::write(&image, &raw).unwrap();
         let launch = |phase: &str, tag: &str, expected: i32, marker: &str| {
@@ -7302,16 +7346,34 @@ pub fn run_storage_pool_nvme() {
         launch("refuse", "not-pool-fixture", 35, "POOL_NVME_REFUSED_OR_FAILED: not a tagged test NVMe");
         assert_eq!(std::fs::read(&image).unwrap(), raw);
         launch("seed", "soso-pool-test-only", 33, &format!("POOL_NVME_SEED_OK sector={bytes}"));
+        let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-seed.log"))).unwrap();
+        assert!(serial.contains(&format!("POOL_NVME_WORKSPACE_CONVERSION_OK sector={bytes}")),
+            "missing physical workspace conversion marker");
         let mut committed = std::fs::read(&image).unwrap();
         assert_eq!(&committed[..PAGE], &raw[..PAGE]);
+        assert_eq!(&committed[POOL_END * PAGE..SOURCE_START * PAGE],
+            &raw[POOL_END * PAGE..SOURCE_START * PAGE]);
         assert_eq!(&committed[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
         assert_ne!(committed, raw);
-        // Only the host changes the phase guard; the second guest must not
-        // change even a single byte in the committed pool region.
-        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        // A separate guest must roll the trial back without the previous
+        // scratch mappings. It may only change the independent source.
+        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-RECOVER-v1"));
         std::fs::write(&image, &committed).unwrap();
+        launch("recover", "soso-pool-test-only", 33, &format!("POOL_NVME_RECOVER_OK sector={bytes}"));
+        let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-recover.log"))).unwrap();
+        assert!(serial.contains(&format!("POOL_NVME_WORKSPACE_ROLLBACK_OK sector={bytes}")),
+            "missing physical workspace rollback marker");
+        let mut recovered = std::fs::read(&image).unwrap();
+        assert_eq!(&recovered[..SOURCE_START * PAGE], &committed[..SOURCE_START * PAGE]);
+        assert_eq!(&recovered[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
+        assert_eq!(&recovered[SOURCE_START * PAGE..(SOURCE_START + 2) * PAGE],
+            &raw[SOURCE_START * PAGE..(SOURCE_START + 2) * PAGE]);
+        // Only the host changes the phase guard. The third guest must
+        // verify the recovered state without changing a single byte.
+        recovered[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        std::fs::write(&image, &recovered).unwrap();
         launch("verify", "soso-pool-test-only", 33, &format!("POOL_NVME_VERIFY_OK sector={bytes}"));
-        assert_eq!(std::fs::read(&image).unwrap(), committed);
+        assert_eq!(std::fs::read(&image).unwrap(), recovered);
     }
     println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
 }

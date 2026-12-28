@@ -6,6 +6,12 @@ license = "GPL-2.0-only"
 build = "build.rs"
 
 [features]
+# Experimental read-only TPM 2.0 discovery; never enabled by drv-all.
+tpm-probe = []
+# Explicit experimental authenticated NV path; no default boot writes.
+tpm-nv = ["tpm-probe"]
+# Disposable RAM-only QEMU fixture; never a release or installed-root profile.
+v12-test-encrypted-ram = ["dep:soso-secrets"]
 default = ["drv-all"]
 # Dedicated early-stop QEMU probe; no disk, network or userspace.
 legacy-fpu-probe = ["drv-virtio-blk"]
@@ -118,6 +124,7 @@ soso-resize-core = { path = "../crates/soso-resize-core" }
 soso-log-core = { path = "../crates/soso-log-core" }
 espfat-core = { path = "../crates/espfat-core" }
 soso-firma = { path = "../crates/soso-firma" }
+soso-secrets = { path = "../crates/soso-secrets", optional = true }
 soso-update-core = { path = "../crates/soso-update-core", default-features = false, features = ["txn"] }
 # Sólo `identity` + `record`. El resto del crate (manifest, pack, transacción)
 # no hace falta aquí y el tamaño del kernel no es gratis: ver U2 en

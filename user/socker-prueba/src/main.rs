@@ -1640,12 +1640,22 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let fd = sys::open("/etc/socker", abi::O_RDONLY);
     if fd < 0 { return 1; }
     let mut copies = alloc::vec::Vec::new();
+    // The FD quota is derived from system resources, not 256 slots.
+    // Reserve bookkeeping before dup so the test cannot leak an untracked FD.
     loop {
+        if copies.try_reserve(1).is_err() {
+            println!("SEC_FD_EXHAUST_BOOKKEEPING_FAILED count={}", copies.len());
+            return 1;
+        }
         let copy = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
         if copy == -abi::EMFILE { break; }
-        if copy < 0 || copies.len() >= 256 { return 1; }
+        if copy < 0 {
+            println!("SEC_FD_EXHAUST_FAILED fd={copy} count={}", copies.len());
+            return 1;
+        }
         copies.push(copy as u64);
     }
+    println!("SEC_FD_EXHAUST_OK duplicates={}", copies.len());
     // A full descriptor table must not publish a file or allocate a cache
     // reference for each rejected open. Check the name after freeing a slot.
     let rejected = "/tmp/sec-fd-full";
@@ -1673,7 +1683,9 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let listener = sys::tcp_listen(18519);
     if listener < 0 { println!("SEC_RED_FALLO rollback={listener}"); return 1; }
     let _ = sys::close(listener as u64);
-    for copy in copies { let _ = sys::close(copy); }
+    // Close from the tail, avoiding repeated compaction of the occupied
+    // prefix. The test still exhausts the real quota and checks every close.
+    for copy in copies.into_iter().rev() { if sys::close(copy)<0{return 1;} }
     let _ = sys::close(fd as u64);
     // UDP admission is per container and released by close.
     for _ in 0..2 {
@@ -2147,18 +2159,30 @@ fn v12_append() -> u8 {
     if legacy < 0 { println!("V12_CREATE_LEGACY_OPEN_FAILED {legacy}"); return 1; }
     let mut copies = alloc::vec::Vec::new();
     loop {
+        if copies.try_reserve(1).is_err() {
+            println!("V12_CREATE_DUP_BOOKKEEPING_FAILED {}", copies.len()); return 1;
+        }
         let copy = sys::raw4(abi::SYS_DUP, legacy as u64, 0, 0, 0);
         if copy == -abi::EMFILE { break; }
-        if copy < 0 || copies.len() >= 256 {
+        if copy < 0 {
             println!("V12_CREATE_DUP_FAILED {copy}"); return 1;
         }
         copies.push(copy as u64);
     }
+    println!("V12_CREATE_FD_EXHAUST_OK duplicates={}", copies.len());
     let exhausted = sys::open("/@v12/no-slot", create);
     if exhausted != -abi::EMFILE {
         println!("V12_CREATE_EXHAUSTION_FAILED {exhausted}"); return 1;
     }
-    for copy in copies { if sys::close(copy) < 0 { return 1; } }
+    // Exercise reuse of an interior hole before draining from the tail.
+    let middle=copies.len()/2;
+    if let Some(&hole)=copies.get(middle){
+        if sys::close(hole)<0{return 1;}
+        let replacement=sys::raw4(abi::SYS_DUP,legacy as u64,0,0,0);
+        if replacement!=hole as i64{return 1;}
+    }
+    for copy in copies.into_iter().rev() { if sys::close(copy) < 0 { return 1; } }
+    println!("V12_CREATE_FD_DRAIN_OK");
     if sys::close(legacy as u64) < 0
         || sys::open("/@v12/no-slot", abi::O_RDONLY) != -abi::ENOENT { return 1; }
     let new = sys::open("/@v12/created", create);

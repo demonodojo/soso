@@ -1,7 +1,8 @@
 //! Offline image migration. Never accepts raw devices; in-place mode is explicit.
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use sosofs::layout::{FT_DIR, InodeItem, InodePermissions};
-use sosofs::migration::{preflight, prepare, probe, publish_copy, verify_copy};
+use sosofs::migration::{preflight, prepare_on_disk, probe, publish_copy_on_disk, verify_copy,
+    geometry_work_limit,scratch_geometry};
 use sosofs::policy::{classify, HomeOwner, ProductionPolicy};
 use sosofs::FsError;
 use std::fs::{File, OpenOptions};
@@ -102,7 +103,8 @@ fn policy_fn<D: BlockDevice>(policy: Policy, source: &mut D)
     Ok(match policy {
         Policy::Locked => Box::new(locked_policy),
         Policy::Production(p) => {
-            let facts = classify(source, LIMIT).map_err(fs_error)?;
+            let limit=geometry_work_limit(source);
+            let facts=classify(source,limit).map_err(fs_error)?;
             Box::new(move |ino, item| p.permissions(&facts, ino, item))
         }
     })
@@ -113,6 +115,38 @@ impl Drop for Temp {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
 }
 
+/// Create an independent private regular scratch image. Logical size
+/// is determined by geometry; the host filesystem may allocate sparsely.
+/// The operator can select a disk-backed directory instead of tmpfs.
+fn temporary_image(dir:&Path,kind:&str,blocks:u64)->Result<(Temp,Image)>{
+    let bytes=blocks.checked_mul(BLOCK_SIZE as u64).ok_or("scratch size overflow")?;
+    let mut serial=0u64;
+    loop{
+        let path=dir.join(format!(".sosofs-{kind}-{}-{serial}.tmp",std::process::id()));
+        let mut opts=OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+        match opts.open(&path){
+            Ok(file)=>{
+                let temp=Temp(path);
+                file.set_len(bytes).map_err(|e|e.to_string())?;
+                return Ok((temp,Image{file,offset:0,blocks,writable:true}));
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{
+                serial=serial.checked_add(1).ok_or("temporary name space exhausted")?;
+            },
+            Err(e)=>return Err(e.to_string()),
+        }
+    }
+}
+
+fn scratch_image<D:BlockDevice>(source:&mut D,default_dir:&Path,limit:usize)->Result<(Temp,Image)>{
+    let geometry=scratch_geometry(source,limit).map_err(fs_error)?;
+    let dir=std::env::var_os("SOSO_MIGRATION_SCRATCH_DIR").map(PathBuf::from);
+    temporary_image(dir.as_deref().unwrap_or(default_dir),"scratch",geometry.required_blocks())
+}
+
 #[cfg(test)]
 fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
     copy_selected(src, dst, policy, None)
@@ -120,27 +154,16 @@ fn copy(src: &Path, dst: &Path, policy: Policy) -> Result<()> {
 
 fn copy_selected(src: &Path, dst: &Path, policy: Policy, partition: Option<usize>) -> Result<()> {
     let mut source = Image::open_selected(src, partition)?;
+    #[cfg(unix)]
+    source.file.try_lock_shared().map_err(|e|format!("source lock: {e:?}"))?;
     let policy = policy_fn(policy, &mut source)?;
     if std::fs::symlink_metadata(dst).is_ok() { return Err("destination already exists".into()); }
     let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut temporary = None;
-    for n in 0..128 {
-        let path = dir.join(format!(".sosofs-migrate-{}-{n}.tmp", std::process::id()));
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-        match opts.open(&path) {
-            Ok(file) => { temporary = Some((Temp(path), file)); break; }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let (temp, file) = temporary.ok_or("cannot create unique staging file")?;
-    file.set_len(source.blocks * BLOCK_SIZE as u64).map_err(|e| e.to_string())?;
-    let mut target = Image { file, offset: 0, blocks: source.blocks, writable: true };
-    let report = publish_copy(&mut source, &mut target, LIMIT, policy).map_err(fs_error)?;
-    let verified = verify_copy(&mut source, &mut target, LIMIT).map_err(fs_error)?;
+    let limit=geometry_work_limit(&source);
+    let (_scratch_temp,mut work)=scratch_image(&mut source,dir,limit)?;
+    let (temp,mut target)=temporary_image(dir,"migrate",source.blocks)?;
+    let report=publish_copy_on_disk(&mut source,&mut work,&mut target,limit,policy).map_err(fs_error)?;
+    let verified=verify_copy(&mut source,&mut target,limit).map_err(fs_error)?;
     target.file.sync_all().map_err(|e| e.to_string())?;
     drop(target);
     // Atomic no-clobber publication in the same directory. Unlike rename,
@@ -221,28 +244,31 @@ fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Poli
                 let policy = policy_fn(policy, &mut backup)?;
                 return realign::migrate(target.file, bytes, backup_path, &mut backup, plan, policy);
             } else {
-                return in_place_aligned(target, backup, Some(policy), partition);
+                return in_place_aligned(target, backup, Some(policy), partition, parent);
             },
         }
     }
-    in_place_aligned(target, backup, migrate, partition)
+    in_place_aligned(target, backup, migrate, partition, parent)
 }
 
 #[cfg(unix)]
-fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy>, partition: Option<usize>) -> Result<()> {
-    use sosofs::migration::{stage_in_place, recover_in_place};
+fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy>, partition: Option<usize>, scratch_dir:&Path) -> Result<()> {
+    use sosofs::migration::{stage_in_place_on_disk, recover_in_place};
     target.select_partition(partition)?;
     if partition.is_some() && target.blocks != backup.blocks {
         return Err("backup must be an exact-size standalone partition image".into());
     }
     let Some(policy) = migrate else {
-        recover_in_place(&mut backup, &mut target, LIMIT).map_err(fs_error)?;
+        let limit=geometry_work_limit(&backup);
+        recover_in_place(&mut backup,&mut target,limit).map_err(fs_error)?;
         println!("original generation restored; retain backup");
         return Ok(());
     };
     {
         let policy = policy_fn(policy, &mut backup)?;
-        let report = stage_in_place(&mut backup, &mut target, LIMIT, policy)
+        let limit=geometry_work_limit(&backup);
+        let (_temp,mut work)=scratch_image(&mut backup,scratch_dir,limit)?;
+        let report = stage_in_place_on_disk(&mut backup,&mut work,&mut target,limit,policy)
             .map_err(|e| format!("migration stopped: {e:?}; retain backup and inspect/recover offline"))?;
         println!("{report:?}; experimental v12 image, NOT bootable; retain backup");
     }
@@ -402,8 +428,13 @@ fn run(args: &[String]) -> Result<()> {
         [cmd, src, policy @ ..] if cmd == "--dry-run" => {
             let policy = parse_policy(policy)?;
             let mut image = Image::open_selected(Path::new(src), partition)?;
-            let policy = policy_fn(policy, &mut image)?;
-            println!("{:?}", prepare(&mut image, LIMIT, policy).map_err(fs_error)?);
+            #[cfg(unix)]
+            image.file.try_lock_shared().map_err(|e|format!("source lock: {e:?}"))?;
+            let limit=geometry_work_limit(&image);
+            let policy=policy_fn(policy,&mut image)?;
+            let dir=Path::new(src).parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let (_temp,mut work)=scratch_image(&mut image,dir,limit)?;
+            println!("{:?}",prepare_on_disk(&mut image,&mut work,limit,policy).map_err(fs_error)?);
             Ok(())
         }
         [cmd, src, dst, policy @ ..] if cmd == "--copy" =>
@@ -443,11 +474,13 @@ fn run(args: &[String]) -> Result<()> {
                     return Ok(());
                 }
             }
-            println!("{:?}", verify_copy(&mut Image::open(Path::new(src))?,
-                &mut Image::open_selected(Path::new(dst), partition)?, LIMIT).map_err(fs_error)?);
+            let mut source=Image::open(Path::new(src))?;
+            let mut target=Image::open_selected(Path::new(dst),partition)?;
+            let limit=geometry_work_limit(&source);
+            println!("{:?}",verify_copy(&mut source,&mut target,limit).map_err(fs_error)?);
             Ok(())
         }
-        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --partition N --create-v12-root ROOTFS IMAGE --offline | --reclaim-v12 SRC --offline | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow/reclaim/create-v12-root; backup is a standalone partition image; v12 output is NOT production-certified".into()),
+        _ => Err("usage: --partition 2 --publish-floor IMAGE RUNNING FLOOR --frontier-certified --offline (regular images only) | [--partition N] [--require-floor VERSION (installed root migration only)] --probe SRC | --check SRC | --fsck-v12 SRC | --partition N --create-v12-root ROOTFS IMAGE --offline | --reclaim-v12 SRC --offline | --grow-v12 IMAGE BLOCKS --offline | --dry-run SRC POLICY | --copy SRC DST POLICY | --verify SRC DST | --in-place TARGET BACKUP POLICY --offline | --recover TARGET BACKUP --offline; POLICY = --locked-policy | --production-policy [--home NAME:UID:GID]...; offline regular image files only; SOSO_MIGRATION_SCRATCH_DIR selects temporary workspace directory; --partition N selects GPT source for probe/check/dry-run/copy/fsck, GPT target for in-place/recover/verify/grow/reclaim/create-v12-root; backup is a standalone partition image; v12 output is NOT production-certified".into()),
     }
 }
 fn main() {
@@ -583,6 +616,21 @@ mod tests {
 
         // A tail block in use cannot be dropped.
         assert!(realign::Shrunk::new(&mut Image::open(&backup).unwrap(), 3).is_err());
+
+        // A rejected policy must fail before creating the durable
+        // recovery record or touching even the old root headers.
+        {
+            let mut file=OpenOptions::new().read(true).write(true).open(&target).unwrap();
+            let bytes=file.metadata().unwrap().len();
+            let plan=realign::plan(&mut file,bytes,2).unwrap().unwrap();
+            let mut original_image=Image::open(&backup).unwrap();
+            assert!(realign::migrate(file,bytes,&backup,&mut original_image,plan,
+                |_,_|Err(FsError::Corrupt)).is_err());
+        }
+        assert!(!realign::sidecar(&backup).exists());
+        assert_eq!(std::fs::read(&target).unwrap(),disk);
+        assert_eq!(std::fs::read(&backup).unwrap(),original);
+
 
         in_place_selected(&target, &backup, Some(Policy::Locked), Some(2)).unwrap();
         assert!(realign::sidecar(&backup).exists());

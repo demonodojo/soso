@@ -63,6 +63,8 @@ struct NvmeCtrl {
     #[cfg(feature = "storage-pool-nvme-test")]
     pool_fixture: bool,
     #[cfg(feature = "storage-pool-nvme-test")]
+    pool_exclusive: bool,
+    #[cfg(feature = "storage-pool-nvme-test")]
     pool_evidence: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
     #[cfg(feature = "v12-ota")]
     ota_atomic: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
@@ -270,6 +272,8 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         n_lba: 0,
         #[cfg(feature = "storage-pool-nvme-test")]
         pool_fixture: false,
+        #[cfg(feature = "storage-pool-nvme-test")]
+        pool_exclusive: false,
         #[cfg(feature = "storage-pool-nvme-test")]
         pool_evidence: None,
         #[cfg(feature = "v12-ota")]
@@ -615,9 +619,17 @@ pub fn read_lba(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
 pub fn read_lba_slot(slot: usize, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(slot).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
+    #[cfg(feature = "storage-pool-nvme-test")]
+    if ctrl.pool_exclusive {return Err("NVMe pool read fence");}
+    read_lba_locked(&mut ctrl,lba,buf)
+}
+fn read_lba_locked(ctrl:&mut NvmeCtrl,lba:u64,buf:&mut [u8])->Result<(),&'static str>{
     let lba_size = 1usize << ctrl.lba_shift;
     if buf.len() % lba_size != 0 {
         return Err("len no alineado a LBA");
+    }
+    if lba.checked_add((buf.len()/lba_size) as u64).is_none_or(|end|end>ctrl.n_lba){
+        return Err("NVMe LBA outside namespace");
     }
     if buf.is_empty() {
         return Ok(());
@@ -633,7 +645,7 @@ pub fn read_lba_slot(slot: usize, lba: u64, buf: &mut [u8]) -> Result<(), &'stat
         let mut sqe = [0u8; SQE_SIZE];
         sqe[0] = OPC_IO_READ;
         sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
-        let (prp1, prp2) = prp_para(&ctrl, chunk);
+        let (prp1, prp2) = prp_para(ctrl, chunk);
         sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
         sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
         let slba = lba + (done / lba_size) as u64;
@@ -642,7 +654,7 @@ pub fn read_lba_slot(slot: usize, lba: u64, buf: &mut [u8]) -> Result<(), &'stat
         let cdw12 = chunk_nlb - 1;
         sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
         let rebote = ctrl.rebote_virt;
-        submit_sync(&mut ctrl, false, &mut sqe)?;
+        submit_sync(ctrl, false, &mut sqe)?;
         unsafe {
             core::ptr::copy_nonoverlapping(rebote, buf.as_mut_ptr().add(done), chunk);
         }
@@ -687,9 +699,17 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
     let mut ctrl = ctrl_m.lock();
     #[cfg(feature = "v12-ota")]
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA write fence"); }
+    #[cfg(feature = "storage-pool-nvme-test")]
+    if ctrl.pool_exclusive {return Err("NVMe pool write fence");}
+    write_lba_locked(&mut ctrl,lba,buf)
+}
+fn write_lba_locked(ctrl:&mut NvmeCtrl,lba:u64,buf:&[u8])->Result<(),&'static str>{
     let lba_size = 1usize << ctrl.lba_shift;
     if buf.len() % lba_size != 0 {
         return Err("len no alineado a LBA");
+    }
+    if lba.checked_add((buf.len()/lba_size) as u64).is_none_or(|end|end>ctrl.n_lba){
+        return Err("NVMe LBA outside namespace");
     }
     if buf.is_empty() {
         return Ok(());
@@ -708,14 +728,14 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
         let mut sqe = [0u8; SQE_SIZE];
         sqe[0] = OPC_IO_WRITE;
         sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
-        let (prp1, prp2) = prp_para(&ctrl, chunk);
+        let (prp1, prp2) = prp_para(ctrl, chunk);
         sqe[24..32].copy_from_slice(&prp1.to_le_bytes());
         sqe[32..40].copy_from_slice(&prp2.to_le_bytes());
         let slba = lba + (done / lba_size) as u64;
         sqe[40..48].copy_from_slice(&slba.to_le_bytes());
         let cdw12 = chunk_nlb - 1;
         sqe[48..52].copy_from_slice(&cdw12.to_le_bytes());
-        submit_sync(&mut ctrl, false, &mut sqe)?;
+        submit_sync(ctrl, false, &mut sqe)?;
         done += chunk;
     }
     Ok(())
@@ -757,6 +777,8 @@ pub(super) struct OtaNamespaceLease { slot: usize }
 pub(super) fn acquire_ota_namespace(slot: usize) -> Result<OtaNamespaceLease, &'static str> {
     let mut ctrl = slot_ctrl(slot).ok_or("nvme no init")?.lock();
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
+    #[cfg(feature = "storage-pool-nvme-test")]
+    if ctrl.pool_exclusive {return Err("NVMe pool lease active");}
     ctrl.ota_exclusive = true;
     Ok(OtaNamespaceLease { slot })
 }
@@ -912,6 +934,8 @@ pub fn flush_slot(slot: usize) -> Result<(), &'static str> {
     let mut ctrl = ctrl_m.lock();
     #[cfg(feature = "v12-ota")]
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA flush fence"); }
+    #[cfg(feature = "storage-pool-nvme-test")]
+    if ctrl.pool_exclusive {return Err("NVMe pool flush fence");}
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = OPC_IO_FLUSH;
     sqe[4..8].copy_from_slice(&ctrl.nsid.to_le_bytes());
@@ -984,4 +1008,57 @@ pub(super) fn pool_test_evidence() -> Option<soso_update_core::txn::nvme_atomic:
         return None;
     }
     Some(evidence)
+}
+
+
+/// Exclusive synchronous namespace transport for the isolated pool
+/// fixture. Ordinary read/write/flush and OTA acquisition cannot race
+/// it. The controller mutex is taken only for one command, never held
+/// across allocator/NV work. Failed I/O poisons the namespace until reset.
+/// This feature does NOT admit a normal installed disk.
+#[cfg(feature = "storage-pool-nvme-test")]
+pub(super) struct PoolNamespaceLease { slot:usize }
+
+#[cfg(feature = "storage-pool-nvme-test")]
+pub(super) fn acquire_pool_test_namespace()->Result<PoolNamespaceLease,&'static str>{
+    let evidence=pool_test_evidence().ok_or("not a pool test fixture")?;
+    let mut ctrl=slot_ctrl(0).ok_or("nvme no init")?.lock();
+    if ctrl.pool_exclusive || ctrl.averiado || ctrl.n_lba!=evidence.namespace_lbas {
+        return Err("NVMe pool lease unavailable");
+    }
+    #[cfg(feature = "v12-ota")]
+    if ctrl.ota_exclusive || ctrl.ota_uncertain{return Err("NVMe OTA lease active");}
+    ctrl.pool_exclusive=true;Ok(PoolNamespaceLease{slot:0})
+}
+#[cfg(feature = "storage-pool-nvme-test")]
+impl PoolNamespaceLease{
+    fn with<T>(&self,f:impl FnOnce(&mut NvmeCtrl)->Result<T,&'static str>)->Result<T,&'static str>{
+        let mut c=slot_ctrl(self.slot).ok_or("nvme no init")?.lock();
+        if !c.pool_exclusive || c.averiado{return Err("invalid NVMe pool lease");}
+        let result=f(&mut c);
+        if result.is_err(){c.averiado=true;}
+        result
+    }
+    pub(super) fn read(&self,lba:u64,out:&mut [u8])->Result<(),&'static str>{
+        out.fill(0);let r=self.with(|c|read_lba_locked(c,lba,out));
+        if r.is_err(){out.fill(0);}r
+    }
+    pub(super) fn write(&self,lba:u64,bytes:&[u8])->Result<(),&'static str>{
+        self.with(|c|write_lba_locked(c,lba,bytes))
+    }
+    pub(super) fn flush(&self)->Result<(),&'static str>{
+        self.with(|c|{
+            let mut sqe=[0u8;SQE_SIZE];sqe[0]=OPC_IO_FLUSH;
+            sqe[4..8].copy_from_slice(&c.nsid.to_le_bytes());
+            submit_sync(c,false,&mut sqe).map(|_|())
+        })
+    }
+}
+#[cfg(feature = "storage-pool-nvme-test")]
+impl Drop for PoolNamespaceLease{
+    fn drop(&mut self){
+        if let Some(ctrl)=slot_ctrl(self.slot){
+            ctrl.lock().pool_exclusive=false;
+        }
+    }
 }

@@ -1,0 +1,83 @@
+//! Independent NV checkpoint for the explicitly provisioned dynamic
+//! shadow-map profile. Not interchangeable with PoolMap or PoolLog.
+extern crate alloc;
+use crate::{digest,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
+use soso_storage_pool::commit::{CommitError,authenticated::dynamic::{LocationAuthority,LocationPin}};
+
+pub struct Authority<'a,N,S>{
+    journal:nv_checkpoint::Journal<'a,N,S>,device:[u8;32],pool:[u8;32],
+    start:u64,blocks:u64,fenced:bool,
+}
+impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
+    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,device:[u8;32],pool:[u8;32],
+        start:u64,blocks:u64)->Result<Self,CommitError>{
+        if journal.domain()!=Domain::DynamicPool || device==[0;32] || pool==[0;32] ||
+            device==pool || journal.binding()==device || journal.binding()==pool ||
+            blocks==0 || start.checked_add(blocks).is_none(){
+            return Err(CommitError::Geometry);
+        }
+        Ok(Self{journal,device,pool,start,blocks,fenced:false})
+    }
+    fn checkpoint(&self,pin:LocationPin)->Result<Checkpoint,CommitError>{
+        if pin.device!=self.device || pin.map.binding!=self.pool ||
+            pin.start!=self.start || pin.blocks!=self.blocks{return Err(CommitError::Conflict);}
+        Ok(Checkpoint{revision:pin.map.generation,payload:pin.encode()?.to_vec()})
+    }
+    fn selected(&mut self)->Result<LocationPin,CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let c=self.journal.current().map_err(|_|CommitError::Io)?;
+        let pin=LocationPin::decode(&c.payload)?;
+        if self.checkpoint(pin)?!=c{return Err(CommitError::Corrupt);}Ok(pin)
+    }
+    /// Explicit genesis. The caller first verifies the independent
+    /// unused digest and stages the exact authorized map under its lease.
+    pub fn check_unused(&mut self,initial:[u8;32])->Result<(),CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let r=self.journal.check_unused(initial).map_err(|_|CommitError::Io);
+        if r.is_err(){self.fenced=true;}r
+    }
+    /// One explicit provisioning operation. Reject unauthorized pin or
+    /// already-used NV before the first map write. A failed stage or
+    /// ambiguous initialization fences the authority; no automatic retry.
+    pub fn initialize_on_device<D:block_dev::BlockDevice>(&mut self,dev:&mut D,
+        initial:[u8;32],authorized:[u8;32],pin:LocationPin,
+        allocator:&soso_storage_pool::Allocator)->Result<(),CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let result=(||{
+            let c=self.checkpoint(pin)?;
+            if c.revision!=1 || digest(&c.payload)!=authorized ||
+                soso_storage_pool::commit::authenticated::dynamic::initial_pin(
+                    self,self.device,self.pool,allocator)?!=pin{
+                return Err(CommitError::Conflict);
+            }
+            self.check_unused(initial)?;
+            soso_storage_pool::commit::authenticated::dynamic::seed(dev,self,pin,allocator)?;
+            self.initialize(initial,authorized,pin)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+    pub fn initialize(&mut self,initial:[u8;32],authorized:[u8;32],pin:LocationPin)
+        ->Result<(),CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let result=(||{
+            let c=self.checkpoint(pin)?;
+            if c.revision!=1 || digest(&c.payload)!=authorized{return Err(CommitError::Conflict);}
+            self.journal.initialize(initial,&c).map_err(|_|CommitError::Io)?;
+            if self.selected()?!=pin{return Err(CommitError::Conflict);}Ok(())
+        })();if result.is_err(){self.fenced=true;}result
+    }
+}
+impl<N:NvDigest,S:Slots> LocationAuthority for Authority<'_,N,S>{
+    fn current(&mut self)->Result<LocationPin,CommitError>{
+        let r=self.selected();if r.is_err(){self.fenced=true;}r
+    }
+    fn compare_exchange(&mut self,old:LocationPin,next:LocationPin)->Result<(),CommitError>{
+        let r=(||{
+            old.successor(next)?;
+            if self.selected()?!=old{return Err(CommitError::Conflict);}
+            let a=self.checkpoint(old)?;let b=self.checkpoint(next)?;
+            self.journal.compare_exchange(&a,&b).map_err(|_|CommitError::Io)?;
+            if self.selected()?!=next{return Err(CommitError::Conflict);}Ok(())
+        })();if r.is_err(){self.fenced=true;}r
+    }
+    fn sha256(&self,bytes:&[u8])->[u8;32]{digest(bytes)}
+}

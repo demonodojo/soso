@@ -95,6 +95,7 @@ fn main() {
             test_llm_api::run(&args);
         }
         "test-storage-pool-nvme" => test::run_storage_pool_nvme(),
+        "test-v12-encrypted-ram" => test::run_encrypted_catalog_ram(),
         "test" => {
             test::run();
             if matches!(

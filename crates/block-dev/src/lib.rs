@@ -20,6 +20,20 @@ pub trait BlockDevice {
     fn write_block(&mut self, block: u64, buf: &Block) -> Result<(), BlockError>;
     fn flush(&mut self) -> Result<(), BlockError>;
 
+    /// Write a batch of distinct logical blocks. The default backend
+    /// provides no atomicity beyond its existing write/flush contract.
+    /// Authenticated CoW devices may publish the whole batch atomically.
+    /// Callers must still flush before publishing any higher-level root.
+    fn write_block_batch(&mut self, writes: &[(u64, &Block)]) -> Result<(), BlockError> {
+        if writes.iter().any(|(n, _)| *n >= self.block_count()) {
+            return Err(BlockError::OutOfRange);
+        }
+        for &(n, bytes) in writes {
+            self.write_block(n, bytes)?;
+        }
+        Ok(())
+    }
+
     /// `true` si la **última** `read_block` se sirvió de una caché en RAM en
     /// vez de ir al dispositivo.
     ///

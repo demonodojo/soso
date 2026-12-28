@@ -5,9 +5,22 @@ use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use alloc::vec::Vec;
 
-/// Bound for volumes opened by the kernel: inode walk at mount time.
+pub(crate) mod disk_scratch;
+mod disk_check;
+pub use disk_check::{check_v12_on_disk,integrity_workspace_blocks};
+pub use disk_scratch::{ScratchGeometry,scratch_geometry,prepare_on_disk,publish_copy_on_disk};
+#[cfg(any(feature="std",test))]
+pub use disk_scratch::stage_in_place_on_disk;
+
+/// Geometry-based upper bound for structurally valid trees. Callers
+/// may request a smaller resource budget; no artificial inode ceiling.
+pub fn geometry_work_limit<D:BlockDevice>(dev:&D)->usize{
+    usize::try_from(dev.block_count()).unwrap_or(usize::MAX).saturating_mul(LEAF_CAP.max(1))
+}
+
+/// Legacy small-mount budget retained for explicit constrained callers.
 pub const KERNEL_LIMIT: usize = 16_384;
-/// Work budget for streaming kernel validation, not a retained inode table.
+/// Legacy streaming budget; full kernel mounts use actual geometry.
 pub const KERNEL_STREAM_LIMIT: usize = 1 << 20;
 /// Bound for offline host tools: inodes walked and blocks staged in memory
 /// (each staged block costs 4 KiB of RAM, so at most 4 GiB). An installed
@@ -189,6 +202,7 @@ pub(crate) fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
         }
         let mut last = None::<Key>;
         let mut children = alloc::vec::Vec::new();
+        if level!=0{children.try_reserve_exact(n).map_err(|_|FsError::NoSpace)?;}
         for i in 0..n {
             let off = NODE_HEADER_SIZE + i * entry;
             let (dk, _) = DiskKey::read_from_prefix(&node[off..]).map_err(|_| FsError::Corrupt)?;
@@ -217,6 +231,7 @@ pub(crate) fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
         if visited.saturating_add(pending.len()).saturating_add(children.len()) > limit {
             return Err(FsError::Corrupt);
         }
+        pending.try_reserve(children.len()).map_err(|_|FsError::NoSpace)?;
         pending.extend(children.into_iter().rev());
     }
     if inodes == 0 { return Err(FsError::Corrupt); }
@@ -456,7 +471,13 @@ pub fn publish_copy<S: BlockDevice, T: BlockDevice, F>(
     source: &mut S, destination: &mut T, limit: usize, policy: F,
 ) -> Result<PreparationReport, FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
-    let (report, mut scratch) = stage(source, limit, None, policy)?;
+    let (report,scratch)=stage(source,limit,None,policy)?;
+    publish_staged_copy(report,scratch,destination)
+}
+
+fn publish_staged_copy<S:BlockDevice,T:BlockDevice>(
+    report:PreparationReport,mut scratch:S,destination:&mut T,
+)->Result<PreparationReport,FsError>{
     if destination.block_count() != scratch.block_count() {
         return Err(FsError::Corrupt);
     }
@@ -534,10 +555,17 @@ pub struct VerificationReport {
 /// Verify a completed offline copy against its original. Require matching
 /// v12 slots, identical keys and legacy payloads, valid permission metadata,
 /// identical extent bytes and matching extent CRCs. Not a general fsck.
+// Successor in the canonical (inode, kind, offset) key order.
+pub(crate) fn next_catalog_key(key:Key)->Option<Key>{
+    if let Some(offset)=key.offset.checked_add(1){return Some(Key{offset,..key});}
+    if let Some(kind)=key.kind.checked_add(1){return Some(Key{kind,offset:0,..key});}
+    key.inode.checked_add(1).map(|inode|Key{inode,kind:0,offset:0})
+}
+
 pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut T, limit: usize)
     -> Result<VerificationReport, FsError> {
     use zerocopy::FromBytes;
-    if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
+    if limit == 0 { return Err(FsError::NoSpace); }
     let source_plan = preflight(source)?;
     let mut a = [0; BLOCK_SIZE];
     let mut b = [0; BLOCK_SIZE];
@@ -557,55 +585,71 @@ pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut 
     preflight(&mut target)?;
     let mut src = Sosofs::mount(ReadOnly(source))?;
     let mut dst = Sosofs::mount(target)?;
-    let originals = inode_payloads(&mut src, limit)?;
-    let migrated = inode_payloads(&mut dst, limit)?;
-    if originals.len() != migrated.len() { return Err(FsError::Corrupt); }
-    let mut old = alloc::vec::Vec::new();
-    let mut new = alloc::vec::Vec::new();
-    src.scan_range(Key::MIN, Key::MAX, &mut old)?;
-    dst.scan_range(Key::MIN, Key::MAX, &mut new)?;
-    if old.len() != new.len() { return Err(FsError::Corrupt); }
-    let mut extents = 0usize;
-    let mut data_blocks = 0u64;
-    let mut seen = alloc::collections::BTreeSet::new();
-    for ((ok, op), (nk, np)) in old.iter().zip(new.iter()) {
-        if ok != nk { return Err(FsError::Corrupt); }
+    // Validate tree structure, minima and ordering before using the
+    // keyed search cursor. Keep only the current item from either tree.
+    walk_tree(&mut src,limit,|_|Ok(()))?;
+    walk_tree(&mut dst,limit,|_|Ok(()))?;
+    let mut inodes=0usize;
+    let mut extents=0usize;
+    let mut data_blocks=0u64;
+    let mut seen=Vec::new();
+    seen.try_reserve_exact(src.bitmap.len()).map_err(|_|FsError::NoSpace)?;
+    seen.resize(src.bitmap.len(),0u8);
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(EXTENT_MAX_BLOCKS as usize*BLOCK_SIZE).map_err(|_|FsError::NoSpace)?;
+    let mut cursor=Some(Key::MIN);
+    while let Some(min)=cursor{
+        let old=src.find_first_keyed(min,Key::MAX,&mut |_,_|true)?;
+        let new=dst.find_first_keyed(min,Key::MAX,&mut |_,_|true)?;
+        let ((ok,op),(nk,np))=match (old,new){
+            (None,None)=>break,
+            (Some(old),Some(new))=>(old,new),
+            _=>return Err(FsError::Corrupt),
+        };
+        if ok!=nk{return Err(FsError::Corrupt);}
+        cursor=next_catalog_key(ok);
         match ok.kind {
             KIND_INODE => {
                 if op[..24] != np[..24] || op[40..] != np[40..]
-                    || InodePermissions::decode(np).is_none() {
+                    || InodePermissions::decode(&np).is_none() {
                     return Err(FsError::Corrupt);
                 }
+                inodes=inodes.checked_add(1).ok_or(FsError::Corrupt)?;
             }
             KIND_DIRENT => if op != np { return Err(FsError::Corrupt); },
             KIND_EXTENT => {
                 if op != np { return Err(FsError::Corrupt); }
-                let (extent, _) = ExtentItem::read_from_prefix(op).map_err(|_| FsError::Corrupt)?;
+                let (extent, _) = ExtentItem::read_from_prefix(&op).map_err(|_| FsError::Corrupt)?;
                 let start = extent.start_block.get();
                 let n = u64::from(extent.block_count.get());
                 if start < 2 || n == 0 || n > EXTENT_MAX_BLOCKS
                     || start.checked_add(n).is_none_or(|end| end > source_plan.blocks) {
                     return Err(FsError::Corrupt);
                 }
-                let mut bytes = alloc::vec![0; n as usize * BLOCK_SIZE];
+                bytes.resize(n as usize*BLOCK_SIZE,0);
                 for i in 0..n {
                     let block = start + i;
-                    if !src.bloque_en_uso(block) || !dst.bloque_en_uso(block)
-                        || !seen.insert(block) { return Err(FsError::Corrupt); }
-                    src.dev.read_block(block, &mut a).map_err(|_| FsError::Io)?;
-                    dst.dev.read_block(block, &mut b).map_err(|_| FsError::Io)?;
+                    let cell=seen.get_mut(usize::try_from(block/8).map_err(|_|FsError::Corrupt)?)
+                        .ok_or(FsError::Corrupt)?;
+                    let mask=1u8<<(block%8);
+                    if !src.bloque_en_uso(block) || !dst.bloque_en_uso(block) || *cell&mask!=0{
+                        return Err(FsError::Corrupt);
+                    }
+                    *cell|=mask;
+                    uncached(&mut src.dev,block,&mut a)?;
+                    uncached(&mut dst.dev,block,&mut b)?;
                     if a != b { return Err(FsError::Corrupt); }
                     let offset = i as usize * BLOCK_SIZE;
                     bytes[offset..offset + BLOCK_SIZE].copy_from_slice(&a);
                 }
                 if crate::crc32c(&bytes) != extent.crc.get() { return Err(FsError::Corrupt); }
-                extents += 1;
-                data_blocks += n;
+                extents=extents.checked_add(1).ok_or(FsError::Corrupt)?;
+                data_blocks=data_blocks.checked_add(n).ok_or(FsError::Corrupt)?;
             }
             _ => return Err(FsError::Corrupt),
         }
     }
-    Ok(VerificationReport { generation: sb.generation.get(), inodes: originals.len(), extents, data_blocks })
+    Ok(VerificationReport { generation: sb.generation.get(), inodes, extents, data_blocks })
 }
 
 
@@ -727,7 +771,7 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
     for slot in 0..2 { uncached(backup, slot, &mut headers[slot as usize])?; }
     let latest = latest_legacy_slot(&headers)?;
     let mut original = Sosofs::mount(ReadOnly(&mut *backup))?;
-    inode_payloads(&mut original, limit)?;
+    walk_inode_payloads(&mut original,limit,|_,_|Ok(()))?;
     let frozen = original.frozen.clone();
     let old = original.sb;
     drop(original);
@@ -806,20 +850,121 @@ impl PreparedOverlay {
 
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
         Self::open_streaming(dev, limit)
+    }
+
+    /// Full streaming validation bounded by real device geometry.
+    /// No fixed maximum inode or node count is imposed on the mount.
+    /// Each leaf occupies a block and can encode at most LEAF_CAP
+    /// inodes. The walker still checks levels, keys and allocation.
+    pub fn open_full(dev:D)->Result<Self,FsError>{
+        let limit=usize::try_from(dev.block_count()).unwrap_or(usize::MAX)
+            .saturating_mul(LEAF_CAP.max(1));
+        Self::open_streaming(dev,limit)
     }
 
     /// Larger experimental volumes: validate every inode without retaining
     /// its payload or a visited-node table. Keep an explicit work budget.
     pub fn open_streaming(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > KERNEL_STREAM_LIMIT { return Err(FsError::NoSpace); }
+        if limit == 0 { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
         walk_inode_payloads(&mut fs, limit, |_, payload| {
             InodePermissions::decode(payload).ok_or(FsError::Corrupt)?;
             Ok(())
         })?;
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
+    }
+
+    /// Trusted mount administrator: optional budgets for the live
+    /// descriptor and namespace registries. Lowering a budget does
+    /// not revoke live leases; new admission waits for room.
+    pub fn set_registry_limits(&mut self,limits:crate::permissions::RegistryLimits){
+        self.1.set_limits(limits);
+    }
+
+    /// Aggregate descriptor budget across all processes in one admitted
+    /// overlay namespace. Lowering a budget leaves live descriptors valid;
+    /// no new open/dup is admitted until usage drops below it.
+    pub fn set_overlay_descriptor_limit(&mut self,namespace:u64,limit:Option<usize>)
+        ->Result<(),crate::permissions::AuthorizationError>{
+        self.1.set_overlay_descriptor_limit(namespace,limit)
+    }
+    pub fn overlay_descriptor_usage(&self,namespace:u64)->Result<usize,crate::permissions::AuthorizationError>{
+        self.1.overlay_descriptor_usage(namespace)
+    }
+
+    /// Experimental policy-aware mount. The trusted caller must load an
+    /// authenticated external registry and independently verify the real
+    /// device identity and policy revision. No writable view is returned
+    /// until all roots, owners and existing usage have been checked.
+    /// Never fall back to open_streaming if a required registry fails.
+    pub fn open_streaming_with_shared_policy(dev:D,limit:usize,registry:&[u8],
+        expected_volume:[u8;16],expected_revision:u64)->Result<Self,FsError> {
+        let policy=crate::shared_policy::SharedVolumePolicy::decode(
+            registry,expected_volume,expected_revision)?;
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
+        Ok(mounted)
+    }
+    /// Recover the externally authorized revision before exposing a
+    /// writable view. Never fall back to another slot or the ordinary
+    /// mount API if recovery fails. The caller must fence the filesystem
+    /// and journal against concurrent updates throughout this operation.
+    pub fn open_streaming_with_shared_journal(dev:D,limit:usize,
+        store:&mut impl crate::shared_policy::journal::PolicyJournal,
+        expected_volume:[u8;16])->Result<Self,FsError> {
+        let (_,policy)=crate::shared_policy::journal::recover(store,expected_volume)?;
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,policy)?;
+        Ok(mounted)
+    }
+    /// Offline policy maintenance, with no live namespaces or descriptors.
+    /// The caller must exclusively own the filesystem device and journal
+    /// and keep all other writers fenced until this call succeeds. On any
+    /// error no writable view is returned, even after an ambiguous CAS.
+    /// This first profile permits additions and limit changes, not removal
+    /// or ownership transfer of existing quota roots.
+    pub fn update_shared_journal_offline(dev:D,limit:usize,
+        store:&mut impl crate::shared_policy::journal::PolicyJournal,
+        expected_volume:[u8;16],expected_revision:u64,
+        next:&crate::shared_policy::SharedVolumePolicy)->Result<Self,FsError> {
+        use crate::shared_policy::journal;
+        let (old,current)=journal::recover(store,expected_volume)?;
+        if old.revision!=expected_revision {return Err(FsError::Corrupt);}
+        Self::update_authenticated_shared_policy_offline(dev,limit,current,next,|candidate|{
+            journal::publish(store,expected_volume,expected_revision,candidate,|_|Ok(()))?;
+            Ok(())
+        })
+    }
+
+    /// Trusted offline maintenance for independently authenticated
+    /// registry profiles. The caller must authenticate current and
+    /// successor, bind them to the actual volume and hold exclusive
+    /// filesystem, registry and authority leases. Publish must stage,
+    /// commit and recover the exact candidate before returning success.
+    /// No writable handle is returned on validation or publication error.
+    pub fn update_authenticated_shared_policy_offline(dev:D,limit:usize,
+        current:crate::shared_policy::SharedVolumePolicy,
+        next:&crate::shared_policy::SharedVolumePolicy,
+        publish:impl FnOnce(&crate::shared_policy::SharedVolumePolicy)->Result<(),FsError>)
+        ->Result<Self,FsError>{
+        if current.volume_id()!=next.volume_id() ||
+            current.revision().checked_add(1)!=Some(next.revision()){
+            return Err(FsError::Corrupt);
+        }
+        for entry in current.entries(){
+            let index=next.entries().binary_search_by_key(&entry.root_inode,|e|e.root_inode)
+                .map_err(|_|FsError::ReadOnly)?;
+            if next.entries()[index].owner_uid!=entry.owner_uid{return Err(FsError::ReadOnly);}
+        }
+        let mut mounted=Self::open_streaming(dev,limit)?;
+        crate::permissions::restore_shared_policy(&mut mounted.0,current)?;
+        // Validate real committed ownership, aliases and usage against
+        // the successor before allowing the independent publication.
+        mounted.0.shared_policy=None;
+        crate::permissions::restore_shared_policy(&mut mounted.0,next.clone())?;
+        publish(next)?;
+        Ok(mounted)
     }
     /// Total and free 4 KiB blocks.
     pub fn space(&self) -> (u64, u64) { (self.0.block_count(), self.0.free_blocks()) }
@@ -1086,6 +1231,31 @@ impl<D: BlockDevice> RestrictedV12<D> {
             if source!=dest {return Err(crate::permissions::AuthorizationError::Denied);}
             crate::permissions::overlay_link(fs,identity,source,old,new)
         })
+    }
+
+    /// Actual physical availability for the global CoW allocator, not a
+    /// logical quota or the sum of per-root limits.
+    pub fn allocatable_blocks(&self)->Result<u64,FsError> {
+        self.0.allocatable_blocks()
+    }
+
+    /// Trusted experimental mount-local reservation of physical headroom.
+    /// All allocation paths must leave at least this many reusable blocks.
+    /// Explicit administrative release is required to spend the reserve.
+    /// It is not persisted, not a guarantee of contiguous extents, and
+    /// must not be exposed as a container option or production policy.
+    pub fn set_global_capacity_reserve(&mut self,blocks:Option<u64>)->Result<(),FsError> {
+        if self.0.dirty || self.0.write_fenced {return Err(FsError::Io);}
+        if blocks.is_some_and(|n|n>0) {
+            if self.0.conversion.is_some() {return Err(FsError::ReadOnly);}
+            if blocks.unwrap()>self.0.allocatable_blocks()? {return Err(FsError::NoSpace);}
+        }
+        self.0.global_capacity_reserve=blocks.filter(|&n|n>0);
+        Ok(())
+    }
+
+    pub fn global_capacity_reserve(&self)->Option<u64> {
+        self.0.global_capacity_reserve
     }
 
     /// Trusted volume-wide work limit; never configurable by a container.
@@ -1430,6 +1600,9 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
     }
+    pub fn open_full(dev:&'a mut D)->Result<Self,FsError>{
+        Ok(Self(RestrictedV12::open_full(ReadOnly(dev))?))
+    }
     pub fn open_streaming(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open_streaming(ReadOnly(dev), limit)?))
     }
@@ -1488,11 +1661,12 @@ pub struct OfflineV12<D: BlockDevice>(Sosofs<D>);
 #[cfg(feature = "std")]
 impl<D: BlockDevice> OfflineV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
-        let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
-        for (_, payload) in inode_payloads(&mut fs, limit)? {
-            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
-        }
+        if limit==0{return Err(FsError::NoSpace);}
+        let mut fs=Sosofs::mount_format(dev,MAGIC_V12)?;
+        walk_inode_payloads(&mut fs,limit,|_,payload|{
+            if InodePermissions::decode(payload).is_none(){return Err(FsError::Corrupt);}
+            Ok(())
+        })?;
         Ok(Self(fs))
     }
     pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
@@ -1595,7 +1769,8 @@ mod tests {
         publish_copy(&mut dev, &mut dst, OFFLINE_LIMIT, policy).unwrap();
         let v = verify_copy(&mut dev, &mut dst, OFFLINE_LIMIT).unwrap();
         assert!(v.inodes > 6_000);
-        assert!(matches!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT), Err(FsError::NoSpace)));
+        assert!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT).is_ok());
+        assert!(RestrictedV12::open_full(dst.clone()).is_ok());
         assert!(RestrictedV12::open_streaming(dst.clone(), KERNEL_STREAM_LIMIT).is_ok());
         assert!(OfflineV12::open(dst, OFFLINE_LIMIT).is_ok());
     }
@@ -1625,7 +1800,7 @@ mod tests {
         assert!(RestrictedV12::open(dst.clone(), KERNEL_LIMIT).is_err());
         let report = check_v12(dst.clone(), OFFLINE_LIMIT).unwrap();
         assert_eq!(report.inodes, 18_021);
-        let mut restricted = RestrictedV12::open_streaming(dst, KERNEL_STREAM_LIMIT).unwrap();
+        let mut restricted = RestrictedV12::open_full(dst).unwrap();
         let root = crate::permissions::Identity { uid: 0, gid: 0, groups: &[] };
         let mut view = restricted.authorized(root, 0o077);
         assert!(view.read("/d19/f899").unwrap().is_empty());
@@ -1759,6 +1934,102 @@ mod tests {
                 self.durable.write_block(b, &data)?;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn disk_scratch_matches_memory_candidate_without_offline_ceiling(){
+        let mut source=image();
+        let before=source.clone();
+        let expected=prepare(&mut source,128,policy).unwrap();
+        let limit=OFFLINE_LIMIT+1;
+        let geometry=scratch_geometry(&mut source,limit).unwrap();
+        assert_eq!(geometry.inode_count(),expected.inodes);
+        let mut work=MemBlockDevice::new(geometry.required_blocks());
+        // Arbitrary stale workspace bytes must not participate in reads.
+        for b in 0..work.block_count(){
+            work.write_block(b,&[0x5a;BLOCK_SIZE]).unwrap();
+        }
+        let mut calls=0usize;
+        let actual=prepare_on_disk(&mut source,&mut work,limit,|ino,inode|{
+            calls+=1;policy(ino,inode)
+        }).unwrap();
+        assert_eq!(actual,expected);
+        assert_eq!(calls,expected.inodes);
+        assert_eq!(source.data(),before.data());
+        let mut small=MemBlockDevice::new(geometry.required_blocks()-1);
+        let initial=small.clone();
+        assert_eq!(prepare_on_disk(&mut source,&mut small,limit,policy),Err(FsError::NoSpace));
+        assert_eq!(small.data(),initial.data());
+        let mut target=MemBlockDevice::new(source.block_count());
+        let mut reference=MemBlockDevice::new(source.block_count());
+        publish_copy(&mut source,&mut reference,128,policy).unwrap();
+        publish_copy_on_disk(&mut source,&mut work,&mut target,limit,policy).unwrap();
+        assert_eq!(target.data(),reference.data());
+        assert_eq!(verify_copy(&mut source,&mut target,limit).unwrap().inodes,expected.inodes);
+        assert_eq!(source.data(),before.data());
+    }
+
+    #[test]
+    fn disk_scratch_each_workspace_write_or_flush_cut_leaves_destination_untouched(){
+        let mut source=image();
+        let before=source.clone();
+        let blocks=scratch_geometry(&mut source,128).unwrap().required_blocks();
+        let new_work=|cut,torn|CrashDisk{durable:MemBlockDevice::new(blocks),
+            pending:alloc::collections::BTreeMap::new(),ops:0,cut,torn};
+        let mut complete=new_work(usize::MAX,false);
+        prepare_on_disk(&mut source,&mut complete,128,policy).unwrap();
+        assert!(complete.pending.is_empty());
+        for torn in [false,true]{
+            for cut in 0..complete.ops{
+                let mut work=new_work(cut,torn);
+                let mut target=MemBlockDevice::new(source.block_count());
+                let original=target.clone();
+                assert!(publish_copy_on_disk(&mut source,&mut work,&mut target,128,policy).is_err(),
+                    "workspace cut {cut}");
+                assert_eq!(source.data(),before.data());
+                assert_eq!(target.data(),original.data());
+            }
+        }
+        // Reusing a dirty disposable workspace starts from its reset
+        // bitmap, not an interrupted candidate.
+        let mut work=new_work(complete.ops/2,true);
+        assert!(prepare_on_disk(&mut source,&mut work,128,policy).is_err());
+        let mut reused=work.durable;
+        let mut target=MemBlockDevice::new(source.block_count());
+        publish_copy_on_disk(&mut source,&mut reused,&mut target,128,policy).unwrap();
+        verify_copy(&mut source,&mut target,128).unwrap();
+        assert_eq!(source.data(),before.data());
+    }
+
+    #[test]
+    fn disk_scratch_in_place_target_cuts_recover_without_workspace(){
+        let mut backup=image();
+        let original=backup.clone();
+        let generation=preflight(&mut backup).unwrap().generation;
+        let blocks=scratch_geometry(&mut backup,128).unwrap().required_blocks();
+        let mut complete=CrashDisk{durable:backup.clone(),
+            pending:alloc::collections::BTreeMap::new(),ops:0,cut:usize::MAX,torn:false};
+        let mut work=MemBlockDevice::new(blocks);
+        stage_in_place_on_disk(&mut backup,&mut work,&mut complete,128,policy).unwrap();
+        for torn in [false,true]{
+            for cut in 0..complete.ops{
+                let mut target=CrashDisk{durable:backup.clone(),
+                    pending:alloc::collections::BTreeMap::new(),ops:0,cut,torn};
+                let mut work=MemBlockDevice::new(blocks);
+                assert!(stage_in_place_on_disk(&mut backup,&mut work,&mut target,128,policy).is_err(),
+                    "target cut {cut}");
+                drop(work);
+                let mut recovered=target.durable;
+                recover_in_place(&mut backup,&mut recovered,128).unwrap();
+                recover_in_place(&mut backup,&mut recovered,128).unwrap();
+                let mut fs=Sosofs::mount(recovered).unwrap();
+                assert_eq!(fs.generation(),generation);
+                let ino=fs.resolve("/original").unwrap();
+                assert_eq!(fs.resolve("/alias").unwrap(),ino);
+                assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+                assert_eq!(backup.data(),original.data());
+            }
         }
     }
 
@@ -3304,8 +3575,9 @@ mod tests {
         fs.descriptor(owner, fd, user).unwrap().append(b"persist", 124).unwrap();
         assert_eq!(fs.descriptor(owner, fd, user).unwrap().read_at(0, &mut [0; 7]), Err(AuthorizationError::Denied));
         fs.close_descriptor(owner, fd, user).unwrap();
+        fs.set_registry_limits(crate::permissions::RegistryLimits{descriptors:Some(320),namespaces:None});
         let mut ids = alloc::vec::Vec::new();
-        for _ in 0..256 {
+        for _ in 0..320 {
             ids.push(fs.open_descriptor(owner, user, "/created", FileAccess::Read).unwrap());
         }
         assert_eq!(fs.create_exclusive_descriptor(owner, user, "/no-slot", 0o666, 0o077, 0),
@@ -3345,11 +3617,20 @@ mod tests {
                 expected[offset..end].copy_from_slice(payload);
                 assert_eq!(file.write_at(offset, payload, 1).unwrap(), payload.len());
             }
+            let payload=alloc::vec![0x4bu8;300*1024+3];
+            let offset=boundary-7;
+            assert_eq!(file.write_at(offset,&payload,1).unwrap(),payload.len());
+            expected[offset..offset+payload.len()].copy_from_slice(&payload);
             assert_eq!(file.write_at(expected.len() + 1, b"x", 1), Err(AuthorizationError::InvalidPath));
             let new_size = expected.len() + 5003;
             file.truncate(new_size as u64, 2).unwrap();
             expected.resize(new_size, 0);
-            assert_eq!(file.truncate(new_size as u64 + 1024 * 1024 + 1, 3), Err(AuthorizationError::InvalidPath));
+            let extended=new_size+1024*1024+1;
+            file.truncate(extended as u64,3).unwrap();
+            expected.resize(extended,0);
+            let mut last=[9u8;8];
+            assert_eq!(file.read_at(extended-8,&mut last).unwrap(),8);
+            assert_eq!(last,[0;8]);
             let shorter = boundary + 123;
             file.truncate(shorter as u64, 4).unwrap();
             expected.truncate(shorter);
@@ -3536,8 +3817,9 @@ mod tests {
             }
             assert!(got == model, "{step}");
         }
-        assert_eq!(fs.descriptor(owner, fd, user).unwrap()
-            .read_at(0, &mut alloc::vec![0; DESCRIPTOR_IO_MAX + 1]), Err(AuthorizationError::InvalidPath));
+        let mut larger=alloc::vec![0;DESCRIPTOR_IO_MAX+1];
+        let n=fs.descriptor(owner,fd,user).unwrap().read_at(0,&mut larger).unwrap();
+        assert_eq!(&larger[..n],&model[..n]);
         fs.verify_integrity(1024).unwrap();
     }
 
@@ -3571,7 +3853,9 @@ mod tests {
             let mut file = fs.descriptor(owner, fd, user).unwrap();
             assert_eq!(file.write_at(17, b"x", 99), Err(AuthorizationError::InvalidPath));
             assert_eq!(file.write_at(usize::MAX, b"x", 99), Err(AuthorizationError::InvalidPath));
-            assert_eq!(file.write_at(0, &alloc::vec![0; crate::permissions::DESCRIPTOR_IO_MAX + 1], 99), Err(AuthorizationError::InvalidPath));
+            // A write larger than the actual device must roll back, not
+            // fail merely because it exceeds a fixed request size.
+            assert!(file.write_at(0,&alloc::vec![0;128*BLOCK_SIZE+1],99).is_err());
             assert_eq!(file.write_at(0, &[], 99).unwrap(), 0);
             assert_eq!(file.metadata().unwrap().1.mtime.get(), 17);
             assert_eq!(file.write_at(9, b"DATA", 101).unwrap(), 4);
@@ -4944,7 +5228,13 @@ mod tests {
         assert_eq!(table.route("/data/log/file").unwrap(),(&nested,"/file"));
         assert_eq!(table.route("/data").unwrap(),(&data,"/"));
         assert_eq!(table.route("/database").unwrap(),(&root,"/database"));
-        assert!(table.route("/data/../file").is_err());
+        assert_eq!(table.mount_path("/data/log/file").unwrap(),"/data/log");
+        assert_eq!(table.mount_path("/data/logbook").unwrap(),"/data");
+        assert_eq!(table.mount_path("/database").unwrap(),"/");
+        for bad in ["/data/../file","/data//file","/data/.socker-ocultos/file","data/file","/data/"] {
+            assert!(table.route(bad).is_err());
+            assert!(table.mount_path(bad).is_err());
+        }
         assert!(table.add("/data",root.clone()).is_err());
         assert!(table.add("/bad//path",root.clone()).is_err());
         assert!(fs.revalidate_overlay_mounts(id,&table,&[]).unwrap());
@@ -5145,6 +5435,388 @@ mod tests {
     }
 
     #[test]
+    fn v12_namespace_registry_scales_beyond_256_and_preserves_retired_leases(){
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,RegistryLimits};
+        let mut src=image_with_blocks(128);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,128).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            view.create("/shared",b"",0,0o755,true).unwrap();
+            view.create("/shared/file",b"data",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),128).unwrap();
+        let topology=OverlayMountTable::new(fs.prepare_shared_volume(id,"/shared",true).unwrap());
+        fs.set_registry_limits(RegistryLimits{descriptors:None,namespaces:Some(270)});
+        for ns in 1..=270{
+            fs.admit_overlay_mounts(ns,id,topology.clone(),&[]).unwrap();
+        }
+        assert!(fs.admit_overlay_mounts(271,id,topology.clone(),&[]).is_err());
+        let owner=DescriptorOwner{process:7,epoch:1,namespace:270};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/file",true).unwrap();
+        fs.retire_overlay_namespace(270).unwrap();
+        assert!(fs.admit_overlay_mounts(271,id,topology.clone(),&[]).is_err());
+        let mut out=[0;4];
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut out).unwrap(),4);
+        assert_eq!(&out,b"data");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.admit_overlay_mounts(271,id,topology.clone(),&[]).unwrap();
+        assert!(fs.admit_overlay_mounts(270,id,topology,&[]).is_err());
+        for ns in 1..270{fs.retire_overlay_namespace(ns).unwrap();}
+        fs.retire_overlay_namespace(271).unwrap();
+    }
+
+    #[test]
+    fn v12_shared_policy_rejects_cross_root_links_and_nested_roots() {
+        use crate::permissions::{Identity,SharedVolumeLimits,AuthorizationError};
+        use crate::shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            for p in ["/a","/b","/outside","/empty"] {
+                view.create(p,b"",0,0o755,true).unwrap();
+            }
+            view.create("/a/file",b"a",0,0o600,false).unwrap();
+            view.create("/outside/file",b"x",0,0o600,false).unwrap();
+            view.link_file("/a/file","/a/inside").unwrap();
+        }
+        let a=editor.fs().resolve("/a").unwrap();
+        let b=editor.fs().resolve("/b").unwrap();
+        let empty=editor.fs().resolve("/empty").unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let volume_id=[11;16];
+        let registry=SharedVolumePolicy::new(volume_id,1,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:a,owner_uid:id.uid,limits},
+            SharedVolumePolicyEntry{root_inode:b,owner_uid:id.uid,limits},
+            SharedVolumePolicyEntry{root_inode:empty,owner_uid:id.uid,limits},
+        ]).unwrap().encode().unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
+            editor.into_device(),512,&registry,volume_id,1).unwrap();
+        // Internal aliases are not a second data charge.
+        let (root,_)=fs.namespace_root(id,"/a",false).unwrap();
+        let mut budget=1024;
+        let usage=crate::permissions::root_storage_usage(&mut fs.0,root,&mut budget).unwrap();
+        assert_eq!(usage.logical_bytes,1);
+        assert_eq!(usage.data_blocks,1);
+        assert_eq!(usage.inode_items,2);
+        assert_eq!(usage.dirent_items,2);
+        let before=fs.verify_integrity(1024).unwrap();
+        for (old,new) in [("/a/file","/outside/escape"),("/a/file","/b/escape"),
+                          ("/outside/file","/b/import")] {
+            assert_eq!(fs.authorized(id,0o022).link_file(old,new),
+                Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+            assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        }
+        // Moving just one name of an internally linked file also creates
+        // a cross-root alias and must roll back.
+        assert_eq!(fs.authorized(id,0o022).rename_file("/a/inside","/outside/escape",0),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert!(fs.authorized(id,0o022).rename_directory("/b","/a/nested",0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert!(fs.authorized(id,0o022).remove_directory("/empty").is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Positive control: an entire root may be renamed without changing
+        // identity or its charge. An internal link may be removed.
+        fs.authorized(id,0o022).rename_directory("/a","/renamed",0).unwrap();
+        fs.authorized(id,0o022).unlink_file("/renamed/inside").unwrap();
+        assert_eq!(fs.authorized(id,0o022).link_file("/renamed/file","/outside/escape"),
+            Err(AuthorizationError::Filesystem(FsError::ReadOnly)));
+        fs.verify_integrity(1024).unwrap();
+
+        // A preexisting cross-root link created on an unprotected offline
+        // image is also rejected at restoration, before a writer exists.
+        let mut offline=OfflineV12::open(fs.0.into_device(),512).unwrap();
+        offline.authorized(id,0o022).link_file("/renamed/file","/outside/escape").unwrap();
+        assert!(matches!(RestrictedV12::open_streaming_with_shared_policy(
+            offline.into_device(),512,&registry,volume_id,1),Err(FsError::ReadOnly)));
+    }
+
+    #[test]
+    fn v12_restored_shared_policy_survives_last_lease_and_reopen() {
+        use crate::permissions::{Identity,OverlayMountTable,SharedVolumeLimits,
+            AuthorizationError};
+        use crate::shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/upper","/volume"] {
+                view.create(p,b"",0,0o755,true).unwrap();
+            }
+            view.create("/volume/one",b"a",0,0o600,false).unwrap();
+            view.create("/volume/two",b"",0,0o600,false).unwrap();
+        }
+        let ino=editor.fs().resolve("/volume").unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let volume_id=[9;16];
+        let registry=SharedVolumePolicy::new(volume_id,1,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,limits}
+        ]).unwrap().encode().unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_policy(
+            editor.into_device(),512,&registry,volume_id,1).unwrap();
+        // No namespace has been created yet. A host mutation must still
+        // respect the policy and leave the committed tree unchanged.
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let mut bad=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        bad.add("/data",fs.prepare_shared_volume(id,"/volume",true).unwrap()
+            .with_shared_volume_limits(SharedVolumeLimits{data_blocks:2,..limits}).unwrap()).unwrap();
+        assert!(fs.admit_overlay_mounts(1,id,bad,&[]).is_err());
+        let mut table=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        table.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        // Simulate reboot through the journal-aware mount, with the
+        // independently selected revision and its full SHA-256 digest.
+        use crate::shared_policy::journal::{BlockPolicyJournal,PolicyAnchor,
+            PolicyAuthority,JOURNAL_BLOCKS};
+        struct TestAuthority(PolicyAnchor);
+        impl PolicyAuthority for TestAuthority {
+            fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{Ok(self.0)}
+            fn compare_exchange_anchor(&mut self,old:PolicyAnchor,new:PolicyAnchor)->Result<(),FsError>{
+                if self.0!=old || old.revision.checked_add(1)!=Some(new.revision)
+                    || old.volume_id!=new.volume_id || old.slot==new.slot {
+                    return Err(FsError::Corrupt);
+                }
+                self.0=new;
+                Ok(())
+            }
+            fn sha256(&self,bytes:&[u8])->[u8;32]{soso_update_core::sha256(bytes)}
+        }
+        let mut authority=TestAuthority(PolicyAnchor{volume_id,revision:1,slot:0,
+            digest:soso_update_core::sha256(&registry)});
+        let mut journal_device=MemBlockDevice::new(JOURNAL_BLOCKS);
+        journal_device.data_mut()[..registry.len()].copy_from_slice(&registry);
+        let device=fs.0.into_device();
+        authority.0.digest[0]^=1;
+        {
+            let mut store=BlockPolicyJournal::new(&mut journal_device,&mut authority).unwrap();
+            assert!(matches!(RestrictedV12::open_streaming_with_shared_journal(
+                device.clone(),512,&mut store,volume_id),Err(FsError::Corrupt)));
+        }
+        authority.0.digest[0]^=1;
+        let mut store=BlockPolicyJournal::new(&mut journal_device,&mut authority).unwrap();
+        let mut fs=RestrictedV12::open_streaming_with_shared_journal(
+            device,512,&mut store,volume_id).unwrap();
+        assert_eq!(fs.authorized(id,0o022).replace("/volume/two",b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        fs.authorized(id,0o022).replace("/volume/one",b"",0).unwrap();
+        fs.authorized(id,0o022).replace("/volume/two",b"b",0).unwrap();
+        fs.verify_integrity(1024).unwrap();
+
+        // Offline maintenance must validate the actual used block before
+        // committing a tightened ceiling, and cannot remove a root or
+        // transfer ownership in this experimental profile.
+        let device=fs.0.into_device();
+        let lower=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,
+                limits:SharedVolumeLimits{data_blocks:0,..limits}}
+        ]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&lower),Err(FsError::NoSpace)));
+        let remove=SharedVolumePolicy::new(volume_id,2,alloc::vec![]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&remove),Err(FsError::ReadOnly)));
+        let transfer=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid+1,limits}
+        ]).unwrap();
+        assert!(matches!(RestrictedV12::update_shared_journal_offline(
+            device.clone(),512,&mut store,volume_id,1,&transfer),Err(FsError::ReadOnly)));
+        assert_eq!(crate::shared_policy::journal::recover(&mut store,volume_id).unwrap().0.revision,1);
+
+        let higher=SharedVolumePolicy::new(volume_id,2,alloc::vec![
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:id.uid,
+                limits:SharedVolumeLimits{data_blocks:2,..limits}}
+        ]).unwrap();
+        let mut fs=RestrictedV12::update_shared_journal_offline(
+            device,512,&mut store,volume_id,1,&higher).unwrap();
+        assert_eq!(crate::shared_policy::journal::recover(&mut store,volume_id).unwrap().1,higher);
+        fs.authorized(id,0o022).replace("/volume/one",b"a",0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.authorized(id,0o022).create("/volume/three",b"c",0,0o600,false),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        let mut fs=RestrictedV12::open_streaming_with_shared_journal(
+            fs.0.into_device(),512,&mut store,volume_id).unwrap();
+        assert_eq!(fs.authorized(id,0o022).create("/volume/three",b"c",0,0o600,false),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+    }
+
+    #[test]
+    fn overlay_descriptor_budget_is_aggregate_across_processes(){
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper"]{v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/base/file",b"x",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let table=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        fs.set_overlay_descriptor_limit(1,Some(2)).unwrap();
+        let a=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let b=DescriptorOwner{process:2,epoch:1,namespace:1};
+        let x=fs.open_mounted_read_descriptor(a,id,"/file",true).unwrap();
+        let y=fs.open_mounted_read_descriptor(b,id,"/file",true).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),2);
+        assert_eq!(fs.duplicate_descriptor(a,x,id,FileAccess::Read),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.open_mounted_read_descriptor(b,id,"/file",true),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        fs.set_overlay_descriptor_limit(1,Some(1)).unwrap();
+        fs.close_descriptor(a,x,id).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),1);
+        assert!(fs.open_mounted_read_descriptor(a,id,"/file",true).is_err());
+        fs.revoke_descriptors(b);
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),0);
+        let z=fs.open_mounted_read_descriptor(a,id,"/file",true).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),1);
+        assert!(fs.close_descriptor(b,y,id).is_err());
+        fs.close_descriptor(a,z,id).unwrap();
+        fs.reap_overlay_namespaces().unwrap();
+        assert!(fs.overlay_descriptor_usage(1).is_err());
+    }
+
+    #[test]
+    fn v12_shared_volume_limit_is_common_and_survives_retired_leases() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,
+            SharedVolumeLimits,AuthorizationError,OverlayUpdate};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/base/data","/a","/b","/c","/volume"] {
+                v.create(p,b"",0,0o755,true).unwrap();
+            }
+            v.create("/volume/one",b"",0,0o600,false).unwrap();
+            v.create("/volume/two",b"",0,0o600,false).unwrap();
+            v.symlink("/volume-alias","/volume",0).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let limits=SharedVolumeLimits{logical_bytes:4096,data_blocks:1,metadata_items:16};
+        let mut a=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/a",&["/base"],0).unwrap());
+        let mut b=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/b",&["/base"],0).unwrap());
+        a.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()
+            .with_shared_volume_limits(limits).unwrap()).unwrap();
+        b.add("/data",fs.prepare_shared_volume(id,"/volume-alias",false).unwrap()
+            .with_shared_volume_limits(limits).unwrap()).unwrap();
+        fs.admit_overlay_mounts(1,id,a,&[]).unwrap();
+        fs.admit_overlay_mounts(2,id,b,&[]).unwrap();
+
+        // An alias without a ceiling or with a different ceiling must not
+        // change the policy. RO aliases also have to agree.
+        for (ro,policy) in [(false,None),(true,None),(false,Some(SharedVolumeLimits{
+            data_blocks:2,..limits}))] {
+            let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+            let volume=fs.prepare_shared_volume(id,"/volume-alias",ro).unwrap();
+            let volume=match policy {
+                Some(limit)=>volume.with_shared_volume_limits(limit).unwrap(),
+                None=>volume,
+            };
+            c.add("/data",volume).unwrap();
+            assert!(fs.admit_overlay_mounts(3,id,c,&[]).is_err());
+        }
+        let owner_a=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let owner_b=DescriptorOwner{process:2,epoch:1,namespace:2};
+        let x=fs.open_mounted_mutating_descriptor(owner_a,id,"/data/one",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let y=fs.open_mounted_mutating_descriptor(owner_b,id,"/data/two",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        fs.descriptor(owner_a,x,id).unwrap().write_at(0,b"a",0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.descriptor(owner_b,y,id).unwrap().write_at(0,b"b",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Space released by the first writer becomes available to the second.
+        fs.mounted_update(1,id,"/data/one",OverlayUpdate::Truncate(0),0).unwrap();
+        fs.descriptor(owner_b,y,id).unwrap().write_at(0,b"b",0).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        fs.close_descriptor(owner_b,y,id).unwrap();
+        fs.retire_overlay_namespace(2).unwrap();
+
+        // Only a retired namespace with a descriptor remains. The common
+        // ceiling must still be enforced even for an administrative write.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        c.add("/data",fs.prepare_shared_volume(id,"/volume",false).unwrap()).unwrap();
+        assert!(fs.admit_overlay_mounts(3,id,c.clone(),&[]).is_err());
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.authorized(id,0o022).replace("/volume/one",b"x",0).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        fs.close_descriptor(owner_a,x,id).unwrap();
+        fs.reap_overlay_namespaces().unwrap();
+        // This is a lease-scoped policy, not yet a persistent disk quota.
+        fs.admit_overlay_mounts(3,id,c,&[]).unwrap();
+        fs.retire_overlay_namespace(3).unwrap();
+
+        // Admission measures actual committed contents, not a fresh zero
+        // counter. Zero blocks must reject the existing nonempty file.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        let volume=fs.prepare_shared_volume(id,"/volume",true).unwrap();
+        c.add("/data",volume.with_shared_volume_limits(SharedVolumeLimits{
+            data_blocks:0,..limits}).unwrap()).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.admit_overlay_mounts(4,id,c,&[]),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert!(fs.live_overlay_reservations().unwrap().is_empty());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+
+        // Independently exercise logical and metadata ceilings with a
+        // physical block ceiling that has ample room.
+        let mut c=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/c",&["/base"],0).unwrap());
+        let volume=fs.prepare_shared_volume(id,"/volume",false).unwrap();
+        let mut budget=1024;
+        let usage=crate::permissions::root_storage_usage(&mut fs.0,volume.upper(),&mut budget).unwrap();
+        assert_eq!(usage.logical_bytes,1);
+        assert_eq!(usage.data_blocks,1);
+        c.add("/data",volume.with_shared_volume_limits(SharedVolumeLimits{
+            logical_bytes:1,data_blocks:4,
+            metadata_items:usage.inode_items+usage.dirent_items+usage.extent_items,
+        }).unwrap()).unwrap();
+        fs.admit_overlay_mounts(4,id,c,&[]).unwrap();
+        let owner_c=DescriptorOwner{process:3,epoch:1,namespace:4};
+        let z=fs.open_mounted_mutating_descriptor(owner_c,id,"/data/two",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let before=fs.verify_integrity(1024).unwrap();
+        assert_eq!(fs.descriptor(owner_c,z,id).unwrap().write_at(1,b"x",0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.mounted_create(4,id,"/data/new",None,0o755,0o022,0),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        // Existing content can still be overwritten at the ceiling.
+        fs.descriptor(owner_c,z,id).unwrap().write_at(0,b"c",0).unwrap();
+        fs.close_descriptor(owner_c,z,id).unwrap();
+        fs.retire_overlay_namespace(4).unwrap();
+    }
+
+    #[test]
     fn v12_readonly_volume_denies_mutations_and_pins_data() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,OverlayUpdate};
         let mut src=image_with_blocks(512);
@@ -5248,6 +5920,47 @@ mod tests {
         fs.mounted_remove(11,id,"/a",true,0).unwrap();
         fs.mounted_create(11,id,"/b",None,0o755,0o022,0).unwrap();
         assert_eq!(fs.mounted_storage_usage(11,1024).unwrap().inode_items,2);
+    }
+
+    #[test]
+    fn v12_global_capacity_reserve_applies_to_all_writers() {
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper","/other"] {v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/upper/file",b"old",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        for (namespace,path) in [(11,"/upper"),(12,"/other")] {
+            let root=fs.prepare_overlay_roots(id,path,&["/base"],0).unwrap();
+            let candidate=fs.prepare_mounted_spawn(id,OverlayMountTable::new(root)).unwrap();
+            assert!(fs.publish_overlay_spawn(namespace,id,candidate,&[]).unwrap());
+        }
+        let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
+        let fd=fs.open_mounted_mutating_descriptor(owner,id,"/file",FileAccess::ReadWrite,
+            false,false,false,false,0o600,0o022,0).unwrap();
+        let available=fs.allocatable_blocks().unwrap();
+        fs.set_global_capacity_reserve(Some(available)).unwrap();
+        assert_eq!(fs.set_global_capacity_reserve(Some(available+1)),Err(FsError::NoSpace));
+        assert_eq!(fs.global_capacity_reserve(),Some(available));
+        let before=fs.verify_integrity(1024).unwrap();
+        assert!(fs.mounted_create(11,id,"/blocked",None,0o755,0o022,0).is_err());
+        assert!(fs.mounted_create(12,id,"/blocked",None,0o755,0o022,0).is_err());
+        assert!(fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new",0).is_err());
+        assert!(fs.authorized(id,0o022).create("/host-blocked",b"new",0,0o600,false).is_err());
+        assert_eq!(fs.verify_integrity(1024).unwrap(),before);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // Only the trusted administrator can release the protected floor.
+        fs.set_global_capacity_reserve(None).unwrap();
+        fs.mounted_create(12,id,"/allowed",None,0o755,0o022,0).unwrap();
+        fs.descriptor(owner,fd,id).unwrap().write_at(0,b"new",0).unwrap();
+        fs.close_descriptor(owner,fd,id).unwrap();
     }
 
     #[test]
@@ -5449,7 +6162,7 @@ mod tests {
         let id=Identity{uid:1000,gid:100,groups:&[]};
         {
             let mut v=editor.authorized(id,0o022);
-            for p in ["/base","/base/data","/upper","/dataupper","/database"] {
+            for p in ["/base","/base/data","/upper","/dataupper","/database","/extra","/shared","/readonly"] {
                 v.create(p,b"",0,0o755,true).unwrap();
             }
         }
@@ -5460,8 +6173,34 @@ mod tests {
         table.add("/data",data).unwrap();
         assert!(table.partition_logical_quota(1).is_err());
         assert_eq!(table.logical_quota().unwrap(),None);
+        // A shared writable volume cannot be partitioned into per-root
+        // shares; rejection must preserve the whole original candidate.
+        let mut shared=table.clone();
+        shared.add("/shared",fs.prepare_shared_volume(id,"/shared",false).unwrap()).unwrap();
+        let before=shared.clone();
+        assert!(shared.partition_logical_quota(9).is_err());
+        assert_eq!(shared,before);
+
         table.partition_logical_quota(9).unwrap();
         assert_eq!(table.logical_quota().unwrap(),Some(9));
+        let before=table.clone();
+        for quota in [0,1] {
+            let late=fs.prepare_direct_mount(id,"/extra",quota).unwrap();
+            assert!(table.add("/extra",late).is_err());
+            assert_eq!(table,before);
+        }
+        let late_shared=fs.prepare_shared_volume(id,"/shared",false).unwrap();
+        assert!(table.add("/shared",late_shared).is_err());
+        assert_eq!(table,before);
+        assert!(table.partition_logical_quota(1).is_err());
+        assert_eq!(table,before);
+        // Read-only mounts do not consume a share. Test separately to
+        // retain the original two-mount end-to-end usage assertions.
+        let mut readonly=table.clone();
+        readonly.add("/readonly",fs.prepare_readonly_mount(id,"/readonly").unwrap()).unwrap();
+        assert_eq!(readonly.logical_quota().unwrap(),Some(9));
+        assert!(fs.revalidate_overlay_mounts(id,&readonly,&[]).unwrap());
+
         let candidate=fs.prepare_mounted_spawn(id,table).unwrap();
         assert!(fs.publish_overlay_spawn(11,id,candidate,&[]).unwrap());
         let owner=DescriptorOwner{process:1,epoch:1,namespace:11};
@@ -6178,7 +6917,8 @@ mod tests {
         assert!(matches!(fs.descriptor(owner, read, identity), Err(AuthorizationError::Denied)));
         let live = fs.open_descriptor(reused, identity, "/alias", FileAccess::Read).unwrap();
         assert!(live > fresh);
-        for _ in 1..256 {
+        fs.set_registry_limits(crate::permissions::RegistryLimits{descriptors:Some(600),namespaces:None});
+        for _ in 1..600 {
             fs.duplicate_descriptor(reused, live, identity, FileAccess::Read).unwrap();
         }
         assert_eq!(fs.duplicate_descriptor(reused, live, identity, FileAccess::Read),

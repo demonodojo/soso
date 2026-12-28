@@ -1,0 +1,1340 @@
+//! Shared two-authority protocol for immutable pool-backed registries.
+//! PoolMap authorizes ownership; Capacity/Quota authorizes the selected
+//! incarnation and exact content. A committed allocation is not itself
+//! a committed registry. Reclaim only after authenticated recovery of
+//! the registry AND pool, never from an unauthenticated scan or a failed CAS.
+extern crate alloc;
+use alloc::vec::Vec;
+use crate::{digest,Error,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
+use soso_storage_pool::commit::{authenticated::{classified::RegistryPool,RegistryAllocation}};
+use block_dev::BLOCK_SIZE;
+const MAGIC:&[u8;8]=b"SOSOPR01";
+const HEADER:usize=136;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct Selected{
+    pub(crate) revision:u64,
+    pub(crate) allocation:RegistryAllocation,
+    pub(crate) len:usize,
+    pub(crate) digest:[u8;32],
+    pub(crate) authorization:Vec<u8>,
+}
+impl Selected{
+    fn checkpoint(&self)->Result<Checkpoint,Error>{
+        let a=self.allocation;
+        if self.revision==0 || a.pool==[0;32] || a.owner==[0;32] ||
+            a.birth==0 || a.volume==0 || self.len==0 || self.digest==[0;32] ||
+            u64::try_from(self.len.div_ceil(BLOCK_SIZE)).ok()!=Some(a.blocks) ||
+            self.authorization.len()>nv_checkpoint::MAX_PAYLOAD-HEADER{
+            return Err(Error::InvalidContext);
+        }
+        let mut p=Vec::new();
+        p.try_reserve_exact(HEADER+self.authorization.len()).map_err(|_|Error::InvalidContext)?;
+        p.extend_from_slice(MAGIC);p.extend_from_slice(&a.pool);p.extend_from_slice(&a.owner);
+        for n in [a.birth,a.volume,a.blocks,u64::try_from(self.len).map_err(|_|Error::InvalidContext)?]{
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&self.digest);
+        p.extend_from_slice(&self.authorization);
+        Ok(Checkpoint{revision:self.revision,payload:p})
+    }
+    fn decode(c:&Checkpoint)->Result<Self,Error>{
+        let p=&c.payload;
+        if p.len()<HEADER || p.len()>nv_checkpoint::MAX_PAYLOAD || &p[..8]!=MAGIC{
+            return Err(Error::Authentication);
+        }
+        let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
+        let selected=Self{revision:c.revision,allocation:RegistryAllocation{
+            pool:p[8..40].try_into().unwrap(),owner:p[40..72].try_into().unwrap(),
+            birth:field(72),volume:field(80),blocks:field(88)},
+            len:usize::try_from(field(96)).map_err(|_|Error::InvalidEnvelope)?,
+            digest:p[104..136].try_into().unwrap(),authorization:p[HEADER..].to_vec()};
+        if selected.checkpoint()?!=*c{return Err(Error::Authentication);}
+        Ok(selected)
+    }
+}
+
+/// Genesis authorizes the exact logical value and independent owner/pool,
+/// not an arbitrary preselected free location. The actual locator is
+/// selected under the authenticated map lease and committed by registry NV.
+pub(crate) fn genesis_digest(domain:Domain,pool:[u8;32],owner:[u8;32],
+    bytes:&[u8],authorization:&[u8])->[u8;32]{
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso pool registry genesis v1\0");h.update([domain as u8]);
+    h.update(pool);h.update(owner);h.update(digest(bytes));h.update(digest(authorization));
+    h.finalize().into()
+}
+
+pub(crate) struct Records<'a,N,S>{
+    journal:nv_checkpoint::Journal<'a,N,S>,
+    pool:[u8;32],
+    fenced:bool,
+}
+impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
+    pub(crate) fn new(journal:nv_checkpoint::Journal<'a,N,S>,domain:Domain,pool:[u8;32])
+        ->Result<Self,Error>{
+        if !matches!(domain,Domain::Capacity|Domain::Quota) || journal.domain()!=domain ||
+            pool==[0;32] || journal.binding()==pool{return Err(Error::InvalidContext);}
+        Ok(Self{journal,pool,fenced:false})
+    }
+    /// Explicit migration only. A pooled selection is never treated as
+    /// legacy, and a missing/corrupt checkpoint is never treated as unused.
+    pub(crate) fn legacy_checkpoint(&mut self)->Result<Checkpoint,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let c=self.journal.current()?;
+        if c.payload.starts_with(MAGIC){return Err(Error::Authentication);}
+        Ok(c)
+    }
+    /// The typed caller has authenticated and decoded the legacy source
+    /// and validated the exact successor. Keep the old arena untouched.
+    /// On any ambiguous failure discard both sessions and recover NV.
+    pub(crate) fn migrate(&mut self,pool:&mut impl RegistryPool,
+        old:&Checkpoint,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.legacy_checkpoint()?!=*old{return Err(Error::Authentication);}
+            let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            // No pooled selection exists for this owner in the current NV.
+            // Thus abandoned prior migration allocations may be reclaimed.
+            pool.reclaim_registries(self.journal.binding(),None).map_err(|_|Error::Authentication)?;
+            let next=self.stage(pool,revision,bytes,auth)?;
+            self.journal.compare_exchange(old,&next.checkpoint()?)?;
+            let (confirmed,actual)=self.recover_inner(pool)?;
+            if confirmed!=next || actual!=bytes{return Err(Error::Authentication);}
+            Ok(next)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+    pub(crate) fn genesis_digest(&self,bytes:&[u8],auth:&[u8])->[u8;32]{
+        genesis_digest(self.journal.domain(),self.pool,self.journal.binding(),bytes,auth)
+    }
+    fn check(&self,pool:&impl RegistryPool)->Result<(),Error>{
+        if self.fenced || pool.pin().map_err(|_|Error::Authentication)?.binding!=self.pool{
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+    fn recover_inner(&mut self,pool:&mut impl RegistryPool)
+        ->Result<(Selected,Vec<u8>),Error>{
+        self.check(pool)?;
+        let c=self.journal.current()?;
+        let selected=Selected::decode(&c)?;
+        if selected.allocation.pool!=self.pool || selected.allocation.owner!=self.journal.binding(){
+            return Err(Error::Authentication);
+        }
+        let bytes=pool.read_registry(selected.allocation,selected.len).map_err(|_|Error::Authentication)?;
+        if bytes.len()!=selected.len || digest(&bytes)!=selected.digest{return Err(Error::Authentication);}
+        Ok((selected,bytes))
+    }
+    pub(crate) fn recover(&mut self,pool:&mut impl RegistryPool)
+        ->Result<(Selected,Vec<u8>),Error>{
+        let result=self.recover_inner(pool);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+    fn stage(&mut self,pool:&mut impl RegistryPool,
+        revision:u64,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        if bytes.is_empty() || auth.len()>nv_checkpoint::MAX_PAYLOAD-HEADER{
+            return Err(Error::InvalidContext);
+        }
+        let mut authorization=Vec::new();
+        authorization.try_reserve_exact(auth.len()).map_err(|_|Error::InvalidContext)?;
+        authorization.extend_from_slice(auth);
+        let allocation=pool.stage_registry(self.journal.binding(),bytes).map_err(|_|Error::Authentication)?;
+        let selected=Selected{revision,allocation,len:bytes.len(),digest:digest(bytes),authorization};
+        selected.checkpoint()?;
+        Ok(selected)
+    }
+    pub(crate) fn initialize(&mut self,pool:&mut impl RegistryPool,
+        initial:[u8;32],authorized:[u8;32],bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.genesis_digest(bytes,auth)!=authorized{return Err(Error::Authentication);}
+            self.journal.check_unused(initial)?;
+            // Only explicit unused NV authorizes dropping abandoned
+            // genesis allocations. A missing checkpoint is not enough.
+            pool.reclaim_registries(self.journal.binding(),None).map_err(|_|Error::Authentication)?;
+            let next=self.stage(pool,1,bytes,auth)?;
+            self.journal.initialize(initial,&next.checkpoint()?)?;
+            let (confirmed,actual)=self.recover_inner(pool)?;
+            if confirmed!=next || actual!=bytes{return Err(Error::Authentication);}
+            Ok(next)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+    /// Candidate must already be semantically validated by the typed
+    /// capacity/quota wrapper, including verification of the old value.
+    /// No cleanup after a failed/ambiguous publication. Old and new
+    /// allocations remain pinned by PoolMap until registry recovery.
+    pub(crate) fn publish(&mut self,pool:&mut impl RegistryPool,
+        expected:&Selected,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            let (old,_)=self.recover_inner(pool)?;
+            if &old!=expected{return Err(Error::Authentication);}
+            let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            // Collect only this owner's abandoned allocations after
+            // confirming the current exact record. Do not free its source.
+            pool.reclaim_registries(self.journal.binding(),Some(old.allocation))
+                .map_err(|_|Error::Authentication)?;
+            let next=self.stage(pool,revision,bytes,auth)?;
+            self.journal.compare_exchange(&old.checkpoint()?,&next.checkpoint()?)?;
+            let (confirmed,actual)=self.recover_inner(pool)?;
+            if confirmed!=next || actual!=bytes{return Err(Error::Authentication);}
+            Ok(next)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+    pub(crate) fn reclaim(&mut self,pool:&mut impl RegistryPool,
+        expected:&Selected)->Result<u64,Error>{
+        let result=(||{
+            let (current,_)=self.recover_inner(pool)?;
+            if &current!=expected{return Err(Error::Authentication);}
+            pool.reclaim_registries(self.journal.binding(),Some(current.allocation))
+                .map_err(|_|Error::Authentication)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use soso_storage_pool::commit::authenticated::AuthenticatedSession;
+    use crate::{capacity::{Pool,PoolLedger,Registry,Reservation},
+        quota_registry::PoolQuota,nv_checkpoint::BlockSlots,nv_pool::Authority,block::Layout};
+    use block_dev::{Block,BlockDevice,BlockError,MemBlockDevice};
+    use sosofs::{FsError,permissions::SharedVolumeLimits,
+        shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry,
+            journal::{PolicyAnchor,authority::{SignedAnchor,HYBRID_SIGNATURE_BYTES,
+                nv_extend::NvDigest as WireNv}}}};
+    use soso_storage_pool::{Allocator,Policy,commit::{self,NewBlock},
+        device::{Geometry,Adapter}};
+    const MAP:[u8;32]=[1;32];
+    const POOL:[u8;32]=[2;32];
+    const CAP:[u8;32]=[3;32];
+    const QUOTA:[u8;32]=[4;32];
+    const INITIAL:[u8;32]=[5;32];
+    const ID:[u8;16]=[6;16];
+    struct Nv{domain:Domain,binding:[u8;32],value:[u8;32],fail:u8}
+    impl Nv{
+        fn new(domain:Domain,binding:[u8;32])->Self{Self{domain,binding,value:INITIAL,fail:0}}
+    }
+    impl WireNv for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],FsError>{
+            if old!=self.value || self.fail==1{return Err(FsError::Io);}
+            let mut input=[0;64];
+            input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);
+            self.value=digest(&input);
+            if self.fail==2{return Err(FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
+    }
+    struct Borrowed<'a>(&'a mut MemBlockDevice);
+    impl BlockDevice for Borrowed<'_>{
+        fn block_count(&self)->u64{self.0.block_count()}
+        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.0.read_block(b,out)}
+        fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{self.0.write_block(b,data)}
+        fn flush(&mut self)->Result<(),BlockError>{self.0.flush()}
+        fn invalidate_block(&mut self,b:u64){self.0.invalidate_block(b)}
+        fn invalidate_all(&mut self){self.0.invalidate_all()}
+        fn last_read_cached(&self)->bool{self.0.last_read_cached()}
+    }
+    fn geometry()->Geometry{Geometry::with_payload_blocks(0,128,512,1).unwrap()}
+    fn reservations()->Pool{Pool{identity:[7;32],device_blocks:512,start:128,blocks:384}}
+    fn entry(id:u8)->Reservation{
+        Reservation{device:[id;16],binding:[id;32],key_epoch:1,layout:Layout::Pairs,
+            start:128+u64::from(id-1)*6,blocks:6,floor:0}
+    }
+    fn policy(rev:u64,n:usize)->SharedVolumePolicy{
+        SharedVolumePolicy::new(ID,rev,(2..2+n as u64).map(|ino|
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:rev,data_blocks:1,metadata_items:8}}).collect()).unwrap()
+    }
+    // A mock signature oracle tests transitions, not cryptographic security.
+    fn verify(record:&[u8],sig:&[u8])->bool{
+        sig.len()==HYBRID_SIGNATURE_BYTES && sig[..32]==digest(record) &&
+            sig[32..].iter().all(|&b|b==0)
+    }
+    fn signed(p:&SharedVolumePolicy)->SignedAnchor{
+        let record=PolicyAnchor{volume_id:ID,revision:p.revision(),
+            slot:((p.revision()-1)&1) as u8,digest:digest(&p.encode().unwrap())}.encode().unwrap();
+        let mut signature=alloc::vec![0;HYBRID_SIGNATURE_BYTES];
+        signature[..32].copy_from_slice(&digest(&record));
+        SignedAnchor::new(record,signature).unwrap()
+    }
+    fn initialize_pool(disk:&mut MemBlockDevice,nv:&mut Nv,slots:&mut MemBlockDevice){
+        let g=geometry();
+        let mut adapter=Adapter::new(Borrowed(disk),g).unwrap();
+        let mut a=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
+        a.create_volume(1,100).unwrap();
+        a.set_policy(1,Policy{limit:100,guarantee:16}).unwrap();
+        adapter.initialize_empty(&a).unwrap();
+        let mut slots=BlockSlots::new(slots).unwrap();
+        let journal=nv_checkpoint::Journal::new(nv,&mut slots,Domain::PoolMap,MAP).unwrap();
+        let mut authority=Authority::new(journal,POOL).unwrap();
+        let pin=commit::authenticated::initial_pin(&authority,POOL,&a,g.payload_capacity()).unwrap();
+        authority.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+        let mut session=AuthenticatedSession::open(adapter,authority,POOL,g.data_start(),g.data_blocks()).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        session.apply(pin,a,&[NewBlock{volume:1,logical:0,data:&[0xa6;BLOCK_SIZE]}]).unwrap();
+    }
+    fn owner_count(snapshot:&soso_storage_pool::Snapshot,owner:[u8;32])->usize{
+        snapshot.volumes.iter().filter(|v|v.registry.is_some_and(|t|t.owner==owner)).count()
+    }
+    fn locator(snapshot:&soso_storage_pool::Snapshot,owner:[u8;32])->RegistryAllocation{
+        let v=snapshot.volumes.iter().find(|v|v.registry.is_some_and(|t|t.owner==owner)).unwrap();
+        RegistryAllocation{pool:POOL,owner,birth:v.registry.unwrap().birth,volume:v.id,blocks:v.capacity}
+    }
+
+    #[test]
+    fn encrypted_raw_relocation_preserves_root_and_recovers_location_nv_cut(){
+        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation,SelectedMount,retention::Retention}},
+            block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
+        use sosofs::layout::InodePermissions;
+        struct RawRoot{request:GenesisRequest,pin:Option<RootPin>}
+        impl RootAuthority for RawRoot{
+            fn current(&mut self)->Result<RootPin,Error>{self.pin.ok_or(Error::Authentication)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=Some(old) || old.generation.checked_add(1)!=Some(next.generation){return Err(Error::Authentication);}
+                self.pin=Some(next);Ok(())
+            }
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        }
+        impl GenesisAuthority for RawRoot{
+            fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{
+                if r!=self.request || self.pin.is_some(){return Err(Error::Authentication);}Ok(())
+            }
+            fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+            fn initialize(&mut self,r:GenesisRequest,pin:RootPin)->Result<(),Error>{
+                self.authorize_empty(r)?;self.pin=Some(pin);Ok(())
+            }
+        }
+        for cut in [0,1,2]{
+            let request=GenesisRequest{device:[11;16],binding:[12;32],key_epoch:1,
+                layout:Layout::Pairs,physical_blocks:64};
+            let key=DataKey::generate(request.device,request.binding,1).unwrap();
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let mut source=MemBlockDevice::new(64);
+            let mut root=RawRoot{request,pin:None};
+            encrypted_storage::provision_empty_catalog(&mut source,&mut root,&key,request,64,permissions).unwrap();
+            let original_inode={
+                let mut s=Storage::attach_current(&mut source,&mut root).unwrap();
+                s.create_catalog_file(&mut root,&key,1,"original",permissions,1,b"encrypted",64,0).unwrap().0
+            };
+            let pin=root.current().unwrap();
+            let source_bytes=source.data().to_vec();
+            let config=Config{source:[13;32],pool:POOL,request,guarantee:64,floor:0};
+            let mut location=Nv::new(Domain::VolumeLocation,[14;32]);
+            let mut ls=MemBlockDevice::new(2);
+            {
+                let mut slots=BlockSlots::new(&mut ls).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+                let mut reloc=Relocation::new(j,config).unwrap();
+                reloc.initialize_raw(INITIAL,Relocation::<Nv,BlockSlots<'_,MemBlockDevice>>::prepare_raw(config,pin).unwrap(),pin).unwrap();
+            }
+            let mut disk=MemBlockDevice::new(512);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut ms=MemBlockDevice::new(2);
+            initialize_pool(&mut disk,&mut map,&mut ms);
+            let g=geometry();
+            let mut map_slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut map_slots,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            location.fail=cut;
+            {
+                let mut slots=BlockSlots::new(&mut ls).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+                let mut reloc=Relocation::new(j,config).unwrap();
+                assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                assert!(reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],pin).is_err());
+                {
+                    let SelectedMount::Frozen(mut dev,mut frozen)=reloc.open_selected(
+                        &mut pool,Some((&mut source,config.source)),&mut root,&key).unwrap()
+                        else{panic!("raw source must be frozen");};
+                    assert_eq!(frozen.current().unwrap(),pin);
+                    assert!(frozen.compare_exchange(pin,pin).is_err());
+                    assert!(dev.write_block(0,&[0;BLOCK_SIZE]).is_err());
+                    let mut storage=Storage::attach_current(&mut dev,&mut frozen).unwrap();
+                    storage.verify_current(&key,64).unwrap();
+                }
+                assert_eq!(reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).is_ok(),cut==0);
+                if cut!=0{assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());}
+            }
+            location.fail=0;
+            assert_eq!(root.current().unwrap(),pin);
+            assert_eq!(source.data(),source_bytes.as_slice());
+            // The ordinary pooled attach must never find migration owners.
+            assert!(encrypted_storage::pooled::attach(&mut pool,&mut root,request).is_err());
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            if cut==1{
+                assert!(reloc.check_raw(config.source,pin).is_ok());
+                assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
+            }
+            assert!(reloc.check_raw(config.source,pin).is_err());
+            let anchor=reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],pin).unwrap();
+            let commitment=anchor.commitment().unwrap();
+            reloc.verify_ota_anchor(&mut pool,&mut root,&key,anchor,commitment).unwrap();
+            let mut changed=anchor;changed.transaction=[16;32];
+            assert!(reloc.verify_ota_anchor(&mut pool,&mut root,&key,changed,commitment).is_err());
+            let mut changed=anchor;changed.location[0]^=1;
+            assert!(reloc.verify_ota_anchor(&mut pool,&mut root,&key,changed,changed.commitment().unwrap()).is_err());
+            let mut stale=pin;stale.generation+=1;
+            assert!(reloc.ota_anchor(&mut pool,&mut root,&key,[15;32],stale).is_err());
+            let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            {
+                let SelectedMount::Pooled(mut dev,mut live)=reloc.open_selected(
+                    &mut pool,None::<(&mut MemBlockDevice,[u8;32])>,&mut root,&key).unwrap()
+                    else{panic!("committed location must select pool");};
+                let mut s=Storage::attach_current(&mut dev,&mut live).unwrap();
+                let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut live,&key,id,1,64).unwrap();
+                let mut out=[0;9];
+                assert_eq!(view.read("/original",0,&mut out).unwrap(),9);
+                assert_eq!(&out,b"encrypted");
+            }
+            // Independently retained rootfs. Exercise before/after NV
+            // cuts separately from the already recovered location CAS.
+            let mut retain_nv=Nv::new(Domain::OtaRetention,[17;32]);
+            let mut rs=MemBlockDevice::new(2);
+            retain_nv.fail=cut;
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                assert_eq!(retention.capture(&mut reloc,&mut pool,&mut root,&key,INITIAL,
+                    anchor,commitment,8*BLOCK_SIZE).is_ok(),cut==0);
+                if cut!=0{assert!(retention.recover(&mut reloc,&mut pool,&mut root,&key).is_err());}
+            }
+            retain_nv.fail=0;
+            let retained;
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                if cut==1{
+                    retention.capture(&mut reloc,&mut pool,&mut root,&key,INITIAL,
+                        anchor,commitment,8*BLOCK_SIZE).unwrap();
+                }
+                retained=retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(retained.anchor,anchor);
+                assert_eq!(pool.snapshot().unwrap().volumes.iter().filter(|v|
+                    v.encrypted.is_some_and(|t|t.owner==retained.allocation.owner)).count(),1);
+            }
+            let advanced;
+            {
+                let (mut dev,mut live)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut s=Storage::attach_current(&mut dev,&mut live).unwrap();
+                advanced=s.replace_catalog_file(&mut live,&key,original_inode,2,b"new data",64,0).unwrap();
+            }
+            assert_eq!(advanced.generation,pin.generation+1);
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                assert_eq!(retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap(),retained);
+                let (mut dev,mut historical)=retention.open(&mut reloc,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(historical.current().unwrap(),pin);
+                assert!(historical.compare_exchange(pin,advanced).is_err());
+                assert!(dev.write_block(0,&[0;BLOCK_SIZE]).is_err());
+                let mut s=Storage::attach_current(&mut dev,&mut historical).unwrap();
+                let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut historical,&key,id,1,64).unwrap();
+                let mut out=[0;9];assert_eq!(view.read("/original",0,&mut out).unwrap(),9);
+                assert_eq!(&out,b"encrypted");
+            }
+            assert_eq!(root.current().unwrap(),advanced);
+            assert_eq!(source.data(),source_bytes.as_slice());
+        }
+    }
+
+    // Simulate a torn write and ambiguous flush; all earlier successful
+    // writes are durable in this model. Never retry I/O in the session.
+    struct DynamicCut<'a>{disk:&'a mut MemBlockDevice,step:usize,cut:usize}
+    impl BlockDevice for DynamicCut<'_>{
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
+        fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+            self.step+=1;
+            if self.step==self.cut{
+                let mut torn=[0;BLOCK_SIZE];self.disk.read_block(n,&mut torn)?;
+                torn[..BLOCK_SIZE/2].copy_from_slice(&bytes[..BLOCK_SIZE/2]);
+                self.disk.write_block(n,&torn)?;return Err(BlockError::Io);
+            }
+            self.disk.write_block(n,bytes)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{
+            self.step+=1;self.disk.flush()?;
+            if self.step==self.cut{return Err(BlockError::Io);}Ok(())
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_fragmented_base_and_authenticated_delta_replay(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(360);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let mut base=Allocator::new(0,360).unwrap();
+        base.create_volume(1,360).unwrap();
+        // Many unchanged volumes make a delta materially smaller than
+        // a full image. Start with one-page genesis for fragmentation.
+        let first;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+        }
+        let fragmented;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            let mut a=Allocator::restore(0,360,&pool.snapshot().unwrap()).unwrap();
+            for n in 0..359{a.allocate(1,n,1,1).unwrap();}
+            for n in (1..359).step_by(2){a.release_range(1,n,1).unwrap();}
+            fragmented=pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x41;BLOCK_SIZE]}]).unwrap();
+            let snapshot=pool.snapshot().unwrap();
+            let bank=snapshot.volumes.iter().find(|v|v.id==fragmented.bank_volume).unwrap();
+            assert!(bank.extents.len()>1);
+            assert_eq!(fragmented.bank_blocks,2);
+            assert_ne!(bank.extents[0].physical+bank.extents[0].blocks,bank.extents[1].physical);
+        }
+        let prefix=disk.data().to_vec();
+        let delta;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            let old=pool.snapshot().unwrap();
+            let mut a=Allocator::restore(0,360,&old).unwrap();
+            a.create_volume(3,8).unwrap();
+            delta=pool.publish(fragmented,a,&[]).unwrap();
+            assert_eq!(delta.bank_volume,fragmented.bank_volume);
+            assert_eq!(delta.bank_blocks,fragmented.bank_blocks+1);
+            let snapshot=pool.snapshot().unwrap();
+            let before=old.volumes.iter().find(|v|v.id==fragmented.bank_volume).unwrap();
+            let after=snapshot.volumes.iter().find(|v|v.id==delta.bank_volume).unwrap();
+            assert_eq!(&after.extents[..before.extents.len()],before.extents.as_slice());
+        }
+        // Old fragmented base is still required by the selected delta.
+        let mut address=fragmented.bank_start;
+        for _ in 0..fragmented.bank_blocks{
+            let off=address as usize*BLOCK_SIZE;
+            assert_eq!(&disk.data()[off..off+BLOCK_SIZE],&prefix[off..off+BLOCK_SIZE]);
+            address=u64::from_le_bytes(prefix[off..off+8].try_into().unwrap());
+        }
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            assert_eq!(pool.pin().unwrap(),delta);
+            let mut out=[0;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();
+            assert_eq!(out,[0x41;BLOCK_SIZE]);
+            let mut a=Allocator::restore(0,360,&pool.snapshot().unwrap()).unwrap();
+            a.release_range(1,0,360).unwrap();
+            let compact=pool.publish(delta,a,&[]).unwrap();
+            assert_eq!(compact.bank_blocks,1);
+        }
+        // After compaction, the old chain no longer participates in
+        // recovery; corruption there cannot force a rollback.
+        disk.data_mut()[fragmented.bank_start as usize*BLOCK_SIZE]^=1;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            assert_eq!(pool.pin().unwrap().map.generation,delta.map.generation+1);
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_delta_write_flush_and_nv_cuts_preserve_selected_prefix(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        // Data write, data flush, delta write, delta flush, then NV
+        // before/after extend. One successful control, six failures.
+        for cut in 0..=6{
+            let mut disk=MemBlockDevice::new(64);
+            let mut nv=Nv::new(Domain::DynamicPool,owner);
+            let mut slots=MemBlockDevice::new(2);
+            let mut base=Allocator::new(0,64).unwrap();
+            for id in 1..=240{base.create_volume(id,64).unwrap();}
+            let first;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+                auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+            }
+            let old=disk.data().to_vec();
+            nv.fail=if cut>=5{(cut-4) as u8}else{0};
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                let mut pool=Dynamic::open(DynamicCut{disk:&mut disk,step:0,cut},auth,device,POOL,0,64).unwrap();
+                let mut a=Allocator::restore(0,64,&pool.snapshot().unwrap()).unwrap();
+                a.allocate(1,0,1,1).unwrap();
+                assert_eq!(pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x42;BLOCK_SIZE]}]).is_ok(),cut==0);
+                if cut!=0{assert!(pool.pin().is_err());}
+            }
+            let mut address=first.bank_start;
+            for _ in 0..first.bank_blocks{
+                let off=address as usize*BLOCK_SIZE;
+                assert_eq!(&disk.data()[off..off+BLOCK_SIZE],&old[off..off+BLOCK_SIZE]);
+                address=u64::from_le_bytes(old[off..off+8].try_into().unwrap());
+            }
+            nv.fail=0;
+            let committed=cut==0 || cut==6;
+            let selected;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+                selected=pool.pin().unwrap();
+                assert_eq!(selected.map.generation,first.map.generation+u64::from(committed));
+                assert_eq!(selected.bank_blocks,first.bank_blocks+u64::from(committed));
+                let mut out=[0;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();
+                assert_eq!(out,[if committed{0x42}else{0};BLOCK_SIZE]);
+            }
+            // Corrupt an authenticated pointer before replay. No fallback
+            // to a lower generation or scanning for another bank.
+            let off=selected.bank_start as usize*BLOCK_SIZE;
+            disk.data_mut()[off]^=1;
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            assert!(Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).is_err());
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_classified_registries_and_encrypted_cow_share_map(){
+        use soso_storage_pool::commit::authenticated::{
+            dynamic::{self,Dynamic},RegistryAllocation,
+            classified::{RegistryPool,EncryptedPool}};
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(96);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let a=Allocator::new(0,96).unwrap();
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let pin=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&pin.encode().unwrap()),pin,&a).unwrap();
+        }
+        let registry;let encrypted;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,96).unwrap();
+            let pin=pool.pin().unwrap();
+            let forged=RegistryAllocation{pool:POOL,owner:device,birth:1,
+                volume:pin.bank_volume,blocks:pin.bank_blocks};
+            assert!(RegistryPool::read_registry(&mut pool,forged,1).is_err());
+            assert!(RegistryPool::stage_registry(&mut pool,device,b"metadata").is_err());
+            assert!(RegistryPool::reclaim_registries(&mut pool,device,None).is_err());
+            assert!(EncryptedPool::create_encrypted(&mut pool,device,8,2,0).is_err());
+            let dead=RegistryPool::stage_registry(&mut pool,QUOTA,b"old").unwrap();
+            registry=RegistryPool::stage_registry(&mut pool,QUOTA,b"new").unwrap();
+            assert_eq!(RegistryPool::reclaim_registries(&mut pool,QUOTA,Some(registry)).unwrap(),dead.blocks);
+            assert!(RegistryPool::read_registry(&mut pool,dead,3).is_err());
+            encrypted=EncryptedPool::create_encrypted(&mut pool,[12;32],32,12,2).unwrap();
+            let before=RegistryPool::pin(&pool).unwrap();
+            {
+                let mut dev=EncryptedPool::borrow_encrypted(&mut pool,encrypted).unwrap();
+                dev.write_block_batch(&[(0,&[0x41;BLOCK_SIZE]),(1,&[0x42;BLOCK_SIZE])]).unwrap();
+            }
+            assert_eq!(RegistryPool::pin(&pool).unwrap().generation,before.generation+1);
+            let mut out=[0;BLOCK_SIZE];
+            assert!(pool.read(encrypted.volume,0,&mut out).is_err());
+            assert!(pool.read(registry.volume,0,&mut out).is_err());
+            let pin=pool.pin().unwrap();
+            let mut a=Allocator::restore(0,96,&pool.snapshot().unwrap()).unwrap();
+            a.release_range(encrypted.volume,0,1).unwrap();
+            assert!(pool.publish(pin,a,&[]).is_err());
+            assert_eq!(pool.pin().unwrap(),pin);
+        }
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,96).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,96).unwrap();
+            assert_eq!(RegistryPool::read_registry(&mut pool,registry,3).unwrap(),b"new");
+            let mut dev=EncryptedPool::borrow_encrypted(&mut pool,encrypted).unwrap();
+            let mut out=[0;BLOCK_SIZE];
+            dev.read_block(0,&mut out).unwrap();assert_eq!(out,[0x41;BLOCK_SIZE]);
+            dev.read_block(1,&mut out).unwrap();assert_eq!(out,[0x42;BLOCK_SIZE]);
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_location_nv_grows_reuses_and_recovers_exact_bank(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        use soso_storage_pool::device::lease::DeviceLease;
+        let device=[10;32];let owner=[11;32];
+        for cut in 0..=2{
+            let mut disk=MemBlockDevice::new(532);
+            disk.data_mut()[2*BLOCK_SIZE..16*BLOCK_SIZE].fill(0xa5);
+            disk.data_mut()[530*BLOCK_SIZE..].fill(0x5a);
+            let mut nv=Nv::new(Domain::DynamicPool,owner);
+            // One disk with a bounded data/metadata region and isolated
+            // NV journal slots, all under the same exclusive lease.
+            let mut base=Allocator::new(16,514).unwrap();
+            base.create_volume(1,514).unwrap();
+            let first;
+            {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+                let mut region=region;
+                auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+            }
+            let old;
+            {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
+                assert_eq!(pool.pin().unwrap(),first);
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                a.allocate(1,0,1,1).unwrap();
+                old=pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x41;BLOCK_SIZE]}]).unwrap();
+                assert_ne!(old.bank_start,first.bank_start);
+            }
+            let from=old.bank_start as usize*BLOCK_SIZE;
+            let to=from+old.bank_blocks as usize*BLOCK_SIZE;
+            let source=disk.data()[from..to].to_vec();
+            nv.fail=cut;
+            {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                // More than one page of canonical extent records.
+                for i in 1..=180{a.allocate(1,i*2,1,1).unwrap();}
+                a.release_range(1,0,1).unwrap();
+                let result=pool.publish(old,a,&[NewBlock{volume:1,logical:2,data:&[0x42;BLOCK_SIZE]}]);
+                assert_eq!(result.is_ok(),cut==0);
+                if cut!=0{assert!(pool.pin().is_err());}
+            }
+            assert_eq!(&disk.data()[from..to],source.as_slice());
+            nv.fail=0;
+            {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
+                let pin=pool.pin().unwrap();let mut out=[0;BLOCK_SIZE];
+                assert_eq!(pin.map.generation,old.map.generation+u64::from(cut!=1));
+                assert_eq!(pin.bank_blocks,if cut==1{1}else{2});
+                pool.read(1,0,&mut out).unwrap();assert_eq!(out,[if cut==1{0x41}else{0};BLOCK_SIZE]);
+                pool.read(1,2,&mut out).unwrap();assert_eq!(out,[if cut==1{0}else{0x42};BLOCK_SIZE]);
+                assert!(pool.read(pin.bank_volume,0,&mut out).is_err());
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                a.release_range(pin.bank_volume,0,1).unwrap();
+                assert!(pool.publish(pin,a,&[]).is_err());
+                assert_eq!(pool.pin().unwrap(),pin);
+                // Old bank is reusable after the exact location commits.
+                if cut!=1{
+                    let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                    a.release_range(1,0,514).unwrap();
+                    let small=pool.publish(pin,a,&[]).unwrap();
+                    assert_eq!(small.bank_blocks,1);
+                }
+            }
+            assert!(disk.data()[2*BLOCK_SIZE..16*BLOCK_SIZE].iter().all(|b|*b==0xa5));
+            assert!(disk.data()[530*BLOCK_SIZE..].iter().all(|b|*b==0x5a));
+        }
+    }
+
+    #[test]
+    fn rotating_pool_real_nv_selectors_publish_quota_on_one_device(){
+        use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
+            commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
+        let mut disk=MemBlockDevice::new(180);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut selector=Nv::new(Domain::PoolLog,[9;32]);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let layout=IncrementalGeometry::new(180,[(0,8),(8,8)],(16,128)).unwrap();
+        let binding=[10;32];
+        let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+        assert!(lease.split_incremental(layout,&[(7,2)]).is_err());
+        let (mut banks,data,extra)=lease.split_incremental(layout,&[(144,2),(146,2),(148,2)]).unwrap();
+        let mut extra=extra.into_iter();
+        let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();let mut qs=extra.next().unwrap();
+        let mut ms=BlockSlots::new(&mut ms).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+        let mut ma=Authority::new(j,POOL).unwrap();
+        let a=Allocator::new(16,128).unwrap();
+        let pin=commit::authenticated::initial_pin(&ma,POOL,&a,4096).unwrap();
+        ma.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+        log::seed(&mut banks[0],&mut ma,&a,4096).unwrap();
+        let mut bs=BlockSlots::new(&mut bs).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+        let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+        let first=BankPin{binding,revision:1,bank:0,base:pin};
+        ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+        let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+        let mut qs=BlockSlots::new(&mut qs).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+        let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+        let p=policy(1,101);let sig=signed(&p);
+        let auth=ledger.prepare_initial(&sig,&p).unwrap();
+        ledger.initialize(&mut pool,INITIAL,auth,&sig,&p).unwrap();
+        for revision in 2..=5{
+            let p=policy(revision,102);
+            ledger.publish(&mut pool,revision-1,&signed(&p),&p,|_|Ok(())).unwrap();
+            ledger.reclaim(&mut pool).unwrap();
+        }
+        assert!(pool.bank().unwrap().revision>1);
+        assert_eq!(ledger.recover(&mut pool).unwrap(),(5,policy(5,102)));
+    }
+
+
+    #[test]
+    fn rotating_pool_quota_arena_migration_checks_both_banks_and_keeps_source(){
+        use crate::{capacity::{ArenaLease,RegistryArena,RegistrySlots},quota_registry::QuotaRegistry};
+        use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
+            commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
+        let mut disk=MemBlockDevice::new(180);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut selector=Nv::new(Domain::PoolLog,[9;32]);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let layout=IncrementalGeometry::new(180,[(0,8),(8,8)],(16,128)).unwrap();
+        let raw=Pool{identity:[7;32],device_blocks:180,start:150,blocks:10};
+        let arena=RegistryArena::new_quota(raw,160,16,148,ID).unwrap();
+        let p=policy(1,101);
+        let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
+        let binding=[10;32];
+        let old_source;
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (mut banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let mut ma=Authority::new(j,POOL).unwrap();
+            let a=Allocator::new(16,128).unwrap();
+            let pin=commit::authenticated::initial_pin(&ma,POOL,&a,4096).unwrap();
+            ma.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+            log::seed(&mut banks[0],&mut ma,&a,4096).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let first=BankPin{binding,revision:1,bank:0,base:pin};
+            ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+            let location;
+            {
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+                location=legacy.initial_region(101).unwrap();
+                let sig=signed(&p);
+                let auth=legacy.prepare_initial(location,sig.clone(),&p).unwrap();
+                let mut store=source_lease.open(location).unwrap();
+                legacy.initialize(INITIAL,auth,location,sig,&p,&mut store).unwrap();
+                old_source=store.read(0,p.encode().unwrap().len()).unwrap();
+            }
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            let mut store=source_lease.open(location).unwrap();
+            let before=pool.pin().unwrap();
+            for wrong in [
+                IncrementalGeometry::new(180,[(0,8),(168,8)],(16,128)).unwrap(),
+                IncrementalGeometry::new(180,[(0,8),(148,2)],(16,128)).unwrap(),
+                IncrementalGeometry::new(180,[(0,8),(150,8)],(16,128)).unwrap(),
+                IncrementalGeometry::new(181,[(0,8),(8,8)],(16,128)).unwrap(),
+                IncrementalGeometry::new(180,[(0,8),(8,8)],(16,127)).unwrap(),
+            ]{
+                assert!(ledger.migrate_arena_incremental(&mut pool,wrong,arena,&mut store,
+                    1,&signed(&next),&next).is_err());
+                assert_eq!(pool.pin().unwrap(),before);
+            }
+            let changed=policy(2,101);
+            assert!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&changed),&changed).is_err());
+            assert_eq!(pool.pin().unwrap(),before);
+            assert_eq!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).unwrap(),2);
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,next.clone()));
+            assert!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).is_err());
+            assert_eq!(store.read(0,p.encode().unwrap().len()).unwrap(),old_source);
+            assert_eq!(old_source,p.encode().unwrap());
+        }
+    }
+
+    #[test]
+    fn rotating_pool_quota_arena_migration_recovers_three_authorities(){
+        use crate::{capacity::{ArenaLease,RegistryArena,RegistrySlots},quota_registry::QuotaRegistry};
+        use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
+            commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
+        for cut in 0..=6{
+        let mut disk=MemBlockDevice::new(180);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut selector=Nv::new(Domain::PoolLog,[9;32]);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let layout=IncrementalGeometry::new(180,[(0,8),(8,8)],(16,128)).unwrap();
+        let raw=Pool{identity:[7;32],device_blocks:180,start:150,blocks:10};
+        let arena=RegistryArena::new_quota(raw,160,16,148,ID).unwrap();
+        let p=policy(1,101);
+        let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
+        let physical=[10;32];
+        let binding=digest(&layout.binding_material(physical,POOL,4096).unwrap());
+
+        let location;
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (mut banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let mut ma=Authority::new(j,POOL).unwrap();
+            let a=Allocator::new(16,128).unwrap();
+            let pin=commit::authenticated::initial_pin(&ma,POOL,&a,4096).unwrap();
+            ma.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+            log::seed(&mut banks[0],&mut ma,&a,4096).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let first=BankPin{binding,revision:1,bank:0,base:pin};
+            ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+            
+            {
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+                location=legacy.initial_region(101).unwrap();
+                let sig=signed(&p);
+                let auth=legacy.prepare_initial(location,sig.clone(),&p).unwrap();
+                let mut store=source_lease.open(location).unwrap();
+                legacy.initialize(INITIAL,auth,location,sig,&p,&mut store).unwrap();
+
+            }
+
+            // Fill the active log with ordinary allocations, so staging
+            // the migrated registry must first rotate the metadata bank.
+            for id in 1..=3{
+                let pin=pool.pin().unwrap();
+                let mut a=Allocator::restore(16,128,&pool.snapshot().unwrap()).unwrap();
+                a.create_volume(id,8).unwrap();
+                pool.publish(pin,a,&[]).unwrap();
+            }
+            assert_eq!(pool.bank().unwrap().revision,1);
+        }
+        let source_bytes=disk.data()[160*BLOCK_SIZE..176*BLOCK_SIZE].to_vec();
+        // 1/2 = selector CAS, 3/4 = map CAS, 5/6 = quota CAS.
+        if cut<=2{selector.fail=cut;}else if cut<=4{map.fail=cut-2;}else{quota.fail=cut-4;}
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let ma=Authority::new(j,POOL).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            let mut store=source_lease.open(location).unwrap();
+            assert_eq!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).is_ok(),cut==0,"cut={cut}");
+            if cut!=0{assert!(ledger.reclaim(&mut pool).is_err());}
+        }
+        selector.fail=0;map.fail=0;quota.fail=0;
+        {
+            let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+            let (banks,data,extra)=lease.split_incremental(layout,
+                &[(144,2),(146,2),(148,2),(160,16)]).unwrap();
+            let mut extra=extra.into_iter();
+            let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();
+            let mut qs=extra.next().unwrap();let mut source=extra.next().unwrap().into_absolute();
+            let mut ms=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let ma=Authority::new(j,POOL).unwrap();
+            let mut bs=BlockSlots::new(&mut bs).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+            let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
+            let mut qs=BlockSlots::new(&mut qs).unwrap();
+            let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
+
+            let mut store=source_lease.open(location).unwrap();
+            if !matches!(cut,0|6){
+                // Old quota NV must still select the legacy arena.
+                {
+                    let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                    let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+                    assert_eq!(legacy.recover(&mut store).unwrap().1,p);
+                }
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                assert_eq!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                    1,&signed(&next),&next).unwrap(),2);
+            }
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,next.clone()));
+            ledger.reclaim(&mut pool).unwrap();
+            assert_eq!(owner_count(&pool.snapshot().unwrap(),QUOTA),1);
+            assert!(ledger.migrate_arena_incremental(&mut pool,layout,arena,&mut store,
+                1,&signed(&next),&next).is_err());
+        }
+        assert_eq!(&disk.data()[160*BLOCK_SIZE..176*BLOCK_SIZE],source_bytes.as_slice());
+        }
+    }
+
+    #[test]
+    fn pooled_encrypted_catalog_uses_independent_root_nv_and_map_floor(){
+        use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
+            block::DataKey};
+        use sosofs::layout::InodePermissions;
+        let mut disk=MemBlockDevice::new(512);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut map_slots=MemBlockDevice::new(2);
+        let mut root=Nv::new(Domain::Root,[8;32]);
+        let mut root_slots=MemBlockDevice::new(2);
+        initialize_pool(&mut disk,&mut map,&mut map_slots);
+        let request=GenesisRequest{device:[9;16],binding:[10;32],key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:64};
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let loc;
+        {
+            let g=geometry();
+            let mut m=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut root,&mut rs,Domain::Root,[8;32]).unwrap();
+            let mut ra=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+            let (allocation,pin)=encrypted_storage::pooled::provision(&mut pool,&mut ra,&key,
+                request,48,2,InodePermissions{uid:0,gid:0,mode:0o755}).unwrap();
+            loc=allocation;
+            assert_eq!(pin.generation,1);
+            assert_eq!(loc.floor,2);
+            let (mut device,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut ra,request).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+            storage.create_catalog_file(&mut root,&key,1,"test",
+                InodePermissions{uid:0,gid:0,mode:0o644},1,b"pool",64,2).unwrap();
+        }
+        {
+            let g=geometry();
+            let mut m=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            assert_eq!(pool.encrypted_allocation(loc.owner).unwrap(),loc);
+            assert_eq!(pool.reclaim_registries(loc.owner,None).unwrap(),0);
+            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut root,&mut rs,Domain::Root,[8;32]).unwrap();
+            let mut ra=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+            let (mut device,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut ra,request).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+            use crate::encrypted_storage::read_view::ReadView;
+            let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let mut view=ReadView::open(&mut storage,&mut root,&key,id,1,64).unwrap();
+            let mut out=[0;4];assert_eq!(view.read("/test",0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"pool");
+        }
+    }
+
+    #[test]
+    fn pooled_quota_arena_migration_requires_exact_signed_successor(){
+        use crate::{capacity::{ArenaLease,RegistryArena},quota_registry::QuotaRegistry};
+        let mut disk=MemBlockDevice::new(512);
+        let mut old_disk=MemBlockDevice::new(512);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let mut map_slots=MemBlockDevice::new(2);
+        let mut quota_slots=MemBlockDevice::new(2);
+        initialize_pool(&mut disk,&mut map,&mut map_slots);
+        let arena=RegistryArena::new_quota(Pool{blocks:300,..reservations()},428,20,448,ID).unwrap();
+        let p=policy(1,101);
+        let location;
+        {
+            let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut legacy=QuotaRegistry::new(j,arena,verify).unwrap();
+            location=legacy.initial_region(101).unwrap();
+            let sig=signed(&p);
+            let auth=legacy.prepare_initial(location,sig.clone(),&p).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut old_disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            legacy.initialize(INITIAL,auth,location,sig,&p,&mut store).unwrap();
+        }
+        let old=old_disk.data().to_vec();
+        let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
+        {
+            let g=geometry();
+            let mut ms=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+            let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+            let mut lease=ArenaLease::new(arena,&mut old_disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            let before=pool.pin().unwrap();
+            let changed=policy(2,101);
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&changed),&changed).is_err());
+            assert_eq!(pool.pin().unwrap(),before);
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&p),&next).is_err());
+            assert_eq!(pool.pin().unwrap(),before);
+            assert_eq!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&next),&next).unwrap(),2);
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,next.clone()));
+            assert!(ledger.migrate_arena(&mut pool,g,arena,&mut store,1,&signed(&next),&next).is_err());
+        }
+        assert_eq!(old_disk.data(),old.as_slice());
+    }
+
+    #[test]
+    fn pooled_capacity_arena_migration_uses_same_nv_and_keeps_source(){
+        use crate::capacity::{ArenaLease,Ledger,RegistryArena};
+        use soso_storage_pool::device::lease::DeviceLease;
+        for fail in [0,1,2]{
+            let mut disk=MemBlockDevice::new(512);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut cap=Nv::new(Domain::Capacity,CAP);
+            let g=geometry();
+            let raw=Pool{blocks:300,..reservations()};
+            let arena=RegistryArena::new(raw,428,20,448).unwrap();
+            let r=Registry::new(raw,(1..=45).map(entry).collect()).unwrap();
+            let loc=arena.initial_region(45).unwrap();
+            // The same disk has independent pool, arena and NV regions.
+            {
+                let mut lease=DeviceLease::new(&mut disk,512).unwrap();
+                let (pool_dev,views)=lease.split(g,&[(428,20),(448,2),(450,2)]).unwrap();
+                let mut views=views.into_iter();
+                let mut legacy_dev=views.next().unwrap().into_absolute();
+                let mut cap_dev=views.next().unwrap();
+                let mut map_dev=views.next().unwrap();
+                let mut adapter=Adapter::new(pool_dev,g).unwrap();
+                let alloc=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
+                adapter.initialize_empty(&alloc).unwrap();
+                let mut ms=BlockSlots::new(&mut map_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+                let mut auth=Authority::new(j,POOL).unwrap();
+                let pin=commit::authenticated::initial_pin(&auth,POOL,&alloc,g.payload_capacity()).unwrap();
+                auth.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+                let mut cs=BlockSlots::new(&mut cap_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut cs,Domain::Capacity,CAP).unwrap();
+                let mut arena_lease=ArenaLease::new(arena,&mut legacy_dev).unwrap();
+                let mut store=arena_lease.open(loc).unwrap();
+                let mut legacy=Ledger::new_external(j,raw,&mut store).unwrap();
+                legacy.initialize(INITIAL,digest(&r.encode().unwrap()),&r).unwrap();
+            }
+            let old=disk.data()[428*BLOCK_SIZE..448*BLOCK_SIZE].to_vec();
+            cap.fail=fail;
+            {
+                let mut lease=DeviceLease::new(&mut disk,512).unwrap();
+                let (pool_dev,views)=lease.split(g,&[(428,20),(448,2),(450,2)]).unwrap();
+                let mut views=views.into_iter();
+                let mut legacy_dev=views.next().unwrap().into_absolute();
+                let mut cap_dev=views.next().unwrap();
+                let mut map_dev=views.next().unwrap();
+                let mut ms=BlockSlots::new(&mut map_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+                let mut pool=AuthenticatedSession::open(Adapter::new(pool_dev,g).unwrap(),
+                    Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut cs=BlockSlots::new(&mut cap_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut cs,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,raw,g).unwrap();
+                let mut arena_lease=ArenaLease::new(arena,&mut legacy_dev).unwrap();
+                let mut store=arena_lease.open(loc).unwrap();
+                assert_eq!(ledger.migrate_arena(&mut pool,arena,&mut store,1).is_ok(),fail==0);
+                if fail!=0{assert!(ledger.reclaim(&mut pool).is_err());}
+            }
+            cap.fail=0;
+            {
+                let mut lease=DeviceLease::new(&mut disk,512).unwrap();
+                let (pool_dev,views)=lease.split(g,&[(428,20),(448,2),(450,2)]).unwrap();
+                let mut views=views.into_iter();
+                let mut legacy_dev=views.next().unwrap().into_absolute();
+                let mut cap_dev=views.next().unwrap();
+                let mut map_dev=views.next().unwrap();
+                let mut ms=BlockSlots::new(&mut map_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+                let mut pool=AuthenticatedSession::open(Adapter::new(pool_dev,g).unwrap(),
+                    Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut cs=BlockSlots::new(&mut cap_dev).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut cs,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,raw,g).unwrap();
+                let mut arena_lease=ArenaLease::new(arena,&mut legacy_dev).unwrap();
+                let mut store=arena_lease.open(loc).unwrap();
+                if fail==1{
+                    // The old NV still selects the arena. Only an explicit
+                    // reauthenticated migration can discard the orphan.
+                    assert_eq!(ledger.migrate_arena(&mut pool,arena,&mut store,1).unwrap(),2);
+                }
+                assert_eq!(ledger.recover(&mut pool).unwrap(),(2,r.clone()));
+                assert!(ledger.migrate_arena(&mut pool,arena,&mut store,1).is_err());
+                assert_eq!(owner_count(&pool.snapshot().unwrap(),CAP),1);
+            }
+            assert_eq!(&disk.data()[428*BLOCK_SIZE..448*BLOCK_SIZE],old.as_slice());
+        }
+    }
+
+    #[test]
+    fn pooled_registries_recover_across_both_nv_domains_and_reclaim_only_owner(){
+        // cut 1/2: pool map extend before/after; cut 3/4: quota extend
+        // before/after; 0: both succeed. No reclaim before recovery.
+        for cut in 0..=4{
+            let mut disk=MemBlockDevice::new(512);
+            disk.data_mut().fill(0xa5);
+            // Adapter initialization requires the exact marker pair blank.
+            disk.data_mut()[..4*BLOCK_SIZE].fill(0);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut cap=Nv::new(Domain::Capacity,CAP);
+            let mut quota=Nv::new(Domain::Quota,QUOTA);
+            let mut map_slots=MemBlockDevice::new(2);
+            let mut cap_slots=MemBlockDevice::new(2);
+            let mut quota_slots=MemBlockDevice::new(2);
+            initialize_pool(&mut disk,&mut map,&mut map_slots);
+            let old_quota;
+            let old_cap;
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut c=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations(),g).unwrap();
+                let r=Registry::new(reservations(),(1..=45).map(entry).collect()).unwrap();
+                let auth=ledger.prepare_initial(&r).unwrap();
+                ledger.initialize(&mut pool,INITIAL,auth,&r).unwrap();
+                // 45 -> 46 entries crosses one physical page.
+                assert_eq!(ledger.register(&mut pool,1,entry(46)).unwrap().revision(),2);
+                assert_eq!(ledger.reclaim(&mut pool).unwrap(),1);
+                old_cap=locator(&pool.snapshot().unwrap(),CAP);
+                assert_eq!(old_cap.blocks,2);
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let p=policy(1,101);let sig=signed(&p);
+                let auth=ledger.prepare_initial(&sig,&p).unwrap();
+                ledger.initialize(&mut pool,INITIAL,auth,&sig,&p).unwrap();
+                old_quota=locator(&pool.snapshot().unwrap(),QUOTA);
+                assert_eq!(old_quota.blocks,1);
+            }
+            if cut<=2{map.fail=cut;}else{quota.fail=cut-2;}
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let p=policy(2,102);
+                let result=ledger.publish(&mut pool,1,&signed(&p),&p,|_|Ok(()));
+                assert_eq!(result.is_ok(),cut==0,"cut={cut}");
+                if cut!=0{assert!(ledger.reclaim(&mut pool).is_err());}
+            }
+            map.fail=0;quota.fail=0;
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let committed=matches!(cut,0|4);
+                assert_eq!(ledger.recover(&mut pool).unwrap(),
+                    if committed{(2,policy(2,102))}else{(1,policy(1,101))});
+                let snapshot=pool.snapshot().unwrap();
+                assert_eq!(owner_count(&snapshot,QUOTA),if cut==1{1}else{2});
+                assert_eq!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).unwrap(),
+                    policy(1,101).encode().unwrap());
+                let reclaimed=ledger.reclaim(&mut pool).unwrap();
+                assert_eq!(reclaimed,if cut==1{0}else if committed{1}else{2});
+                let snapshot=pool.snapshot().unwrap();
+                assert_eq!(owner_count(&snapshot,QUOTA),1);
+                assert_eq!(locator(&snapshot,CAP),old_cap);
+                assert_eq!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).is_err(),committed);
+                let mut out=[0;BLOCK_SIZE];
+                pool.read(1,0,&mut out).unwrap();assert_eq!(out,[0xa6;BLOCK_SIZE]);
+                let p=policy(if committed{3}else{2},103);
+                ledger.publish(&mut pool,p.revision()-1,&signed(&p),&p,|_|Ok(())).unwrap();
+                ledger.reclaim(&mut pool).unwrap();
+                let live=locator(&pool.snapshot().unwrap(),QUOTA);
+                assert_ne!(live.birth,old_quota.birth);
+                assert!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).is_err());
+                // Both domains still independently recover their selected
+                // record after unrelated allocation/reclamation commits.
+                let mut c=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations(),g).unwrap();
+                assert_eq!(ledger.grant(&mut pool,[46;16]).unwrap().revision(),2);
+            }
+            assert!(disk.data()[128*BLOCK_SIZE..].iter().all(|b|*b==0xa5));
+        }
+    }
+}

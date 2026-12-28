@@ -1,0 +1,3177 @@
+//! Experimental encrypted volume layout, deliberately incompatible with
+//! v11/v12. Never mount or format this through the existing SosoFS driver.
+//! E1 uses exclusive pairs; E2 uses immutable 29-record groups with a
+//! shared tag block. No writes to any group reachable from a live root.
+extern crate alloc;
+use alloc::{collections::{BTreeMap,BTreeSet},vec::Vec};
+use super::{block::{self, journal::{Journal,RootAuthority,RootStorage}, BlockContext,
+    DataKey, Layout, Profile, RecordRef, RootCommitment, RootPin, SelectedRoot},
+    encrypted_graph::{self,Child,VerifiedGraph}, digest, Error};
+use block_dev::{Block, BlockDevice, BLOCK_SIZE};
+use sosofs::{encrypted_catalog::{self,Item,Node,Value},layout::{self,Key}};
+
+mod catalog_write;
+mod bitmap_tree;
+pub mod pooled;
+pub mod read_view;
+
+pub const MAGIC: &[u8;8] = b"SOSOFSE1";
+pub const PACKED_MAGIC: &[u8;8] = b"SOSOFSE2";
+pub const CATALOG_PAIRS_MAGIC: &[u8;8] = b"SOSOFSE3";
+pub const CATALOG_PACKED_MAGIC: &[u8;8] = b"SOSOFSE4";
+pub const BLOCKS_PER_RECORD: u64 = 2;
+pub const RECORDS_PER_GROUP:u64=29;
+pub const GROUP_BLOCKS:u64=30;
+const TAG_MAGIC:&[u8;8]=b"SOSOET02";
+const TAG_HEADER:usize=16;
+const TAG_BYTES:usize=block::RECORD_BYTES-block::PLAINTEXT_BYTES;
+const ROOT_END: usize = 8 + block::ROOT_BYTES;
+
+/// Geometry is expressed in record-slot identifiers, not device LBAs:
+/// 0/1 are root slots; the authenticated layout maps other slots to pairs
+/// or a packed group with one sidecar.
+/// All addresses are relative to an already isolated volume device.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Geometry {
+    blocks: u64,
+    slots: u64,
+    layout:Layout,
+}
+
+/// Capacity accounting in physical blocks, with roots and stranded group
+/// holes reported separately. Logical free slots are not a promise of
+/// allocatable space, and committed groups cannot fund a CoW transaction.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Capacity {
+    pub root_blocks:u64,
+    pub live_records:u64,
+    pub occupied_physical_blocks:u64,
+    pub stranded_records:u64,
+    pub allocatable_records:u64,
+    pub allocatable_physical_blocks:u64,
+}
+
+/// A transaction-local allocation plan, not a persistent capacity
+/// reservation. All counts are physical 4 KiB blocks, including tags.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AllocationPlan {
+    pub slots:Vec<u64>,
+    pub new_physical_blocks:u64,
+    pub remaining_physical_blocks:u64,
+}
+
+impl Geometry {
+    pub fn new(blocks:u64)->Result<Self,Error> {Self::with_layout(blocks,Layout::Pairs)}
+    pub fn with_layout(blocks:u64,layout:Layout)->Result<Self,Error>{
+        let slots=match layout {
+            Layout::Pairs=>{
+                if blocks<6 || blocks%2!=0{return Err(Error::InvalidContext);}
+                2+(blocks-2)/2
+            },
+            Layout::Packed=>{
+                if blocks<2+GROUP_BLOCKS || (blocks-2)%GROUP_BLOCKS!=0 {
+                    return Err(Error::InvalidContext);
+                }
+                2+((blocks-2)/GROUP_BLOCKS)*RECORDS_PER_GROUP
+            }
+        };
+        Ok(Self{blocks,slots,layout})
+    }
+    pub fn layout(self)->Layout{self.layout}
+    pub fn physical_blocks(self)->u64 {self.blocks}
+    pub fn slots(self)->u64 {self.slots}
+    pub fn record_capacity(self)->u64 {self.slots-2}
+    pub fn group(self,slot:u64)->Result<u64,Error>{
+        if slot<2 || slot>=self.slots{return Err(Error::InvalidContext);}
+        Ok((slot-2)/match self.layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP})
+    }
+    pub fn record_start(self,slot:u64)->Result<u64,Error>{
+        let group=self.group(slot)?;
+        match self.layout{
+            Layout::Pairs=>Ok(2+2*group),
+            Layout::Packed=>Ok(2+GROUP_BLOCKS*group+(slot-2)%RECORDS_PER_GROUP),
+        }
+    }
+    fn sidecar(self,group:u64)->Result<u64,Error>{
+        if self.layout!=Layout::Packed || group>=(self.blocks-2)/GROUP_BLOCKS{
+            return Err(Error::InvalidContext);
+        }
+        Ok(2+GROUP_BLOCKS*group+RECORDS_PER_GROUP)
+    }
+    pub fn physical_cost(self,records:u64)->Result<u64,Error>{
+        if records>self.record_capacity(){return Err(Error::InvalidContext);}
+        // Minimum physical cost for densely packed *new* groups. Existing
+        // live groups with holes are not available to the allocator.
+        match self.layout {
+            Layout::Pairs=>Ok(records*2),
+            Layout::Packed=>Ok(records.div_ceil(RECORDS_PER_GROUP)*GROUP_BLOCKS),
+        }
+    }
+    pub fn capacity(self,graph:&VerifiedGraph)->Result<Capacity,Error>{
+        if graph.root().geometry!=self.slots || graph.root().layout!=self.layout {
+            return Err(Error::InvalidContext);
+        }
+        let mut live=alloc::collections::BTreeSet::new();
+        for &slot in graph.references().keys(){live.insert(self.group(slot)?);}
+        let groups=live.len() as u64;
+        let (per,physical)=match self.layout{Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)};
+        let live_records=graph.references().len() as u64;
+        let occupied_records=groups*per;
+        let occupied_physical_blocks=groups*physical;
+        Ok(Capacity {
+            root_blocks:2,live_records,occupied_physical_blocks,
+            stranded_records:occupied_records-live_records,
+            allocatable_records:self.record_capacity()-occupied_records,
+            allocatable_physical_blocks:self.blocks-2-occupied_physical_blocks,
+        })
+    }
+    pub fn available_records(self,graph:&VerifiedGraph)->Result<u64,Error>{
+        Ok(self.capacity(graph)?.allocatable_records)
+    }
+
+}
+
+fn read_fresh(device:&mut impl BlockDevice, block:u64)->Result<Block,Error> {
+    device.invalidate_block(block);
+    let mut bytes=[0;BLOCK_SIZE];
+    device.read_block(block,&mut bytes).map_err(|_|Error::InvalidEnvelope)?;
+    // A caching device must actually honour invalidation.
+    if device.last_read_cached() {return Err(Error::Authentication);}
+    Ok(bytes)
+}
+
+fn magic(layout:Layout,profile:Profile)->&'static [u8;8]{
+    match (layout,profile){
+        (Layout::Pairs,Profile::Graph)=>MAGIC,
+        (Layout::Packed,Profile::Graph)=>PACKED_MAGIC,
+        (Layout::Pairs,Profile::Catalog)=>CATALOG_PAIRS_MAGIC,
+        (Layout::Packed,Profile::Catalog)=>CATALOG_PACKED_MAGIC,
+    }
+}
+fn root_bytes(bytes:&Block)->Result<[u8;block::ROOT_BYTES],Error> {
+    let layout=Layout::decode(bytes[18])?;
+    let profile=Profile::decode(bytes[19])?;
+    if &bytes[..8]!=magic(layout,profile) || bytes[ROOT_END..].iter().any(|&v|v!=0) {
+        return Err(Error::InvalidEnvelope);
+    }
+    Ok(bytes[8..ROOT_END].try_into().unwrap())
+}
+
+fn wrap_root(bytes:&[u8;block::ROOT_BYTES])->Block {
+    let mut out=[0;BLOCK_SIZE];
+    out[..8].copy_from_slice(magic(Layout::decode(bytes[10]).expect("canonical root"),Profile::decode(bytes[11]).expect("canonical root")));
+    out[8..ROOT_END].copy_from_slice(bytes);
+    out
+}
+
+/// Independently provisioned identity and geometry for a brand new
+/// encrypted catalog volume. Never derive this request from a disk scan.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct GenesisRequest {
+    pub device:[u8;16],
+    pub binding:[u8;32],
+    pub key_epoch:u64,
+    pub layout:Layout,
+    pub physical_blocks:u64,
+}
+
+/// An independently authenticated authority must distinguish a
+/// preauthorized unused identity from a missing/lost/corrupt state.
+/// Both methods require the same exclusive maintenance lease as normal
+/// CAS. A successful initialize consumes the authorization durably.
+/// Errors may be ambiguous: recover the authoritative state, never retry
+/// based on disk contents or infer that a missing pin means "new volume".
+pub trait GenesisAuthority:RootAuthority {
+    fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>;
+    fn genesis_floor(&mut self,_request:GenesisRequest)->Result<u64,Error>{Err(Error::Authentication)}
+    fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>;
+}
+
+/// Explicit offline genesis on a completely zeroed, exclusively owned
+/// volume. The independent provider, not the disk, authorizes creation.
+/// The bitmap includes its own complete preplanned multilevel index.
+/// No implicit formatting or retry.
+/// A partial creation with no committed authority requires separate,
+/// explicitly authorized recovery; this function rejects nonzero media.
+pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
+    device:&mut D,authority:&mut A,key:&DataKey,request:GenesisRequest,
+    max_slots:u64,permissions:layout::InodePermissions,
+)->Result<RootPin,Error>{
+    let geometry=Geometry::with_layout(request.physical_blocks,request.layout)?;
+    let bitmap_count=bitmap_tree::node_count(geometry.slots())?;
+    let records=1u64.checked_add(u64::try_from(bitmap_count).map_err(|_|Error::InvalidContext)?)
+        .ok_or(Error::InvalidContext)?;
+    if device.block_count()!=request.physical_blocks || geometry.slots()>max_slots
+        || geometry.physical_cost(records)?.checked_mul(2).and_then(|n|n.checked_add(2))
+            .is_none_or(|n|n>geometry.physical_blocks())
+    {return Err(Error::InvalidContext);}
+    let root_item=Item{key:Key::inode(layout::ROOT_INODE),value:Value::Inode{
+        file_type:layout::FT_DIR,size:0,mtime:0,nlink:1,permissions}};
+    let tree_plain=encrypted_catalog::encode_root_leaf(&[root_item],geometry.slots(),1,2)
+        .map_err(|_|Error::InvalidContext)?;
+    let context=|kind,physical,logical|BlockContext{device:request.device,key_epoch:request.key_epoch,
+        generation:1,physical,owner:0,logical,kind};
+    let tree_bytes=block::seal_block(key,context(block::Kind::Tree,2,0),&tree_plain)?;
+    let bitmap_slots:Vec<u64>=(3..3+bitmap_count as u64).collect();
+    let occupied:BTreeSet<u64>=(0..2+records).collect();
+    let mut bitmap_records=Vec::new();
+    bitmap_records.try_reserve_exact(bitmap_count).map_err(|_|Error::InvalidContext)?;
+    let bitmap=bitmap_tree::build(geometry.slots(),1,&occupied,&bitmap_slots,|physical,logical,plain|{
+        let bytes=block::seal_block(key,context(block::Kind::Bitmap,physical,logical),plain)?;
+        let record=RecordRef{physical,logical,generation:1,digest:digest(&bytes)};
+        bitmap_records.push((physical,bytes));
+        Ok(record)
+    })?;
+    let root=RootCommitment{layout:request.layout,profile:Profile::Catalog,
+        device:request.device,binding:request.binding,key_epoch:request.key_epoch,
+        generation:1,geometry:geometry.slots(),previous:[0;32],
+        tree:RecordRef{physical:2,logical:0,generation:1,digest:digest(&tree_bytes)},
+        bitmap};
+    if !key.matches_root(root){return Err(Error::Authentication);}
+    let bytes=root.encode()?;
+    let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
+        generation:1,digest:digest(&bytes)};
+    authority.authorize_empty(request)?;
+    let floor=authority.genesis_floor(request)?;
+    if floor>geometry.physical_blocks()-2-geometry.physical_cost(records)?{
+        return Err(Error::InvalidContext);
+    }
+
+    // No writes until every block is known zero; a zero superblock alone
+    // is not evidence that the volume is safe to initialize.
+    for physical in 0..geometry.physical_blocks(){
+        if read_fresh(device,physical)?.iter().any(|&v|v!=0){
+            return Err(Error::Authentication);
+        }
+    }
+    authority.authorize_empty(request)?;
+    if authority.genesis_floor(request)?!=floor{return Err(Error::Authentication);}
+    if device.block_count()!=geometry.physical_blocks(){return Err(Error::Authentication);}
+    // First persist an incompatible marker in the inactive root slot.
+    // Even an interrupted genesis must not invite legacy auto-format.
+    let mut fence=[0;BLOCK_SIZE];
+    fence[..8].copy_from_slice(magic(request.layout,Profile::Catalog));
+    device.write_block(1,&fence).map_err(|_|Error::Authentication)?;
+    device.flush().map_err(|_|Error::Authentication)?;
+    if read_fresh(device,1)?!=fence{return Err(Error::Authentication);}
+
+    // A provisional adapter never escapes this function. Stage only the
+    // planned records in the verified blank geometry.
+    let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
+        root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+    storage.stage_record(2,&tree_bytes)?;
+    for (slot,bytes) in &bitmap_records{storage.stage_record(*slot,bytes)?;}
+    storage.flush_records()?;
+    encrypted_graph::verify(&mut storage,key,root,max_slots)?;
+    let wrapped=wrap_root(&bytes);
+    storage.device.write_block(0,&wrapped).map_err(|_|Error::Authentication)?;
+    storage.device.flush().map_err(|_|Error::Authentication)?;
+    if read_fresh(storage.device,0)?!=wrapped{return Err(Error::Authentication);}
+    // The disk candidate is complete before the one-shot external commit.
+    // No recovery chooses it solely because it is present on disk.
+    authority.initialize(request,pin)?;
+    if authority.current()?!=pin{return Err(Error::Authentication);}
+    let mut reopened=Storage::attach_current(storage.device,authority)?;
+    reopened.verify_current(key,max_slots)?;
+    Ok(pin)
+}
+
+/// Storage adapter for a single transaction. Reattach against a newly
+/// authenticated pin after publication; cannot overwrite either root again
+/// with the same instance. Requires exclusive ownership of an isolated
+/// volume and independently authenticated authority CAS. The adapter
+/// verifies allocation and the full reference graph before publication. Does not select a root from the disk itself.
+pub struct Storage<'a,D> {
+    device:&'a mut D,
+    geometry:Geometry,
+    fenced:bool,
+    active:RootCommitment,
+    active_pin:RootPin,
+    root_staged:bool,
+    staged:BTreeMap<u64,Child>,
+    sidecars:BTreeMap<u64,Block>,
+}
+
+impl<'a,D:BlockDevice> Storage<'a,D> {
+    /// Attach only an already provisioned encrypted volume. The selected
+    /// root must match the independent pin and exact current geometry.
+    /// No legacy fallback and no implicit formatting.
+    pub fn attach_current(device:&'a mut D,authority:&mut impl RootAuthority)
+        ->Result<Self,Error>
+    {
+        let storage=Self::attach(device,authority.current()?)?;
+        let floor=authority.physical_floor(storage.active,storage.geometry.physical_blocks())?;
+        if floor>storage.geometry.physical_blocks()-2{return Err(Error::InvalidContext);}
+        Ok(storage)
+    }
+
+    /// Internal read-only selection helper. The caller must acquire the
+    /// external exclusive volume lease before reading the current pin.
+    fn attach(device:&'a mut D,pin:RootPin)->Result<Self,Error> {
+        if pin.generation==0 {return Err(Error::InvalidContext);}
+        let slot=(pin.generation-1)&1;
+        let active=read_fresh(device,slot)?;
+        let other=read_fresh(device,1-slot)?;
+        let bytes=root_bytes(&active)?;
+        let selected=SelectedRoot::recover(pin,&bytes)?;
+        let layout=selected.commitment().layout;
+        let geometry=Geometry::with_layout(device.block_count(),layout)?;
+        // A mixed layout or legacy/encrypted image is never writable.
+        if other.starts_with(b"SOSOFS") && !other.starts_with(magic(layout,selected.commitment().profile)) {
+            return Err(Error::InvalidEnvelope);
+        }
+        if selected.commitment().geometry!=geometry.slots() {
+            return Err(Error::InvalidContext);
+        }
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
+    }
+
+    pub fn geometry(&self)->Geometry {self.geometry}
+
+    fn check(&self)->Result<(),Error> {
+        if self.fenced || self.device.block_count()!=self.geometry.physical_blocks() {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    pub fn read_record(&mut self,slot:u64)->Result<[u8;block::RECORD_BYTES],Error> {
+        self.check()?;
+        let start=self.geometry.record_start(slot)?;
+        let first=read_fresh(self.device,start)?;
+        let mut bytes=[0;block::RECORD_BYTES];
+        match self.geometry.layout(){
+            Layout::Pairs=>{
+                let second=read_fresh(self.device,start+1)?;
+                let remainder=block::RECORD_BYTES-BLOCK_SIZE;
+                if second[remainder..].iter().any(|&v|v!=0){return Err(Error::InvalidEnvelope);}
+                bytes[..BLOCK_SIZE].copy_from_slice(&first);
+                bytes[BLOCK_SIZE..].copy_from_slice(&second[..remainder]);
+            },
+            Layout::Packed=>{
+                let group=self.geometry.group(slot)?;
+                let sidecar=read_fresh(self.device,self.geometry.sidecar(group)?)?;
+                if &sidecar[..8]!=TAG_MAGIC || sidecar[8..16]!=group.to_le_bytes()
+                    || sidecar[TAG_HEADER+RECORDS_PER_GROUP as usize*TAG_BYTES..].iter().any(|&v|v!=0)
+                {return Err(Error::InvalidEnvelope);}
+                let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                bytes[..block::NONCE_END].copy_from_slice(&sidecar[offset..offset+block::NONCE_END]);
+                bytes[block::NONCE_END..block::TAG_START].copy_from_slice(&first);
+                bytes[block::TAG_START..].copy_from_slice(&sidecar[offset+block::NONCE_END..offset+TAG_BYTES]);
+            },
+        }
+        Ok(bytes)
+    }
+
+    /// Private helper called only by stage, after checking the current
+    /// authenticated graph and entire group ownership.
+    /// Writes only complete encrypted records; partial errors fence it.
+    fn stage_record(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES])
+        ->Result<(),Error>
+    {
+        self.stage_record_inner(slot,bytes,None)
+    }
+
+    fn stage_record_inner(&mut self,slot:u64,bytes:&[u8;block::RECORD_BYTES],
+        pending:Option<&mut Vec<(u64,Block)>>)->Result<(),Error>{
+        let result=(|| {
+            self.check()?;
+            if self.root_staged {return Err(Error::Authentication);}
+            let start=self.geometry.record_start(slot)?;
+            // Reject record copies to another slot before any I/O. The
+            // caller must also authenticate it with the expected key.
+            if &bytes[..8]!=b"SOSOEB01"
+                || u64::from_le_bytes(bytes[48..56].try_into().unwrap())!=slot
+            {return Err(Error::InvalidEnvelope);}
+            match self.geometry.layout(){
+                Layout::Pairs=>{
+                    let first:&Block=bytes[..BLOCK_SIZE].try_into().unwrap();
+                    let mut second=[0;BLOCK_SIZE];
+                    second[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+                    self.device.write_block_batch(&[(start,first),(start+1,&second)])
+                        .map_err(|_|Error::Authentication)?;
+                    self.device.invalidate_block(start);
+                    self.device.invalidate_block(start+1);
+                },
+                Layout::Packed=>{
+                    let group=self.geometry.group(slot)?;
+                    let first:&Block=bytes[block::NONCE_END..block::TAG_START].try_into().unwrap();
+                    if let Some(pending)=pending{
+                        // The caller streams one physical Packed group at
+                        // a time. Only ciphertext is retained between reads.
+                        pending.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        pending.push((start,*first));
+                    }else{
+                        self.device.write_block(start,first).map_err(|_|Error::Authentication)?;
+                        self.device.invalidate_block(start);
+                    }
+                    let sidecar=self.sidecars.entry(group).or_insert_with(||{
+                        let mut b=[0;BLOCK_SIZE];
+                        b[..8].copy_from_slice(TAG_MAGIC);
+                        b[8..16].copy_from_slice(&group.to_le_bytes());
+                        b
+                    });
+                    let offset=TAG_HEADER+((slot-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+                    sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+                    sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+                },
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Stage a group of already sealed ciphertext payloads together.
+    /// No root publication may occur until the caller has drained this
+    /// private queue; the shared sidecar is still published by the
+    /// separate flush_records barrier. An uncertain batch fences storage.
+    fn flush_packed_payloads(&mut self,pending:&mut Vec<(u64,Block)>)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if self.root_staged || self.geometry.layout()!=Layout::Packed{return Err(Error::Authentication);}
+            if pending.is_empty(){return Ok(());}
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(pending.len()).map_err(|_|Error::InvalidContext)?;
+            writes.extend(pending.iter().map(|(n,bytes)|(*n,bytes)));
+            self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
+            for (n,_) in writes{self.device.invalidate_block(n);}
+            pending.clear();Ok(())
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Reconstruct authenticated ownership before using this adapter as
+    /// an allocator. This first format has no retained snapshots; only
+    /// the independently current root owns records.
+    pub fn verify_current(&mut self,key:&DataKey,max_slots:u64)->Result<VerifiedGraph,Error> {
+        let active=self.active;
+        let result=encrypted_graph::verify(self,key,active,max_slots);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn check_catalog(&self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey)->Result<(),Error>
+    {
+        self.check()?;
+        if self.root_staged || self.active.profile!=Profile::Catalog
+            || authority.current()?!=self.active_pin || graph.root()!=self.active
+            || graph.next_inode().is_none() || !key.matches_root(self.active)
+        {return Err(Error::Authentication);}
+        Ok(())
+    }
+
+    fn open_verified_record(&mut self,graph:&VerifiedGraph,key:&DataKey,child:Child)
+        ->Result<zeroize::Zeroizing<[u8;block::PLAINTEXT_BYTES]>,Error>
+    {
+        if graph.references().get(&child.record.physical)!=Some(&child){
+            return Err(Error::Authentication);
+        }
+        let r=child.record;
+        let root=graph.root();
+        let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
+            generation:r.generation,physical:r.physical,owner:child.owner,
+            logical:r.logical,kind:child.kind};
+        let bytes=self.read_record(r.physical)?;
+        block::open_block(key,context,r.digest,&bytes)
+    }
+
+    fn find_item(&mut self,graph:&VerifiedGraph,key:&DataKey,needle:Key)
+        ->Result<Option<Item>,Error>
+    {
+        let root=graph.root();
+        let mut record=root.tree;
+        let mut level=None;
+        let mut is_root=true;
+        // The entire graph/ranges were verified before this lookup. Each
+        // access still reauthenticates the exact record to detect a disk
+        // change since verification. Never infer a digest from disk.
+        for _ in 0..=32{
+            let plain=self.open_verified_record(graph,key,Child{kind:block::Kind::Tree,owner:0,record})?;
+            let (node,next)=encrypted_catalog::decode_node(&plain,root.geometry,record.generation,is_root)
+                .map_err(|_|Error::InvalidEnvelope)?;
+            if is_root && next!=graph.next_inode(){return Err(Error::Authentication);}
+            match node {
+                Node::Leaf(mut items)=>{
+                    if level.is_some_and(|l|l!=0){return Err(Error::Authentication);}
+                    return Ok(items.binary_search_by_key(&needle,|i|i.key).ok()
+                        .map(|index|items.swap_remove(index)));
+                },
+                Node::Branch{level:actual,children}=>{
+                    if level.is_some_and(|l|l!=actual){return Err(Error::Authentication);}
+                    let Some(child)=encrypted_catalog::route_branch(&children,needle) else{
+                        return Ok(None);
+                    };
+                    record=RecordRef{physical:child.record.slot,logical:child.logical,
+                        generation:child.record.generation,digest:child.record.digest};
+                    level=Some(actual-1);
+                    is_root=false;
+                },
+            }
+        }
+        Err(Error::Authentication)
+    }
+
+    /// Privileged offline item lookup, not a user-facing filesystem or
+    /// DAC implementation. The caller must own the global volume lease.
+    pub fn lookup_catalog_item(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,needle:Key)->Result<Option<Item>,Error>
+    {
+        let result=(||{
+            self.check_catalog(authority,graph,key)?;
+            let item=self.find_item(graph,key,needle)?;
+            self.check_catalog(authority,graph,key)?;
+            Ok(item)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Privileged offline read of one regular inode. Sparse holes return
+    /// zeros and reads clamp at EOF. The output is cleared on any error
+    /// (including an authority change) so partial plaintext is not returned.
+    /// No path traversal, permissions, mount or kernel integration here.
+    pub fn read_catalog_file(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,ino:u64,offset:u64,out:&mut [u8])
+        ->Result<usize,Error>
+    {
+        out.fill(0);
+        let result=(||{
+            self.check_catalog(authority,graph,key)?;
+            let item=self.find_item(graph,key,Key::inode(ino))?.ok_or(Error::InvalidContext)?;
+            let Value::Inode{file_type,size,..}=item.value else{return Err(Error::InvalidEnvelope);};
+            if file_type!=layout::FT_FILE{return Err(Error::InvalidContext);}
+            let count=(out.len() as u64).min(size.saturating_sub(offset)) as usize;
+            let mut copied=0usize;
+            while copied<count{
+                let pos=offset+copied as u64;
+                let index=pos/block::PLAINTEXT_BYTES as u64;
+                let start=index*block::PLAINTEXT_BYTES as u64;
+                let within=(pos-start) as usize;
+                let n=(count-copied).min(block::PLAINTEXT_BYTES-within);
+                let k=Key{inode:ino,kind:layout::KIND_EXTENT,offset:start};
+                if let Some(item)=self.find_item(graph,key,k)?{
+                    let Value::Extent(extent)=item.value else{return Err(Error::InvalidEnvelope);};
+                    let child=Child{kind:block::Kind::Data,owner:ino,
+                        record:RecordRef{physical:extent.slot,logical:index,
+                            generation:extent.generation,digest:extent.digest}};
+                    let plain=self.open_verified_record(graph,key,child)?;
+                    out[copied..copied+n].copy_from_slice(&plain[within..within+n]);
+                }
+                copied+=n;
+            }
+            self.check_catalog(authority,graph,key)?;
+            Ok(count)
+        })();
+        if result.is_err(){
+            out.fill(0);
+            self.fenced=true;
+        }
+        result
+    }
+
+    fn enforce_floor(&self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        extra_group:Option<u64>)->Result<u64,Error>
+    {
+        if graph.root()!=self.active{return Err(Error::Authentication);}
+        let floor=authority.physical_floor(self.active,self.geometry.physical_blocks())?;
+        let mut staged=BTreeSet::new();
+        for &slot in self.staged.keys(){staged.insert(self.geometry.group(slot)?);}
+        if let Some(group)=extra_group{staged.insert(group);}
+        let group_cost=match self.geometry.layout(){Layout::Pairs=>2,Layout::Packed=>GROUP_BLOCKS};
+        let cost=(staged.len() as u64).checked_mul(group_cost).ok_or(Error::InvalidContext)?;
+        let remaining=self.geometry.capacity(graph)?.allocatable_physical_blocks
+            .checked_sub(cost).ok_or(Error::Authentication)?;
+        if remaining<floor{return Err(Error::InvalidContext);}
+        Ok(floor)
+    }
+
+    /// Plan free record slots without writing or reserving them.
+    /// The caller must retain the exclusive authority lease. Existing
+    /// staged groups are charged in full; their remaining slots can be
+    /// used without consuming another group. A local floor is not a
+    /// durable reservation or a guarantee against fragmentation.
+    pub fn plan_free_records(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,count:usize,min_remaining_physical:u64)
+        ->Result<AllocationPlan,Error>
+    {
+        self.check()?;
+        if self.root_staged || authority.current()?!=self.active_pin || graph.root()!=self.active{
+            self.fenced=true;
+            return Err(Error::Authentication);
+        }
+        let min_remaining_physical=min_remaining_physical.max(self.enforce_floor(authority,graph,None)?);
+        let geometry=self.geometry;
+        let (per,physical)=match geometry.layout(){
+            Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)
+        };
+        let groups=geometry.record_capacity()/per;
+        let mut live=BTreeSet::new();
+        let mut staged=BTreeSet::new();
+        for &slot in graph.references().keys(){live.insert(geometry.group(slot)?);}
+        for &slot in self.staged.keys(){staged.insert(geometry.group(slot)?);}
+        if !live.is_disjoint(&staged){self.fenced=true;return Err(Error::Authentication);}
+        let mut remaining=(groups-live.len() as u64-staged.len() as u64)*physical;
+        if remaining<min_remaining_physical || count as u64>geometry.record_capacity(){
+            return Err(Error::InvalidContext);
+        }
+        let mut slots=Vec::new();
+        slots.try_reserve_exact(count).map_err(|_|Error::InvalidContext)?;
+        let append=|group:u64,slots:&mut Vec<u64>|{
+            let first=2+group*per;
+            for slot in first..first+per{
+                if slots.len()==count{break;}
+                if !self.staged.contains_key(&slot){slots.push(slot);}
+            }
+        };
+        for &group in &staged{
+            if slots.len()==count{break;}
+            append(group,&mut slots);
+        }
+        let mut new_physical_blocks=0;
+        for group in 0..groups{
+            if slots.len()==count{break;}
+            if live.contains(&group) || staged.contains(&group){continue;}
+            if remaining.checked_sub(physical).is_none_or(|n|n<min_remaining_physical){break;}
+            remaining-=physical;
+            new_physical_blocks+=physical;
+            append(group,&mut slots);
+        }
+        if slots.len()!=count{return Err(Error::InvalidContext);}
+        if authority.current()?!=self.active_pin{self.fenced=true;return Err(Error::Authentication);}
+        Ok(AllocationPlan{slots,new_physical_blocks,remaining_physical_blocks:remaining})
+    }
+
+    /// Stage a new record in a verified free slot. Keep the current
+    /// generation intact even when encryption or either write fails.
+    /// No slot may be staged twice in a transaction. The authority must
+    /// hold the same exclusive maintenance lease throughout attach,
+    /// stage, flush and publication, not just during individual CAS.
+    pub fn stage(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->Result<RecordRef,Error>
+    {
+        self.stage_inner(authority,graph,key,context,plain,None)
+    }
+
+    fn stage_inner(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES],
+        pending:Option<&mut Vec<(u64,Block)>>)->Result<RecordRef,Error>{
+        let result=(|| {
+            self.check()?;
+            if pending.is_some() && self.geometry.layout()!=Layout::Packed{return Err(Error::InvalidContext);}
+            if authority.current()?!=self.active_pin || self.root_staged || graph.root()!=self.active || !key.matches_root(self.active)
+                || graph.is_occupied(context.physical)
+                || self.staged.contains_key(&context.physical)
+                || context.device!=self.active.device || context.key_epoch!=self.active.key_epoch
+                || self.active.generation.checked_add(1)!=Some(context.generation)
+            {return Err(Error::Authentication);}
+            let group=self.geometry.group(context.physical)?;
+            if self.geometry.layout()==Layout::Packed {
+                // Even a hole in a live group is unavailable: rewriting
+                // its shared sidecar could damage the committed generation.
+                for &slot in graph.references().keys(){
+                    if self.geometry.group(slot)?==group{return Err(Error::Authentication);}
+                }
+            }
+            self.enforce_floor(authority,graph,Some(group))?;
+            let bytes=block::seal_block(key,context,plain)?;
+            let record=RecordRef{physical:context.physical,logical:context.logical,
+                generation:context.generation,digest:digest(&bytes)};
+            self.stage_record_inner(context.physical,&bytes,pending)?;
+            self.staged.insert(context.physical,Child{kind:context.kind,owner:context.owner,record});
+            Ok(record)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Publish only a fully authenticated successor. Every previously
+    /// reachable record must be reused byte-for-byte and every newly
+    /// reachable record must have been staged by this transaction.
+    /// Reject orphan staged allocations. Use a fresh attach after every
+    /// publication or failure, with the current independent authority pin.
+    pub fn publish(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(|| {
+            self.check()?;
+            if expected!=self.active_pin || authority.current()?!=self.active_pin
+                || previous.root()!=self.active || self.root_staged {
+                return Err(Error::Authentication);
+            }
+            // Reverify current ownership at the publication boundary.
+            let fresh=self.verify_current(key,max_slots)?;
+            if fresh.references()!=previous.references(){return Err(Error::Authentication);}
+            let floor=self.enforce_floor(authority,&fresh,None)?;
+            let mut io=JournalStorage(&mut *self);
+            let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
+            journal.publish(expected,next,|io,root|{
+                let storage=&mut *io.0;
+                let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                if storage.geometry.capacity(&candidate)?.allocatable_physical_blocks<floor{
+                    return Err(Error::InvalidContext);
+                }
+                // The inode allocator high-water mark cannot move backwards.
+                // A deleted inode below it must not be reintroduced by a
+                // subsequent generation, even with a valid AEAD tag.
+                match (fresh.next_inode(),candidate.next_inode()) {
+                    (Some(old),Some(new)) if new>=old=>{
+                        if candidate.inodes().difference(fresh.inodes()).any(|&ino|ino<old){
+                            return Err(Error::Authentication);
+                        }
+                    },
+                    (None,None)=>{},
+                    _=>return Err(Error::Authentication),
+                }
+                let mut new_count=0usize;
+                for (&slot,child) in candidate.references() {
+                    if let Some(old)=fresh.references().get(&slot) {
+                        if old!=child {return Err(Error::Authentication);}
+                    } else {
+                        if storage.staged.get(&slot)!=Some(child) {
+                            return Err(Error::Authentication);
+                        }
+                        new_count+=1;
+                    }
+                }
+                if new_count!=storage.staged.len(){return Err(Error::Authentication);}
+                Ok(())
+            })
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn flush_records(&mut self)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if self.root_staged{return Err(Error::Authentication);}
+            // Packed sidecars are already held in memory. Batch their
+            // distinct logical blocks before the root durability barrier.
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(self.sidecars.len()).map_err(|_|Error::InvalidContext)?;
+            for (&group,sidecar) in &self.sidecars{
+                writes.push((self.geometry.sidecar(group)?,sidecar));
+            }
+            self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
+            for (location,_) in writes{self.device.invalidate_block(location);}
+            self.device.flush().map_err(|_|Error::Authentication)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    fn flush_root(&mut self)->Result<(),Error>{
+        self.check()?;
+        let result=self.device.flush().map_err(|_|Error::Authentication);
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+}
+
+// Keep raw root publication private: callers use Storage::publish,
+// which cannot replace authenticated graph validation with a no-op.
+struct JournalStorage<'a,'d,D>(&'a mut Storage<'d,D>);
+
+impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
+    fn flush_records(&mut self)->Result<(),Error>{self.0.flush_records()}
+    fn read_root(&mut self,slot:u8)->Result<[u8;block::ROOT_BYTES],Error>{
+        self.0.check()?;
+        if slot>1{return Err(Error::InvalidContext);}
+        root_bytes(&read_fresh(self.0.device,u64::from(slot))?)
+    }
+    fn write_root(&mut self,slot:u8,bytes:&[u8;block::ROOT_BYTES])->Result<(),Error>{
+        let result=(|| {
+            self.0.check()?;
+            if slot>1 || self.0.root_staged || u64::from(slot)==((self.0.active.generation-1)&1) {
+                return Err(Error::InvalidContext);
+            }
+            let root=RootCommitment::decode(bytes)?;
+            self.0.active.successor(root)?;
+            if root.geometry!=self.0.geometry.slots() || ((root.generation-1)&1)!=u64::from(slot) {
+                return Err(Error::InvalidContext);
+            }
+            self.0.device.write_block(u64::from(slot),&wrap_root(bytes))
+                .map_err(|_|Error::Authentication)?;
+            self.0.device.invalidate_block(u64::from(slot));
+            self.0.root_staged=true;
+            Ok(())
+        })();
+        if result.is_err(){self.0.fenced=true;}
+        result
+    }
+    fn flush_roots(&mut self)->Result<(),Error>{self.0.device.flush().map_err(|_|Error::Authentication)}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{block::Kind,encrypted_graph::{encode_node,encode_bitmap_leaf}};
+    use block_dev::{BlockError,MemBlockDevice};
+
+    const DEVICE:[u8;16]=[3;16];
+    const BINDING:[u8;32]=[4;32];
+
+    fn context(kind:Kind,slot:u64,generation:u64,owner:u64,logical:u64)->BlockContext{
+        BlockContext{device:DEVICE,key_epoch:1,generation,physical:slot,owner,logical,kind}
+    }
+
+    fn initial_record(device:&mut MemBlockDevice,key:&DataKey,c:BlockContext,
+        plain:&[u8;block::PLAINTEXT_BYTES])->RecordRef
+    {
+        let bytes=block::seal_block(key,c,plain).unwrap();
+        let start=Geometry::new(device.block_count()).unwrap().record_start(c.physical).unwrap();
+        let mut tail=[0;BLOCK_SIZE];
+        tail[..block::RECORD_BYTES-BLOCK_SIZE].copy_from_slice(&bytes[BLOCK_SIZE..]);
+        device.write_block(start,bytes[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+        device.write_block(start+1,&tail).unwrap();
+        RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+    }
+
+    fn fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(18);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(device.block_count()).unwrap().slots();
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry,1).unwrap();
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry,&[0b00011111,0]).unwrap();
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+        let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+            geometry,previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    struct Authority { pin:RootPin,fail:u8 }
+    impl RootAuthority for Authority {
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if old!=self.pin || self.fail==1{return Err(Error::Authentication);}
+            self.pin=next;
+            if self.fail==2{return Err(Error::Authentication);}
+            Ok(())
+        }
+    }
+
+    fn stage_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,
+        graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(authority,graph,key,context(Kind::Data,5,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],
+            old.geometry,2).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,6,2,0,0),&plain).unwrap();
+        // Exactly the new graph, including both reserved root slots.
+        let plain=encode_bitmap_leaf(0,old.geometry,&[0b11100011,0]).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,7,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    fn packed_fixture()->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        let mut device=MemBlockDevice::new(62);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::with_layout(62,Layout::Packed).unwrap();
+        let mut sidecar=[0;BLOCK_SIZE];
+        sidecar[..8].copy_from_slice(TAG_MAGIC);
+        let mut put=|c:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES]|{
+            let bytes=block::seal_block(&key,c,plain).unwrap();
+            let start=geometry.record_start(c.physical).unwrap();
+            let offset=TAG_HEADER+((c.physical-2)%RECORDS_PER_GROUP) as usize*TAG_BYTES;
+            sidecar[offset..offset+block::NONCE_END].copy_from_slice(&bytes[..block::NONCE_END]);
+            sidecar[offset+block::NONCE_END..offset+TAG_BYTES].copy_from_slice(&bytes[block::TAG_START..]);
+            device.write_block(start,bytes[block::NONCE_END..block::TAG_START].try_into().unwrap()).unwrap();
+            RecordRef{physical:c.physical,logical:c.logical,generation:c.generation,digest:digest(&bytes)}
+        };
+        let data=put(context(Kind::Data,4,1,7,0),&[42;4096]);
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],geometry.slots(),1).unwrap();
+        let tree=put(context(Kind::Tree,2,1,0,0),&plain);
+        let plain=encode_bitmap_leaf(0,geometry.slots(),&[31,0,0,0,0,0,0,0]).unwrap();
+        let bitmap=put(context(Kind::Bitmap,3,1,0,0),&plain);
+        drop(put);
+        device.write_block(geometry.sidecar(0).unwrap(),&sidecar).unwrap();
+        let root=RootCommitment{layout:Layout::Packed,profile:Profile::Graph,device:DEVICE,binding:BINDING,
+            key_epoch:1,generation:1,geometry:geometry.slots(),previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    fn packed_next<D:BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut Authority,
+        key:&DataKey,old:RootCommitment,graph:&VerifiedGraph,pin:RootPin)->RootCommitment
+    {
+        let data=storage.stage(authority,graph,key,context(Kind::Data,31,2,7,0),&[43;4096]).unwrap();
+        let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:data}],old.geometry,2).unwrap();
+        let tree=storage.stage(authority,graph,key,context(Kind::Tree,32,2,0,0),&plain).unwrap();
+        let plain=encode_bitmap_leaf(0,old.geometry,&[3,0,0,128,3,0,0,0]).unwrap();
+        let bitmap=storage.stage(authority,graph,key,context(Kind::Bitmap,33,2,0,0),&plain).unwrap();
+        RootCommitment{generation:2,previous:pin.digest,tree,bitmap,..old}
+    }
+
+    #[test]
+    fn packed_geometry_counts_groups_not_free_holes(){
+        for n in [0,2,30,31,33,61,u64::MAX]{
+            assert!(Geometry::with_layout(n,Layout::Packed).is_err());
+        }
+        let g=Geometry::with_layout(62,Layout::Packed).unwrap();
+        assert_eq!(g.slots(),60);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(30).unwrap(),30);
+        assert_eq!(g.sidecar(0).unwrap(),31);
+        assert_eq!(g.record_start(31).unwrap(),32);
+        assert_eq!(g.record_start(59).unwrap(),60);
+        assert_eq!(g.sidecar(1).unwrap(),61);
+        assert_eq!(g.physical_cost(0).unwrap(),0);
+        assert_eq!(g.physical_cost(1).unwrap(),30);
+        assert_eq!(g.physical_cost(29).unwrap(),30);
+        assert_eq!(g.physical_cost(30).unwrap(),60);
+        assert!(g.physical_cost(59).is_err());
+        let (mut device,key,_,pin)=packed_fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(graph.free_records(),55);
+            assert_eq!(g.available_records(&graph).unwrap(),29);
+            assert_eq!(g.capacity(&graph).unwrap(),Capacity{root_blocks:2,
+                live_records:3,occupied_physical_blocks:30,stranded_records:26,
+                allocatable_records:29,allocatable_physical_blocks:30});
+            // Hole 5 is logically free but shares a live sidecar.
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,1),&[9;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+    }
+
+    #[test]
+    fn packed_group_cut_and_authority_failure_preserve_live_sidecar(){
+        for (fail_at,authority_fail) in [(0,0),(1,0),(4,0),(5,0),(0,1),(0,2)]{
+            let (device,key,old,pin)=packed_fixture();
+            let original=device.clone();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:authority_fail};
+            {
+                let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                if fail_at==1{
+                    assert!(storage.stage(&mut authority,&graph,&key,
+                        context(Kind::Data,31,2,7,0),&[43;4096]).is_err());
+                }else{
+                    let next=packed_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                    let result=storage.publish(&mut authority,&key,&graph,pin,next,60);
+                    assert_eq!(result.is_ok(),fail_at==0 && authority_fail==0);
+                }
+            }
+            // Group 0, including its shared sidecar, was untouched.
+            assert_eq!(&cut.device.data()[2*BLOCK_SIZE..32*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..32*BLOCK_SIZE]);
+            let current=authority.pin;
+            let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(current.generation,if fail_at==0 && authority_fail!=1{2}else{1});
+            assert_eq!(graph.root().generation,current.generation);
+            assert_eq!(storage.geometry().available_records(&graph).unwrap(),29);
+        }
+    }
+
+    #[test]
+    fn packed_marker_layout_and_sidecar_corruption_fail_closed(){
+        let (device,key,old,pin)=packed_fixture();
+        for offset in [0,18]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            assert!(Storage::attach(&mut corrupt,pin).is_err());
+        }
+        for offset in [31*BLOCK_SIZE,31*BLOCK_SIZE+TAG_HEADER,32*BLOCK_SIZE-1,2*BLOCK_SIZE]{
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,60).is_err());
+        }
+        let next=RootCommitment{layout:Layout::Pairs,generation:2,previous:pin.digest,..old};
+        assert!(old.successor(next).is_err());
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(MAGIC);
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+    }
+
+    fn catalog_items(data:RecordRef,ino:u64,file_type:u8,size:u64)
+        ->alloc::vec::Vec<sosofs::encrypted_catalog::Item>
+    {
+        use sosofs::{encrypted_catalog::{Item,Value,DataRef},layout::{self,Key,InodePermissions}};
+        let perms=InodePermissions{uid:1000,gid:100,mode:0o640};
+        alloc::vec![
+            Item{key:Key::inode(1),value:Value::Inode{file_type:layout::FT_DIR,size:0,mtime:1,nlink:1,
+                permissions:InodePermissions{mode:0o755,..perms}}},
+            Item{key:Key{inode:1,kind:layout::KIND_DIRENT,offset:layout::name_hash(b"file")},
+                value:Value::Dirent{child:ino,name:b"file".to_vec()}},
+            Item{key:Key::inode(ino),value:Value::Inode{file_type,size,mtime:1,nlink:1,
+                permissions:perms}},
+            Item{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset:0},
+                value:Value::Extent(DataRef{slot:data.physical,generation:data.generation,
+                    digest:data.digest})},
+        ]
+    }
+
+    /// Build encrypted, AEAD-valid fixtures. Semantic failures cannot be
+    /// explained by an invalid tag or unauthenticated root pin.
+    fn catalog_fixture(variant:u8)->(MemBlockDevice,DataKey,RootCommitment,RootPin){
+        use sosofs::{encrypted_catalog as cat,layout::{self,Key}};
+        let mut device=MemBlockDevice::new(22);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(22).unwrap().slots();
+        let mut content=[0;4096];
+        content[..4].copy_from_slice(b"file");
+        if variant==3{content[4]=1;}
+        if variant==4{content[0]=0;}
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&content);
+        let mut items=catalog_items(data,7,if variant==4{layout::FT_SYMLINK}else{layout::FT_FILE},4);
+        if variant==2 {
+            if let cat::Value::Inode{nlink,..}=&mut items[2].value{*nlink=2;}
+        }
+        let left=initial_record(&mut device,&key,context(Kind::Tree,5,1,0,1),
+            &cat::encode_leaf(&items[..2],geometry,1).unwrap());
+        let right=initial_record(&mut device,&key,context(Kind::Tree,6,1,0,2),
+            &cat::encode_leaf(&items[2..],geometry,1).unwrap());
+        let children=[
+            cat::BranchChild{upper:if variant==1{Key::inode(2)}else{items[1].key},
+                logical:1,record:cat::DataRef{slot:left.physical,generation:1,digest:left.digest}},
+            cat::BranchChild{upper:items[3].key,logical:2,
+                record:cat::DataRef{slot:right.physical,generation:1,digest:right.digest}},
+        ];
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),
+            &cat::encode_root_branch(1,&children,geometry,1,if variant==5{7}else{10}).unwrap());
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),
+            &encode_bitmap_leaf(0,geometry,&[127,0]).unwrap());
+        let root=RootCommitment{layout:Layout::Pairs,profile:if variant==6{Profile::Graph}else{Profile::Catalog},
+            device:DEVICE,binding:BINDING,key_epoch:1,generation:1,geometry,
+            previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        (device,key,root,pin)
+    }
+
+    #[test]
+    fn catalog_verifier_requires_bplus_bounds_namespace_data_padding_and_profile(){
+        for variant in 0..=6{
+            let (mut device,key,_,pin)=catalog_fixture(variant);
+            let mut authority=Authority{pin,fail:0};
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let result=storage.verify_current(&key,12);
+            if variant==0 {
+                let graph=result.unwrap();
+                assert_eq!(graph.next_inode(),Some(10));
+                assert_eq!(graph.occupied_slots(),7);
+            }else{
+                assert!(result.is_err(),"invalid catalog variant {}",variant);
+            }
+        }
+        let (mut device,_,_,pin)=catalog_fixture(0);
+        // Even a valid catalog pin cannot be used with a reference-only
+        // physical marker, and vice versa.
+        device.data_mut()[..8].copy_from_slice(MAGIC);
+        assert!(Storage::attach(&mut device,pin).is_err());
+    }
+
+    struct FreshAuthority {
+        request:GenesisRequest,
+        current:Option<RootPin>,
+        authorized:bool,
+        fail:u8,
+    }
+    impl RootAuthority for FreshAuthority{
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        fn current(&mut self)->Result<RootPin,Error>{self.current.ok_or(Error::Authentication)}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if self.current!=Some(old){return Err(Error::Authentication);}
+            self.current=Some(next);
+            Ok(())
+        }
+    }
+    impl GenesisAuthority for FreshAuthority{
+        fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+        fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
+            if self.request!=request || !self.authorized || self.current.is_some(){
+                return Err(Error::Authentication);
+            }
+            Ok(())
+        }
+        fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>{
+            self.authorize_empty(request)?;
+            if self.fail==1{return Err(Error::Authentication);}
+            self.current=Some(pin);
+            self.authorized=false;
+            if self.fail==2{return Err(Error::Authentication);}
+            Ok(())
+        }
+    }
+    fn genesis_fixture(layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let physical_blocks=match layout{Layout::Pairs=>18,Layout::Packed=>62};
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks};
+        (MemBlockDevice::new(physical_blocks),DataKey::generate(DEVICE,BINDING,1).unwrap(),
+            FreshAuthority{request,current:None,authorized:true,fail:0})
+    }
+    fn root_permissions()->layout::InodePermissions{
+        layout::InodePermissions{uid:0,gid:0,mode:0o755}
+    }
+
+    /// Sparse test device: exercise a large geometry without allocating
+    /// hundreds of MiB just to hold the unused zero blocks.
+    struct SparseTestDevice{
+        blocks:u64,
+        written:BTreeMap<u64,Block>,
+    }
+    impl BlockDevice for SparseTestDevice{
+        fn block_count(&self)->u64{self.blocks}
+        fn read_block(&mut self,block:u64,buf:&mut Block)->Result<(),BlockError>{
+            if block>=self.blocks{return Err(BlockError::OutOfRange);}
+            if let Some(b)=self.written.get(&block){*buf=*b;}else{buf.fill(0);}
+            Ok(())
+        }
+        fn write_block(&mut self,block:u64,buf:&Block)->Result<(),BlockError>{
+            if block>=self.blocks{return Err(BlockError::OutOfRange);}
+            self.written.insert(block,*buf);
+            Ok(())
+        }
+        fn flush(&mut self)->Result<(),BlockError>{Ok(())}
+    }
+
+    #[test]
+    fn catalog_multileaf_bitmap_genesis_and_write_cross_previous_geometry_limit(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let leaf=encrypted_graph::BITS_PER_LEAF;
+            let blocks=match layout{
+                Layout::Pairs=>2+2*(leaf-1),
+                Layout::Packed=>2+GROUP_BLOCKS*(leaf-1).div_ceil(RECORDS_PER_GROUP),
+            };
+            let geometry=Geometry::with_layout(blocks,layout).unwrap();
+            assert!(geometry.slots()>leaf);
+            let mut device=SparseTestDevice{blocks,written:BTreeMap::new()};
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,
+                geometry.slots(),root_permissions()).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,geometry.slots()).unwrap();
+            assert_eq!(graph.occupied_slots(),6); // two root slots, tree, two bitmap leaves, bitmap root
+            assert_eq!(graph.references().values().filter(|c|c.kind==block::Kind::Bitmap).count(),3);
+            let retained_leaf=graph.references().values().find(|c|
+                c.kind==block::Kind::Bitmap && c.record.logical==2).unwrap().record;
+            let (ino,next)=storage.create_catalog_file(&mut authority,&key,1,"large-volume",
+                root_permissions(),1,b"content",geometry.slots(),0).unwrap();
+            assert_eq!(next.generation,pin.generation+1);
+            drop(storage);
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,geometry.slots()).unwrap();
+            assert_eq!(graph.occupied_slots(),7);
+            assert_eq!(graph.next_inode(),Some(3));
+            let mut out=[0;7];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),7);
+            assert_eq!(&out,b"content");
+            let second_leaf=graph.references().values().find(|c|
+                c.kind==block::Kind::Bitmap && c.record.logical==2).unwrap().record;
+            assert_eq!(second_leaf,retained_leaf);
+            drop(storage);
+            // A corrupt second bitmap leaf must not be silently ignored.
+            let physical=geometry.record_start(second_leaf.physical).unwrap();
+            device.written.get_mut(&physical).unwrap()[0]^=1;
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            assert!(storage.verify_current(&key,geometry.slots()).is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_genesis_requires_blank_media_and_consumes_independent_authorization(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            assert_eq!(authority.current().unwrap(),pin);
+            assert!(!authority.authorized);
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            assert_eq!(graph.root().profile,Profile::Catalog);
+            assert_eq!(graph.root().layout,layout);
+            assert_eq!(graph.next_inode(),Some(2));
+            assert_eq!(graph.occupied_slots(),4);
+            let root=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(1))
+                .unwrap().unwrap();
+            assert!(matches!(root.value,Value::Inode{file_type:layout::FT_DIR,..}));
+            drop(storage);
+            let original=device.clone();
+            assert!(provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).is_err());
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
+    fn catalog_genesis_never_overwrites_nonzero_or_unauthorized_media(){
+        for variant in 0..5{
+            let (mut device,key,mut authority)=genesis_fixture(Layout::Pairs);
+            let mut request=authority.request;
+            let mut perms=root_permissions();
+            match variant{
+                0=>device.data_mut()[17*BLOCK_SIZE+5]=1,
+                1=>device.data_mut()[..8].copy_from_slice(b"SOSOFS12"),
+                2=>authority.authorized=false,
+                3=>request.binding=[9;32],
+                _=>perms.uid=u32::MAX,
+            }
+            let original=device.clone();
+            assert!(provision_empty_catalog(&mut device,&mut authority,&key,request,60,perms).is_err());
+            assert_eq!(device.data(),original.data());
+            assert!(authority.current.is_none());
+        }
+    }
+
+    #[test]
+    fn catalog_genesis_cut_or_ambiguous_authority_never_implicitly_reinitializes(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let root_write=match layout{Layout::Pairs=>6,Layout::Packed=>5};
+            for (fail_at,authority_fail) in [(1,0),(2,0),(root_write,0),(0,1),(0,2)]{
+                let (device,key,mut authority)=genesis_fixture(layout);
+                let mut cut=CutDevice{device,fail_at,writes:0};
+                authority.fail=authority_fail;
+                let request=authority.request;
+                assert!(provision_empty_catalog(&mut cut,&mut authority,&key,request,60,root_permissions()).is_err());
+                if authority_fail==2{
+                    let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    assert_eq!(storage.verify_current(&key,60).unwrap().next_inode(),Some(2));
+                }else{
+                    assert!(authority.current.is_none());
+                    assert!(Storage::attach_current(&mut cut,&mut authority).is_err());
+                }
+                let original=cut.device.clone();
+                assert!(provision_empty_catalog(&mut cut,&mut authority,&key,request,60,root_permissions()).is_err());
+                assert_eq!(cut.device.data(),original.data());
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_namespace_transactions_move_link_and_unlink_without_reusing_inode(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>122};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let limit=Geometry::with_layout(blocks,layout).unwrap().slots();
+            provision_empty_catalog(&mut device,&mut authority,&key,request,limit,root_permissions()).unwrap();
+            let dir={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_directory(&mut authority,&key,1,"dir",root_permissions(),1,limit,0).unwrap().0
+            };
+            let ino={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_file(&mut authority,&key,dir,"file",root_permissions(),2,b"data",limit,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.link_catalog_file(&mut authority,&key,ino,1,"alias",3,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.rename_catalog_entry(&mut authority,&key,dir,"file",1,"moved",4,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.unlink_catalog_entry(&mut authority,&key,1,"dir",5,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.unlink_catalog_entry(&mut authority,&key,1,"moved",6,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let g=s.verify_current(&key,limit).unwrap();
+                let item=s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(ino)).unwrap().unwrap();
+                assert!(matches!(item.value,Value::Inode{nlink:1,..}));
+                assert!(s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(dir)).unwrap().is_none());
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut authority,&g,&key,ino,0,&mut out).unwrap(),4);
+                assert_eq!(&out,b"data");
+                s.unlink_catalog_entry(&mut authority,&key,1,"alias",7,limit,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let g=s.verify_current(&key,limit).unwrap();
+                assert_eq!(g.next_inode(),Some(4));
+                assert!(s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(ino)).unwrap().is_none());
+                assert_eq!(g.occupied_slots(),4);
+                assert_eq!(s.create_catalog_file(&mut authority,&key,1,"new",root_permissions(),
+                    8,b"",limit,0).unwrap().0,4);
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_namespace_rejects_nonempty_directory_cycle_and_destination_overwrite_before_io(){
+        let mut device=MemBlockDevice::new(98);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:98};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,50,root_permissions()).unwrap();
+        let dir={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"dir",root_permissions(),1,50,0).unwrap().0
+        };
+        let child={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,dir,"child",root_permissions(),1,50,0).unwrap().0
+        };
+        for variant in 0..4{
+            let original=device.clone();
+            let pin=authority.current().unwrap();
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let result=match variant{
+                    0=>s.unlink_catalog_entry(&mut authority,&key,1,"dir",2,50,0),
+                    1=>s.rename_catalog_entry(&mut authority,&key,1,"dir",child,"cycle",2,50,0),
+                    2=>s.rename_catalog_entry(&mut authority,&key,dir,"child",1,"dir",2,50,0),
+                    _=>s.link_catalog_file(&mut authority,&key,dir,1,"alias",2,50,0),
+                };
+                assert!(result.is_err());
+            }
+            assert_eq!(authority.current().unwrap(),pin);
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
+    fn catalog_offline_create_reopen_replace_truncate_and_recover(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let initial=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            let data=[41u8;5000];
+            let ino;
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let (created,pin)=storage.create_catalog_file(&mut authority,&key,1,"file",
+                    root_permissions(),1,&data,60,0).unwrap();
+                ino=created;
+                assert_eq!(ino,2);
+                assert_eq!(pin.generation,initial.generation+1);
+            }
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                assert_eq!(graph.next_inode(),Some(3));
+                let mut out=[0u8;5001];
+                assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),5000);
+                assert_eq!(&out[..5000],&data);
+                assert_eq!(out[5000],0);
+                storage.replace_catalog_file(&mut authority,&key,ino,2,b"new",60,0).unwrap();
+            }
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                let mut out=[0;8];
+                assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),3);
+                assert_eq!(&out,b"new\0\0\0\0\0");
+                storage.replace_catalog_file(&mut authority,&key,ino,3,b"",60,0).unwrap();
+            }
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,60).unwrap();
+            let mut out=[99;8];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),0);
+            assert_eq!(out,[0;8]);
+            assert_eq!(graph.next_inode(),Some(3));
+        }
+    }
+
+    #[test]
+    fn catalog_offline_file_write_cuts_and_ambiguous_cas_preserve_authoritative_generation(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let last_write=match layout{Layout::Pairs=>7,Layout::Packed=>5};
+            for (cut_at,authority_fail) in [(1,0),(2,0),(last_write-1,0),(last_write,0),(0,1),(0,2)]{
+                let (mut device,key,mut genesis)=genesis_fixture(layout);
+                let request=genesis.request;
+                let pin=provision_empty_catalog(&mut device,&mut genesis,&key,request,60,root_permissions()).unwrap();
+                let original=device.clone();
+                let mut cut=CutDevice{device,fail_at:cut_at,writes:0};
+                let mut authority=Authority{pin,fail:authority_fail};
+                {
+                    let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    assert!(storage.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),
+                        1,b"data",60,0).is_err());
+                }
+                let committed=cut_at==0 && authority_fail==2;
+                assert_eq!(authority.pin.generation,if committed{2}else{1});
+                // Active genesis root and occupied data blocks are untouched.
+                let old_end=match layout{Layout::Pairs=>6,Layout::Packed=>32};
+                assert_eq!(&cut.device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
+                assert_eq!(&cut.device.data()[2*BLOCK_SIZE..old_end*BLOCK_SIZE],
+                    &original.data()[2*BLOCK_SIZE..old_end*BLOCK_SIZE]);
+                let mut storage=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,60).unwrap();
+                assert_eq!(graph.next_inode(),Some(if committed{3}else{2}));
+                let item=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(2)).unwrap();
+                assert_eq!(item.is_some(),committed);
+                if committed{
+                    let mut out=[0;4];
+                    assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,2,0,&mut out).unwrap(),4);
+                    assert_eq!(&out,b"data");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_offline_writer_rejects_insufficient_physical_space_before_writes(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let pin=provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+            let original=device.clone();
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                assert!(storage.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),
+                    0,b"x",60,request.physical_blocks).is_err());
+            }
+            assert_eq!(authority.current().unwrap(),pin);
+            assert_eq!(device.data(),original.data());
+        }
+    }
+
+    #[test]
+    fn packed_allocator_charges_staged_group_once_and_excludes_live_group_holes(){
+        let (mut device,key,mut authority)=genesis_fixture(Layout::Packed);
+        let request=authority.request;
+        provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,60).unwrap();
+        let plan=storage.plan_free_records(&mut authority,&graph,1,0).unwrap();
+        assert_eq!(plan.slots,alloc::vec![31]);
+        assert_eq!(plan.new_physical_blocks,30);
+        assert!(storage.plan_free_records(&mut authority,&graph,1,1).is_err());
+        assert!(storage.plan_free_records(&mut authority,&graph,30,0).is_err());
+        storage.stage(&mut authority,&graph,&key,context(Kind::Data,31,2,2,0),&[0;4096]).unwrap();
+        let rest=storage.plan_free_records(&mut authority,&graph,28,0).unwrap();
+        assert_eq!(rest.slots.first(),Some(&32));
+        assert_eq!(rest.slots.last(),Some(&59));
+        assert_eq!(rest.new_physical_blocks,0);
+        assert_eq!(rest.remaining_physical_blocks,0);
+    }
+
+    #[test]
+    fn catalog_offline_writer_rebuilds_multilevel_metadata_and_preserves_other_file(){
+        let mut device=MemBlockDevice::new(98);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:98};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,50,root_permissions()).unwrap();
+        let mut data=alloc::vec![17u8;14*4096];
+        data[4096]=42;
+        let ino;
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            ino=storage.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,50,0).unwrap().0;
+        }
+        let other;
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            other=storage.create_catalog_file(&mut authority,&key,1,"other",root_permissions(),1,b"keep",50,0).unwrap().0;
+        }
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,50).unwrap();
+            let mut out=[0;3];
+            assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,ino,4095,&mut out).unwrap(),3);
+            assert_eq!(out,[17,42,17]);
+            storage.replace_catalog_file(&mut authority,&key,ino,2,b"short",50,0).unwrap();
+        }
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,50).unwrap();
+        let mut out=[0;4];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,other,0,&mut out).unwrap(),4);
+        assert_eq!(&out,b"keep");
+        assert_eq!(graph.next_inode(),Some(4));
+    }
+
+    #[test]
+    fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,80,root_permissions()).unwrap();
+        let dir={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"scope",
+                layout::InodePermissions{uid:1000,gid:100,mode:0o750},1,80,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,dir,"visible",
+                layout::InodePermissions{uid:1000,gid:100,mode:0o640},2,b"data",80,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"outside",root_permissions(),3,b"secret",80,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let id=Identity{uid:1001,gid:200,groups:&[100]};
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,dir,80).unwrap();
+            let mut out=[9;8];
+            assert_eq!(view.read("/visible",0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"data\0\0\0\0");
+            assert_eq!(view.list("/",1).unwrap(),alloc::vec![alloc::string::String::from("visible")]);
+            assert_eq!(view.list("/",0),Err(ViewError::Limit));
+            assert_eq!(view.read("/outside",0,&mut out),Err(ViewError::NotFound));
+            assert_eq!(out,[0;8]);
+            assert_eq!(view.read("/../outside",0,&mut out),Err(ViewError::InvalidPath));
+            assert_eq!(view.stat("//visible"),Err(ViewError::InvalidPath));
+        }
+        for uid in [0,1002]{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let id=Identity{uid,gid:200,groups:&[]};
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,dir,80).unwrap();
+            let mut out=[9;8];
+            assert_eq!(view.read("/visible",0,&mut out),Err(ViewError::Denied));
+            assert_eq!(out,[0;8]);
+            assert_eq!(view.list("/",4),Err(ViewError::Denied));
+        }
+    }
+
+    #[test]
+    fn catalog_read_mount_routes_nested_scopes_without_falling_back(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(258);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:258};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,130,root_permissions()).unwrap();
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let dirs=[
+            (1,"container"),(1,"data"),(1,"cache"),(2,"mnt"),(3,"nested"),
+        ];
+        for (i,(parent,name)) in dirs.into_iter().enumerate(){
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            assert_eq!(s.create_catalog_directory(&mut authority,&key,parent,name,p,1,130,0).unwrap().0,
+                i as u64+2);
+        }
+        for (parent,name,content,mode) in [
+            (5,"file",b"hidden".as_slice(),0o644),
+            (5,"old-only",b"old".as_slice(),0o644),
+            (3,"file",b"mounted".as_slice(),0o644),
+            (4,"file",b"nested".as_slice(),0o644),
+            (3,"protected",b"secret".as_slice(),0o600),
+            (5,"protected",b"fallback".as_slice(),0o644),
+        ]{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,parent,name,layout::InodePermissions{mode,..p},
+                2,content,130,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let mut view=ReadView::open(&mut s,&mut authority,&key,id,2,130).unwrap();
+        let mut out=[0;16];
+        assert_eq!(view.read("/mnt/file",0,&mut out).unwrap(),6);
+        assert_eq!(&out[..6],b"hidden");
+        view.mount_directory("/mnt",3).unwrap();
+        view.mount_directory("/mnt/nested",4).unwrap();
+        assert_eq!(view.mount_directory("/mnt",4),Err(ViewError::InvalidPath));
+        assert_eq!(view.mount_directory("/missing",4),Err(ViewError::NotFound));
+        assert_eq!(view.read("/mnt/file",0,&mut out).unwrap(),7);
+        assert_eq!(&out[..7],b"mounted");
+        assert_eq!(view.read("/mnt/nested/file",0,&mut out).unwrap(),6);
+        assert_eq!(&out[..6],b"nested");
+        assert_eq!(view.read("/mnt/old-only",0,&mut out),Err(ViewError::NotFound));
+        assert_eq!(out,[0;16]);
+        assert_eq!(view.read("/mnt/protected",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        assert_eq!(view.list("/mnt",4).unwrap(),alloc::vec![
+            alloc::string::String::from("file"),alloc::string::String::from("nested"),
+            alloc::string::String::from("protected")]);
+        assert_eq!(view.read("/mnt/nested/../file",0,&mut out),Err(ViewError::InvalidPath));
+    }
+
+    fn namespace_fixture(id:u8,layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let blocks=match layout{Layout::Pairs=>98,Layout::Packed=>242};
+        let request=GenesisRequest{device:[id;16],binding:[id+16;32],key_epoch:1,
+            layout,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,256,root_permissions()).unwrap();
+        (device,key,authority)
+    }
+
+    struct Revocable<'a>{inner:FreshAuthority,revoked:&'a core::cell::Cell<bool>}
+    impl RootAuthority for Revocable<'_>{
+        fn current(&mut self)->Result<RootPin,Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.current()
+        }
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.compare_exchange(old,next)
+        }
+        fn physical_floor(&mut self,r:RootCommitment,b:u64)->Result<u64,Error>{
+            if self.revoked.get(){return Err(Error::Authentication);}
+            self.inner.physical_floor(r,b)
+        }
+    }
+
+    #[test]
+    fn catalog_multi_volume_namespace_routes_nested_mounts_and_fences_revocation(){
+        use super::read_view::{ReadView,ViewError,namespace::Namespace};
+        use sosofs::permissions::Identity;
+        let (mut base,base_key,mut base_auth)=namespace_fixture(1,Layout::Pairs);
+        let (mut data,data_key,mut data_auth)=namespace_fixture(2,Layout::Packed);
+        let (mut cache,cache_key,mut cache_auth)=namespace_fixture(3,Layout::Pairs);
+        let (mut denied,denied_key,mut denied_auth)=namespace_fixture(4,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let mountpoint={
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"data",p,1,256,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,mountpoint,"covered",p,1,b"hidden",256,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_file(&mut base_auth,&base_key,1,"data2",p,1,b"sibling",256,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"denied",
+                layout::InodePermissions{mode:0o700,..p},1,256,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+            s.create_catalog_directory(&mut data_auth,&data_key,1,"cache",p,1,256,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+            s.create_catalog_file(&mut data_auth,&data_key,1,"file",p,1,b"data",256,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
+            s.create_catalog_file(&mut cache_auth,&cache_key,1,"file",p,1,b"cache",256,0).unwrap();
+        }
+        let revoked=core::cell::Cell::new(false);
+        let mut cache_auth=Revocable{inner:cache_auth,revoked:&revoked};
+        let mut bs=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+        let mut ds=Storage::attach_current(&mut data,&mut data_auth).unwrap();
+        let mut cs=Storage::attach_current(&mut cache,&mut cache_auth).unwrap();
+        let mut xs=Storage::attach_current(&mut denied,&mut denied_auth).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,256).unwrap();
+        let mut namespace=Namespace::new(root).unwrap();
+        let mut out=[9;16];
+        assert_eq!(namespace.read("/data2",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        let bad=ReadView::open(&mut xs,&mut denied_auth,&denied_key,id,1,256).unwrap();
+        assert_eq!(namespace.mount("/denied",bad),Err(ViewError::Denied));
+        let v=ReadView::open(&mut ds,&mut data_auth,&data_key,id,1,256).unwrap();
+        namespace.mount("/data",v).unwrap();
+        let v=ReadView::open(&mut cs,&mut cache_auth,&cache_key,id,1,256).unwrap();
+        namespace.mount("/data/cache",v).unwrap();
+        namespace.seal().unwrap();
+        assert_eq!(namespace.read("/data/file",0,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"data");
+        assert_eq!(namespace.read("/data/cache/file",0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"cache");
+        assert_eq!(namespace.read("/data2",0,&mut out).unwrap(),7);
+        assert_eq!(&out[..7],b"sibling");
+        assert_eq!(namespace.read("/data/covered",0,&mut out),Err(ViewError::NotFound));
+        assert_eq!(out,[0;16]);
+        assert_eq!(namespace.read("/data/../data2",0,&mut out),Err(ViewError::InvalidPath));
+        assert_eq!(namespace.list("/data",2).unwrap(),alloc::vec![
+            alloc::string::String::from("cache"),alloc::string::String::from("file")]);
+        revoked.set(true);
+        assert!(matches!(namespace.read("/data2",0,&mut out),Err(ViewError::Storage(_))));
+        assert_eq!(out,[0;16]);
+        revoked.set(false);
+        assert!(matches!(namespace.stat("/"),Err(ViewError::Storage(_))));
+    }
+
+    #[test]
+    fn catalog_multi_volume_layers_merge_names_and_never_bypass_shadowing_or_dac(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,base_key,mut base_auth)=namespace_fixture(5,Layout::Pairs);
+        let (mut upper,upper_key,mut upper_auth)=namespace_fixture(6,Layout::Pairs);
+        let (mut lower,lower_key,mut lower_auth)=namespace_fixture(7,Layout::Packed);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+            s.create_catalog_directory(&mut base_auth,&base_key,1,"layers",p,1,256,0).unwrap();
+        }
+        let ud={
+            let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+            s.create_catalog_directory(&mut upper_auth,&upper_key,1,"dir",p,1,256,0).unwrap().0
+        };
+        let ld={
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"dir",p,1,256,0).unwrap().0
+        };
+        let blocked={
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_directory(&mut lower_auth,&lower_key,1,"blocked",p,1,256,0).unwrap().0
+        };
+        for (parent,name,content,mode) in [
+            (1,"same",b"upper".as_slice(),0o644),
+            (1,"secret",b"private".as_slice(),0o600),
+            (1,"blocked",b"file".as_slice(),0o644),
+            (ud,"a",b"A".as_slice(),0o644),
+        ]{
+            let mut s=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+            s.create_catalog_file(&mut upper_auth,&upper_key,parent,name,
+                layout::InodePermissions{mode,..p},1,content,256,0).unwrap();
+        }
+        for (parent,name,content) in [
+            (1,"same",b"lower".as_slice()),(1,"secret",b"public".as_slice()),
+            (1,"lower-only",b"only".as_slice()),(ld,"b",b"B".as_slice()),
+            (blocked,"child",b"hidden".as_slice()),
+        ]{
+            let mut s=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+            s.create_catalog_file(&mut lower_auth,&lower_key,parent,name,
+                layout::InodePermissions{mode:0o644,..p},1,content,256,0).unwrap();
+        }
+        let mut bs=Storage::attach_current(&mut base,&mut base_auth).unwrap();
+        let mut us=Storage::attach_current(&mut upper,&mut upper_auth).unwrap();
+        let mut ls=Storage::attach_current(&mut lower,&mut lower_auth).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let root=ReadView::open(&mut bs,&mut base_auth,&base_key,id,1,256).unwrap();
+        let up=ReadView::open(&mut us,&mut upper_auth,&upper_key,id,1,256).unwrap();
+        let low=ReadView::open(&mut ls,&mut lower_auth,&lower_key,id,1,256).unwrap();
+        let mut layers=Layers::new(up).unwrap();
+        layers.add_lower(low).unwrap();
+        let mut ns=Namespace::new(root).unwrap();
+        ns.mount_layers("/layers",layers).unwrap();
+        ns.seal().unwrap();
+        let mut out=[0;16];
+        assert_eq!(ns.read("/layers/same",0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"upper");
+        assert_eq!(ns.read("/layers/lower-only",0,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"only");
+        assert_eq!(ns.read("/layers/secret",0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;16]);
+        assert_eq!(ns.read("/layers/blocked/child",0,&mut out),Err(ViewError::NotDirectory));
+        assert_eq!(out,[0;16]);
+        assert_eq!(ns.list("/layers/dir",2).unwrap(),alloc::vec![
+            alloc::string::String::from("a"),alloc::string::String::from("b")]);
+        assert_eq!(ns.list("/layers/dir",1),Err(ViewError::Limit));
+        assert_eq!(ns.read("/layers/dir/b",0,&mut out).unwrap(),1);
+        assert_eq!(out[0],b'B');
+        use super::read_view::namespace::handles::{Table,TaskOwner,Kind,HandleError};
+        let owner=TaskOwner{pid:1,space:2};
+        let mut table=Table::new(ns,owner,8).unwrap();
+        let upper=table.open(owner,"/layers/same",Kind::File).unwrap();
+        let lower=table.open(owner,"/layers/lower-only",Kind::File).unwrap();
+        assert_eq!(table.read(owner,upper,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"upper");
+        assert_eq!(table.read(owner,lower,&mut out).unwrap(),4);
+        assert_eq!(&out[..4],b"only");
+        assert!(matches!(table.open(owner,"/layers/secret",Kind::File),Err(HandleError::View(ViewError::Denied))));
+        let merged=table.open(owner,"/layers/dir",Kind::Directory).unwrap();
+        let b=table.open_at(owner,merged,"b",Kind::File).unwrap();
+        assert_eq!(table.read(owner,b,&mut out).unwrap(),1);assert_eq!(out[0],b'B');
+        assert!(table.open_at(owner,merged,"../same",Kind::File).is_err());
+    }
+
+    #[test]
+    fn catalog_descriptor_table_enforces_owner_cursor_scope_and_revocation(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=namespace_fixture(8,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let scope={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_directory(&mut authority,&key,1,"scope",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,scope,"file",p,2,b"abcdef",128,0).unwrap();
+        }
+        let revoked=core::cell::Cell::new(false);
+        let mut authority=Revocable{inner:authority,revoked:&revoked};
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[]};
+        let owner=TaskOwner{pid:42,space:99};
+        let wrong=TaskOwner{pid:43,..owner};
+        let old_space=TaskOwner{space:98,..owner};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,scope,128).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let mut table=Table::new(ns,owner,2).unwrap();
+        table.validate_identity(owner,id).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        let file=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_eq!(table.open(owner,"/file",Kind::File),Err(HandleError::Limit));
+        let mut out=[9;2];
+        assert_eq!(table.read(wrong,file,&mut out),Err(HandleError::Owner));
+        assert_eq!(out,[0;2]);
+        assert_eq!(table.read(old_space,file,&mut out),Err(HandleError::Owner));
+        assert_eq!(table.read(owner,dir,&mut out),Err(HandleError::WrongKind));
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),2);
+        assert_eq!(&out,b"ab");
+        assert_eq!(table.pread(owner,file,4,&mut out).unwrap(),2);
+        assert_eq!(&out,b"ef");
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),2);
+        assert_eq!(&out,b"cd");
+        assert_eq!(table.seek(owner,file,u64::MAX).unwrap(),u64::MAX);
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),0);
+        assert_eq!(out,[0;2]);
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        assert_eq!(table.read_dir(owner,dir).unwrap(),None);
+        table.rewind_dir(owner,dir).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        assert_eq!(table.close(wrong,file),Err(HandleError::Owner));
+        table.close(owner,file).unwrap();
+        assert_eq!(table.open_at(owner,dir,"../file",Kind::File),
+            Err(HandleError::View(ViewError::InvalidPath)));
+        let reopened=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_ne!(file,reopened);
+        assert_eq!(table.read(owner,file,&mut out),Err(HandleError::InvalidHandle));
+        let mut forged=reopened;forged.session[0]^=1;
+        assert_eq!(table.read(owner,forged,&mut out),Err(HandleError::InvalidHandle));
+        revoked.set(true);
+        assert!(matches!(table.read(owner,reopened,&mut out),Err(HandleError::View(ViewError::Storage(_)))));
+        assert_eq!(out,[0;2]);
+        revoked.set(false);
+        assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
+    }
+
+    #[test]
+    fn catalog_descriptor_credentials_change_invalidates_open_handles(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=namespace_fixture(9,Layout::Pairs);
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:1001,gid:200,groups:&[100]};
+        let owner=TaskOwner{pid:1,space:2};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,128).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let mut table=Table::new(ns,owner,4).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        let reordered=Identity{groups:&[100,100],..id};
+        table.validate_identity(owner,reordered).unwrap();
+        assert_eq!(table.validate_identity(owner,Identity{groups:&[],..id}),
+            Err(HandleError::View(ViewError::Denied)));
+        assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
+    }
+
+    #[test]
+    fn catalog_overlay_copy_up_whiteouts_and_rename_are_durable_and_lower_is_immutable(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,bk,mut ba)=namespace_fixture(10,Layout::Pairs);
+        let (mut upper,uk,mut ua)=namespace_fixture(11,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(12,Layout::Packed);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let file=layout::InodePermissions{mode:0o640,..p};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut ba).unwrap();
+            s.create_catalog_directory(&mut ba,&bk,1,"overlay",p,1,128,0).unwrap();
+        }
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        for (name,content) in [("copy",b"old".as_slice()),("delete",b"lower".as_slice()),
+            ("rename",b"rename".as_slice()),("visible",b"visible".as_slice())]{
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,name,file,1,content,256,0).unwrap();
+        }
+        let lower_original=lower.clone();
+        let lower_pin=la.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/copy",None,Some(b"new"),2,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_replace_upper(&mut ua,&uk,&mut lv,id,scope,"/copy",b"updated",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rename_upper(&mut ua,&uk,&mut lv,id,scope,"/copy","/moved",4,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/delete",5,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/rename",Some("/renamed"),None,6,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/moved",7,128,0).unwrap();
+            }
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+            let mut layers=Layers::new(uv).unwrap();
+            layers.add_lower(lv).unwrap();
+            let mut bs=Storage::attach_current(&mut base,&mut ba).unwrap();
+            let bv=ReadView::open(&mut bs,&mut ba,&bk,id,1,128).unwrap();
+            let mut ns=Namespace::new(bv).unwrap();
+            ns.mount_layers("/overlay",layers).unwrap();
+            ns.seal().unwrap();
+            let mut out=[9;16];
+            for name in ["copy","delete","rename","moved"]{
+                let path=alloc::format!("/overlay/{name}");
+                assert_eq!(ns.read(&path,0,&mut out),Err(ViewError::NotFound));
+                assert_eq!(out,[0;16]);
+            }
+            assert_eq!(ns.read("/overlay/renamed",0,&mut out).unwrap(),6);
+            assert_eq!(&out[..6],b"rename");
+            assert_eq!(ns.list("/overlay",2).unwrap(),alloc::vec![
+                alloc::string::String::from("renamed"),alloc::string::String::from("visible")]);
+        }
+        assert_eq!(lower.data(),lower_original.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+        // Recreate an explicitly hidden name in one transaction.
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_file(&mut ua,&uk,scope,"copy",file,8,b"restored",128,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+        let mut out=[0;8];
+        assert_eq!(uv.read("/copy",0,&mut out).unwrap(),8);
+        assert_eq!(&out,b"restored");
+    }
+
+    #[test]
+    fn catalog_overlay_lower_rename_cut_and_ambiguous_cas_never_publish_half_operation(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut upper,uk,mut ua)=namespace_fixture(13,layout);
+            let (mut lower,lk,mut la)=namespace_fixture(14,Layout::Pairs);
+            let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+            let scope={
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,256,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+                s.create_catalog_file(&mut la,&lk,1,"old",p,1,b"data",256,0).unwrap();
+            }
+            let pin=ua.current().unwrap();
+            let id=Identity{uid:1000,gid:100,groups:&[]};
+            for (cut_at,fail) in [(1,0),(2,0),(0,1),(0,2)]{
+                let mut cut=CutDevice{device:upper.clone(),fail_at:cut_at,writes:0};
+                let mut auth=Authority{pin,fail};
+                {
+                    let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+                    let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+                    let mut s=Storage::attach_current(&mut cut,&mut auth).unwrap();
+                    assert!(s.overlay_copy_up(&mut auth,&uk,&mut lv,id,scope,"/old",Some("/new"),
+                        None,2,256,0).is_err());
+                }
+                let committed=fail==2;
+                assert_eq!(auth.pin.generation,pin.generation+if committed{1}else{0});
+                let mut s=Storage::attach_current(&mut cut,&mut auth).unwrap();
+                let mut v=ReadView::open(&mut s,&mut auth,&uk,id,scope,256).unwrap();
+                assert_eq!(v.stat("/old"),Err(if committed{ViewError::Whiteout}else{ViewError::NotFound}));
+                let mut out=[0;4];
+                if committed{
+                    assert_eq!(v.read("/new",0,&mut out).unwrap(),4);
+                    assert_eq!(&out,b"data");
+                }else{assert_eq!(v.read("/new",0,&mut out),Err(ViewError::NotFound));}
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_overlay_denied_copy_up_and_hidden_source_do_not_write(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(15,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(16,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,256,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"denied",
+                layout::InodePermissions{uid:2000,gid:200,mode:0o600},1,b"private",256,0).unwrap();
+        }
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let original=upper.clone();
+        let old=ua.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/denied",None,
+                None,2,256,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/denied",3,256,0).unwrap();
+        }
+        let original=upper.clone();
+        let old=ua.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/denied",None,
+                None,4,256,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+    }
+
+    fn large_stream_fixture(id:u8,layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let blocks=match layout{Layout::Pairs=>402,Layout::Packed=>422};
+        let request=GenesisRequest{device:[id;16],binding:[id+16;32],key_epoch:1,
+            layout,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,512,root_permissions()).unwrap();
+        (device,key,authority)
+    }
+
+    #[test]
+    fn catalog_merged_dirfd_walk_exceeds_absolute_path_budget(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut base,bk,mut ba)=namespace_fixture(40,Layout::Pairs);
+        let (mut upper,uk,mut ua)=large_stream_fixture(41,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(42,Layout::Pairs);
+        let p=root_permissions();
+        let name=alloc::string::String::from_utf8(alloc::vec![b'a';240]).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut base,&mut ba).unwrap();
+            s.create_catalog_directory(&mut ba,&bk,1,"merged",p,1,512,0).unwrap();
+        }
+        for (dev,key,authority,filename,content) in [
+            (&mut upper,&uk,&mut ua,"upper",b"UP".as_slice()),
+            (&mut lower,&lk,&mut la,"lower",b"LO".as_slice()),
+        ]{
+            let mut parent=1;
+            for _ in 0..18{
+                let mut s=Storage::attach_current(dev,authority).unwrap();
+                parent=s.create_catalog_directory(authority,key,parent,&name,p,1,512,0).unwrap().0;
+            }
+            let mut s=Storage::attach_current(dev,authority).unwrap();
+            s.create_catalog_file(authority,key,parent,filename,p,1,content,512,0).unwrap();
+        }
+        let mut bs=Storage::attach_current(&mut base,&mut ba).unwrap();
+        let mut us=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let bv=ReadView::open(&mut bs,&mut ba,&bk,id,1,512).unwrap();
+        let uv=ReadView::open(&mut us,&mut ua,&uk,id,1,512).unwrap();
+        let lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+        let mut layers=Layers::new(uv).unwrap();layers.add_lower(lv).unwrap();
+        let mut ns=Namespace::new(bv).unwrap();ns.mount_layers("/merged",layers).unwrap();ns.seal().unwrap();
+        let owner=TaskOwner{pid:42,space:99};
+        let mut table=Table::new(ns,owner,4).unwrap();
+        let mut dir=table.open(owner,"/merged",Kind::Directory).unwrap();
+        for _ in 0..18{
+            let next=table.open_at(owner,dir,&name,Kind::Directory).unwrap();
+            table.close(owner,dir).unwrap();dir=next;
+        }
+        assert!(18*(name.len()+1)>4096);
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("lower"));
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("upper"));
+        assert_eq!(table.read_dir(owner,dir).unwrap(),None);
+        for (name,expected) in [("upper",b"UP"),("lower",b"LO")]{
+            let file=table.open_at(owner,dir,name,Kind::File).unwrap();
+            let mut out=[0;2];
+            assert_eq!(table.read(owner,file,&mut out).unwrap(),2);
+            assert_eq!(&out,expected);
+            table.close(owner,file).unwrap();
+        }
+        for bad in ["..","/upper","./upper",".socker-ocultos","upper/.."]{
+            assert!(matches!(table.open_at(owner,dir,bad,Kind::File),Err(HandleError::View(ViewError::InvalidPath))));
+        }
+    }
+
+    #[test]
+    fn catalog_direct_dirfd_walk_exceeds_absolute_path_budget_without_raw_inode_admission(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let (mut device,key,mut authority)=large_stream_fixture(39,Layout::Pairs);
+        let p=root_permissions();
+        let name=alloc::string::String::from_utf8(alloc::vec![b'a';240]).unwrap();
+        let mut parent=1;
+        for _ in 0..18{
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            parent=s.create_catalog_directory(&mut authority,&key,parent,&name,p,1,512,0).unwrap().0;
+        }
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,parent,"file",p,1,b"deep",512,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,512).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let owner=TaskOwner{pid:42,space:99};
+        let mut table=Table::new(ns,owner,4).unwrap();
+        let mut dir=table.open(owner,"/",Kind::Directory).unwrap();
+        for _ in 0..18{
+            let next=table.open_at(owner,dir,&name,Kind::Directory).unwrap();
+            table.close(owner,dir).unwrap();
+            dir=next;
+        }
+        assert!(18*(name.len()+1)>4096);
+        for bad in ["..","/file","./file",".socker-ocultos","file/.."]{
+            assert!(matches!(table.open_at(owner,dir,bad,Kind::File),
+                Err(HandleError::View(ViewError::InvalidPath))));
+        }
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file"));
+        let file=table.open_at(owner,dir,"file",Kind::File).unwrap();
+        assert_eq!(table.stat(owner,file).unwrap().size,4);
+        let mut out=[9;4];
+        assert_eq!(table.read(owner,file,&mut out).unwrap(),4);
+        assert_eq!(&out,b"deep");
+        let other=TaskOwner{pid:43,..owner};
+        assert_eq!(table.pread(other,file,0,&mut out),Err(HandleError::Owner));
+        assert_eq!(out,[0;4]);
+        table.close(owner,file).unwrap();
+        assert_eq!(table.stat(owner,file),Err(HandleError::InvalidHandle));
+    }
+
+    #[test]
+    fn catalog_large_directory_and_descriptor_quota_are_not_fixed_constants(){
+        use super::read_view::{ReadView,namespace::{Namespace,handles::{Table,TaskOwner,Kind,HandleError}}};
+        use sosofs::permissions::Identity;
+        let blocks=1802;
+        let request=GenesisRequest{device:[35;16],binding:[36;32],key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        let p=root_permissions();
+        provision_empty_catalog(&mut device,&mut authority,&key,request,1024,p).unwrap();
+        let count=4100;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.seed_empty_files_for_test(&mut authority,&key,1,count,p,1024).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let view=ReadView::open(&mut s,&mut authority,&key,id,1,1024).unwrap();
+        let mut ns=Namespace::new(view).unwrap();
+        ns.seal().unwrap();
+        let names=ns.list("/",count).unwrap();
+        assert_eq!(names.len(),count);
+        assert_eq!(names.last().unwrap(),"file-04099");
+        assert_eq!(ns.next_name("/",Some("file-04098")).unwrap().as_deref(),Some("file-04099"));
+        assert_eq!(ns.next_name("/",Some("file-04099")).unwrap(),None);
+        let owner=TaskOwner{pid:42,space:99};
+        let mut table=Table::new(ns,owner,70).unwrap();
+        let dir=table.open(owner,"/",Kind::Directory).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00000"));
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00001"));
+        table.rewind_dir(owner,dir).unwrap();
+        assert_eq!(table.read_dir(owner,dir).unwrap().as_deref(),Some("file-00000"));
+        let mut handles=Vec::new();
+        for _ in 0..69{
+            handles.push(table.open_at(owner,dir,"file-04099",Kind::File).unwrap());
+        }
+        assert_eq!(table.open_at(owner,dir,"file-04099",Kind::File),Err(HandleError::Limit));
+        for h in handles{table.close(owner,h).unwrap();}
+        table.close(owner,dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_overlay_large_io_is_bounded_by_capacity_not_256_kib(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(37,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(38,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let content=alloc::vec![0x51u8;65*BLOCK_SIZE+1];
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_create_file(&mut ua,&uk,&mut lv,id,1,"/large",0o600,0,
+                    &content,1,512,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,1,"/large",0,
+                    &content,2,512,0).unwrap();
+            }
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut v=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+        let mut out=alloc::vec![0;content.len()];
+        assert_eq!(v.read("/large",0,&mut out).unwrap(),content.len());
+        assert_eq!(out,content);
+    }
+
+    #[test]
+    fn catalog_overlay_stream_tree_has_no_fixed_256_node_ceiling(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(32,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(33,Layout::Packed);
+        let p=root_permissions();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let count=300;
+        let tree={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let (ino,_)=s.create_catalog_directory(&mut la,&lk,1,"tree",p,1,512,0).unwrap();
+            ino
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.seed_empty_files_for_test(&mut la,&lk,tree,count,p,512).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        let old=ua.current().unwrap();
+        let upper_before=upper.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            // The real destination capacity, not a hard-coded node
+            // ceiling, must reject an impossible reservation.
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",
+                    2,512,400).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),upper_before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let pin=s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",
+                    2,512,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+            }
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+            let expected:Vec<alloc::string::String>=(0..count)
+                .map(|i|alloc::format!("file-{i:05}")).collect();
+            assert_eq!(uv.list("/moved",count).unwrap(),expected);
+            assert_eq!(uv.stat("/tree"),Err(ViewError::Whiteout));
+            assert_eq!(uv.stat("/moved/file-00299").unwrap().size,0);
+            assert_eq!(lv.list("/tree",count).unwrap(),expected);
+        }
+        assert_eq!(lower.data(),lower_before.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_stream_large_file_preserves_sparse_holes_and_atomic_patch(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(28,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(29,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let data=alloc::vec![0x37u8;70*BLOCK_SIZE+17];
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"large",root_permissions(),1,&data,512,0).unwrap();
+        }
+        let far=(1u64<<30)+3;
+        {
+            let mut us=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let mut uv=ReadView::open(&mut us,&mut ua,&uk,id,1,512).unwrap();
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.overlay_write_at(&mut la,&lk,&mut uv,id,1,"/large",far,b"L",2,512,0).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        let old=ua.current().unwrap();
+        let before=upper.clone();
+        let patch=(1u64<<31)+BLOCK_SIZE as u64-1;
+        let ino;
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                // Exact allocation preflight must reject without writes.
+                assert!(s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,1,"/large",patch,
+                    b"XY",3,512,400).is_err());
+            }
+            assert_eq!(upper.data(),before.data());
+            assert_eq!(ua.current().unwrap(),old);
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let (new,pin)=s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,1,"/large",patch,
+                    b"XY",3,512,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+                ino=new;
+            }
+        }
+        assert_eq!(lower.data(),lower_before.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let g=s.verify_current(&uk,512).unwrap();
+        assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),74);
+        let mut out=[9u8;8];
+        for offset in [0,64*BLOCK_SIZE as u64,70*BLOCK_SIZE as u64+9]{
+            assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,offset,&mut out).unwrap(),8);
+            assert_eq!(out,[0x37;8]);
+        }
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,70*BLOCK_SIZE as u64+16,&mut out).unwrap(),8);
+        assert_eq!(out,[0x37,0,0,0,0,0,0,0]);
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,far-3,&mut out).unwrap(),8);
+        assert_eq!(out,[0,0,0,b'L',0,0,0,0]);
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,patch-2,&mut out).unwrap(),4);
+        assert_eq!(out,[0,0,b'X',b'Y',0,0,0,0]);
+    }
+
+    struct StreamRevoker<'a>{
+        device:MemBlockDevice,
+        revoked:&'a core::cell::Cell<bool>,
+        writes:usize,
+        revoke_at:usize,
+    }
+    impl BlockDevice for StreamRevoker<'_>{
+        fn block_count(&self)->u64{self.device.block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{self.device.read_block(b,buf)}
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.device.write_block(b,buf)?;
+            self.writes+=1;
+            if self.writes==self.revoke_at{self.revoked.set(true);}
+            Ok(())
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    }
+
+    #[test]
+    fn catalog_overlay_stream_revocation_after_staging_never_publishes_partial_file(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        for revoke_at in [6,140]{
+        let (upper,uk,mut ua)=large_stream_fixture(30,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(31,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"large",root_permissions(),1,
+                &alloc::vec![7u8;70*BLOCK_SIZE],512,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let lower_before=lower.clone();
+        let lower_pin=la.current().unwrap();
+        let revoked=core::cell::Cell::new(false);
+        let mut la=Revocable{inner:la,revoked:&revoked};
+        let mut upper=StreamRevoker{device:upper,revoked:&revoked,writes:0,revoke_at};
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,1,"/large",Some("/new"),
+                None,2,512,0).is_err());
+        }
+        assert!(revoked.get());
+        assert!(upper.writes>=revoke_at);
+        if revoke_at==6{assert_eq!(upper.writes,6);}
+        else{assert!(upper.writes>revoke_at);}
+        assert_eq!(ua.current().unwrap(),old);
+        assert_eq!(lower.data(),lower_before.data());
+        revoked.set(false);
+        assert_eq!(la.current().unwrap(),lower_pin);
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut view=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+        assert_eq!(view.stat("/new"),Err(ViewError::NotFound));
+        assert_eq!(view.stat("/large"),Err(ViewError::NotFound));
+        assert!(view.list("/",0).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_overlay_nested_copy_up_and_sparse_partial_writes_keep_unaffected_extents(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(17,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(18,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let file=layout::InodePermissions{mode:0o640,..p};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let a={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"a",p,1,128,0).unwrap().0
+        };
+        let b={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,a,"b",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,b,"file",file,1,
+                &alloc::vec![3u8;3*BLOCK_SIZE],128,0).unwrap();
+        }
+        let lower_original=lower.clone();
+        let lower_pin=la.current().unwrap();
+        let old=ua.current().unwrap();
+        let original=upper.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                // No parent or inode may become durable if capacity fails.
+                assert!(s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"AB",2,128,96).is_err());
+            }
+            assert_eq!(upper.data(),original.data());
+            assert_eq!(ua.current().unwrap(),old);
+            let ino={
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let (ino,pin)=s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"AB",2,128,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+                ino
+            };
+            let retained;
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.next_inode(),Some(ino+1));
+                retained=g.references().values().find(|c|c.kind==block::Kind::Data &&
+                    c.owner==ino && c.record.logical==2).unwrap().record;
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,BLOCK_SIZE as u64-2,&mut out).unwrap(),4);
+                assert_eq!(out,[3,b'A',b'B',3]);
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    BLOCK_SIZE as u64-1,b"XY",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&retained.physical).unwrap().record,retained);
+                let mut out=[0;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,BLOCK_SIZE as u64-2,&mut out).unwrap(),4);
+                assert_eq!(out,[3,b'X',b'Y',3]);
+                s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    8*BLOCK_SIZE as u64+2,b"Z",4,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&retained.physical).unwrap().record,retained);
+                assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),4);
+                let mut out=[9;4];
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,7*BLOCK_SIZE as u64,&mut out).unwrap(),4);
+                assert_eq!(out,[0;4]);
+                assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,8*BLOCK_SIZE as u64,&mut out).unwrap(),3);
+                assert_eq!(out,[0,0,b'Z',0]);
+                let pin=ua.current().unwrap();
+                assert_eq!(s.overlay_write_at(&mut ua,&uk,&mut lv,id,scope,"/a/b/file",
+                    u64::MAX,b"",4,128,0).unwrap(),pin);
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_create_file(&mut ua,&uk,&mut lv,id,scope,"/a/b/new",0o666,0o027,
+                    b"new",5,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+                let stat=uv.stat("/a/b/new").unwrap();
+                assert_eq!(stat.permissions,layout::InodePermissions{uid:1000,gid:100,mode:0o640});
+                assert_eq!(uv.stat("/a/b").unwrap().permissions,p);
+                assert_eq!(uv.stat("/missing"),Err(ViewError::NotFound));
+            }
+        }
+        assert_eq!(lower.data(),lower_original.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_truncate_and_reextend_never_resurrect_old_data(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(21,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(22,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let ino={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_file(&mut ua,&uk,scope,"file",p,1,
+                &alloc::vec![0x7au8;3*BLOCK_SIZE],128,0).unwrap().0
+        };
+        let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+        let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+        let first;
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let g=s.verify_current(&uk,128).unwrap();
+            first=g.references().values().find(|c|c.kind==block::Kind::Data &&
+                c.owner==ino && c.record.logical==0).unwrap().record;
+            s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,scope,"/file",
+                BLOCK_SIZE as u64+2,2,128,0).unwrap();
+        }
+        let tail;
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let g=s.verify_current(&uk,128).unwrap();
+            assert_eq!(g.references().get(&first.physical).unwrap().record,first);
+            assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),2);
+            tail=g.references().values().find(|c|c.kind==block::Kind::Data &&
+                c.owner==ino && c.record.logical==1).unwrap().record;
+            s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,scope,"/file",
+                5*BLOCK_SIZE as u64,3,128,0).unwrap();
+        }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let g=s.verify_current(&uk,128).unwrap();
+            assert_eq!(g.references().get(&first.physical).unwrap().record,first);
+            assert_eq!(g.references().get(&tail.physical).unwrap().record,tail);
+            let mut out=[9;8];
+            assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,BLOCK_SIZE as u64,&mut out).unwrap(),8);
+            assert_eq!(out,[0x7a,0x7a,0,0,0,0,0,0]);
+            assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,3*BLOCK_SIZE as u64,&mut out).unwrap(),8);
+            assert_eq!(out,[0;8]);
+            s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,scope,"/file",0,4,128,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let g=s.verify_current(&uk,128).unwrap();
+        assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),0);
+        let mut out=[9;8];
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,0,&mut out).unwrap(),0);
+        assert_eq!(out,[0;8]);
+    }
+
+    #[test]
+    fn catalog_overlay_rmdir_proves_merged_emptiness_and_prevents_resurrection(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(23,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(24,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let dir={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"dir",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,dir,"child",p,1,b"lower",128,0).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            let before=upper.clone();
+            let old=ua.current().unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/dir",2,128,0).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/dir/child",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/dir",4,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/dir",
+                    0o777,0o027,5,128,0).unwrap();
+            }
+            let old=ua.current().unwrap();
+            let before=upper.clone();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/dir/child",
+                    None,None,5,128,0).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/new",
+                    0o777,0o027,6,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+                assert_eq!(uv.stat("/dir").unwrap().file_type,layout::FT_DIR);
+                assert_eq!(uv.stat("/dir/child"),Err(ViewError::NotFound));
+                assert!(uv.list("/dir",0).unwrap().is_empty());
+                assert_eq!(uv.stat("/new").unwrap().permissions,
+                    layout::InodePermissions{uid:1000,gid:100,mode:0o750});
+                assert_eq!(uv.list("/",2).unwrap(),alloc::vec![alloc::string::String::from("dir"),alloc::string::String::from("new")]);
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/new",7,128,0).unwrap();
+            }
+            assert_eq!(lv.stat("/dir/child").unwrap().size,5);
+        }
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_opaque_rename_tree_and_recreation_never_expose_lower_children(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,bk,mut ba)=namespace_fixture(25,Layout::Pairs);
+        let (mut upper,uk,mut ua)=namespace_fixture(26,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(27,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut ba).unwrap();
+            s.create_catalog_directory(&mut ba,&bk,1,"overlay",p,1,128,0).unwrap();
+        }
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let dir={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"old",p,1,128,0).unwrap().0
+        };
+        let sub={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,dir,"nested",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,sub,"file",p,1,b"tree",128,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            let before=upper.clone();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/old/nested/moved",2,128,0).is_err());
+            }
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/moved",2,128,96).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let pin=s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/moved",2,128,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+            }
+            let original_ref;
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                original_ref=g.references().values().find(|c|c.kind==block::Kind::Data).unwrap().record;
+                s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/moved","/final",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&original_ref.physical).unwrap().record,original_ref);
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/old",0o755,0,4,128,0).unwrap();
+            }
+            let mut us=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let uv=ReadView::open(&mut us,&mut ua,&uk,id,scope,128).unwrap();
+            let mut layers=Layers::new(uv).unwrap();
+            layers.add_lower(lv).unwrap();
+            let mut bs=Storage::attach_current(&mut base,&mut ba).unwrap();
+            let bv=ReadView::open(&mut bs,&mut ba,&bk,id,1,128).unwrap();
+            let mut ns=Namespace::new(bv).unwrap();
+            ns.mount_layers("/overlay",layers).unwrap();
+            ns.seal().unwrap();
+            let mut out=[0;4];
+            assert_eq!(ns.read("/overlay/final/nested/file",0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"tree");
+            assert!(ns.list("/overlay/old",0).unwrap().is_empty());
+            assert_eq!(ns.read("/overlay/old/nested/file",0,&mut out),Err(ViewError::NotFound));
+            assert_eq!(out,[0;4]);
+            assert_eq!(ns.stat("/overlay/moved"),Err(ViewError::NotFound));
+        }
+        assert_eq!(lower.data(),lower_before.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_directory_materialization_denial_is_atomic(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(19,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(20,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let a={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"a",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,a,"denied",
+                layout::InodePermissions{uid:2000,gid:200,mode:0o700},1,128,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let original=upper.clone();
+        let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+        let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_materialize_directory(&mut ua,&uk,&mut lv,id,scope,
+                "/a/denied",2,128,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let (_,pin)=s.overlay_materialize_directory(&mut ua,&uk,&mut lv,id,scope,
+                "/a",2,128,0).unwrap();
+            assert_eq!(pin.generation,old.generation+1);
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+        assert_eq!(uv.stat("/a").unwrap().permissions,p);
+        assert_eq!(uv.stat("/a/denied"),Err(ViewError::NotFound));
+        assert!(uv.list("/a",0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,80,root_permissions()).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let data=alloc::vec![3u8;20*BLOCK_SIZE];
+            s.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,80,0).unwrap();
+        }
+        let ino={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"small",root_permissions(),1,b"old",80,0).unwrap().0
+        };
+        let old_leaf;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,80).unwrap();
+            old_leaf=g.references().values().find(|c|c.kind==block::Kind::Tree && c.record.logical==1)
+                .unwrap().record;
+            s.replace_catalog_file(&mut authority,&key,ino,2,b"new",80,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,80).unwrap();
+        assert_eq!(g.references().get(&old_leaf.physical).unwrap().record,old_leaf);
+        let mut out=[0;3];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,ino,0,&mut out).unwrap(),3);
+        assert_eq!(&out,b"new");
+    }
+
+    #[test]
+    fn catalog_incremental_insertion_preserves_unrelated_leaf_boundaries(){
+        let mut device=MemBlockDevice::new(258);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:258};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,130,root_permissions()).unwrap();
+        let large={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let data=alloc::vec![3u8;32*BLOCK_SIZE];
+            s.create_catalog_file(&mut authority,&key,1,"large",root_permissions(),1,&data,130,0).unwrap().0
+        };
+        let old_leaf;
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,130).unwrap();
+            old_leaf=g.references().values().find(|c|c.kind==block::Kind::Tree && c.record.logical==2)
+                .unwrap().record;
+            s.create_catalog_file(&mut authority,&key,1,"small",root_permissions(),2,b"new",130,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,130).unwrap();
+        assert_eq!(g.references().get(&old_leaf.physical).unwrap().record,old_leaf);
+        let mut out=[0;3];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,large,16*BLOCK_SIZE as u64,&mut out).unwrap(),3);
+        assert_eq!(out,[3;3]);
+    }
+
+    #[test]
+    fn catalog_compaction_reclaims_groups_without_overwriting_active_records(){
+        let blocks=92;
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Packed,physical_blocks:blocks};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,89,root_permissions()).unwrap();
+        let a={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"a",root_permissions(),1,b"first",89,0).unwrap().0
+        };
+        let b={
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"b",root_permissions(),2,b"second",89,0).unwrap().0
+        };
+        let original=device.clone();
+        let pin=authority.current().unwrap();
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,89).unwrap();
+            assert_eq!(s.geometry().capacity(&g).unwrap().occupied_physical_blocks,60);
+            // The one free group is required by compaction; a physical
+            // floor of 30 forbids temporarily spending it.
+            assert!(s.compact_catalog_groups(&mut authority,&key,&[0,1],89,30).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+        assert_eq!(authority.current().unwrap(),pin);
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            s.compact_catalog_groups(&mut authority,&key,&[0,1],89,0).unwrap();
+        }
+        assert_eq!(&device.data()[2*BLOCK_SIZE..62*BLOCK_SIZE],
+            &original.data()[2*BLOCK_SIZE..62*BLOCK_SIZE]);
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let g=s.verify_current(&key,89).unwrap();
+        assert_eq!(s.geometry().capacity(&g).unwrap().occupied_physical_blocks,30);
+        assert_eq!(s.geometry().capacity(&g).unwrap().allocatable_physical_blocks,60);
+        let mut out=[0;6];
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,a,0,&mut out).unwrap(),5);
+        assert_eq!(&out[..5],b"first");
+        assert_eq!(s.read_catalog_file(&mut authority,&g,&key,b,0,&mut out).unwrap(),6);
+        assert_eq!(&out,b"second");
+    }
+
+    #[test]
+    fn catalog_read_authenticates_lookup_clamps_eof_and_fences_stale_authority(){
+        let (mut device,key,_,pin)=catalog_fixture(0);
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,12).unwrap();
+        let item=storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(7))
+            .unwrap().unwrap();
+        assert_eq!(item.key,Key::inode(7));
+        assert!(storage.lookup_catalog_item(&mut authority,&graph,&key,Key::inode(8))
+            .unwrap().is_none());
+        let mut out=[99;8];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,1,&mut out).unwrap(),3);
+        assert_eq!(&out,b"ile\0\0\0\0\0");
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,u64::MAX,&mut out).unwrap(),0);
+        assert_eq!(out,[0;8]);
+        authority.pin=RootPin{generation:2,digest:[9;32],..pin};
+        out.fill(99);
+        assert!(storage.read_catalog_file(&mut authority,&graph,&key,7,0,&mut out).is_err());
+        assert_eq!(out,[0;8]);
+    }
+
+    #[test]
+    fn catalog_sparse_read_returns_zero_holes_and_verified_data(){
+        let mut device=MemBlockDevice::new(18);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let geometry=Geometry::new(18).unwrap().slots();
+        let mut content=[0;4096];
+        content[..4].copy_from_slice(b"tail");
+        let data=initial_record(&mut device,&key,context(Kind::Data,4,1,7,1),&content);
+        let mut items=catalog_items(data,7,layout::FT_FILE,4100);
+        items[3].key.offset=4096;
+        let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),
+            &encrypted_catalog::encode_root_leaf(&items,geometry,1,8).unwrap());
+        let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),
+            &encode_bitmap_leaf(0,geometry,&[31,0]).unwrap());
+        let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Catalog,
+            device:DEVICE,binding:BINDING,key_epoch:1,generation:1,geometry,
+            previous:[0;32],tree,bitmap};
+        let bytes=root.encode().unwrap();
+        device.write_block(0,&wrap_root(&bytes)).unwrap();
+        let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,10).unwrap();
+        let mut out=[99;9];
+        assert_eq!(storage.read_catalog_file(&mut authority,&graph,&key,7,4094,&mut out).unwrap(),6);
+        assert_eq!(&out,b"\0\0tail\0\0\0");
+    }
+
+    #[test]
+    fn catalog_publication_checks_semantics_and_inode_high_water_before_cas(){
+        use sosofs::{encrypted_catalog as cat,layout};
+        for variant in 0..=4 {
+            let (mut device,key,old,pin)=catalog_fixture(0);
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let graph=storage.verify_current(&key,12).unwrap();
+                let ino=if variant==2{8}else{7};
+                let mut content=[0;4096];
+                content[..4].copy_from_slice(b"next");
+                let data=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Data,7,2,ino,0),&content).unwrap();
+                let mut items=catalog_items(data,ino,layout::FT_FILE,4);
+                if variant==3 {
+                    if let cat::Value::Inode{nlink,..}=&mut items[2].value{*nlink=2;}
+                }
+                let tree=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Tree,8,2,0,0),
+                    &cat::encode_root_leaf(&items,old.geometry,2,if variant==1{9}else{11}).unwrap()).unwrap();
+                let bitmap=storage.stage(&mut authority,&graph,&key,
+                    context(Kind::Bitmap,9,2,0,0),
+                    &encode_bitmap_leaf(0,old.geometry,&[131,3]).unwrap()).unwrap();
+                let next=RootCommitment{generation:2,previous:pin.digest,tree,bitmap,
+                    profile:if variant==4{Profile::Graph}else{old.profile},..old};
+                let result=storage.publish(&mut authority,&key,&graph,pin,next,12);
+                assert_eq!(result.is_ok(),variant==0);
+                assert_eq!(authority.pin.generation,if variant==0{2}else{1});
+            }
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,12).unwrap();
+            assert_eq!(graph.next_inode(),Some(if variant==0{11}else{10}));
+        }
+    }
+
+    #[test]
+    fn multi_level_graph_rejects_aliasing_wrong_levels_and_duplicate_identity(){
+        for variant in 0..4 {
+            let mut device=MemBlockDevice::new(18);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let geometry=Geometry::new(18).unwrap().slots();
+            let a=initial_record(&mut device,&key,context(Kind::Data,4,1,7,0),&[1;4096]);
+            let b=initial_record(&mut device,&key,
+                context(Kind::Data,5,1,7,if variant==3{0}else{1}),&[2;4096]);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,record:a}],
+                geometry,1).unwrap();
+            let left=initial_record(&mut device,&key,context(Kind::Tree,6,1,0,1),&plain);
+            let plain=encode_node(Kind::Tree,0,&[Child{kind:Kind::Data,owner:7,
+                record:if variant==1{a}else{b}}],geometry,1).unwrap();
+            let right=initial_record(&mut device,&key,context(Kind::Tree,7,1,0,2),&plain);
+            let children=[Child{kind:Kind::Tree,owner:0,record:left},
+                Child{kind:Kind::Tree,owner:0,record:right}];
+            let plain=encode_node(Kind::Tree,if variant==2{2}else{1},&children,geometry,1).unwrap();
+            let tree=initial_record(&mut device,&key,context(Kind::Tree,2,1,0,0),&plain);
+            let plain=encode_bitmap_leaf(0,geometry,
+                &[if variant==1{0b11011111}else{0xff},0]).unwrap();
+            let bitmap=initial_record(&mut device,&key,context(Kind::Bitmap,3,1,0,0),&plain);
+            let root=RootCommitment{layout:Layout::Pairs,profile:Profile::Graph,device:DEVICE,binding:BINDING,key_epoch:1,generation:1,
+                geometry,previous:[0;32],tree,bitmap};
+            let bytes=root.encode().unwrap();
+            device.write_block(0,&wrap_root(&bytes)).unwrap();
+            let pin=RootPin{device:DEVICE,binding:BINDING,key_epoch:1,generation:1,digest:digest(&bytes)};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let result=storage.verify_current(&key,10);
+            if variant==0 {
+                assert_eq!(result.unwrap().free_records(),2);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_geometry_excludes_roots_and_prevents_overflow(){
+        for n in [0,1,2,4,5,7,u64::MAX]{assert!(Geometry::new(n).is_err());}
+        let g=Geometry::new(18).unwrap();
+        assert_eq!(g.slots(),10);
+        assert_eq!(g.record_capacity(),8);
+        assert_eq!(g.record_start(2).unwrap(),2);
+        assert_eq!(g.record_start(9).unwrap(),16);
+        assert_eq!(g.physical_cost(8).unwrap(),16);
+        for n in [0,1,10,u64::MAX]{assert!(g.record_start(n).is_err());}
+        assert!(g.physical_cost(9).is_err());
+        let g=Geometry::new(u64::MAX-1).unwrap();
+        assert_eq!(g.record_start(g.slots()-1).unwrap(),u64::MAX-3);
+    }
+
+    #[test]
+    fn publish_and_recover_exact_graph_after_ambiguous_authority_result(){
+        for fail in [0,1,2]{
+            let (mut device,key,old,pin)=fixture();
+            let original=device.clone();
+            let mut authority=Authority{pin,fail};
+            let next;
+            {
+                let mut storage=Storage::attach(&mut device,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.free_records(),5);
+                next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                let result=storage.publish(&mut authority,&key,&graph,pin,next,10);
+                assert_eq!(result.is_ok(),fail==0);
+                assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[9;4096]).is_err());
+            }
+            // Root slot A and all old record pairs have not been touched.
+            assert_eq!(&device.data()[..BLOCK_SIZE],&original.data()[..BLOCK_SIZE]);
+            assert_eq!(&device.data()[2*BLOCK_SIZE..8*BLOCK_SIZE],
+                &original.data()[2*BLOCK_SIZE..8*BLOCK_SIZE]);
+            let current=authority.pin;
+            {
+                let mut storage=Storage::attach(&mut device,current).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                assert_eq!(graph.root(),if fail==1{old}else{next});
+                assert_eq!(graph.is_occupied(4),fail==1);
+                assert_eq!(graph.is_occupied(5),fail!=1);
+            }
+            if fail!=1 {
+                let mut rollback=original.clone();
+                assert!(Storage::attach(&mut rollback,current).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn stale_pin_cannot_stage_even_if_its_old_root_and_graph_authenticate(){
+        let (mut device,key,_,pin)=fixture();
+        let original=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        {
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            // The caller lost freshness: no write is allowed with the
+            // still-authentic historical allocation bitmap.
+            authority.pin=RootPin{generation:2,digest:[9;32],..pin};
+            assert!(storage.stage(&mut authority,&graph,&key,
+                context(Kind::Data,5,2,7,0),&[3;4096]).is_err());
+        }
+        assert_eq!(device.data(),original.data());
+    }
+
+    #[test]
+    fn corrupted_records_wrong_geometry_and_legacy_are_rejected(){
+        let (device,key,_,pin)=fixture();
+        for offset in [2*BLOCK_SIZE,3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE-1,
+            3*BLOCK_SIZE+block::RECORD_BYTES-BLOCK_SIZE] {
+            let mut corrupt=device.clone();
+            corrupt.data_mut()[offset]^=1;
+            let mut storage=Storage::attach(&mut corrupt,pin).unwrap();
+            assert!(storage.verify_current(&key,10).is_err());
+        }
+        let mut mixed=device.clone();
+        mixed.data_mut()[BLOCK_SIZE..BLOCK_SIZE+8].copy_from_slice(b"SOSOFS12");
+        assert!(Storage::attach(&mut mixed,pin).is_err());
+        let mut resized=device.clone();
+        resized.grow_to_blocks(20);
+        assert!(Storage::attach(&mut resized,pin).is_err());
+        let mut limited=device.clone();
+        let mut storage=Storage::attach(&mut limited,pin).unwrap();
+        assert!(storage.verify_current(&key,9).is_err());
+        let mut occupied=device.clone();
+        let mut authority=Authority{pin,fail:0};
+        let mut storage=Storage::attach_current(&mut occupied,&mut authority).unwrap();
+        let graph=storage.verify_current(&key,10).unwrap();
+        assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,4,2,7,0),&[0;4096]).is_err());
+        drop(storage);
+        assert_eq!(occupied.data(),device.data());
+    }
+
+    struct CutDevice { device:MemBlockDevice,fail_at:usize,writes:usize }
+    impl BlockDevice for CutDevice {
+        fn block_count(&self)->u64{self.device.block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{self.device.read_block(b,buf)}
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.writes+=1;
+            if self.writes==self.fail_at {
+                let mut old=[0;BLOCK_SIZE];
+                self.device.read_block(b,&mut old)?;
+                old[..BLOCK_SIZE/2].copy_from_slice(&buf[..BLOCK_SIZE/2]);
+                self.device.write_block(b,&old)?;
+                return Err(BlockError::Io);
+            }
+            self.device.write_block(b,buf)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    }
+
+    #[test]
+    fn partial_record_or_root_write_preserves_current_graph(){
+        for fail_at in [1,2,7]{
+            let (device,key,old,pin)=fixture();
+            let mut cut=CutDevice{device,fail_at,writes:0};
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut storage=Storage::attach(&mut cut,pin).unwrap();
+                let graph=storage.verify_current(&key,10).unwrap();
+                if fail_at<=2 {
+                    assert!(storage.stage(&mut authority,&graph,&key,context(Kind::Data,5,2,7,0),&[43;4096]).is_err());
+                    assert!(storage.verify_current(&key,10).is_err());
+                }else{
+                    let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                    assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+                }
+            }
+            assert_eq!(authority.pin,pin);
+            let mut recovered=Storage::attach(&mut cut,pin).unwrap();
+            assert_eq!(recovered.verify_current(&key,10).unwrap().root(),old);
+        }
+    }
+
+    #[test]
+    fn authenticated_but_incorrect_bitmap_or_orphan_stage_cannot_publish(){
+        for orphan in [false,true]{
+            let (mut device,key,old,pin)=fixture();
+            let mut authority=Authority{pin,fail:0};
+            let mut storage=Storage::attach(&mut device,pin).unwrap();
+            let graph=storage.verify_current(&key,10).unwrap();
+            let next=if orphan {
+                let next=stage_next(&mut storage,&mut authority,&key,old,&graph,pin);
+                storage.stage(&mut authority,&graph,&key,context(Kind::Data,8,2,7,1),&[8;4096]).unwrap();
+                next
+            } else {
+                let incorrect=encode_bitmap_leaf(0,old.geometry,&[0b00111111,0]).unwrap();
+                let bitmap=storage.stage(&mut authority,&graph,&key,context(Kind::Bitmap,5,2,0,0),&incorrect).unwrap();
+                RootCommitment{generation:2,previous:pin.digest,bitmap,..old}
+            };
+            assert!(storage.publish(&mut authority,&key,&graph,pin,next,10).is_err());
+            assert_eq!(authority.pin,pin);
+        }
+    }
+}
