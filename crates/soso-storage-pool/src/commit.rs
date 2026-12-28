@@ -37,6 +37,8 @@ impl From<ImageError> for CommitError {
 /// all preceding writes; writes and unsuccessful flushes may tear.
 /// This is a host model contract, not a production device implementation.
 pub trait SlotIo {
+    /// Independently provisioned maximum payload length; legacy adapters retain the default.
+    fn payload_capacity(&self)->usize{image::MAX_IMAGE_BYTES}
     fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError>;
     fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError>;
     fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError>;
@@ -87,15 +89,18 @@ fn read_slot<S: SlotIo>(
     }
     let generation = read_u64(&m[8..16]);
     let len = read_u32(&m[16..20]) as usize;
-    if generation == 0 || !(52..=image::MAX_IMAGE_BYTES).contains(&len) {
+    let capacity=io.payload_capacity();
+    if generation == 0 || !(52..=capacity).contains(&len) {
         return Err(CommitError::Corrupt);
     }
-    let mut payload = vec![0; len];
-    io.read_payload(slot, &mut payload)?;
+    let mut payload=Vec::new();
+    payload.try_reserve_exact(len).map_err(|_|CommitError::Image(ImageError::TooLarge))?;
+    payload.resize(len,0);
+    io.read_payload(slot,&mut payload)?;
     if payload[len - 4..] != m[20..24] {
         return Err(CommitError::Corrupt);
     }
-    let (actual, allocator) = image::decode(&payload, start, blocks)?;
+    let (actual, allocator) = image::decode_with_capacity(&payload,start,blocks,capacity)?;
     if actual != generation {
         return Err(CommitError::Corrupt);
     }
@@ -194,7 +199,7 @@ pub fn initialize<S: SlotIo>(io: &mut S, a: &Allocator) -> Result<u64, CommitErr
     if io.read_marker(0)? != [0; MARKER_BYTES] || io.read_marker(1)? != [0; MARKER_BYTES] {
         return Err(CommitError::NotBlank);
     }
-    let payload = image::encode(a, 1)?;
+    let payload=image::encode_with_capacity(a,1,io.payload_capacity())?;
     Prepared { io, slot: 0, generation: 1, payload }.publish()
 }
 
@@ -212,7 +217,7 @@ pub fn prepare<'a, S: SlotIo>(
     }
     validate_transition(&active.allocator, candidate)?;
     let generation = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-    let payload = image::encode(candidate, generation)?;
+    let payload=image::encode_with_capacity(candidate,generation,io.payload_capacity())?;
     let slot = 1 - active.slot;
     io.write_marker(slot, &[0; MARKER_BYTES])?;
     io.flush()?;
@@ -521,7 +526,7 @@ impl<D: DataIo> DataSession<D> {
         let old = &self.active.allocator;
         validate_transition(old, &candidate)?;
         let next = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-        let payload = image::encode(&candidate, next)?;
+        let payload=image::encode_with_capacity(&candidate,next,self.io.payload_capacity())?;
         let mut write_map = BTreeMap::new();
         for w in writes {
             let physical = is_new_block(old, &candidate, w.volume, w.logical)?;
@@ -810,7 +815,7 @@ impl<D: DataIo> block_dev::BlockDevice for BufferedVolume<'_, D> {
 /// Experimental streaming transaction. No data payload is retained in RAM.
 /// The active map is immutable until flush. Only newly staged extents can
 /// be merged, and only if logical and physical ranges are both contiguous.
-/// The image codec still bounds the number of extents (not disk capacity).
+/// The provisioned metadata slot bounds the serialized map size.
 pub struct StreamingVolume<'a, D: DataIo> {
     session: &'a mut DataSession<D>,
     id: VolumeId,
@@ -897,10 +902,8 @@ impl<D: DataIo> StreamingVolume<'_, D> {
                 v.extents.get_mut(&prev.logical).expect("previous extent").blocks += 1;
             }
         }
-        let count: usize = candidate.volumes.values().map(|v| v.extents.len()).sum();
-        if count > image::MAX_EXTENTS {
-            return Err(CommitError::Image(ImageError::TooLarge));
-        }
+        // Reject metadata exhaustion before issuing this data write.
+        image::encoded_len(candidate,self.session.io.payload_capacity())?;
         Ok(physical)
     }
 
@@ -936,7 +939,7 @@ impl<D: DataIo> StreamingVolume<'_, D> {
         validate_transition(&self.session.active.allocator, &candidate)?;
         let next = self.session.active.generation.checked_add(1)
             .ok_or(CommitError::GenerationOverflow)?;
-        let payload = image::encode(&candidate, next)?;
+        let payload=image::encode_with_capacity(&candidate,next,self.session.io.payload_capacity())?;
         let quarantined = retired_blocks(&self.session.active.allocator, &candidate);
         let slot = 1 - self.session.active.slot;
         self.session.poisoned = true;

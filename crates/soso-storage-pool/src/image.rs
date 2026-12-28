@@ -11,7 +11,9 @@ const HEADER: usize = 48;
 const VOLUME: usize = 40;
 const EXTENT: usize = 24;
 const CHECKSUM: usize = 4;
+/// Default slot capacity for backwards-compatible geometry.
 pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+/// Historical values, not limits of the codec or provisioned pool.
 pub const MAX_VOLUMES: usize = 1024;
 pub const MAX_EXTENTS: usize = 32768;
 
@@ -48,25 +50,32 @@ fn put_u64(buf: &mut Vec<u8>, x: u64) {
 /// A caller must still publish it atomically; successful encode is not a
 /// durable commit. Refuse oversize metadata before constructing the snapshot.
 pub fn encode(a: &Allocator, generation: u64) -> Result<Vec<u8>, ImageError> {
-    if generation == 0 {
-        return Err(ImageError::Invalid);
+    encode_with_capacity(a,generation,MAX_IMAGE_BYTES)
+}
+
+/// Bound canonical metadata by the actual slot budget and the u32
+/// fields of the existing format, not a fixed volume or extent count.
+pub fn encoded_len(a:&Allocator,capacity:usize)->Result<usize,ImageError>{
+    let volumes=a.volumes.len();
+    u32::try_from(volumes).map_err(|_|ImageError::TooLarge)?;
+    let mut len=HEADER.checked_add(CHECKSUM)
+        .and_then(|n|volumes.checked_mul(VOLUME).and_then(|v|n.checked_add(v)))
+        .ok_or(ImageError::TooLarge)?;
+    for v in a.volumes.values(){
+        u32::try_from(v.extents.len()).map_err(|_|ImageError::TooLarge)?;
+        len=len.checked_add(v.extents.len().checked_mul(EXTENT).ok_or(ImageError::TooLarge)?)
+            .ok_or(ImageError::TooLarge)?;
     }
-    let volume_count = a.volumes.len();
-    if volume_count > MAX_VOLUMES {
-        return Err(ImageError::TooLarge);
-    }
-    let mut extent_count = 0usize;
-    for v in a.volumes.values() {
-        extent_count = extent_count.checked_add(v.extents.len()).ok_or(ImageError::TooLarge)?;
-        if extent_count > MAX_EXTENTS {
-            return Err(ImageError::TooLarge);
-        }
-    }
-    let len = HEADER + volume_count * VOLUME + extent_count * EXTENT + CHECKSUM;
-    if len > MAX_IMAGE_BYTES {
-        return Err(ImageError::TooLarge);
-    }
-    let mut buf = Vec::with_capacity(len);
+    if len>capacity || u32::try_from(len).is_err(){return Err(ImageError::TooLarge);}
+    Ok(len)
+}
+
+pub fn encode_with_capacity(a:&Allocator,generation:u64,capacity:usize)->Result<Vec<u8>,ImageError>{
+    if generation==0{return Err(ImageError::Invalid);}
+    let volume_count=a.volumes.len();
+    let len=encoded_len(a,capacity)?;
+    let mut buf=Vec::new();
+    buf.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
     buf.extend_from_slice(MAGIC);
     put_u32(&mut buf, VERSION);
     put_u32(&mut buf, 0); // required features
@@ -124,7 +133,12 @@ impl<'a> Reader<'a> {
 /// the allocator. Trusted physical geometry comes from the caller, never
 /// from the image. A valid checksum does not excuse invalid ownership.
 pub fn decode(bytes: &[u8], start: u64, blocks: u64) -> Result<(u64, Allocator), ImageError> {
-    if bytes.len() > MAX_IMAGE_BYTES {
+    decode_with_capacity(bytes,start,blocks,MAX_IMAGE_BYTES)
+}
+
+pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
+    ->Result<(u64,Allocator),ImageError>{
+    if bytes.len()>capacity || u32::try_from(bytes.len()).is_err(){
         return Err(ImageError::TooLarge);
     }
     if bytes.len() < HEADER + CHECKSUM {
@@ -153,13 +167,14 @@ pub fn decode(bytes: &[u8], start: u64, blocks: u64) -> Result<(u64, Allocator),
     if r.u32()? as usize != bytes.len() {
         return Err(ImageError::Invalid);
     }
-    if count > MAX_VOLUMES {
+    if count > capacity.saturating_sub(HEADER+CHECKSUM)/VOLUME {
         return Err(ImageError::TooLarge);
     }
     if count > r.remaining() / VOLUME {
         return Err(ImageError::Invalid);
     }
-    let mut volumes = Vec::with_capacity(count);
+    let mut volumes=Vec::new();
+    volumes.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
     let mut prev_id = 0;
     let mut total_extents = 0usize;
     for i in 0..count {
@@ -176,7 +191,7 @@ pub fn decode(bytes: &[u8], start: u64, blocks: u64) -> Result<(u64, Allocator),
             return Err(ImageError::Unsupported);
         }
         total_extents = total_extents.checked_add(n).ok_or(ImageError::TooLarge)?;
-        if total_extents > MAX_EXTENTS {
+        if total_extents > capacity.saturating_sub(HEADER+CHECKSUM)/EXTENT {
             return Err(ImageError::TooLarge);
         }
         let remaining_headers = (count - i - 1) * VOLUME;
@@ -185,7 +200,8 @@ pub fn decode(bytes: &[u8], start: u64, blocks: u64) -> Result<(u64, Allocator),
         {
             return Err(ImageError::Invalid);
         }
-        let mut extents = Vec::with_capacity(n);
+        let mut extents=Vec::new();
+        extents.try_reserve_exact(n).map_err(|_|ImageError::TooLarge)?;
         let mut last_end = 0;
         for _ in 0..n {
             let logical = r.u64()?;
