@@ -3798,7 +3798,7 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         return Err(-abi::EINVAL);
     }
     let len_aligned = len.next_multiple_of(4096);
-    super::with_current(|p| {
+    super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
         let pin_start = addr & !0xfff;
@@ -3817,13 +3817,25 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
                 && r.virt_start.saturating_add(r.len) > (addr & !0xfff))) {
             return Err(-abi::EINVAL);
         }
-        let shm_touch: alloc::vec::Vec<super::mmap::MmapRegion> = space.with_mmap_mut(|book| {
-            book.regions
-                .iter()
-                .filter(|r| r.shm_id != 0 && r.virt_start < end && r.virt_start.saturating_add(r.len) > addr)
-                .cloned()
-                .collect()
-        });
+        let shm_touch=space.with_mmap_mut(|book|{
+            let touches=|r:&&super::mmap::MmapRegion|r.shm_id!=0 && r.virt_start<end &&
+                r.virt_start.saturating_add(r.len)>addr;
+            let count=book.regions.iter().filter(touches).count();
+            let cost=super::addrspace::MmapBook::storage_pages_for(count);
+            if cost>available{return Err(-abi::ENOMEM);}
+            let mut list=alloc::vec::Vec::new();
+            list.try_reserve_exact(count).map_err(|_|-abi::ENOMEM)?;
+            let room=available.checked_sub(super::addrspace::MmapBook::storage_pages_for(list.capacity()))
+                .ok_or(-abi::ENOMEM)?;
+            list.extend(book.regions.iter().filter(touches).cloned());
+            // Splitting SHM would duplicate a reference; reject before any edit.
+            if list.iter().any(|r|r.virt_start<addr || r.virt_start.saturating_add(r.len)>end){
+                return Err(-abi::EINVAL);
+            }
+            let extra=super::mmap::edit_growth(&book.regions,addr,len_aligned,false).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,room)?;
+            Ok::<_,i64>(list)
+        })?;
         // Splitting shared regions would duplicate their single reference.
         if shm_touch.iter().any(|r| r.virt_start < addr || r.virt_start.saturating_add(r.len) > end) {
             return Err(-abi::EINVAL);
@@ -6228,7 +6240,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     } else {
         super::addrspace::UserProt::R
     };
-    super::with_current(|p| {
+    super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
         let pin_start = addr & !0xfff;
         let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
@@ -6269,6 +6281,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
             }
             va += 4096;
         }
+        space.with_mmap_mut(|book|{
+            let extra=super::mmap::edit_growth(&book.regions,addr,len,true).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,available)
+        })?;
         crate::mm::reclaim::forget_range(space,addr & !0xfff,end-(addr & !0xfff));
         space
             .set_prot(addr, len, user_prot, sin_acceso)
@@ -7377,10 +7393,15 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
                 reclaimed+=1;
             }
         }
-        if (len/4096).saturating_sub(reclaimed) > available{return Err(-abi::ENOMEM)}
+        let growth=(len/4096).saturating_sub(reclaimed);
+        if growth>available{return Err(-abi::ENOMEM)}
         space.with_mmap_mut(|book|{
+            let extra=super::mmap::edit_growth(&book.regions,addr,len,false).ok_or(-abi::ENOMEM)?
+                .checked_add(1).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,available-growth)?;
             super::mmap::remove_region(&mut book.regions,addr,len);
-        });
+            Ok::<(),i64>(())
+        })?;
         crate::mm::reclaim::forget_range(space,addr,len);
         space.unmap_range(addr,len);
         crate::arch::apic::tlb_shootdown_all();

@@ -110,7 +110,7 @@ pub struct MmapBook {
 }
 
 impl MmapBook{
-    fn storage_pages_for(capacity:usize)->u64{
+    pub(super) fn storage_pages_for(capacity:usize)->u64{
         u64::try_from(capacity.saturating_mul(core::mem::size_of::<MmapRegion>()).div_ceil(4096))
             .unwrap_or(u64::MAX)
     }
@@ -118,9 +118,12 @@ impl MmapBook{
     /// Called under the same PROCS admission as the new mapping. Charge
     /// the complete replacement allocation while the old list is live.
     pub(super) fn reserve_region(&mut self,available:u64)->Result<(),i64>{
+        self.reserve_regions(1,available)
+    }
+    pub(super) fn reserve_regions(&mut self,extra:usize,available:u64)->Result<(),i64>{
         use soso_abi as abi;
-        if self.regions.len()<self.regions.capacity(){return Ok(());}
-        let minimum=self.regions.len().checked_add(1).ok_or(-abi::ENOMEM)?;
+        let minimum=self.regions.len().checked_add(extra).ok_or(-abi::ENOMEM)?;
+        if minimum<=self.regions.capacity(){return Ok(());}
         if Self::storage_pages_for(minimum)>available{return Err(-abi::ENOMEM);}
         let preferred=self.regions.capacity().saturating_mul(2).max(minimum);
         let capacity=if Self::storage_pages_for(preferred)<=available{preferred}else{minimum};

@@ -135,113 +135,74 @@ pub fn find_region(regions: &[MmapRegion], addr: u64) -> Option<&MmapRegion> {
     })
 }
 
-/// Parte regiones que solapan `[addr, addr+len)` y aplica `writable` solo al
-/// subrango. Así un mprotect interior no deja el fault-in con el permiso viejo.
-pub fn split_prot(
-    regions: &mut Vec<MmapRegion>,
-    addr: u64,
-    len: u64,
-    writable: bool,
-    exec: bool,
-    sin_acceso: bool,
-) -> bool {
-    if len == 0 {
-        return false;
+/// Upper bound on additional live entries during an in-place edit.
+pub(super) fn edit_growth(regions:&[MmapRegion],addr:u64,len:u64,protect:bool)->Option<usize>{
+    let end=addr.checked_add(len)?;
+    if len==0{return Some(0);}
+    let mut extra=0usize;
+    for r in regions{
+        let rend=r.virt_start.saturating_add(r.len);
+        if rend<=addr || r.virt_start>=end{continue;}
+        let sides=usize::from(r.virt_start<addr)+usize::from(rend>end);
+        extra=extra.checked_add(if protect{sides}else{sides.saturating_sub(1)})?;
     }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut out = Vec::with_capacity(regions.len() + 2);
-    let mut hit = false;
-    for r in regions.drain(..) {
-        let rend = r.virt_start.saturating_add(r.len);
-        if rend <= addr || r.virt_start >= end {
-            out.push(r);
-            continue;
-        }
-        hit = true;
-        if r.virt_start < addr {
-            out.push(MmapRegion {
-                virt_start: r.virt_start,
-                len: addr - r.virt_start,
-                inode: r.inode,
-                file_offset: r.file_offset,
-                file_len: r.file_len,
-                writable: r.writable,
-                exec: r.exec,
-                sin_acceso: r.sin_acceso,
-                shm_id: r.shm_id,
-                v12_snapshot: r.v12_snapshot,
-            });
-        }
-        let mid_start = r.virt_start.max(addr);
-        let mid_end = rend.min(end);
-        if mid_end > mid_start {
-            out.push(MmapRegion {
-                virt_start: mid_start,
-                len: mid_end - mid_start,
-                inode: r.inode,
-                file_offset: r.file_offset.saturating_add(mid_start - r.virt_start),
-                file_len: r.file_len,
-                writable,
-                exec,
-                sin_acceso,
-                shm_id: r.shm_id,
-                v12_snapshot: r.v12_snapshot,
-            });
-        }
-        if rend > end {
-            out.push(MmapRegion {
-                virt_start: end,
-                len: rend - end,
-                inode: r.inode,
-                file_offset: r.file_offset.saturating_add(end - r.virt_start),
-                file_len: r.file_len,
-                writable: r.writable,
-                exec: r.exec,
-                sin_acceso: r.sin_acceso,
-                shm_id: r.shm_id,
-                v12_snapshot: r.v12_snapshot,
-            });
-        }
+    Some(extra)
+}
+
+fn fragment(r:&MmapRegion,start:u64,end:u64)->MmapRegion{
+    MmapRegion{virt_start:start,len:end-start,
+        file_offset:r.file_offset.saturating_add(start-r.virt_start),..r.clone()}
+}
+
+// Preserve the order of overlapping mappings (last region wins).
+// PROCS callers reserve all necessary capacity BEFORE changing PTEs;
+// standalone callers (tests) may use a fallible local reserve.
+pub fn split_prot(regions:&mut Vec<MmapRegion>,addr:u64,len:u64,
+    writable:bool,exec:bool,sin_acceso:bool)->bool{
+    let Some(end)=addr.checked_add(len)else{return false;};
+    if len==0{return false;}
+    let Some(extra)=edit_growth(regions,addr,len,true)else{return false;};
+    if regions.try_reserve_exact(extra).is_err(){return false;}
+    let mut i=0;let mut hit=false;
+    while i<regions.len(){
+        let r=regions[i].clone();let rend=r.virt_start.saturating_add(r.len);
+        if rend<=addr || r.virt_start>=end{i+=1;continue;}
+        hit=true;
+        let mid_start=r.virt_start.max(addr);let mid_end=rend.min(end);
+        let mut mid=fragment(&r,mid_start,mid_end);
+        mid.writable=writable;mid.exec=exec;mid.sin_acceso=sin_acceso;
+        if r.virt_start<addr{
+            regions[i]=fragment(&r,r.virt_start,addr);i+=1;
+            regions.insert(i,mid);
+        }else{regions[i]=mid;}
+        i+=1;
+        if rend>end{regions.insert(i,fragment(&r,end,rend));i+=1;}
     }
-    *regions = out;
     hit
 }
 
-/// Quita `[addr, addr+len)` del libro. Una región que lo solapa **a medias** se
-/// parte y conserva lo que queda fuera: la glibc de LLVM reserva 128 MiB, alinea
-/// desmapeando los extremos y se queda con el medio, y borrar la región entera
-/// dejaba ese medio sin registro («sin región mmap» en la primera escritura).
-pub fn remove_region(regions: &mut Vec<MmapRegion>, addr: u64, len: u64) -> bool {
-    if len == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut out = Vec::with_capacity(regions.len() + 1);
-    let mut hit = false;
-    for r in regions.drain(..) {
-        let rend = r.virt_start.saturating_add(r.len);
-        if rend <= addr || r.virt_start >= end {
-            out.push(r);
-            continue;
-        }
-        hit = true;
-        if r.virt_start < addr {
-            out.push(MmapRegion { len: addr - r.virt_start, ..r.clone() });
-        }
-        if rend > end {
-            out.push(MmapRegion {
-                virt_start: end,
-                len: rend - end,
-                file_offset: r.file_offset.saturating_add(end - r.virt_start),
-                ..r.clone()
-            });
+/// Remove only the intersecting part, without allocating a second full
+/// region vector. A full unmap or truncation needs no extra capacity.
+pub fn remove_region(regions:&mut Vec<MmapRegion>,addr:u64,len:u64)->bool{
+    let Some(end)=addr.checked_add(len)else{return false;};
+    if len==0{return false;}
+    let Some(extra)=edit_growth(regions,addr,len,false)else{return false;};
+    if regions.try_reserve_exact(extra).is_err(){return false;}
+    let mut i=0;let mut hit=false;
+    while i<regions.len(){
+        let r=regions[i].clone();let rend=r.virt_start.saturating_add(r.len);
+        if rend<=addr || r.virt_start>=end{i+=1;continue;}
+        hit=true;
+        match (r.virt_start<addr,rend>end){
+            (true,true)=>{
+                regions[i]=fragment(&r,r.virt_start,addr);
+                regions.insert(i+1,fragment(&r,end,rend));i+=2;
+            },
+            (true,false)=>{regions[i]=fragment(&r,r.virt_start,addr);i+=1;},
+            (false,true)=>{regions[i]=fragment(&r,end,rend);i+=1;},
+            (false,false)=>{regions.remove(i);}
         }
     }
-    *regions = out;
     hit
 }
 
