@@ -105,6 +105,29 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
         for (s,e) in ranges{views.push(local(s,e));}
         Ok(([bank(0),bank(1)],local(fixed[2].0,fixed[2].0+fixed[2].1),views))
     }
+    /// One local-coordinate region for the dynamic shadow profile.
+    /// Its bank locations are authenticated within that region; no
+    /// separate fixed bank handles or overlapping raw view are issued.
+    pub fn split_dynamic(&mut self,start:u64,blocks:u64,extra:&[(u64,u64)])
+        ->Result<(Region<'_,'d,D>,Vec<Region<'_,'d,D>>),CommitError>{
+        if self.failed.get(){return Err(CommitError::Poisoned);}
+        let end=start.checked_add(blocks).ok_or(CommitError::Geometry)?;
+        if blocks==0 || end>self.blocks{return Err(CommitError::Geometry);}
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(extra.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for &(s,n) in extra{
+            let e=s.checked_add(n).ok_or(CommitError::Geometry)?;
+            if n==0 || e>self.blocks || (s<end && start<e) ||
+                ranges.iter().any(|&(p,q)|s<q && p<e){
+                return Err(CommitError::Geometry);
+            }
+            ranges.push((s,e));
+        }
+        let mut views=Vec::new();
+        views.try_reserve_exact(ranges.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for (s,e) in ranges{views.push(Region{lease:self,start:s,end:e,absolute:false});}
+        Ok((Region{lease:self,start,end,absolute:false},views))
+    }
     /// The pool view uses absolute block coordinates; the remaining
     /// views use local coordinates (including two-block NV slots).
     /// The exclusive borrow prevents a second overlapping split.
@@ -128,6 +151,10 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
     }
 }
 impl<D:BlockDevice> Region<'_,'_,D>{
+    pub(crate) fn matches_local(&self,device_blocks:u64,start:u64,blocks:u64)->bool{
+        !self.absolute && !self.lease.failed.get() && self.lease.blocks==device_blocks &&
+            self.start==start && start.checked_add(blocks)==Some(self.end)
+    }
     /// Keep the same bounded region but use whole-device coordinates.
     /// Useful for authenticated legacy locators; no access outside it.
     pub fn into_absolute(mut self)->Self{self.absolute=true;self}
@@ -166,6 +193,21 @@ impl<D:BlockDevice> BlockDevice for Region<'_,'_,D>{
 mod tests{
     use super::*;
     use block_dev::MemBlockDevice;
+    #[test]
+    fn installed_dynamic_lease_excludes_checkpoint_and_other_regions(){
+        let mut dev=MemBlockDevice::new(32);
+        let mut lease=DeviceLease::new(&mut dev,32).unwrap();
+        assert!(lease.split_dynamic(4,20,&[(3,2)]).is_err());
+        assert!(lease.split_dynamic(4,20,&[(24,2),(25,2)]).is_err());
+        assert!(lease.split_dynamic(u64::MAX,2,&[]).is_err());
+        let (mut pool,mut extra)=lease.split_dynamic(4,20,&[(0,2),(24,2)]).unwrap();
+        assert!(pool.matches_local(32,4,20));
+        assert!(!pool.matches_local(32,5,20));
+        assert!(!extra[0].matches_local(32,4,20));
+        assert_eq!(pool.write_block(20,&[1;BLOCK_SIZE]),Err(BlockError::OutOfRange));
+        extra[1].write_block(1,&[2;BLOCK_SIZE]).unwrap();
+        pool.write_block(19,&[3;BLOCK_SIZE]).unwrap();
+    }
     #[test]
     fn installed_incremental_geometry_binds_order_coordinates_and_lease(){
         let g=IncrementalGeometry::new(32,[(0,4),(4,4)],(8,16)).unwrap();

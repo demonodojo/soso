@@ -290,3 +290,15 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
     #[cfg(test)]
     pub(crate) fn into_parts(self)->(D,A){(self.dev,self.authority)}
 }
+
+impl<'a,'d,D:BlockDevice,A:LocationAuthority> Dynamic<crate::device::lease::Region<'a,'d,D>,A>{
+    /// Explicit installed-profile entrypoint. Physical identity and
+    /// full namespace capacity are supplied by trusted setup; the
+    /// concrete local lease must match them and the selected pin.
+    pub fn open_leased(dev:crate::device::lease::Region<'a,'d,D>,authority:A,
+        device:[u8;32],pool:[u8;32],device_blocks:u64,start:u64,blocks:u64)
+        ->Result<Self,CommitError>{
+        if !dev.matches_local(device_blocks,start,blocks){return Err(CommitError::Geometry);}
+        Self::open(dev,authority,device,pool,start,blocks)
+    }
+}

@@ -94,6 +94,42 @@ impl Selection{
     }
 }
 
+/// Raw incarnation is frozen while relocation is possible. This
+/// wrapper never exports the underlying mutable device or permits I/O
+/// that could change the source after the location pin was selected.
+pub struct FrozenDevice<'a,D>{device:&'a mut D}
+impl<D:BlockDevice> BlockDevice for FrozenDevice<'_,D>{
+    fn block_count(&self)->u64{self.device.block_count()}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        if n>=self.block_count(){return Err(block_dev::BlockError::OutOfRange);}
+        self.device.invalidate_block(n);
+        if self.device.read_block(n,out).is_err() || self.device.last_read_cached(){
+            out.fill(0);return Err(block_dev::BlockError::Io);
+        }Ok(())
+    }
+    fn write_block(&mut self,_:u64,_:&Block)->Result<(),block_dev::BlockError>{Err(block_dev::BlockError::Io)}
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{Ok(())}
+}
+pub struct FrozenRoot<'a,A>{authority:&'a mut A,pin:RootPin}
+impl<A:RootAuthority> RootAuthority for FrozenRoot<'_,A>{
+    fn current(&mut self)->Result<RootPin,Error>{
+        if self.authority.current()?!=self.pin{return Err(Error::Authentication);}
+        Ok(self.pin)
+    }
+    fn compare_exchange(&mut self,_:RootPin,_:RootPin)->Result<(),Error>{Err(Error::Authentication)}
+    fn physical_floor(&mut self,root:RootCommitment,blocks:u64)->Result<u64,Error>{
+        self.current()?;self.authority.physical_floor(root,blocks)
+    }
+}
+/// One selected incarnation only. A raw result is read-only at both
+/// device and root authority; a pooled result borrows the exact
+/// committed classified allocation and ordinary root authority.
+pub enum SelectedMount<'p,'r,P:EncryptedPool+'p,D:BlockDevice,A:RootAuthority>{
+    Frozen(FrozenDevice<'p,D>,FrozenRoot<'r,A>),
+    Pooled(P::Device<'p>,PooledAuthority<'r,A>),
+}
+
 pub struct Relocation<'a,N,S>{
     journal:nv_checkpoint::Journal<'a,N,S>,config:Config,fenced:bool,
 }
@@ -221,6 +257,45 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             if self.selected()?.0!=next{return Err(Error::Authentication);}
             Ok(allocation)
         })();if result.is_err(){self.fenced=true;}result
+    }
+    /// Single typed mount dispatcher for relocation-aware consumers.
+    /// No fallback on a corrupt or unavailable selector. The source
+    /// handle is optional after migration; it is never opened in that
+    /// case. Physical source and pool leases are supplied by trusted
+    /// setup. Verify the selected graph before returning either view.
+    pub fn open_selected<'p,'r,P:EncryptedPool+'p,D:BlockDevice,A:RootAuthority>(
+        &mut self,pool:&'p mut P,raw:Option<(&'p mut D,[u8;32])>,
+        authority:&'r mut A,key:&DataKey)->Result<SelectedMount<'p,'r,P,D,A>,Error>{
+        let (before,selection)=self.selected()?;
+        let geometry=validate_floor(self.config.request,self.config.floor)?;
+        if selection.allocation.is_some(){
+            let (mut dev,mut root)=self.attach_pooled(pool,authority)?;
+            {
+                let mut storage=Storage::attach_current(&mut dev,&mut root)?;
+                if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog{
+                    return Err(Error::Authentication);
+                }
+                storage.verify_current(key,geometry.slots())?;
+            }
+            if self.selected()?.0!=before{return Err(Error::Authentication);}
+            return Ok(SelectedMount::Pooled(dev,root));
+        }
+        let (source,binding)=raw.ok_or(Error::Authentication)?;
+        if source.block_count()!=self.config.request.physical_blocks{return Err(Error::Authentication);}
+        let pin=authority.current()?;
+        self.check_raw(binding,pin)?;
+        let mut dev=FrozenDevice{device:source};
+        let mut root=FrozenRoot{authority,pin};
+        {
+            let mut storage=Storage::attach_current(&mut dev,&mut root)?;
+            if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog ||
+                root.physical_floor(storage.active,self.config.request.physical_blocks)?!=self.config.floor{
+                return Err(Error::Authentication);
+            }
+            storage.verify_current(key,geometry.slots())?;
+        }
+        if self.selected()?.0!=before || root.current()?!=pin{return Err(Error::Authentication);}
+        Ok(SelectedMount::Frozen(dev,root))
     }
     /// Only a committed pooled selection permits the migrated attach.
     /// Later root revisions may advance normally; never accept an older
