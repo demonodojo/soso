@@ -500,3 +500,106 @@ fn native_v12_builder_and_integrity_check_on_pool_volume() {
     session.read(MODELS, 0, &mut buf).unwrap();
     assert_eq!(buf, [0; BLOCK_SIZE]);
 }
+
+
+#[test]
+fn disposable_pool_workspace_is_sparse_and_respects_persistent_reserves(){
+    let mut disk=MemBlockDevice::new(METADATA_BLOCKS+DATA_BLOCKS);
+    let g=Geometry::new(0,disk.block_count(),disk.block_count()).unwrap();
+    let mut session=init(&mut disk,g);
+    let snapshot=session.snapshot().unwrap();
+    let generation=session.generation().unwrap();
+    {
+        let mut work=session.workspace(1_000_000,0).unwrap();
+        let mut bytes=[9;BLOCK_SIZE];
+        work.read_block(999_999,&mut bytes).unwrap();
+        assert_eq!(bytes,[0;BLOCK_SIZE]);
+        work.write_block(999_999,&[7;BLOCK_SIZE]).unwrap();
+        work.write_block(999_999,&[8;BLOCK_SIZE]).unwrap();
+        assert_eq!(work.allocated_blocks(),1);
+        work.read_block(999_999,&mut bytes).unwrap();
+        assert_eq!(bytes,[8;BLOCK_SIZE]);
+        // ROOT has a 48-block physical guarantee. Temporary storage
+        // may spend only the remaining shared capacity.
+        for b in 0..111{
+            work.write_block(b,&[3;BLOCK_SIZE]).unwrap();
+        }
+        assert_eq!(work.allocated_blocks(),112);
+        assert!(work.write_block(111,&[4;BLOCK_SIZE]).is_err());
+        work.finish().unwrap();
+    }
+    assert_eq!(session.snapshot().unwrap(),snapshot);
+    assert_eq!(session.generation().unwrap(),generation);
+    assert_eq!(session.space().unwrap().logical_free,DATA_BLOCKS);
+    drop(session);
+    let mut session=Adapter::new(Borrowed(&mut disk),g).unwrap().open_session().unwrap();
+    assert_eq!(session.snapshot().unwrap(),snapshot);
+    let mut out=[9;BLOCK_SIZE];
+    session.read(ROOT,0,&mut out).unwrap();
+    assert_eq!(out,[0;BLOCK_SIZE]);
+    // A later normal allocation receives initialized bytes, not any
+    // scratch contents. Never expose the abandoned physical mapping.
+    session.write(ROOT,0,&[2;BLOCK_SIZE]).unwrap();
+    session.read(ROOT,0,&mut out).unwrap();
+    assert_eq!(out,[2;BLOCK_SIZE]);
+}
+
+#[test]
+fn installed_conversion_and_fsck_use_disposable_pool_workspace(){
+    use sosofs::{convert::{convert_on_disk,state,begin_trial,roll_back,State},
+        migration::{scratch_geometry,geometry_work_limit,check_v12_on_disk,integrity_workspace_blocks},
+        policy::ProductionPolicy};
+    let root=Temp::new();
+    std::fs::write(root.0.join("original"),b"root fixture").unwrap();
+    let mut source=MemBlockDevice::new(ROOT_BLOCKS);
+    build_image(&root.0,&mut source).unwrap();
+    let before=source.clone();
+    let limit=geometry_work_limit(&source);
+    let blocks=scratch_geometry(&mut source,limit).unwrap().required_blocks();
+    let mut disk=MemBlockDevice::new(METADATA_BLOCKS+DATA_BLOCKS);
+    let g=Geometry::new(0,disk.block_count(),disk.block_count()).unwrap();
+    let mut session=init(&mut disk,g);
+    let pool_before=session.snapshot().unwrap();
+    let report={
+        let mut work=session.workspace(blocks,0).unwrap();
+        let report=convert_on_disk(&mut source,&mut work,limit,&ProductionPolicy::default()).unwrap();
+        assert!(work.allocated_blocks()<blocks);
+        work.finish().unwrap();
+        report
+    };
+    assert_eq!(state(&mut source),Ok(State::Ready));
+    {
+        let mut work=session.workspace(integrity_workspace_blocks(source.block_count()),0).unwrap();
+        let checked=check_v12_on_disk(source.clone(),&mut work,limit).unwrap();
+        assert_eq!(checked.generation,report.candidate_generation);
+        work.finish().unwrap();
+    }
+    assert_eq!(session.snapshot().unwrap(),pool_before);
+    drop(session);
+    begin_trial(&mut source).unwrap();
+    roll_back(&mut source).unwrap();
+    assert_eq!(state(&mut source),Ok(State::Legacy));
+    let mut fs=sosofs::Sosofs::mount(source).unwrap();
+    let ino=fs.resolve("/original").unwrap();
+    assert_eq!(fs.read_file(ino).unwrap(),b"root fixture");
+    assert_eq!(fs.generation(),sosofs::Sosofs::mount(before).unwrap().generation());
+}
+
+#[test]
+fn unflushed_workspace_drop_fences_session_before_reuse(){
+    let mut disk=MemBlockDevice::new(METADATA_BLOCKS+DATA_BLOCKS);
+    let g=Geometry::new(0,disk.block_count(),disk.block_count()).unwrap();
+    let mut session=init(&mut disk,g);
+    let snapshot=session.snapshot().unwrap();
+    {
+        let mut work=session.workspace(32,0).unwrap();
+        work.write_block(0,&[9;BLOCK_SIZE]).unwrap();
+    }
+    assert!(session.snapshot().is_err());
+    assert!(session.write(ROOT,0,&[3;BLOCK_SIZE]).is_err());
+    drop(session);
+    // MemBlockDevice is synchronous; real hardware must reset/drain
+    // uncertain I/O before reopening a poisoned session.
+    let session=Adapter::new(Borrowed(&mut disk),g).unwrap().open_session().unwrap();
+    assert_eq!(session.snapshot().unwrap(),snapshot);
+}

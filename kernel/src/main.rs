@@ -16,6 +16,8 @@ mod entropy_lifecycle;
 #[cfg(feature = "legacy-jitter-qemu-boot")]
 mod entropy_seed;
 mod fs;
+#[cfg(feature = "v12-test-encrypted-ram")]
+mod encrypted_catalog_test;
 mod fs_resize;
 mod vfs;
 mod kshell;
@@ -174,6 +176,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // residente salía a 137 ms/capa (2026-08-02).
     println!("boot: tsc");
     arch::tsc::calibrate();
+    #[cfg(feature = "tpm-probe")]
+    drivers::tpm::probe();
     // Los APs ya tienen timer LAPIC. La BSP seguía atada al IRQ0; si el PIT
     // no avanza no hay preempción ni `pit::tick` y Ctrl-C no corta un `ask`
     // en marcha. El timer LAPIC no pasa por IOAPIC (x2APIC sin remap).
@@ -185,6 +189,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         klogln!("apic: timer BSP (IRQ0 mudo) a {} Hz", arch::pit::HZ);
     }
     arch::rtc::init();
+
+    // RAM-only crypto fixture terminates before storage discovery or mounts.
+    #[cfg(feature = "v12-test-encrypted-ram")]
+    encrypted_catalog_test::run();
 
     // Antes de PCI y de cualquier DMA: si el firmware dejó el IOMMU AMD-Vi
     // traduciendo, los descriptores que programemos se abortarían en silencio.

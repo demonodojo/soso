@@ -58,6 +58,15 @@ impl<D: BlockDevice> Sosofs<D> {
             if next>limit {return Err(FsError::NoSpace);}
             next
         }else{0};
+        // This is a global physical floor, not a per-root logical quota.
+        // Count only blocks the CoW allocator can actually use. The check
+        // covers all allocation paths, including replacement bitmaps.
+        if let Some(reserve)=self.global_capacity_reserve.filter(|&n|n>0) {
+            let available=self.allocatable_blocks_with_geometry(total)?;
+            if available.checked_sub(n).is_none_or(|left|left<reserve) {
+                return Err(FsError::NoSpace);
+            }
+        }
         for base in [self.alloc_hint.max(2), 2] {
             let mut b = base;
             'candidato: while b.checked_add(n).is_some_and(|end| end <= total) {
@@ -1466,14 +1475,54 @@ impl<D: BlockDevice> Sosofs<D> {
         Ok(())
     }
 
-    /// Rewrite only the extents touched by a positioned write (at most one
-    /// page of input). No full-file allocation; no holes. Existing data and
-    /// permission metadata are published together in one CoW transaction.
-    pub(crate) fn write_v12_at(&mut self, ino: u64, offset: usize, data: &[u8], mtime: u64)
-        -> Result<usize, FsError> {
-        if self.sb.magic != MAGIC_V12 { return Err(FsError::Corrupt); }
-        if data.len() > crate::permissions::DESCRIPTOR_IO_MAX { return Err(FsError::NoSpace); }
-        let result = self.write_v12_at_inner(ino, offset, data, mtime);
+    /// Rewrite the touched extents using a bounded working buffer per
+    /// chunk, but publish the whole request in a single transaction.
+    /// No holes in the unencrypted v12 format.
+    pub(crate) fn write_v12_at(&mut self,ino:u64,offset:usize,data:&[u8],mtime:u64)
+        ->Result<usize,FsError>{
+        if self.sb.magic!=MAGIC_V12{return Err(FsError::Corrupt);}
+        let result=(||{
+            offset.checked_add(data.len()).ok_or(FsError::NoSpace)?;
+            if data.is_empty(){return self.write_v12_at_inner(ino,offset,data,mtime);}
+            let mut done=0usize;
+            for chunk in data.chunks(crate::permissions::DESCRIPTOR_IO_MAX){
+                let pos=offset.checked_add(done).ok_or(FsError::NoSpace)?;
+                let n=self.write_v12_at_inner(ino,pos,chunk,mtime)?;
+                if n!=chunk.len(){return Err(FsError::Corrupt);}
+                done=done.checked_add(n).ok_or(FsError::NoSpace)?;
+            }
+            Ok(done)
+        })();
+        self.finish(result)
+    }
+
+    /// Dense zero-extension for the legacy v12 format. Stage all
+    /// chunks before one commit; a later allocation failure rolls the
+    /// entire request back. A reusable buffer replaces a growth-sized
+    /// allocation, and the transaction's physical limits still apply.
+    pub(crate) fn extend_v12_zeroes(&mut self,ino:u64,new_size:u64,mtime:u64)
+        ->Result<(),FsError>{
+        if self.sb.magic!=MAGIC_V12{return Err(FsError::Corrupt);}
+        let result=(||{
+            self.guard_image_write(ino)?;
+            let st=self.stat_inode(ino)?;
+            if st.file_type!=FT_FILE{return Err(FsError::NotAFile);}
+            let mut pos=usize::try_from(st.size.get()).map_err(|_|FsError::NoSpace)?;
+            let end=usize::try_from(new_size).map_err(|_|FsError::NoSpace)?;
+            if end<pos{return Err(FsError::Corrupt);}
+            let capacity=(end-pos).min(crate::permissions::DESCRIPTOR_IO_MAX);
+            let mut zeros=Vec::new();
+            zeros.try_reserve_exact(capacity).map_err(|_|FsError::NoSpace)?;
+            zeros.resize(capacity,0);
+            while pos<end{
+                let n=(end-pos).min(capacity);
+                if self.write_v12_at_inner(ino,pos,&zeros[..n],mtime)?!=n{
+                    return Err(FsError::Corrupt);
+                }
+                pos=pos.checked_add(n).ok_or(FsError::NoSpace)?;
+            }
+            Ok(())
+        })();
         self.finish(result)
     }
 
@@ -1857,6 +1906,38 @@ mod tests {
             assert_eq!(fs.lookup(ROOT_INODE, "source").unwrap(), ino);
             assert_eq!(fs.read_file(ino).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn global_physical_floor_counts_frozen_and_staged_blocks() {
+        let mut fs=vacio("global-reserve");
+        let available=fs.allocatable_blocks().unwrap();
+        assert_eq!(available,fs.free_blocks());
+        let allocated=fs.alloc_run(1).unwrap();
+        assert_eq!(fs.allocatable_blocks().unwrap(),available-1);
+        fs.free_block(allocated);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // The currently committed bitmap is still frozen even if its
+        // blocks have been released from the staged generation.
+        let old=fs.bitmap_start();
+        fs.free_block(old);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        assert_eq!(fs.free_blocks(),available+1);
+        fs.rollback();
+        fs.global_capacity_reserve=Some(available-1);
+        fs.alloc_run(1).unwrap();
+        assert_eq!(fs.alloc_run(1),Err(FsError::NoSpace));
+        fs.rollback();
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        // Reserve also applies to the bitmap needed to publish a change.
+        fs.global_capacity_reserve=Some(available);
+        fs.dirty=true;
+        let generation=fs.generation();
+        assert_eq!(fs.commit(),Err(FsError::NoSpace));
+        assert_eq!(fs.generation(),generation);
+        assert_eq!(fs.allocatable_blocks().unwrap(),available);
+        fs.global_capacity_reserve=None;
+        fs.create_file(ROOT_INODE,"after",b"ok",0).unwrap();
     }
 
     #[test]

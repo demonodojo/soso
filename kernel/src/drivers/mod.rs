@@ -1,3 +1,5 @@
+#[cfg(feature = "tpm-probe")]
+pub(crate) mod tpm;
 pub mod bateria;
 pub mod blkstat;
 pub mod dma;

@@ -20,11 +20,11 @@
 //! backup and the saved GPT back and only then removes the sidecar. The
 //! aligned extent is up to one block shorter than the old one; the v12
 //! filesystem declares that smaller size, so the v11 tail must be free.
-use super::{fs_error, gpt, Image, Result, LIMIT};
+use super::{fs_error,gpt,Image,Result,scratch_image,temporary_image};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use gptdisk::SECTOR;
 use sosofs::layout::{InodeItem, InodePermissions, Superblock, MAGIC_MIGRATING};
-use sosofs::migration::{publish_copy, verify_copy};
+use sosofs::migration::{publish_copy_on_disk,verify_copy,geometry_work_limit};
 use sosofs::FsError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -220,6 +220,18 @@ where F: FnMut(u64, &InodeItem) -> std::result::Result<InodePermissions, FsError
     read_exact_at(&mut disk, tail_at, &mut tail)?;
     let record = Record { disk_bytes, plan, tail, gpt: gpt::snapshot(&mut disk, disk_bytes)? };
 
+    // Finish and verify an independent candidate before fencing the
+    // old GPT root. Insufficient workspace or policy failures therefore
+    // leave the installed disk byte-identical.
+    let dir=backup_path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let limit=geometry_work_limit(&shrunk);
+    let (_scratch_temp,mut work)=scratch_image(&mut shrunk,dir,limit)?;
+    let (_candidate_temp,mut candidate)=temporary_image(dir,"realign",plan.new_blocks)?;
+    let report=publish_copy_on_disk(&mut shrunk,&mut work,&mut candidate,limit,policy).map_err(fs_error)?;
+    verify_copy(&mut shrunk,&mut candidate,limit).map_err(fs_error)?;
+    drop(work);
+
+
     // 1. Durable recovery record before the first target write.
     let side = sidecar(backup_path);
     let mut f = OpenOptions::new().write(true).create_new(true).open(&side)
@@ -244,8 +256,30 @@ where F: FnMut(u64, &InodeItem) -> std::result::Result<InodePermissions, FsError
     let zero = [0; BLOCK_SIZE];
     for slot in 0..2 { target.write_block(slot, &zero).map_err(|e| fail(format!("{e:?}")))?; }
     target.flush().map_err(|e| fail(format!("{e:?}")))?;
-    let report = publish_copy(&mut shrunk, &mut target, LIMIT, policy).map_err(|e| fail(fs_error(e)))?;
-    verify_copy(&mut shrunk, &mut target, LIMIT).map_err(|e| fail(fs_error(e)))?;
+    // Copy and verify all non-header blocks before publishing either
+    // v12 header. The recovery record is already durable.
+    let mut expected=[0;BLOCK_SIZE];
+    let mut actual=[0;BLOCK_SIZE];
+    for b in 2..plan.new_blocks{
+        candidate.read_block(b,&mut expected).map_err(|e|fail(format!("{e:?}")))?;
+        target.write_block(b,&expected).map_err(|e|fail(format!("{e:?}")))?;
+    }
+    target.flush().map_err(|e|fail(format!("{e:?}")))?;
+    for b in 2..plan.new_blocks{
+        candidate.read_block(b,&mut expected).map_err(|e|fail(format!("{e:?}")))?;
+        target.invalidate_block(b);
+        target.read_block(b,&mut actual).map_err(|e|fail(format!("{e:?}")))?;
+        if actual!=expected{return Err(fail("aligned candidate readback mismatch".into()));}
+    }
+    for slot in 0..2{
+        candidate.read_block(slot,&mut expected).map_err(|e|fail(format!("{e:?}")))?;
+        target.write_block(slot,&expected).map_err(|e|fail(format!("{e:?}")))?;
+        target.flush().map_err(|e|fail(format!("{e:?}")))?;
+        target.invalidate_block(slot);
+        target.read_block(slot,&mut actual).map_err(|e|fail(format!("{e:?}")))?;
+        if actual!=expected{return Err(fail("aligned header readback mismatch".into()));}
+    }
+    verify_copy(&mut shrunk,&mut target,limit).map_err(|e|fail(fs_error(e)))?;
 
     // 4. Point the GPT at it.
     let mut disk = target.file;
@@ -264,7 +298,8 @@ pub(super) fn verify(backup_path: &Path, target: &mut Image) -> Result<Option<St
     let record = Record::decode(&raw)?;
     let mut backup = Image::open(backup_path)?;
     let mut shrunk = Shrunk::new(&mut backup, record.plan.new_blocks)?;
-    let report = verify_copy(&mut shrunk, target, LIMIT).map_err(fs_error)?;
+    let limit=geometry_work_limit(&shrunk);
+    let report=verify_copy(&mut shrunk,target,limit).map_err(fs_error)?;
     Ok(Some(format!("{report:?}")))
 }
 

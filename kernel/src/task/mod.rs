@@ -36,7 +36,9 @@ use x86_64::structures::paging::{FrameAllocator, FrameDeallocator};
 
 /// Ticks del sistema (`pit::HZ` = 1 kHz) por rodaja de tiempo: 20 ms.
 const TIMESLICE_TICKS: u32 = 20;
-pub const MAX_FDS: usize = 256;
+/// Native ABI shares syscall 3 with old Linux close callers. Keep
+/// descriptor numbers below the native executable address range.
+pub const FD_NUMBER_BOUND:usize=addrspace::USER_BASE as usize;
 
 // ---- estado ----
 
@@ -290,24 +292,174 @@ pub enum Fd {
 /// referencia a la tabla de dos hilos del mismo proceso.
 pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 
-pub struct TablaFdsDentro(core::cell::UnsafeCell<Vec<Option<Fd>>>, core::cell::UnsafeCell<[bool; MAX_FDS]>);
+pub struct TablaFdsDentro(
+    core::cell::UnsafeCell<sparse_fds::SparseSlots<Option<Fd>>>,
+    core::cell::Cell<(usize,usize)>,
+    // Legacy mutable Option access may leave an empty slot. Track only
+    // potentially vacant slots; clean tables need no linear pruning.
+    core::cell::Cell<FdVacancies>,
+    // Maximum backing slots for the current PROCS-locked admission.
+    // usize::MAX means no configured container memory limit.
+    core::cell::Cell<usize>,
+);
+
+#[derive(Clone,Copy)]
+enum FdVacancies { Clean, One(usize), Many }
 
 // SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
 unsafe impl Send for TablaFdsDentro {}
 unsafe impl Sync for TablaFdsDentro {}
 
 impl TablaFds {
-    pub fn nueva(fds: Vec<Option<Fd>>) -> TablaFds {
-        TablaFds(alloc::sync::Arc::new(TablaFdsDentro(core::cell::UnsafeCell::new(fds), core::cell::UnsafeCell::new([false; MAX_FDS]))))
+    /// Default soft quota is a share of mapped kernel heap; the hard
+    /// quota is bounded by the address/ABI range and the actual heap.
+    /// Both are shared by threads and inherited by fork.
+    fn default_limits()->(usize,usize){
+        let cost=sparse_fds::SparseSlots::<Option<Fd>>::slot_size().max(1);
+        let hard=(usize::try_from(crate::mm::heap::heap_mapeado_bytes()).unwrap_or(usize::MAX)/cost)
+            .min(FD_NUMBER_BOUND).max(4);
+        ((hard/64).max(4),hard)
     }
-
-    // Per-slot flags for non-v12 descriptors, under the same PROCS lock.
-    pub(super) fn legacy_cloexec(&self, index: usize) -> bool {
-        unsafe { (&*self.0.1.get()).get(index).copied().unwrap_or(false) }
+    pub fn nueva(fds:Vec<Option<Fd>>)->Self{
+        assert!(fds.is_empty());
+        Self(alloc::sync::Arc::new(TablaFdsDentro(
+            core::cell::UnsafeCell::new(sparse_fds::SparseSlots::new()),
+            core::cell::Cell::new(Self::default_limits()),
+            core::cell::Cell::new(FdVacancies::Clean),
+            core::cell::Cell::new(usize::MAX))))
     }
-
-    pub(super) fn set_legacy_cloexec(&mut self, index: usize, value: bool) {
-        if let Some(flag) = unsafe { (&mut *self.0.1.get()).get_mut(index) } { *flag = value; }
+    fn slots(&self)->&sparse_fds::SparseSlots<Option<Fd>>{
+        // SAFETY: PROCS serializes all access to a shared table.
+        unsafe{&*self.0.0.get()}
+    }
+    fn slots_mut(&mut self)->&mut sparse_fds::SparseSlots<Option<Fd>>{
+        unsafe{&mut *self.0.0.get()}
+    }
+    pub fn get(&self,fd:usize)->Option<&Option<Fd>>{self.slots().get(fd)}
+    pub fn get_mut(&mut self,fd:usize)->Option<&mut Option<Fd>>{
+        if self.slots().get(fd).is_none(){return None;}
+        self.0.2.set(match self.0.2.get(){
+            FdVacancies::Clean=>FdVacancies::One(fd),
+            FdVacancies::One(old) if old==fd=>FdVacancies::One(fd),
+            _=>FdVacancies::Many,
+        });
+        self.slots_mut().get_mut(fd)
+    }
+    pub fn iter(&self)->impl Iterator<Item=&Option<Fd>>{self.slots().values()}
+    pub fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<Fd>>{
+        self.0.2.set(FdVacancies::Many);
+        self.slots_mut().values_mut()
+    }
+    /// Detach one slot without creating a tombstone. CLOEXEC is removed
+    /// along with its value; the caller retains close/lock responsibilities.
+    pub(super) fn take(&mut self,fd:usize)->Option<Fd>{
+        let value=self.slots_mut().remove(fd).flatten();
+        if matches!(self.0.2.get(),FdVacancies::One(n) if n==fd){
+            self.0.2.set(FdVacancies::Clean);
+        }
+        value
+    }
+    fn indexed(&self)->impl Iterator<Item=(usize,&Option<Fd>)>{
+        self.slots().iter().map(|(fd,value,_)|(fd,value))
+    }
+    pub fn len(&self)->usize{
+        match self.0.2.get(){
+            FdVacancies::Clean=>self.slots().len(),
+            FdVacancies::One(fd)=>self.slots().len()-usize::from(self.get(fd).is_some_and(|s|s.is_none())),
+            FdVacancies::Many=>self.iter().filter(|v|v.is_some()).count(),
+        }
+    }
+    /// Charge the allocated backing Vec, not just live descriptor count.
+    /// A shared table is charged once; retained capacity stays charged.
+    fn storage_pages(&self)->u64{
+        u64::try_from(self.slots().allocated_bytes().div_ceil(4096)).unwrap_or(u64::MAX)
+    }
+    fn set_memory_room(&self,pages:u64){
+        if pages==u64::MAX{self.0.3.set(usize::MAX);return;}
+        let total=self.storage_pages().saturating_add(pages);
+        let bytes=usize::try_from(total.saturating_mul(4096)).unwrap_or(usize::MAX);
+        let max=bytes/sparse_fds::SparseSlots::<Option<Fd>>::slot_size().max(1);
+        self.0.3.set(max.max(self.slots().capacity()));
+    }
+    fn reserve_memory(&mut self,count:usize)->Result<(),i64>{
+        let maximum=self.0.3.get();
+        self.slots_mut().reserve_bounded(count,maximum)
+    }
+    pub(super) fn limits(&self)->(usize,usize){self.0.1.get()}
+    pub(super) fn limit(&self)->usize{self.limits().0}
+    pub(super) fn set_limits(&self,soft:usize,hard:usize)->Result<(),i64>{
+        if soft>hard{return Err(-soso_abi::EINVAL);}
+        if hard>self.limits().1{return Err(-soso_abi::EPERM);}
+        self.0.1.set((soft,hard));Ok(())
+    }
+    pub(super) fn available(&self)->usize{
+        let limit=self.limit();
+        let occupied=match self.0.2.get(){
+            FdVacancies::Clean=>self.slots().count_below(limit),
+            FdVacancies::One(fd)=>self.slots().count_below(limit)-
+                usize::from(fd<limit && self.get(fd).is_some_and(|s|s.is_none())),
+            FdVacancies::Many=>self.indexed().filter(|(fd,v)|*fd<limit && v.is_some()).count(),
+        };
+        limit.saturating_sub(occupied)
+    }
+    fn prune(&mut self){
+        match self.0.2.replace(FdVacancies::Clean){
+            FdVacancies::Clean=>{},
+            FdVacancies::One(fd)=>{
+                if self.get(fd).is_some_and(|v|v.is_none()){self.slots_mut().remove(fd);}
+            },
+            FdVacancies::Many=>self.slots_mut().retain(|v|v.is_some()),
+        }
+    }
+    pub(super) fn first_free(&mut self,min:usize)->Result<usize,i64>{
+        let limit=self.limit();
+        self.prune();
+        self.slots().first_free(min,limit)
+    }
+    // Restoration of a previously transferred descriptor may exceed
+    // a subsequently lowered limit; still enforce the ABI range.
+    fn reserve_storage(&mut self,fd:usize)->Result<(),i64>{
+        if fd>=FD_NUMBER_BOUND{return Err(-soso_abi::EMFILE);}
+        self.prune();
+        if self.get(fd).is_none(){self.reserve_memory(1)?;}
+        Ok(())
+    }
+    pub(super) fn reserve_slot(&mut self,fd:usize)->Result<(),i64>{
+        if fd>=self.limit(){return Err(-soso_abi::EMFILE);}
+        self.reserve_storage(fd)
+    }
+    pub(super) fn reserve_free(&mut self,count:usize)->Result<(),i64>{
+        if count>self.available(){return Err(-soso_abi::EMFILE);}
+        self.prune();
+        self.reserve_memory(count)
+    }
+    /// Only call after reserving under PROCS or replacing an existing
+    /// entry. No allocation can take place here; reset slot CLOEXEC.
+    fn replace_reserved(&mut self,fd:usize,value:Option<Fd>)->Option<Fd>{
+        if value.is_none(){return self.take(fd);}
+        match self.slots_mut().install_reserved(fd,FD_NUMBER_BOUND,value,false){
+            Ok(previous)=>previous.flatten(),
+            Err(_)=>panic!("descriptor installed without reservation"),
+        }
+    }
+    fn fork_empty(&self,available_pages:u64)->Result<Self,i64>{
+        let mut child=Self::nueva(Vec::new());
+        child.0.1.set(self.limits());
+        child.set_memory_room(available_pages);
+        child.reserve_memory(self.len()).map_err(|_|-soso_abi::ENOMEM)?;
+        if child.storage_pages()>available_pages{return Err(-soso_abi::ENOMEM);}
+        Ok(child)
+    }
+    pub(super) fn legacy_cloexec(&self,index:usize)->bool{
+        self.slots().flags(index).unwrap_or(false)
+    }
+    pub(super) fn set_legacy_cloexec(&mut self,index:usize,value:bool){
+        if self.get(index).is_some_and(|s|s.is_none()){
+            self.take(index);
+            debug_assert!(!value);
+        }else if self.slots_mut().set_cloexec(index,value).is_err(){
+            debug_assert!(!value);
+        }
     }
 
     /// La misma tabla para un hilo nuevo del proceso.
@@ -327,25 +479,15 @@ impl TablaFds {
     }
 }
 
-impl core::ops::Deref for TablaFds {
-    type Target = Vec<Option<Fd>>;
-    fn deref(&self) -> &Vec<Option<Fd>> {
-        // SAFETY: ver `TablaFds`.
-        unsafe { &*self.0.0.get() }
-    }
-}
-
-impl core::ops::DerefMut for TablaFds {
-    fn deref_mut(&mut self) -> &mut Vec<Option<Fd>> {
-        // SAFETY: ver `TablaFds`.
-        unsafe { &mut *self.0.0.get() }
-    }
-}
-
 pub mod credentials;
 pub(crate) mod elevacion;
 pub(crate) mod pila;
 pub(crate) mod v12_io;
+mod sparse_fds;
+// Compile the experimental dispatch contract only with the isolated RAM fixture.
+#[cfg(feature = "v12-test-encrypted-ram")]
+#[allow(dead_code)]
+pub(crate) mod encrypted_io;
 pub use credentials::{Capability, Credentials};
 
 pub struct Process {
@@ -1347,8 +1489,10 @@ pub fn tcsetpgrp(pgid_vista: u64) -> Result<(), i64> {
 pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
     let pid = current_pid();
     let mut procs = PROCS.lock();
-    let p = procs.iter_mut().find(|p| p.pid == pid).expect("sin proceso actual");
-    f(p)
+    let i=procs.iter().position(|p|p.pid==pid).expect("sin proceso actual");
+    let available=memoria_disponible(&procs,procs[i].contenedor,procs[i].mem_tope_paginas,None);
+    procs[i].fds.set_memory_room(available);
+    f(&mut procs[i])
 }
 
 // ---- vista de PIDs y topes del contenedor (socker C1) ----
@@ -1613,16 +1757,52 @@ fn container_task_room(procs: &[Process], cont: u64) -> bool {
 // SHM frames are conservatively charged in addition to mapped user pages.
 fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<u64>) -> u64 {
     if limit == 0 { return u64::MAX; }
-    let mut used = shm::reserved_pages(cont);
+    let used = shm::reserved_pages(cont).saturating_add(pipe::reserved_pages(cont))
+        .saturating_add(crate::net::reserved_buffer_pages(cont))
+        .saturating_add(process_memory_pages(procs,cont,excluir));
+    limit.saturating_sub(used)
+}
+
+fn process_memory_pages(procs:&[Process],cont:u64,excluir:Option<u64>)->u64{
+    let mut used=0u64;
     for (i, p) in procs.iter().enumerate() {
         if p.contenedor != cont { continue; }
+        if !procs[..i].iter().any(|q|q.contenedor==cont && q.fds.id()==p.fds.id()){
+            used=used.saturating_add(p.fds.storage_pages());
+        }
         let Some(space) = p.space.as_ref() else { continue; };
         let id = space.id();
         if Some(id) == excluir || procs[..i].iter().any(|q| q.contenedor == cont
             && q.space.as_ref().is_some_and(|s| s.id() == id)) { continue; }
         used = used.saturating_add(space.paginas());
     }
-    limit.saturating_sub(used)
+    used
+}
+
+/// Network allocation may already own NET, and PROCS holders may ask
+/// NET for readiness/teardown. Never wait for PROCS or SHM/PIPES here.
+/// While PROCS is held, other admitted user/FD/SHM/pipe growth cannot
+/// race the accounting snapshot and ledger update. Other subsystems
+/// still need an audit of every page-growth path outside PROCS.
+pub(crate) fn try_network_memory_admission<T>(owner:u64,pages:u64,
+    record:impl FnOnce()->Result<T,()>)->Result<T,()>{
+    if owner==0{return record();}
+    let procs=PROCS.try_lock().ok_or(())?;
+    if !procs.iter().any(|p|p.contenedor==owner && !matches!(p.state,State::Zombie(_))){
+        return Err(());
+    }
+    let limit=procs.iter().filter(|p|p.contenedor==owner && p.mem_tope_paginas!=0)
+        .map(|p|p.mem_tope_paginas).min();
+    if let Some(limit)=limit{
+        let used=shm::try_reserved_pages(owner).ok_or(())?
+            .saturating_add(pipe::try_reserved_pages(owner).ok_or(())?)
+            .saturating_add(crate::net::reserved_buffer_pages(owner))
+            .saturating_add(process_memory_pages(&procs,owner,None));
+        if pages>limit.saturating_sub(used){return Err(());}
+    }
+    // Keep PROCS alive across the actual accounting mutation; no
+    // network I/O or allocation of socket buffers in this callback.
+    let result=record();drop(procs);result
 }
 
 pub(crate) fn with_current_memoria<R>(f: impl FnOnce(&mut Process, u64) -> R) -> R {
@@ -1630,6 +1810,7 @@ pub(crate) fn with_current_memoria<R>(f: impl FnOnce(&mut Process, u64) -> R) ->
     let mut procs = PROCS.lock();
     let i = procs.iter().position(|p| p.pid == pid).expect("sin proceso actual");
     let available = memoria_disponible(&procs, procs[i].contenedor, procs[i].mem_tope_paginas, None);
+    procs[i].fds.set_memory_room(available);
     f(&mut procs[i], available)
 }
 
@@ -2961,6 +3142,14 @@ pub fn spawn_console_io_cwd(
     if candidate_wm && V12_WM_PID.load(Ordering::Acquire) != 0 { return Err(-abi::EBUSY); }
     let source=procs.iter().find(|p|p.pid==parent).and_then(|p|p.space.as_ref().map(|sp|(p,sp.id())));
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
+    if let Some((parent,_))=source{
+        // A spawn cannot escape the parent's resource policy.
+        fds.0.1.set(parent.fds.limits());
+    }
+    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.paginas());
+    fds.set_memory_room(if mem_tope==0{u64::MAX}else{fd_pages});
+    fds.reserve_free(stdio_fds.slot_count())?;
+    if mem_tope!=0 && fds.storage_pages()>fd_pages{return Err(-abi::ENOMEM);}
     stdio_fds.reissue_v12(source,target,child_credentials)?;
     if let Some(candidate)=prepared_overlay.take() {
         // No fallible work after publication: PROCS remains held until
@@ -2969,7 +3158,9 @@ pub fn spawn_console_io_cwd(
         let roots=live_v12_roots(&procs)?;
         v12_io::publish_overlay_spawn(contenedor,candidate,credentials_padre,&roots)?;
     }
-    *fds=stdio_fds.into_fds();
+    for (index,fd) in stdio_fds.into_fds().into_iter().enumerate(){
+        if fd.is_some(){fds.replace_reserved(index,fd);}
+    }
     recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
     let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
         procs.iter().find(|p| p.contenedor == contenedor).map(|p| p.presupuesto_cpu)
@@ -3918,7 +4109,9 @@ extern "C" fn schedule_inner() -> ! {
                 }
                 if accept {
                     // Do not dequeue a child if it cannot be installed.
-                    if procs[i].fds.len() >= MAX_FDS && procs[i].fds.iter().all(|fd| fd.is_some()) {
+                    let available=memoria_disponible(&procs,procs[i].contenedor,procs[i].mem_tope_paginas,None);
+                    procs[i].fds.set_memory_room(available);
+                    if procs[i].fds.reserve_free(1).is_err() {
                         procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
                         procs[i].state = State::Runnable;
                         continue;
@@ -3935,6 +4128,7 @@ extern "C" fn schedule_inner() -> ! {
                                 procs[i].ctx.rax = fd;
                                 procs[i].state = State::Runnable;
                             } else {
+                                syscall::defer_uninstalled_tcp(server_slot,procs[i].pid);
                                 procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
                                 procs[i].state = State::Runnable;
                             }
@@ -4774,7 +4968,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
             alloc::collections::BTreeMap::new();
         let mut out = Vec::new();
         out.try_reserve(p.fds.len()).map_err(|_|-abi::ENOMEM)?;
-        for (index,slot) in p.fds.iter().enumerate() {
+        for (index,slot) in p.fds.indexed() {
             if let Some(Fd::V12Read{lease,pos,cloexec}) = slot {
                 if *cloexec { out.push((index,None)); continue; }
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
@@ -4803,7 +4997,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     let close_quota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
     for (index,fd) in replacements {
         p.fds.set_legacy_cloexec(index, false);
-        if let Some(old) = core::mem::replace(&mut p.fds[index], fd) {
+        if let Some(old) = p.fds.replace_reserved(index,fd) {
             if matches!(old, Fd::V12Read { .. }) { stale_v12.push(old); }
             else { syscall::defer_exec_close(p, old, &close_quota); }
         }
@@ -4860,14 +5054,15 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     // Reserve a new table identity before issuing any delegated lease.
     // First admit every distinct v12 open description, then clone legacy
     // pipe references. On error all newly issued leases are dropped.
-    let mut fds=TablaFds::nueva(core::iter::repeat_with(|| None).take(p.fds.len()).collect());
+    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.paginas())};
+    let mut fds=p.fds.fork_empty(fd_pages)?;
     let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
         epoch: parent_space.id(), namespace: p.contenedor };
     let target = sosofs::permissions::DescriptorOwner { process: fds.id(),
         epoch: space.id(), namespace: p.contenedor };
     let credentials = p.credentials.child();
     let mut delegated: alloc::collections::BTreeMap<usize, alloc::sync::Arc<v12_io::ReadLease>> = alloc::collections::BTreeMap::new();
-    for (i, slot) in p.fds.iter().enumerate() {
+    for (i, slot) in p.fds.indexed() {
         if let Some(Fd::V12Read { lease, pos, cloexec }) = slot {
             let key = alloc::sync::Arc::as_ptr(lease) as usize;
             let child_lease = if let Some(existing) = delegated.get(&key) {
@@ -4877,12 +5072,12 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
                 delegated.insert(key, child.clone());
                 child
             };
-            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec });
+            fds.replace_reserved(i,Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec }));
         }
     }
-    for (i, slot) in p.fds.iter().enumerate() {
+    for (i, slot) in p.fds.indexed() {
         if !matches!(slot, Some(Fd::V12Read { .. })) {
-            fds[i] = slot.as_ref().map(syscall::clone_fd);
+            fds.replace_reserved(i,slot.as_ref().map(syscall::clone_fd));
             fds.set_legacy_cloexec(i, p.fds.legacy_cloexec(i));
         }
     }
@@ -4962,13 +5157,107 @@ pub(crate) fn linux_clone_thread(ctx:Context,tls:Option<u64>,ptid:u64,ctid:u64,c
 /// looks like that, and refusing its root would also refuse to roll it back.
 pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result<Option<&'static str>, &'static str> {
     // Exercise the same allocation primitive without mutating live counters.
+    // Exercise the real table/flag implementation beyond the former
+    // fixed 256-entry ceiling. No real file or socket is acquired.
+    #[cfg(feature="v12-test-root")]
+    {
+        let mut table=TablaFds::nueva(Vec::new());
+        let hard=table.limits().1;
+        if hard<320{return Err("insufficient heap for FD scalability fixture");}
+        table.set_limits(320,hard).map_err(|_|"fd policy")?;
+        table.reserve_free(320).map_err(|_|"fd allocation")?;
+        for fd in 0..320{table.replace_reserved(fd,Some(Fd::Tty));}
+        table.set_legacy_cloexec(319,true);
+        let mut shared=table.compartir();
+        if !shared.legacy_cloexec(319) || shared.id()!=table.id(){
+            return Err("shared high fd flag lost");
+        }
+        shared.set_legacy_cloexec(319,false);
+        if table.legacy_cloexec(319){return Err("shared flag not updated");}
+        table.set_legacy_cloexec(319,true);
+        table.set_limits(128,hard).map_err(|_|"fd limit lowering")?;
+        if table.available()!=0 || table.reserve_free(1).is_ok() || table.get(319).is_none_or(|v|v.is_none()){
+            return Err("fd quota invalidated an existing descriptor");
+        }
+        if table.set_limits(320,hard+1).is_ok(){return Err("fd hard limit escalation");}
+        let mut child=table.fork_empty(u64::MAX).map_err(|_|"fd fork reserve")?;
+        if child.limits()!=table.limits() || child.len()!=0 || child.id()==table.id(){
+            return Err("fd fork quota or identity lost");
+        }
+        child.replace_reserved(319,Some(Fd::Tty));
+        child.set_legacy_cloexec(319,table.legacy_cloexec(319));
+        if !child.legacy_cloexec(319){return Err("high fd fork flag lost");}
+        child.set_legacy_cloexec(319,false);
+        if !table.legacy_cloexec(319){return Err("fork shared flags");}
+        sparse_fds::diagnostic()?;
+        let mut actual=TablaFds::nueva(Vec::new());
+        let high=actual.limits().1-1;
+        actual.set_limits(high+1,high+1).map_err(|_|"high quota")?;
+        actual.reserve_slot(high).map_err(|_|"high reserve")?;
+        actual.replace_reserved(high,Some(Fd::Tty));
+        if actual.len()!=1 || actual.slots().len()!=1 || actual.first_free(0)!=Ok(0){
+            return Err("real table is not sparse");
+        }
+        // Legacy mutable Option access can leave tombstones. Exercise
+        // both one-slot and many-slot paths through a shared table.
+        let mut table=TablaFds::nueva(Vec::new());
+        for fd in [0,2,4,6]{
+            table.reserve_slot(fd).map_err(|_|"vacancy reserve")?;
+            table.replace_reserved(fd,Some(Fd::Tty));
+        }
+        let mut shared=table.compartir();
+        table.get_mut(2).ok_or("vacancy one")?.take();
+        if shared.len()!=3 || shared.available()!=shared.limit()-3 ||
+            shared.first_free(2)!=Ok(2) || shared.slots().len()!=3{
+            return Err("single vacancy");
+        }
+        shared.get_mut(4).ok_or("vacancy many first")?.take();
+        shared.get_mut(6).ok_or("vacancy many second")?.take();
+        if table.len()!=1 || table.available()!=table.limit()-1 ||
+            table.first_free(0)!=Ok(1) || table.slots().len()!=1{
+            return Err("multiple vacancies");
+        }
+        table.reserve_slot(3).map_err(|_|"vacancy reinstall")?;
+        table.replace_reserved(3,Some(Fd::Tty));
+        table.set_legacy_cloexec(3,true);
+        if shared.take(3).is_none() || table.legacy_cloexec(3) ||
+            table.first_free(3)!=Ok(3){
+            return Err("direct detach vacancy");
+        }
+        for slot in table.iter_mut(){slot.take();}
+        if shared.len()!=0 || shared.available()!=shared.limit() ||
+            shared.first_free(0)!=Ok(0) || shared.slots().len()!=0{
+            return Err("bulk vacancy");
+        }
+        // A capped table can use only its actual remaining page
+        // budget. The shared handle observes the same backing storage.
+        let mut budget=TablaFds::nueva(Vec::new());
+        budget.set_memory_room(0);
+        if budget.reserve_free(1)!=Err(-soso_abi::EMFILE){return Err("fd memory zero budget");}
+        budget.set_memory_room(1);
+        let n=4096/sparse_fds::SparseSlots::<Option<Fd>>::slot_size();
+        budget.reserve_free(n).map_err(|_|"fd page budget")?;
+        for fd in 0..n{budget.replace_reserved(fd,Some(Fd::Tty));}
+        let mut peer=budget.compartir();
+        if peer.storage_pages()!=1 || peer.reserve_free(1)!=Err(-soso_abi::EMFILE){
+            return Err("fd shared memory budget");
+        }
+        peer.take(0);
+        peer.reserve_free(1).map_err(|_|"fd reuse within page budget")?;
+        pipe::budget_diagnostic()?;
+        crate::net::buffer_budget_diagnostic()?;
+        crate::println!("V12_NET_BUFFER_MEMORY_OK");
+        crate::println!("V12_PIPE_MEMORY_OK");
+        crate::println!("V12_SPARSE_FDS_OK");
+        crate::println!("V12_DYNAMIC_FDS_OK");
+    }
     let probe = AtomicU64::new(u64::MAX - 1);
     if allocate_identity(&probe) != Some(u64::MAX - 1)
         || allocate_identity(&probe).is_some()
         || allocate_identity(&AtomicU64::new(0)).is_some() {
         return Err("descriptor incarnation allocator wrapped");
     }
-    let mut fs = sosofs::migration::InspectionV12::open_streaming(dev, sosofs::migration::KERNEL_STREAM_LIMIT)
+    let mut fs = sosofs::migration::InspectionV12::open_full(dev)
         .map_err(|_| "invalid or oversized v12 tree")?;
     let credentials = Credentials::boot();
     let id = credentials.filesystem_identity();

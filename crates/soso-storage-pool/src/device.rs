@@ -9,6 +9,8 @@ use crate::{
     image::MAX_IMAGE_BYTES,
 };
 
+pub mod lease;
+
 pub const PAYLOAD_BLOCKS: u64 = MAX_IMAGE_BYTES.div_ceil(BLOCK_SIZE) as u64;
 pub const SLOT_BLOCKS: u64 = 1 + PAYLOAD_BLOCKS;
 pub const METADATA_BLOCKS: u64 = 2 * SLOT_BLOCKS;
@@ -20,6 +22,7 @@ const _: () = assert!(commit::DATA_BLOCK_BYTES == BLOCK_SIZE);
 pub struct Geometry {
     base: u64,
     end: u64,
+    payload_blocks:u64,
 }
 
 impl Geometry {
@@ -27,11 +30,21 @@ impl Geometry {
     /// Two slots each contain a dedicated marker block and payload blocks,
     /// followed by the data region. No device writes are performed.
     pub fn new(base: u64, blocks: u64, device_blocks: u64) -> Result<Self, CommitError> {
-        let end = base.checked_add(blocks).ok_or(CommitError::Geometry)?;
-        if blocks <= METADATA_BLOCKS || end > device_blocks {
-            return Err(CommitError::Geometry);
-        }
-        Ok(Self { base, end })
+        Self::with_payload_blocks(base,blocks,device_blocks,PAYLOAD_BLOCKS)
+    }
+
+    /// Explicit new pool geometry; both slots are sized by setup.
+    /// This does not resize an installed pool. The data start and
+    /// marker locations depend on the trusted geometry.
+    pub fn with_payload_blocks(base:u64,blocks:u64,device_blocks:u64,payload_blocks:u64)
+        ->Result<Self,CommitError>{
+        let end=base.checked_add(blocks).ok_or(CommitError::Geometry)?;
+        let metadata=payload_blocks.checked_add(1).and_then(|n|n.checked_mul(2))
+            .ok_or(CommitError::Geometry)?;
+        let bytes=payload_blocks.checked_mul(BLOCK_SIZE as u64).ok_or(CommitError::Geometry)?;
+        if payload_blocks==0 || bytes>u32::MAX as u64 || usize::try_from(bytes).is_err()
+            || blocks<=metadata || end>device_blocks{return Err(CommitError::Geometry);}
+        Ok(Self{base,end,payload_blocks})
     }
 
     /// Convert a native-sector region in the original namespace into
@@ -41,22 +54,31 @@ impl Geometry {
     pub fn from_native_sectors(first: u64, sectors: u64, device_sectors: u64, bytes: usize)
         -> Result<Self, CommitError>
     {
-        if !matches!(bytes, 512 | 4096) { return Err(CommitError::Geometry); }
+        Self::from_native_sectors_with_payload(first,sectors,device_sectors,bytes,PAYLOAD_BLOCKS)
+    }
+
+    pub fn from_native_sectors_with_payload(first:u64,sectors:u64,device_sectors:u64,
+        bytes:usize,payload_blocks:u64)->Result<Self,CommitError>{
+        if !matches!(bytes,512|4096){return Err(CommitError::Geometry);}
         let per_page = (BLOCK_SIZE / bytes) as u64;
         if first % per_page != 0 || sectors % per_page != 0
             || first.checked_add(sectors).is_none_or(|end| end > device_sectors)
         {
             return Err(CommitError::Geometry);
         }
-        Self::new(first / per_page, sectors / per_page, device_sectors / per_page)
+        Self::with_payload_blocks(first/per_page,sectors/per_page,device_sectors/per_page,payload_blocks)
     }
 
-    pub fn data_start(self) -> u64 { self.base + METADATA_BLOCKS }
+    /// Full provisioned region, including markers and metadata payloads.
+    pub fn region(self)->core::ops::Range<u64>{self.base..self.end}
+    pub fn payload_capacity(self)->usize{self.payload_blocks as usize*BLOCK_SIZE}
+    pub fn metadata_blocks(self)->u64{2*(1+self.payload_blocks)}
+    pub fn data_start(self)->u64{self.base+self.metadata_blocks()}
     pub fn data_blocks(self) -> u64 { self.end - self.data_start() }
 
     fn marker_lba(self, slot: usize) -> Result<u64, CommitError> {
         if slot >= 2 { return Err(CommitError::Geometry); }
-        Ok(self.base + slot as u64 * SLOT_BLOCKS)
+        Ok(self.base+slot as u64*(1+self.payload_blocks))
     }
 
     fn data_lba(self, physical: u64) -> Result<u64, CommitError> {
@@ -126,7 +148,7 @@ impl<D: BlockDevice> Adapter<D> {
     }
 
     fn payload_lba(&self, slot: usize, len: usize) -> Result<u64, CommitError> {
-        if !(52..=MAX_IMAGE_BYTES).contains(&len) {
+        if !(52..=self.geometry.payload_capacity()).contains(&len) {
             return Err(CommitError::Geometry);
         }
         Ok(self.geometry.marker_lba(slot)? + 1)
@@ -134,6 +156,7 @@ impl<D: BlockDevice> Adapter<D> {
 }
 
 impl<D: BlockDevice> SlotIo for Adapter<D> {
+    fn payload_capacity(&self)->usize{self.geometry.payload_capacity()}
     fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError> {
         let lba = self.geometry.marker_lba(slot)?;
         let mut block = [0; BLOCK_SIZE];
@@ -293,6 +316,7 @@ impl<S: SectorDevice> SectorAdapter<S> {
 }
 
 impl<S: SectorDevice> SlotIo for SectorAdapter<S> {
+    fn payload_capacity(&self)->usize{self.inner.geometry.payload_capacity()}
     fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError> {
         let page = self.inner.geometry.marker_lba(slot)?;
         let dev = &mut self.inner.dev;
@@ -340,6 +364,36 @@ mod tests {
     use alloc::vec;
     use block_dev::{BlockError, MemBlockDevice};
     use crate::commit::NewBlock;
+
+    #[test]
+    fn provisioned_metadata_geometry_admits_more_than_1024_volumes(){
+        let pages=2*(16+1)+4;
+        let mut disk=MemBlockDevice::new(pages);
+        let g=Geometry::with_payload_blocks(0,pages,pages,16).unwrap();
+        assert_eq!(g.payload_capacity(),16*BLOCK_SIZE);
+        assert_eq!(g.data_start(),34);
+        let mut a=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
+        for id in 1..=1100{a.create_volume(id,1).unwrap();}
+        let expected=a.snapshot();
+        {
+            let mut adapter=Adapter::new(Borrowed(&mut disk),g).unwrap();
+            adapter.initialize_empty(&a).unwrap();
+            let session=adapter.open_session().unwrap();
+            assert_eq!(session.snapshot().unwrap(),expected);
+        }
+        let session=Adapter::new(Borrowed(&mut disk),g).unwrap().open_session().unwrap();
+        assert_eq!(session.snapshot().unwrap(),expected);
+
+        let mut small=MemBlockDevice::new(8);
+        let small_g=Geometry::with_payload_blocks(0,8,8,1).unwrap();
+        let mut too_many=Allocator::new(small_g.data_start(),small_g.data_blocks()).unwrap();
+        for id in 1..=1100{too_many.create_volume(id,1).unwrap();}
+        let before=small.clone();
+        let mut adapter=Adapter::new(Borrowed(&mut small),small_g).unwrap();
+        assert!(matches!(adapter.initialize_empty(&too_many),Err(CommitError::Image(crate::image::ImageError::TooLarge))));
+        drop(adapter);
+        assert_eq!(small.data(),before.data());
+    }
 
     // Exclusive borrowed view lets the tests drop a session and reopen
     // the same bytes without exposing a raw device from DataSession.

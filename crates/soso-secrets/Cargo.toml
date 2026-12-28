@@ -1,0 +1,29 @@
+[package]
+name = "soso-secrets"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Experimental post-quantum secret envelopes for trusted offline provisioning"
+
+[features]
+host-tpm = []
+
+[dependencies]
+block-dev = { path = "../block-dev" }
+ml-kem = { version = "=0.3.3", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+hkdf = { version = "0.12.4", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+getrandom = "0.2"
+soso-firma = { path = "../soso-firma" }
+sosofs = { path = "../sosofs", default-features = false }
+soso-hw = { path = "../soso-hw" }
+soso-storage-pool = { path = "../soso-storage-pool" }
+hmac = { version = "0.12.1", default-features = false }
+
+[dev-dependencies]
+sosofs = { path = "../sosofs", features = ["std"] }
+ed25519-dalek = { version = "2.1", default-features = false }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+signature = { version = "3", default-features = false }

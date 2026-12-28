@@ -6,6 +6,8 @@
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use crate::{Allocator, Extent, VolumeId, image::{self, ImageError}};
 
+pub mod authenticated;
+
 pub const MARKER_BYTES: usize = 32;
 const MAGIC: &[u8; 8] = b"SOSPCK01";
 pub type Marker = [u8; MARKER_BYTES];
@@ -37,6 +39,8 @@ impl From<ImageError> for CommitError {
 /// all preceding writes; writes and unsuccessful flushes may tear.
 /// This is a host model contract, not a production device implementation.
 pub trait SlotIo {
+    /// Independently provisioned maximum payload length; legacy adapters retain the default.
+    fn payload_capacity(&self)->usize{image::MAX_IMAGE_BYTES}
     fn read_marker(&mut self, slot: usize) -> Result<Marker, CommitError>;
     fn write_marker(&mut self, slot: usize, marker: &Marker) -> Result<(), CommitError>;
     fn read_payload(&mut self, slot: usize, bytes: &mut [u8]) -> Result<(), CommitError>;
@@ -87,15 +91,18 @@ fn read_slot<S: SlotIo>(
     }
     let generation = read_u64(&m[8..16]);
     let len = read_u32(&m[16..20]) as usize;
-    if generation == 0 || !(52..=image::MAX_IMAGE_BYTES).contains(&len) {
+    let capacity=io.payload_capacity();
+    if generation == 0 || !(52..=capacity).contains(&len) {
         return Err(CommitError::Corrupt);
     }
-    let mut payload = vec![0; len];
-    io.read_payload(slot, &mut payload)?;
+    let mut payload=Vec::new();
+    payload.try_reserve_exact(len).map_err(|_|CommitError::Image(ImageError::TooLarge))?;
+    payload.resize(len,0);
+    io.read_payload(slot,&mut payload)?;
     if payload[len - 4..] != m[20..24] {
         return Err(CommitError::Corrupt);
     }
-    let (actual, allocator) = image::decode(&payload, start, blocks)?;
+    let (actual, allocator) = image::decode_with_capacity(&payload,start,blocks,capacity)?;
     if actual != generation {
         return Err(CommitError::Corrupt);
     }
@@ -194,7 +201,7 @@ pub fn initialize<S: SlotIo>(io: &mut S, a: &Allocator) -> Result<u64, CommitErr
     if io.read_marker(0)? != [0; MARKER_BYTES] || io.read_marker(1)? != [0; MARKER_BYTES] {
         return Err(CommitError::NotBlank);
     }
-    let payload = image::encode(a, 1)?;
+    let payload=image::encode_with_capacity(a,1,io.payload_capacity())?;
     Prepared { io, slot: 0, generation: 1, payload }.publish()
 }
 
@@ -207,12 +214,16 @@ pub fn prepare<'a, S: SlotIo>(
     io: &'a mut S, start: u64, blocks: u64, expected: u64, candidate: &Allocator,
 ) -> Result<Prepared<'a, S>, CommitError> {
     let active = recover(io, start, blocks)?;
+    if active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()) ||
+        candidate.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
+        return Err(CommitError::RetainedExtent);
+    }
     if active.generation != expected {
         return Err(CommitError::StaleGeneration);
     }
     validate_transition(&active.allocator, candidate)?;
     let generation = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-    let payload = image::encode(candidate, generation)?;
+    let payload=image::encode_with_capacity(candidate,generation,io.payload_capacity())?;
     let slot = 1 - active.slot;
     io.write_marker(slot, &[0; MARKER_BYTES])?;
     io.flush()?;
@@ -294,6 +305,9 @@ pub struct DataSession<D: DataIo> {
 impl<D: DataIo> DataSession<D> {
     pub fn open(mut io: D, start: u64, blocks: u64) -> Result<Self, CommitError> {
         let active = recover(&mut io, start, blocks)?;
+        if active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
+            return Err(CommitError::RetainedExtent);
+        }
         let quarantined = match read_slot(&mut io, 1 - active.slot, start, blocks)? {
             Some(old) => {
                 if old.generation.checked_add(1) != Some(active.generation) {
@@ -348,6 +362,30 @@ impl<D: DataIo> DataSession<D> {
             }
         }
         Ok(())
+    }
+
+    /// Disposable workspace, not a persistent volume. A trusted caller
+    /// holds this exclusive session and the independent source device.
+    /// No authoritative mapping is changed: allocation is sparse and
+    /// uses only free blocks after honoring all persistent guarantees.
+    /// The inactive generation is retired before the first physical
+    /// write; after interruption the workspace is simply lost.
+    pub fn workspace(&mut self,capacity:u64,guarantee:u64)
+        ->Result<Workspace<'_,D>,CommitError>
+    {
+        self.check()?;
+        let old=&self.active.allocator;
+        let mut candidate=Allocator::restore(old.start,old.total,&old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        let mut id=1u64;
+        for &used in old.volumes.keys(){
+            if used>id{break;}
+            if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}
+        }
+        candidate.create_volume(id,capacity).map_err(CommitError::Allocation)?;
+        candidate.set_policy(id,crate::Policy{limit:capacity,guarantee})
+            .map_err(CommitError::Allocation)?;
+        Ok(Workspace{session:self,candidate,id,capacity,started:false,dirty:false})
     }
 
     /// Borrow a single volume as a synchronous experimental BlockDevice.
@@ -491,13 +529,25 @@ impl<D: DataIo> DataSession<D> {
         -> Result<u64, CommitError>
     {
         self.check()?;
+        if self.active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()) ||
+            candidate.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
+            return Err(CommitError::RetainedExtent);
+        }
+        self.apply_map(expected,candidate,writes)
+    }
+
+    // The authenticated child module alone can publish classified
+    // allocations after checking protected ownership and incarnation.
+    fn apply_map(&mut self, expected:u64,candidate:Allocator,writes:&[NewBlock<'_>])
+        ->Result<u64,CommitError>{
+        self.check()?;
         if expected != self.active.generation {
             return Err(CommitError::StaleGeneration);
         }
         let old = &self.active.allocator;
         validate_transition(old, &candidate)?;
         let next = expected.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-        let payload = image::encode(&candidate, next)?;
+        let payload=image::encode_with_capacity(&candidate,next,self.io.payload_capacity())?;
         let mut write_map = BTreeMap::new();
         for w in writes {
             let physical = is_new_block(old, &candidate, w.volume, w.logical)?;
@@ -531,6 +581,100 @@ impl<D: DataIo> DataSession<D> {
         self.poisoned = false;
         Ok(next)
     }
+}
+
+/// Ephemeral sparse BlockDevice backed by the pool's free physical
+/// extents. Writes never publish mappings. A successful flush drains
+/// device I/O; Drop without that flush poisons the parent session.
+/// No promise of secure erase: workspace may contain plaintext and
+/// must be used only in a trusted, exclusively owned offline pool.
+pub struct Workspace<'a,D:DataIo>{
+    session:&'a mut DataSession<D>,
+    candidate:Allocator,
+    id:VolumeId,
+    capacity:u64,
+    started:bool,
+    dirty:bool,
+}
+impl<D:DataIo> Workspace<'_,D>{
+    pub fn allocated_blocks(&self)->u64{
+        self.candidate.used_blocks(self.id).expect("workspace volume")
+    }
+    fn start(&mut self)->Result<(),CommitError>{
+        if self.started{return Ok(());}
+        // An older committed map may still reference some logically
+        // free blocks. Retire that marker durably before any scratch
+        // write, without touching the currently selected generation.
+        self.session.poisoned=true;
+        self.session.io.write_marker(1-self.session.active.slot,&[0;MARKER_BYTES])?;
+        self.session.io.flush()?;
+        self.session.quarantined=0;
+        self.session.poisoned=false;
+        self.started=true;
+        Ok(())
+    }
+    fn stage(&mut self,logical:u64,data:&DataBlock)->Result<(),CommitError>{
+        self.session.check()?;
+        let physical=match self.candidate.translate(self.id,logical).map_err(CommitError::Allocation)?{
+            Some(p)=>p,
+            None=>{
+                let e=self.candidate.allocate(self.id,logical,1,1).map_err(CommitError::Allocation)?;
+                // Merge consecutive newly allocated mappings. They are
+                // private to this workspace and never present in old.
+                let v=self.candidate.volumes.get_mut(&self.id).expect("workspace");
+                if let Some((_,&prev))=v.extents.range(..logical).next_back(){
+                    if prev.logical+prev.blocks==logical && prev.physical+prev.blocks==e.physical{
+                        v.extents.remove(&logical);
+                        v.extents.get_mut(&prev.logical).expect("previous").blocks+=1;
+                    }
+                }
+                e.physical
+            },
+        };
+        self.start()?;
+        self.dirty=true;
+        self.session.poisoned=true;
+        self.session.io.write_data(physical,data)?;
+        self.session.poisoned=false;
+        Ok(())
+    }
+    fn drain(&mut self)->Result<(),CommitError>{
+        self.session.check()?;
+        if self.dirty{
+            self.session.poisoned=true;
+            self.session.io.flush()?;
+            self.session.poisoned=false;
+            self.dirty=false;
+        }
+        Ok(())
+    }
+    /// Explicitly drain pending writes, then release the whole temporary
+    /// allocation. This publishes neither workspace nor allocator state.
+    pub fn finish(mut self)->Result<(),CommitError>{self.drain()}
+}
+impl<D:DataIo> Drop for Workspace<'_,D>{
+    fn drop(&mut self){
+        if self.dirty{self.session.poisoned=true;}
+    }
+}
+impl<D:DataIo> block_dev::BlockDevice for Workspace<'_,D>{
+    fn block_count(&self)->u64{self.capacity}
+    fn read_block(&mut self,logical:u64,out:&mut block_dev::Block)
+        ->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        self.session.check().map_err(block_error)?;
+        let physical=self.candidate.translate(self.id,logical)
+            .map_err(|e|block_error(CommitError::Allocation(e)))?;
+        if let Some(p)=physical{
+            if let Err(e)=self.session.io.read_data(p,out){
+                out.fill(0);self.session.poisoned=true;return Err(block_error(e));
+            }
+        }
+        Ok(())
+    }
+    fn write_block(&mut self,logical:u64,data:&block_dev::Block)
+        ->Result<(),block_dev::BlockError>{self.stage(logical,data).map_err(block_error)}
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{self.drain().map_err(block_error)}
 }
 
 /// A deliberately unbatched, exclusive host-only volume view. Each write
@@ -692,7 +836,7 @@ impl<D: DataIo> block_dev::BlockDevice for BufferedVolume<'_, D> {
 /// Experimental streaming transaction. No data payload is retained in RAM.
 /// The active map is immutable until flush. Only newly staged extents can
 /// be merged, and only if logical and physical ranges are both contiguous.
-/// The image codec still bounds the number of extents (not disk capacity).
+/// The provisioned metadata slot bounds the serialized map size.
 pub struct StreamingVolume<'a, D: DataIo> {
     session: &'a mut DataSession<D>,
     id: VolumeId,
@@ -779,10 +923,8 @@ impl<D: DataIo> StreamingVolume<'_, D> {
                 v.extents.get_mut(&prev.logical).expect("previous extent").blocks += 1;
             }
         }
-        let count: usize = candidate.volumes.values().map(|v| v.extents.len()).sum();
-        if count > image::MAX_EXTENTS {
-            return Err(CommitError::Image(ImageError::TooLarge));
-        }
+        // Reject metadata exhaustion before issuing this data write.
+        image::encoded_len(candidate,self.session.io.payload_capacity())?;
         Ok(physical)
     }
 
@@ -818,7 +960,7 @@ impl<D: DataIo> StreamingVolume<'_, D> {
         validate_transition(&self.session.active.allocator, &candidate)?;
         let next = self.session.active.generation.checked_add(1)
             .ok_or(CommitError::GenerationOverflow)?;
-        let payload = image::encode(&candidate, next)?;
+        let payload=image::encode_with_capacity(&candidate,next,self.session.io.payload_capacity())?;
         let quarantined = retired_blocks(&self.session.active.allocator, &candidate);
         let slot = 1 - self.session.active.slot;
         self.session.poisoned = true;
@@ -1041,6 +1183,514 @@ mod tests {
             NewBlock { volume: 3, logical: 0, data: &keep },
         ]).unwrap();
         s
+    }
+
+    // Test-only authority. The mock hash detects deliberate corruption in
+    // these protocol tests; it is NOT SHA-256 or usable in production.
+    #[derive(Clone,Copy)]
+    struct MapNv{pin:Option<authenticated::MapPin>,cut:u8}
+    impl authenticated::MapAuthority for MapNv{
+        fn current(&mut self)->Result<authenticated::MapPin,CommitError>{
+            self.pin.ok_or(CommitError::Corrupt)
+        }
+        fn compare_exchange(&mut self,old:authenticated::MapPin,new:authenticated::MapPin)
+            ->Result<(),CommitError>{
+            if self.pin!=Some(old) || old.binding!=new.binding ||
+                old.generation.checked_add(1)!=Some(new.generation) || old.slot==new.slot{
+                return Err(CommitError::Conflict);
+            }
+            if self.cut==1{return Err(CommitError::Io);}
+            self.pin=Some(new);
+            if self.cut==2{return Err(CommitError::Io);}
+            Ok(())
+        }
+        fn sha256(&self,bytes:&[u8])->[u8;32]{
+            let mut out=[0u8;32];
+            for (i,b) in bytes.iter().enumerate(){
+                out[i%32]=out[i%32].wrapping_mul(31).wrapping_add(*b);
+            }
+            out
+        }
+    }
+
+    const MAP_BINDING:[u8;32]=[0x38;32];
+    fn authenticated_initial()->authenticated::AuthenticatedSession<MemSlots,MapNv>{
+        let mut io=MemSlots::default();
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        a.create_volume(2,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        nv.pin=Some(authenticated::initial_pin(&nv,MAP_BINDING,&a,io.payload_capacity()).unwrap());
+        initialize(&mut io,&a).unwrap();
+        let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        let old=s.pin().unwrap();
+        s.apply(old,a,&[NewBlock{volume:1,logical:0,data:&[0x73;DATA_BLOCK_BYTES]}]).unwrap();
+        s
+    }
+    fn authenticated_replacement(s:&authenticated::AuthenticatedSession<MemSlots,MapNv>)->Allocator{
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        // Allocate first from a genuinely free run, and then discard
+        // the prior mapping. The old physical block remains immutable.
+        a.allocate(1,1,1,1).unwrap();
+        a.release_range(1,0,1).unwrap();
+        a
+    }
+
+    #[test]
+    fn authenticated_encrypted_volume_is_sparse_and_not_registry_collectable(){
+        use block_dev::BlockDevice;
+        let mut s=authenticated_initial();
+        let loc=s.create_encrypted([7;32],32,20,2).unwrap();
+        assert_eq!(s.encrypted_allocation([7;32]).unwrap(),loc);
+        assert!(s.create_encrypted([7;32],32,20,2).is_err());
+        let registry=s.stage_registry([7;32],&[6;DATA_BLOCK_BYTES]).unwrap();
+        let mut out=[0xff;DATA_BLOCK_BYTES];
+        assert_eq!(s.read(loc.volume,0,&mut out),Err(CommitError::InvalidDataWrite));
+        let mut bad=loc;bad.birth+=1;
+        assert!(s.borrow_encrypted(bad).is_err());
+        {
+            let mut view=s.borrow_encrypted(loc).unwrap();
+            assert_eq!(view.block_count(),32);
+            view.read_block(0,&mut out).unwrap();assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            view.write_block(0,&[0x43;DATA_BLOCK_BYTES]).unwrap();
+            view.write_block(0,&[0x51;DATA_BLOCK_BYTES]).unwrap();
+            view.write_block(31,&[0x93;DATA_BLOCK_BYTES]).unwrap();
+            view.flush().unwrap();
+        }
+        let snapshot=s.snapshot().unwrap();
+        let volume=snapshot.volumes.iter().find(|v|v.id==loc.volume).unwrap();
+        assert_eq!(volume.extents.iter().map(|e|e.blocks).sum::<u64>(),2);
+        let pin=s.pin().unwrap();
+        let mut a=Allocator::restore(8,100,&snapshot).unwrap();
+        a.release_range(loc.volume,0,1).unwrap();
+        assert_eq!(s.apply(pin,a,&[]),Err(CommitError::RetainedExtent));
+        assert_eq!(s.reclaim_registries([7;32],None).unwrap(),1);
+        assert!(s.read_registry(registry,DATA_BLOCK_BYTES).is_err());
+        let (mut io,nv)=s.into_parts();io.crash();
+        let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        assert_eq!(s.encrypted_allocation([7;32]).unwrap(),loc);
+        let mut view=s.borrow_encrypted(loc).unwrap();
+        view.read_block(0,&mut out).unwrap();assert_eq!(out,[0x51;DATA_BLOCK_BYTES]);
+        view.read_block(31,&mut out).unwrap();assert_eq!(out,[0x93;DATA_BLOCK_BYTES]);
+    }
+
+
+    #[test]
+    fn authenticated_encrypted_batch_is_one_generation_and_preserves_old_map_on_cut(){
+        use block_dev::BlockDevice;
+        for cut in [0,1,2]{
+            let mut s=authenticated_initial();
+            let loc=s.create_encrypted([7;32],32,20,2).unwrap();
+            let before=s.pin().unwrap();
+            {let mut d=s.borrow_encrypted(loc).unwrap();
+                d.write_block_batch(&[(0,&[0x41;DATA_BLOCK_BYTES]),(1,&[0x42;DATA_BLOCK_BYTES])]).unwrap();}
+            let old=s.pin().unwrap();
+            assert_eq!(old.generation,before.generation+1);
+            let (io,mut nv)=s.into_parts();nv.cut=cut;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            {
+                let mut d=s.borrow_encrypted(loc).unwrap();
+                assert_eq!(d.write_block_batch(&[(0,&[0x51;DATA_BLOCK_BYTES]),
+                    (1,&[0x52;DATA_BLOCK_BYTES]),(2,&[0x53;DATA_BLOCK_BYTES])]).is_ok(),cut==0);
+                if cut!=0{assert!(d.flush().is_err());}
+            }
+            let (mut io,mut nv)=s.into_parts();io.crash();nv.cut=0;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            assert_eq!(s.pin().unwrap().generation,old.generation+u64::from(cut!=1));
+            let mut d=s.borrow_encrypted(loc).unwrap();
+            for (n,old,new) in [(0,0x41,0x51),(1,0x42,0x52),(2,0,0x53)]{
+                let mut out=[0;DATA_BLOCK_BYTES];d.read_block(n,&mut out).unwrap();
+                assert_eq!(out,[if cut==1{old}else{new};DATA_BLOCK_BYTES]);
+            }
+        }
+        let mut s=authenticated_initial();
+        let loc=s.create_encrypted([7;32],32,20,2).unwrap();
+        let before=s.pin().unwrap();
+        {let mut d=s.borrow_encrypted(loc).unwrap();
+            assert!(d.write_block_batch(&[(0,&[1;DATA_BLOCK_BYTES]),(0,&[2;DATA_BLOCK_BYTES])]).is_err());}
+        assert_eq!(s.pin().unwrap(),before);
+    }
+
+    #[test]
+    fn incremental_data_log_preserves_old_data_until_nv_commit(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        for cut in [0,1,2]{
+            let cap=image::MAX_IMAGE_BYTES;
+            let mut a=Allocator::new(8,100).unwrap();
+            a.create_volume(1,100).unwrap();
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut metadata=MemBlockDevice::new(16);
+            log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+            let mut data=MemBlockDevice::new(100);
+            data.data_mut().fill(0xa5);
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            a.allocate(1,0,1,1).unwrap();
+            a.allocate(1,2,1,1).unwrap();
+            let old=s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x41;DATA_BLOCK_BYTES]}]).unwrap();
+            let mut out=[0xff;DATA_BLOCK_BYTES];
+            s.read(1,2,&mut out).unwrap();assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            let (metadata,data,mut nv)=s.into_parts();nv.cut=cut;
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            let mut next=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            next.allocate(1,1,1,1).unwrap();
+            next.release_range(1,0,1).unwrap();
+            assert_eq!(s.publish(old,next,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]).is_ok(),cut==0);
+            if cut!=0{
+                assert_eq!(s.pin(),Err(CommitError::Poisoned));
+                assert_eq!(s.read(1,0,&mut out),Err(CommitError::Poisoned));
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+            let (metadata,data,mut nv)=s.into_parts();nv.cut=0;
+            // Physical source remains untouched, even after commit; its
+            // reclamation is allowed only by a later selected map.
+            assert_eq!(&data.data()[..DATA_BLOCK_BYTES],&[0x41;DATA_BLOCK_BYTES]);
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            assert_eq!(s.pin().unwrap().generation,if cut==1{2}else{3});
+            s.read(1,0,&mut out).unwrap();assert_eq!(out,if cut==1{[0x41;DATA_BLOCK_BYTES]}else{[0;DATA_BLOCK_BYTES]});
+            s.read(1,1,&mut out).unwrap();assert_eq!(out,if cut==1{[0;DATA_BLOCK_BYTES]}else{[0x42;DATA_BLOCK_BYTES]});
+            if cut==1{
+                let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+                a.allocate(1,1,1,1).unwrap();a.release_range(1,0,1).unwrap();
+                s.publish(old,a,&[NewBlock{volume:1,logical:1,data:&[0x43;DATA_BLOCK_BYTES]}]).unwrap();
+                s.read(1,1,&mut out).unwrap();assert_eq!(out,[0x43;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_incremental_banks_recover_selector_and_reuse_inactive_region(){
+        use authenticated::delta::log::{self,data::rotation::{BankAuthority,BankPin,Rotating}};
+        use block_dev::{BlockDevice,MemBlockDevice};
+        #[derive(Clone,Copy)]
+        struct Selector{pin:BankPin,cut:u8}
+        impl BankAuthority for Selector{
+            fn current(&mut self)->Result<BankPin,CommitError>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:BankPin,next:BankPin)->Result<(),CommitError>{
+                if old!=self.pin || old.revision.checked_add(1)!=Some(next.revision){return Err(CommitError::Conflict);}
+                if self.cut==1{return Err(CommitError::Io);}
+                self.pin=next;
+                if self.cut==2{return Err(CommitError::Io);}Ok(())
+            }
+        }
+        let binding=[0x71;32];
+        let cap=image::MAX_IMAGE_BYTES;
+        for cut in [0,1,2]{
+            let mut a=Allocator::new(8,100).unwrap();
+            a.create_volume(1,100).unwrap();
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut banks=[MemBlockDevice::new(4),MemBlockDevice::new(4)];
+            log::seed(&mut banks[0],&mut nv,&a,cap).unwrap();
+            let selector=Selector{pin:BankPin{binding,revision:1,bank:0,base:pin},cut:0};
+            let mut s=Rotating::open(banks,MemBlockDevice::new(100),nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            a.allocate(1,0,1,1).unwrap();
+            let first=s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x41;DATA_BLOCK_BYTES]}]).unwrap();
+            let (banks,data,nv,mut selector)=s.into_parts();selector.cut=cut;
+            let source=banks[0].data().to_vec();
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            a.allocate(1,1,1,1).unwrap();
+            let plan=s.plan_growth(first,&a).unwrap();
+            assert_eq!(plan.expected,first);
+            assert_eq!(plan.next.generation,first.generation+1);
+            assert_eq!(plan.required_bank_blocks(),4);
+            assert_eq!(plan.active_free_blocks,0);
+            assert_eq!(plan.alternate_blocks,4);
+            assert_eq!(plan.jointly_free_run,Some(10));
+            assert_eq!(s.pin().unwrap(),first);
+            let result=s.publish(first,a,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]);
+            assert_eq!(result.is_ok(),cut==0);
+            if cut!=0{assert_eq!(s.pin(),Err(CommitError::Poisoned));}
+            let (banks,data,nv,mut selector)=s.into_parts();selector.cut=0;
+            assert_eq!(banks[0].data(),source.as_slice());
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            assert_eq!(s.bank().unwrap().bank,if cut==1{0}else{1});
+            assert_eq!(s.pin().unwrap().generation,if cut==0{3}else{2});
+            let mut out=[0;DATA_BLOCK_BYTES];s.read(1,0,&mut out).unwrap();assert_eq!(out,[0x41;DATA_BLOCK_BYTES]);
+            if cut!=0{
+                let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+                a.allocate(1,1,1,1).unwrap();
+                s.publish(first,a,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]).unwrap();
+            }
+            s.read(1,1,&mut out).unwrap();assert_eq!(out,[0x42;DATA_BLOCK_BYTES]);
+            // Repeated rotations must preserve classified identities and
+            // reject reading an encrypted allocation via the ordinary API.
+            let r=s.stage_registry([9;32],b"record").unwrap();
+            assert_eq!(s.read_registry(r,6).unwrap(),b"record");
+            let e=s.create_encrypted([8;32],16,8,0).unwrap();
+            let before_batch=s.pin().unwrap();
+            {let mut d=s.borrow_encrypted(e).unwrap();
+                d.write_block_batch(&[(0,&[0x55;DATA_BLOCK_BYTES]),(1,&[0x56;DATA_BLOCK_BYTES])]).unwrap();}
+            assert_eq!(s.pin().unwrap().generation,before_batch.generation+1);
+            assert!(s.read(e.volume,0,&mut out).is_err());
+            assert_eq!(s.read_registry(r,6).unwrap(),b"record");
+            assert_eq!(s.reclaim_registries([9;32],None).unwrap(),1);
+            let (banks,data,nv,selector)=s.into_parts();
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            let mut d=s.borrow_encrypted(e).unwrap();d.read_block(0,&mut out).unwrap();
+            assert_eq!(out,[0x55;DATA_BLOCK_BYTES]);
+            d.read_block(1,&mut out).unwrap();assert_eq!(out,[0x56;DATA_BLOCK_BYTES]);
+        }
+    }
+
+    #[test]
+    fn incremental_data_log_shadow_compaction_keeps_exact_nv_and_data(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        let cap=image::MAX_IMAGE_BYTES;
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+        nv.pin=Some(pin);
+        let mut metadata=MemBlockDevice::new(8);
+        log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+        let data=MemBlockDevice::new(100);
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        let mut pin=pin;
+        for i in 0..3{
+            let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            a.allocate(1,i,1,1).unwrap();
+            pin=s.publish(pin,a,&[NewBlock{volume:1,logical:i,data:&[i as u8+1;DATA_BLOCK_BYTES]}]).unwrap();
+        }
+        assert_eq!(s.used_log_blocks().unwrap(),8);
+        let (metadata,data,nv)=s.into_parts();
+        let old_bytes=metadata.data().to_vec();
+        let s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        let (mut s,old)=s.compact_into(MemBlockDevice::new(8)).unwrap();
+        assert_eq!(old.data(),old_bytes.as_slice());
+        assert_eq!(s.pin().unwrap(),pin);
+        assert_eq!(s.used_log_blocks().unwrap(),2);
+        let mut out=[0;DATA_BLOCK_BYTES];
+        for i in 0..3{
+            s.read(1,i,&mut out).unwrap();assert_eq!(out,[i as u8+1;DATA_BLOCK_BYTES]);
+        }
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        a.allocate(1,3,1,1).unwrap();
+        let next=s.publish(pin,a,&[NewBlock{volume:1,logical:3,data:&[4;DATA_BLOCK_BYTES]}]).unwrap();
+        let (metadata,data,nv)=s.into_parts();
+        // An old bank is not a fallback for a newer independently
+        // selected generation, even though its previous prefix is valid.
+        assert!(log::Log::open(old,nv,MAP_BINDING,8,100,cap).is_err());
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        assert_eq!(s.pin().unwrap(),next);
+        s.read(1,3,&mut out).unwrap();assert_eq!(out,[4;DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn incremental_data_log_rejects_full_log_before_writing_data(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        let cap=image::MAX_IMAGE_BYTES;
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+        nv.pin=Some(pin);
+        let mut metadata=MemBlockDevice::new(2);
+        log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+        let mut data=MemBlockDevice::new(100);data.data_mut().fill(0xa5);
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        assert!(s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x42;DATA_BLOCK_BYTES]}]).is_err());
+        assert_eq!(s.pin().unwrap(),pin);
+        let (_,data,_)=s.into_parts();
+        assert!(data.data().iter().all(|b|*b==0xa5));
+    }
+
+    #[test]
+    fn incremental_map_log_reopens_authoritative_prefix_and_reuses_abandoned_tail(){
+        use authenticated::delta::log::{self,Log};
+        use block_dev::MemBlockDevice;
+        for cut in [0,1,2]{
+            let cap=image::MAX_IMAGE_BYTES;
+            let mut a=Allocator::new(8,1000).unwrap();
+            for id in 1..=128{a.create_volume(id,100).unwrap();}
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut disk=MemBlockDevice::new(32);
+            log::seed(&mut disk,&mut nv,&a,cap).unwrap();
+            assert!(log::seed(&mut disk,&mut nv,&a,cap).is_err());
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            let base_blocks=session.used_blocks().unwrap();
+            let mut candidate=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+            candidate.allocate(1,0,1,1).unwrap();
+            assert_eq!(session.publish(pin,candidate),Err(CommitError::RetainedExtent));
+            a.set_policy(128,crate::Policy{limit:50,guarantee:10}).unwrap();
+            let next=session.publish(pin,a).unwrap();
+            assert_eq!(session.used_blocks().unwrap(),base_blocks+2);
+            let (disk,mut nv)=session.into_parts();nv.cut=cut;
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            let mut a=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+            a.create_volume(129,100).unwrap();
+            assert_eq!(session.publish(next,a).is_ok(),cut==0);
+            if cut!=0{assert_eq!(session.pin(),Err(CommitError::Poisoned));}
+            let (disk,mut nv)=session.into_parts();nv.cut=0;
+            let mut session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+            assert_eq!(session.pin().unwrap().generation,if cut==1{2}else{3});
+            assert_eq!(session.snapshot().unwrap().volumes.len(),if cut==1{128}else{129});
+            if cut==1{
+                let mut a=Allocator::restore(8,1000,&session.snapshot().unwrap()).unwrap();
+                a.create_volume(130,100).unwrap();
+                session.publish(next,a).unwrap();
+                let (disk,nv)=session.into_parts();
+                let session=Log::open(disk,nv,MAP_BINDING,8,1000,cap).unwrap();
+                assert_eq!(session.used_blocks().unwrap(),base_blocks+4);
+                assert_eq!(session.snapshot().unwrap().volumes.last().unwrap().id,130);
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_delta_replays_only_changed_volumes_and_rejects_wrong_pins(){
+        let mut base=Allocator::new(8,1000).unwrap();
+        for id in 1..=128{base.create_volume(id,100).unwrap();}
+        base.allocate(1,0,2,1).unwrap();
+        let nv=MapNv{pin:None,cut:0};
+        // Initial pin helper only permits empty maps. Construct the
+        // equivalent committed map pin with the test-only hash oracle.
+        use authenticated::MapAuthority;
+        let old=authenticated::MapPin{binding:MAP_BINDING,generation:2,slot:1,
+            digest:nv.sha256(&image::encode(&base,2).unwrap())};
+        let mut next=Allocator::restore(8,1000,&base.snapshot()).unwrap();
+        next.allocate(128,0,1,1).unwrap();
+        let cap=image::MAX_IMAGE_BYTES;
+        let (pin,bytes)=authenticated::delta::encode(&nv,old,&base,&next,cap,cap).unwrap();
+        assert!(bytes.len()<image::encode(&next,3).unwrap().len()/4);
+        assert_eq!(authenticated::delta::replay(&nv,old,&base,pin,&bytes,cap,cap).unwrap().snapshot(),
+            next.snapshot());
+        assert!(authenticated::delta::replay(&nv,old,&base,old,&bytes,cap,cap).is_err());
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&bytes,cap,bytes.len()-1).is_err());
+        let mut corrupt=bytes.clone();let last=corrupt.len()-1;corrupt[last]^=1;
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&corrupt,cap,cap).is_err());
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&bytes[..bytes.len()-1],cap,cap).is_err());
+    }
+
+    #[test]
+    fn authenticated_registry_allocations_are_immutable_and_incarnation_checked(){
+        let mut s=authenticated_initial();
+        let loc=s.stage_registry([9;32],&[7;DATA_BLOCK_BYTES+1]).unwrap();
+        assert_eq!(loc.blocks,2);
+        let mut out=[0;DATA_BLOCK_BYTES];
+        assert_eq!(s.read(loc.volume,0,&mut out),Err(CommitError::InvalidDataWrite));
+        let pin=s.pin().unwrap();
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        a.release_range(loc.volume,0,1).unwrap();
+        assert_eq!(s.apply(pin,a,&[]),Err(CommitError::RetainedExtent));
+        let a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        assert_eq!(s.apply(pin,a,&[NewBlock{volume:loc.volume,logical:0,data:&out}]),
+            Err(CommitError::InvalidDataWrite));
+        assert!(s.reclaim_registries([8;32],Some(loc)).is_err());
+        assert_eq!(s.reclaim_registries([8;32],None).unwrap(),0);
+        let next=s.stage_registry([9;32],&[8;DATA_BLOCK_BYTES]).unwrap();
+        assert_eq!(s.reclaim_registries([9;32],Some(next)).unwrap(),2);
+        let reused=s.stage_registry([9;32],&[9;DATA_BLOCK_BYTES+1]).unwrap();
+        assert_eq!(reused.volume,loc.volume);
+        assert_ne!(reused.birth,loc.birth);
+        assert!(s.read_registry(loc,DATA_BLOCK_BYTES+1).is_err());
+        assert_eq!(s.read_registry(reused,DATA_BLOCK_BYTES+1).unwrap(),vec![9;DATA_BLOCK_BYTES+1]);
+        let (io,_)=s.into_parts();
+        assert!(matches!(DataSession::open(io,8,100),Err(CommitError::RetainedExtent)));
+    }
+
+    #[test]
+    fn authenticated_pool_keeps_old_map_until_independent_cas(){
+        for cut in [0,1,2]{
+            let s=authenticated_initial();
+            let old=s.pin().unwrap();
+            let (io,mut nv)=s.into_parts();
+            nv.cut=cut;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            let candidate=authenticated_replacement(&s);
+            let result=s.apply(old,candidate,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]);
+            assert_eq!(result.is_ok(),cut==0);
+            if cut!=0{
+                assert_eq!(s.pin(),Err(CommitError::Poisoned));
+                assert_eq!(s.snapshot(),Err(CommitError::Poisoned));
+                let mut out=[0xff;DATA_BLOCK_BYTES];
+                assert_eq!(s.read(1,0,&mut out),Err(CommitError::Poisoned));
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+            let (mut io,mut nv)=s.into_parts();
+            io.crash();nv.cut=0;
+            // The newer disk map is valid even when the NV CAS never
+            // committed. Recovery must select the exact authenticated map.
+            assert_eq!(recover(&mut io,8,100).unwrap().generation,old.generation+1);
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            assert_eq!(s.pin().unwrap().generation,old.generation+u64::from(cut!=1));
+            let mut out=[0;DATA_BLOCK_BYTES];
+            s.read(1,0,&mut out).unwrap();
+            assert_eq!(out,if cut==1{[0x73;DATA_BLOCK_BYTES]}else{[0;DATA_BLOCK_BYTES]});
+            s.read(1,1,&mut out).unwrap();
+            assert_eq!(out,if cut==1{[0;DATA_BLOCK_BYTES]}else{[0x49;DATA_BLOCK_BYTES]});
+            // Retry only from the recovered authoritative map; the old
+            // abandoned successor slot is retired before reusing data.
+            if cut==1{
+                let candidate=authenticated_replacement(&s);
+                s.apply(old,candidate,&[NewBlock{volume:1,logical:1,data:&[0x52;DATA_BLOCK_BYTES]}]).unwrap();
+                s.read(1,1,&mut out).unwrap();
+                assert_eq!(out,[0x52;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_pool_preserves_pinned_data_at_every_disk_cut(){
+        for step in 1..=8{
+            for persist in [false,true]{
+                let s=authenticated_initial();
+                let old=s.pin().unwrap();
+                let (mut io,nv)=s.into_parts();
+                io.step=0;io.cut=Some(step);io.persist_on_error=persist;
+                let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+                let a=authenticated_replacement(&s);
+                assert!(s.apply(old,a,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]).is_err(),
+                    "step={step} persist={persist}");
+                let (mut io,nv)=s.into_parts();
+                io.crash();
+                let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+                assert_eq!(s.pin().unwrap(),old);
+                let mut out=[0;DATA_BLOCK_BYTES];
+                s.read(1,0,&mut out).unwrap();
+                assert_eq!(out,[0x73;DATA_BLOCK_BYTES]);
+                s.read(1,1,&mut out).unwrap();
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_pool_rejects_replayed_or_forged_map_even_with_valid_crc(){
+        let mut s=authenticated_initial();
+        let old=s.pin().unwrap();
+        let (io,nv)=s.into_parts();
+        let old_disk=io.clone();
+        s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        let a=authenticated_replacement(&s);
+        let pin=s.apply(old,a,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]).unwrap();
+        let (mut io,nv)=s.into_parts();
+        assert!(authenticated::AuthenticatedSession::open(old_disk,nv,MAP_BINDING,8,100).is_err());
+        assert!(authenticated::AuthenticatedSession::open(io.clone(),nv,[9;32],8,100).is_err());
+        assert!(authenticated::AuthenticatedSession::open(io.clone(),nv,MAP_BINDING,9,99).is_err());
+        let mut forged=Allocator::new(8,100).unwrap();
+        forged.create_volume(2,100).unwrap();
+        forged.allocate(2,0,1,1).unwrap();
+        let payload=image::encode(&forged,pin.generation).unwrap();
+        let slot=usize::from(pin.slot);
+        io.working[slot].marker=make_marker(slot,pin.generation,&payload);
+        io.working[slot].payload=payload;
+        assert!(recover(&mut io,8,100).is_err() || read_slot(&mut io,slot,8,100).unwrap().is_some());
+        assert!(authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).is_err());
+        let mut record=pin.encode().unwrap();
+        assert_eq!(authenticated::MapPin::decode(&record).unwrap(),pin);
+        record[49]=1;
+        assert!(authenticated::MapPin::decode(&record).is_err());
     }
 
     #[test]
