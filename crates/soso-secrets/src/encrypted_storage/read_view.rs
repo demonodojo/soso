@@ -247,6 +247,37 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.finish(result)
     }
 
+    /// Internal sparse copy plan. The verified graph already proves
+    /// ownership, uniqueness and bounds of every extent. Do not iterate
+    /// over logical holes or expose physical addresses to the caller.
+    pub(super) fn copy_offsets(&mut self,path:&str,limit:usize)->Result<Vec<u64>>{
+        let result=(||{
+            let (ino,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
+            if !permissions::permits(self.identity,stat.permissions,Access::READ){
+                return Err(ViewError::Denied);
+            }
+            let mut offsets=Vec::new();
+            for child in self.graph.references().values(){
+                if child.kind!=block::Kind::Data || child.owner!=ino{continue;}
+                if offsets.len()==limit{return Err(ViewError::Limit);}
+                let offset=child.record.logical.checked_mul(BLOCK_SIZE as u64)
+                    .ok_or(Error::InvalidEnvelope)?;
+                if offset>=stat.size || offset.checked_add(BLOCK_SIZE as u64).is_none(){
+                    return Err(Error::Authentication.into());
+                }
+                offsets.try_reserve(1).map_err(|_|ViewError::Limit)?;
+                offsets.push(offset);
+            }
+            offsets.sort_unstable();
+            if offsets.windows(2).any(|w|w[0]==w[1]){
+                return Err(Error::Authentication.into());
+            }
+            Ok(offsets)
+        })();
+        self.finish(result)
+    }
+
     pub fn stat(&mut self,path:&str)->Result<Stat>{
         let result=self.resolve(path).map(|(_,stat)|stat);
         self.finish(result)
