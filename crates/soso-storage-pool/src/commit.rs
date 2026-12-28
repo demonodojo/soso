@@ -1276,6 +1276,76 @@ mod tests {
     }
 
     #[test]
+    fn incremental_data_log_preserves_old_data_until_nv_commit(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        for cut in [0,1,2]{
+            let cap=image::MAX_IMAGE_BYTES;
+            let mut a=Allocator::new(8,100).unwrap();
+            a.create_volume(1,100).unwrap();
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut metadata=MemBlockDevice::new(16);
+            log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+            let mut data=MemBlockDevice::new(100);
+            data.data_mut().fill(0xa5);
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            a.allocate(1,0,1,1).unwrap();
+            a.allocate(1,2,1,1).unwrap();
+            let old=s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x41;DATA_BLOCK_BYTES]}]).unwrap();
+            let mut out=[0xff;DATA_BLOCK_BYTES];
+            s.read(1,2,&mut out).unwrap();assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            let (metadata,data,mut nv)=s.into_parts();nv.cut=cut;
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            let mut next=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            next.allocate(1,1,1,1).unwrap();
+            next.release_range(1,0,1).unwrap();
+            assert_eq!(s.publish(old,next,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]).is_ok(),cut==0);
+            if cut!=0{
+                assert_eq!(s.pin(),Err(CommitError::Poisoned));
+                assert_eq!(s.read(1,0,&mut out),Err(CommitError::Poisoned));
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+            let (metadata,data,mut nv)=s.into_parts();nv.cut=0;
+            // Physical source remains untouched, even after commit; its
+            // reclamation is allowed only by a later selected map.
+            assert_eq!(&data.data()[..DATA_BLOCK_BYTES],&[0x41;DATA_BLOCK_BYTES]);
+            let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+            assert_eq!(s.pin().unwrap().generation,if cut==1{2}else{3});
+            s.read(1,0,&mut out).unwrap();assert_eq!(out,if cut==1{[0x41;DATA_BLOCK_BYTES]}else{[0;DATA_BLOCK_BYTES]});
+            s.read(1,1,&mut out).unwrap();assert_eq!(out,if cut==1{[0;DATA_BLOCK_BYTES]}else{[0x42;DATA_BLOCK_BYTES]});
+            if cut==1{
+                let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+                a.allocate(1,1,1,1).unwrap();a.release_range(1,0,1).unwrap();
+                s.publish(old,a,&[NewBlock{volume:1,logical:1,data:&[0x43;DATA_BLOCK_BYTES]}]).unwrap();
+                s.read(1,1,&mut out).unwrap();assert_eq!(out,[0x43;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_data_log_rejects_full_log_before_writing_data(){
+        use authenticated::delta::log::{self,data::DataLog};
+        use block_dev::MemBlockDevice;
+        let cap=image::MAX_IMAGE_BYTES;
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+        nv.pin=Some(pin);
+        let mut metadata=MemBlockDevice::new(2);
+        log::seed(&mut metadata,&mut nv,&a,cap).unwrap();
+        let mut data=MemBlockDevice::new(100);data.data_mut().fill(0xa5);
+        let mut s=DataLog::open(metadata,data,nv,MAP_BINDING,8,100,cap).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        assert!(s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x42;DATA_BLOCK_BYTES]}]).is_err());
+        assert_eq!(s.pin().unwrap(),pin);
+        let (_,data,_)=s.into_parts();
+        assert!(data.data().iter().all(|b|*b==0xa5));
+    }
+
+    #[test]
     fn incremental_map_log_reopens_authoritative_prefix_and_reuses_abandoned_tail(){
         use authenticated::delta::log::{self,Log};
         use block_dev::MemBlockDevice;
