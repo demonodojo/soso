@@ -6,14 +6,15 @@
 //! The metadata bank is an immutable classified allocation in the
 //! selected map. Only this module may replace it; no RegistryPool API
 //! is exposed. Source/destination share the general free extent map.
-//! Each publication writes a full shadow map; extent-level deltas and
-//! migration from the fixed-bank selector are future work.
+//! Immutable delta records reuse the selected prefix; compaction writes
+//! a fresh base. Migration from the fixed-bank selector is future work.
 use super::*;
 use block_dev::{Block,BlockDevice,BLOCK_SIZE};
 
 // v2 authenticates each fragment before following its next pointer.
 // v1 was an experimental contiguous bank and is not implicitly opened.
-const MAGIC:&[u8;8]=b"SOSPDY02";
+const MAGIC:&[u8;8]=b"SOSPDY03";
+const DELTA_MAGIC:&[u8;8]=b"SOSPDYD1";
 const PAGE_HEADER:usize=40;
 const PAGE_PAYLOAD:usize=BLOCK_SIZE-PAGE_HEADER;
 pub const PIN_SIZE:usize=208;
@@ -34,7 +35,7 @@ impl LocationPin{
         let end=self.start.checked_add(self.blocks).ok_or(CommitError::Geometry)?;
         if self.device==[0;32] || self.device==self.map.binding || self.blocks==0 ||
             self.bank_volume==0 || self.bank_blocks==0 || self.len==0 ||
-            self.len>u32::MAX as u64 || self.len.div_ceil(PAGE_PAYLOAD as u64)!=self.bank_blocks ||
+            self.len>u32::MAX as u64 || self.len.div_ceil(PAGE_PAYLOAD as u64)>self.bank_blocks ||
             self.bank_blocks>self.blocks || self.head_digest==[0;32] ||
             self.bank_start<self.start || self.bank_start>=end{
             return Err(CommitError::Geometry);
@@ -57,6 +58,8 @@ impl LocationPin{
             head_digest:bytes[176..].try_into().unwrap()};
         if pin.encode()?.as_slice()!=bytes{return Err(CommitError::Corrupt);}Ok(pin)
     }
+    fn record_blocks(self)->u64{self.len.div_ceil(PAGE_PAYLOAD as u64)}
+    fn record_offset(self)->u64{self.bank_blocks-self.record_blocks()}
     pub fn successor(self,next:Self)->Result<(),CommitError>{
         self.encode()?;next.encode()?;
         if self.device!=next.device || self.start!=next.start || self.blocks!=next.blocks ||
@@ -130,7 +133,7 @@ fn page_bytes(bytes:&[u8],index:usize,next:u64,next_digest:[u8;32])->Result<Bloc
     page[PAGE_HEADER..PAGE_HEADER+n].copy_from_slice(&used[..n]);
     Ok(page)
 }
-fn chain_digest(a:&Allocator,id:VolumeId,bytes:&[u8],authority:&impl LocationAuthority)
+fn chain_digest(a:&Allocator,id:VolumeId,offset:u64,bytes:&[u8],authority:&impl LocationAuthority)
     ->Result<[u8;32],CommitError>{
     let count=bytes.len().div_ceil(PAGE_PAYLOAD);
     let mut next=0;let mut digest=[0;32];
@@ -138,7 +141,7 @@ fn chain_digest(a:&Allocator,id:VolumeId,bytes:&[u8],authority:&impl LocationAut
         let page=page_bytes(bytes,i,next,digest)?;
         digest=authority.sha256(&page);
         if digest==[0;32]{return Err(CommitError::Corrupt);}
-        next=physical(a,id,i as u64)?;
+        next=physical(a,id,offset+i as u64)?;
     }
     Ok(digest)
 }
@@ -147,7 +150,7 @@ fn check_bank(a:&Allocator,pin:LocationPin)->Result<(),CommitError>{
     if v.registry!=Some(crate::RegistryTag{owner:pin.device,birth:pin.map.generation}) ||
         v.encrypted.is_some() || v.capacity!=pin.bank_blocks || v.used!=pin.bank_blocks ||
         v.policy!=(crate::Policy{limit:pin.bank_blocks,guarantee:0}) ||
-        physical(a,pin.bank_volume,0)?!=pin.bank_start ||
+        physical(a,pin.bank_volume,pin.record_offset())?!=pin.bank_start ||
         a.volumes.iter().any(|(&id,v)|id!=pin.bank_volume && (v.registry.is_some() || v.encrypted.is_some())){
         return Err(CommitError::Corrupt);
     }
@@ -178,9 +181,51 @@ fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generatio
         bank_start:physical(&candidate,id,0)?,bank_blocks:blocks,bank_volume:id,len:len as u64,
         map:MapPin{binding:pool,generation,
             slot:((generation.checked_sub(1).ok_or(CommitError::GenerationOverflow)?)&1) as u8,
-            digest:authority.sha256(&bytes)},head_digest:chain_digest(&candidate,id,&bytes,authority)?};
+            digest:authority.sha256(&bytes)},head_digest:chain_digest(&candidate,id,0,&bytes,authority)?};
     pin.encode()?;check_bank(&candidate,pin)?;
     Ok((pin,candidate,bytes))
+}
+// Reuse the canonical delta codec and its endpoint validation without
+// giving it access to the actual monotonic location authority.
+struct HashOnly<'a,A>(&'a A);
+impl<A:LocationAuthority> MapAuthority for HashOnly<'_,A>{
+    fn current(&mut self)->Result<MapPin,CommitError>{Err(CommitError::Conflict)}
+    fn compare_exchange(&mut self,_:MapPin,_:MapPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
+    fn sha256(&self,bytes:&[u8])->[u8;32]{self.0.sha256(bytes)}
+}
+fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Allocator,
+    mut candidate:Allocator)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+    let generation=old_pin.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+    let id=old_pin.bank_volume;
+    let previous=old.volumes.get(&id).ok_or(CommitError::Corrupt)?;
+    let mut pages=1;
+    loop{
+        let mut runs=joint_runs(old,&candidate,pages)?;
+        for e in &mut runs{e.logical=e.logical.checked_add(old_pin.bank_blocks).ok_or(CommitError::Geometry)?;}
+        let total=old_pin.bank_blocks.checked_add(pages).ok_or(CommitError::Geometry)?;
+        let mut all=Vec::new();
+        all.try_reserve_exact(previous.extents.len().checked_add(runs.len()).ok_or(CommitError::Geometry)?)
+            .map_err(|_|ImageError::TooLarge)?;
+        all.extend(previous.extents.values().copied());all.extend(runs);
+        reserve(&mut candidate,id,old_pin.device,generation,&all,total)?;
+        let (map,delta)=super::delta::encode(&HashOnly(authority),old_pin.map,old,&candidate,
+            usize::MAX,usize::MAX)?;
+        let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(delta.len())).ok_or(CommitError::Geometry)?;
+        let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
+        if required!=pages{
+            if required<pages{return Err(CommitError::Corrupt);}
+            candidate.remove_registry(id).map_err(CommitError::Allocation)?;
+            pages=required;continue;
+        }
+        let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
+        bytes.extend_from_slice(DELTA_MAGIC);bytes.extend_from_slice(&old_pin.encode()?);
+        bytes.extend_from_slice(&delta);
+        let pin=LocationPin{device:old_pin.device,start:old_pin.start,blocks:old_pin.blocks,
+            bank_start:physical(&candidate,id,old_pin.bank_blocks)?,bank_blocks:total,bank_volume:id,
+            len:len as u64,map,head_digest:chain_digest(&candidate,id,old_pin.bank_blocks,&bytes,authority)?};
+        pin.encode()?;old_pin.successor(pin)?;check_bank(&candidate,pin)?;
+        return Ok((pin,candidate,bytes));
+    }
 }
 fn fresh<D:BlockDevice>(dev:&mut D,n:u64,out:&mut Block)->Result<(),CommitError>{
     out.fill(0);dev.invalidate_block(n);
@@ -188,12 +233,15 @@ fn fresh<D:BlockDevice>(dev:&mut D,n:u64,out:&mut Block)->Result<(),CommitError>
         out.fill(0);return Err(CommitError::Io);
     }Ok(())
 }
-fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:LocationPin)
-    ->Result<(Allocator,Vec<u8>),CommitError>{
+// Read one immutable record. The authenticated predecessor locator
+// lives in a delta record, so it is safe to follow only after checking
+// all page hashes. Record length determines the exact page count.
+fn read_record<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:LocationPin)
+    ->Result<(Vec<u8>,Vec<u64>),CommitError>{
     pin.encode()?;
     if dev.block_count()!=pin.blocks{return Err(CommitError::Geometry);}
     let len=usize::try_from(pin.len).map_err(|_|CommitError::Geometry)?;
-    let count=usize::try_from(pin.bank_blocks).map_err(|_|CommitError::Geometry)?;
+    let count=usize::try_from(pin.record_blocks()).map_err(|_|CommitError::Geometry)?;
     let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
     let mut locations=Vec::new();locations.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
     let mut page=[0;BLOCK_SIZE];let mut address=pin.bank_start;let mut digest=pin.head_digest;
@@ -202,8 +250,6 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:Locat
             return Err(CommitError::Corrupt);
         }
         fresh(dev,address-pin.start,&mut page)?;
-        // A pointer from disk is never followed until its containing
-        // page has been verified against the authenticated digest.
         if authority.sha256(&page)!=digest{return Err(CommitError::Corrupt);}
         locations.push(address);
         let n=(len-bytes.len()).min(PAGE_PAYLOAD);
@@ -212,31 +258,68 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:Locat
         address=read_u64(&page[..8]);digest=page[8..40].try_into().unwrap();
         if i+1==count && (address!=0 || digest!=[0;32]){return Err(CommitError::Corrupt);}
     }
-    if bytes.len()!=len || authority.sha256(&bytes)!=pin.map.digest{return Err(CommitError::Corrupt);}
-    let (generation,a)=image::decode_with_capacity(&bytes,pin.start,pin.blocks,len)?;
-    if generation!=pin.map.generation || image::encode_with_capacity(&a,generation,len)?!=bytes{
-        return Err(CommitError::Corrupt);
+    if bytes.len()!=len{return Err(CommitError::Corrupt);}
+    Ok((bytes,locations))
+}
+fn verify_locations(a:&Allocator,pin:LocationPin,locations:&[u64])->Result<(),CommitError>{
+    check_bank(a,pin)?;
+    for (i,&p) in locations.iter().enumerate(){
+        if physical(a,pin.bank_volume,pin.record_offset()+i as u64)?!=p{return Err(CommitError::Corrupt);}
     }
-    check_bank(&a,pin)?;
-    // The independently reconstructed allocator must own EVERY page
-    // of the exact chain in logical order, not merely its first page.
-    for (i,p) in locations.into_iter().enumerate(){
-        if physical(&a,pin.bank_volume,i as u64)?!=p{return Err(CommitError::Corrupt);}
+    Ok(())
+}
+fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:LocationPin)
+    ->Result<(Allocator,Vec<u8>),CommitError>{
+    let mut pending=Vec::new();
+    let mut pin=selected;
+    // Iterative, not recursive: every predecessor has fewer retained
+    // pages and exactly one less generation. No scan of unselected data.
+    let (mut active,mut bytes)=loop{
+        let (bytes,locations)=read_record(dev,authority,pin)?;
+        if pin.record_offset()==0{
+            if authority.sha256(&bytes)!=pin.map.digest{return Err(CommitError::Corrupt);}
+            let (generation,a)=image::decode_with_capacity(&bytes,pin.start,pin.blocks,bytes.len())?;
+            if generation!=pin.map.generation || image::encode_with_capacity(&a,generation,bytes.len())?!=bytes{
+                return Err(CommitError::Corrupt);
+            }
+            verify_locations(&a,pin,&locations)?;
+            break (a,bytes);
+        }
+        if bytes.get(..8)!=Some(DELTA_MAGIC.as_slice()){return Err(CommitError::Corrupt);}
+        let predecessor=LocationPin::decode(bytes.get(8..8+PIN_SIZE).ok_or(CommitError::Corrupt)?)?;
+        predecessor.successor(pin)?;
+        if predecessor.bank_volume!=pin.bank_volume || predecessor.bank_blocks!=pin.record_offset(){
+            return Err(CommitError::Corrupt);
+        }
+        pending.try_reserve(1).map_err(|_|ImageError::TooLarge)?;
+        pending.push((predecessor,pin,bytes,locations));pin=predecessor;
+    };
+    while let Some((previous,next,record,locations))=pending.pop(){
+        let a=super::delta::replay(&HashOnly(authority),previous.map,&active,next.map,
+            &record[8+PIN_SIZE..],usize::MAX,record.len())?;
+        verify_locations(&a,next,&locations)?;
+        // Every preceding page remains mapped to exactly the same
+        // physical address. Recovery cannot reassign any live prefix.
+        let v=active.volumes.get(&previous.bank_volume).ok_or(CommitError::Corrupt)?;
+        let new=a.volumes.get(&next.bank_volume).ok_or(CommitError::Corrupt)?;
+        if v.extents.values().any(|e|new.extents.get(&e.logical)!=Some(e)){
+            return Err(CommitError::Corrupt);
+        }
+        active=a;bytes=record;
     }
-    Ok((a,bytes))
+    Ok((active,bytes))
 }
 fn write_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,pin:LocationPin,
     a:&Allocator,bytes:&[u8])->Result<(),CommitError>{
     pin.encode()?;check_bank(a,pin)?;
     if dev.block_count()!=pin.blocks || u64::try_from(bytes.len()).ok()!=Some(pin.len) ||
-        authority.sha256(bytes)!=pin.map.digest ||
-        chain_digest(a,pin.bank_volume,bytes,authority)?!=pin.head_digest{return Err(CommitError::Geometry);}
+        chain_digest(a,pin.bank_volume,pin.record_offset(),bytes,authority)?!=pin.head_digest{return Err(CommitError::Geometry);}
     let mut next=0;let mut digest=[0;32];
     // Write tail first. No page in this shadow chain belongs to the
     // currently selected map; publication still occurs only after flush.
     for i in (0..bytes.len().div_ceil(PAGE_PAYLOAD)).rev(){
         let page=page_bytes(bytes,i,next,digest)?;
-        let address=physical(a,pin.bank_volume,i as u64)?;
+        let address=physical(a,pin.bank_volume,pin.record_offset()+i as u64)?;
         dev.write_block(address-pin.start,&page).map_err(|_|CommitError::Io)?;
         dev.invalidate_block(address-pin.start);
         next=address;digest=authority.sha256(&page);
@@ -316,8 +399,24 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         validate_transition(&self.active,&candidate)?;
         candidate.remove_registry(expected.bank_volume).map_err(CommitError::Allocation)?;
         let generation=expected.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-        let (next,candidate,bytes)=build(&self.authority,expected.device,expected.map.binding,
-            generation,&self.active,candidate)?;
+        // Compare both exact layouts BEFORE any I/O. Compact if the
+        // delta would not save writes or its retained prefix exceeds
+        // twice a fresh base. This is a soft compaction policy, not a
+        // capacity limit: if only the delta fits, use it instead.
+        let full=build(&self.authority,expected.device,expected.map.binding,
+            generation,&self.active,clone_map(&candidate)?);
+        let delta=build_delta(&self.authority,expected,&self.active,candidate);
+        let (next,candidate,bytes)=match (full,delta){
+            (Ok(full),Ok(delta))=>{
+                if delta.0.record_blocks()<full.0.record_blocks() &&
+                    delta.0.bank_blocks<=full.0.bank_blocks.saturating_mul(2){delta}else{full}
+            },
+            (Ok(full),Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)))=>full,
+            (Ok(full),Err(CommitError::Image(ImageError::TooLarge)))=>full,
+            (Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)),Ok(delta))=>delta,
+            (Err(CommitError::Image(ImageError::TooLarge)),Ok(delta))=>delta,
+            (Err(e),_)|(_,Err(e))=>return Err(e),
+        };
         expected.successor(next)?;
         let mut writes_by_physical=BTreeMap::new();
         for w in writes{
