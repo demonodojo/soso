@@ -726,6 +726,16 @@ fn run_services(code: &Path, vars: &Path, dir: &Path, installed: &Path, key: &Pa
 pub(crate) fn run_only(part: Option<&str>) -> Result<(), String> {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
+    if part == Some("ensayo-v12") || part == Some("ensayo-prueba") {
+        let input = if part == Some("ensayo-v12") {
+            dir.join("nvme-ensayo-v12.img")
+        } else {
+            dir.join("nvme-ensayo-a-prueba.img")
+        };
+        if !input.is_file() {
+            return Err(format!("falta {}; ejecuta primero `cargo xtask test-conversion ensayo`", input.display()));
+        }
+    }
     let (code, _) = crate::ovmf_paths().ok_or("no encuentro OVMF")?;
     if part == Some("resto") {
         let start = Instant::now();

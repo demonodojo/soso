@@ -238,10 +238,18 @@ pub(super) fn run(pc: &Machine, installed: &Path, newer: Option<&Path>, part: &s
         Ok(())
     };
     let saved = pc.dir.join("nvme-ensayo-v12.img");
+    let trial = pc.dir.join(TRIAL);
     if part == "ensayo" { to_v12(pc, installed, newer, &saved, &step)?; }
+    if part == "ensayo-v12" && !saved.is_file() {
+        return Err(format!("falta {}; ejecuta primero `cargo xtask test-conversion ensayo`", saved.display()));
+    }
+    if part == "ensayo-prueba" && !trial.is_file() {
+        return Err(format!("falta {}; ejecuta primero `cargo xtask test-conversion ensayo`", trial.display()));
+    }
     if part != "ensayo-prueba" { update_v12(pc, &saved, &step)?; }
     try_v12(pc, &step)?;
-    std::fs::remove_file(&saved).map_err(|e| e.to_string())
+    if part != "ensayo-prueba" { std::fs::remove_file(&saved).map_err(|e| e.to_string())?; }
+    Ok(())
 }
 
 /// From the machine as it is today to a prepared v12.

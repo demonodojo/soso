@@ -1366,7 +1366,28 @@ fn build_install_fat(out_dir: &Path) -> PathBuf {
 }
 
 fn fill_install_fat(fat: &Path, out_dir: &Path) -> bool {
-    fill_fat_losetup(fat, out_dir) || fill_fat_udisks(fat, out_dir)
+    // The image itself is a regular FAT file. mtools can populate it directly,
+    // so building the live USB must not depend on loop devices, mount or D-Bus.
+    // Keep the mounted paths as fallbacks for hosts that lack mtools.
+    fill_fat_mtools(fat, out_dir)
+        || fill_fat_losetup(fat, out_dir)
+        || fill_fat_udisks(fat, out_dir)
+}
+
+fn fill_fat_mtools(fat: &Path, out_dir: &Path) -> bool {
+    let names = ["install-soso.sh", "soso-live.bytes", "INSTALL.txt"];
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| out_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if files.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("mcopy");
+    cmd.args(["-o", "-i"]).arg(fat);
+    cmd.args(&files).arg("::");
+    cmd.status().map(|status| status.success()).unwrap_or(false)
 }
 
 fn fill_fat_losetup(fat: &Path, out_dir: &Path) -> bool {
