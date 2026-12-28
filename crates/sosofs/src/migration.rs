@@ -7,6 +7,14 @@ use alloc::vec::Vec;
 
 mod disk_scratch;
 pub use disk_scratch::{ScratchGeometry,scratch_geometry,prepare_on_disk,publish_copy_on_disk};
+#[cfg(any(feature="std",test))]
+pub use disk_scratch::stage_in_place_on_disk;
+
+/// Geometry-based upper bound for structurally valid trees. Callers
+/// may request a smaller resource budget; no artificial inode ceiling.
+pub fn geometry_work_limit<D:BlockDevice>(dev:&D)->usize{
+    usize::try_from(dev.block_count()).unwrap_or(usize::MAX).saturating_mul(LEAF_CAP.max(1))
+}
 
 /// Legacy small-mount budget retained for explicit constrained callers.
 pub const KERNEL_LIMIT: usize = 16_384;
