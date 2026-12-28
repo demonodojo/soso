@@ -288,6 +288,7 @@ pub struct Storage<'a,D> {
     active:RootCommitment,
     active_pin:RootPin,
     root_staged:bool,
+    sequence_admitted:bool,
     staged:BTreeMap<u64,Child>,
     sidecars:BTreeMap<u64,Block>,
 }
@@ -323,7 +324,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -838,7 +839,19 @@ impl<D:BlockDevice> RootStorage for JournalStorage<'_,'_,D> {
         if result.is_err(){self.0.fenced=true;}
         result
     }
-    fn flush_roots(&mut self)->Result<(),Error>{self.0.device.flush().map_err(|_|Error::Authentication)}
+    fn flush_roots(&mut self)->Result<(),Error>{
+        let result=(||{
+            self.0.device.flush().map_err(|_|Error::Authentication)?;
+            if self.0.sequence_admitted{
+                if !self.0.root_staged{return Err(Error::Authentication);}
+                self.0.device.finish_write_sequence().map_err(|_|Error::Authentication)?;
+                self.0.sequence_admitted=false;
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.0.fenced=true;}
+        result
+    }
 }
 
 #[cfg(test)]

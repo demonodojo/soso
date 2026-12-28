@@ -88,6 +88,49 @@ fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
     Ok(())
 }
 
+// The data/tree/bitmap emitters share the exact increasing allocation
+// prefix. Describe their physical writes without sealing or retaining
+// payloads. The final batch is the inactive root slot.
+fn catalog_batches(geometry:Geometry,slots:&[u64],generation:u64)->Result<Vec<Vec<u64>>,Error>{
+    if generation<2 || slots.is_empty(){return Err(Error::InvalidContext);}
+    let mut batches:Vec<Vec<u64>>=Vec::new();
+    let mut previous=None;
+    let mut group=None;
+    for &slot in slots{
+        if previous.is_some_and(|p|slot<=p){return Err(Error::Authentication);}
+        previous=Some(slot);
+        let start=geometry.record_start(slot)?;
+        match geometry.layout(){
+            Layout::Pairs=>{
+                batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                let mut batch=Vec::new();
+                batch.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+                batch.extend([start,start+1]);batches.push(batch);
+            },
+            Layout::Packed=>{
+                let g=geometry.group(slot)?;
+                if group!=Some(g){
+                    if let Some(old)=group{
+                        batches.last_mut().ok_or(Error::Authentication)?.push(geometry.sidecar(old)?);
+                    }
+                    batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                    let mut batch=Vec::new();
+                    batch.try_reserve_exact(GROUP_BLOCKS as usize).map_err(|_|Error::InvalidContext)?;
+                    batches.push(batch);group=Some(g);
+                }
+                batches.last_mut().ok_or(Error::Authentication)?.push(start);
+            }
+        }
+    }
+    if let Some(g)=group{
+        batches.last_mut().ok_or(Error::Authentication)?.push(geometry.sidecar(g)?);
+    }
+    batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+    let mut root=Vec::new();root.try_reserve_exact(1).map_err(|_|Error::InvalidContext)?;
+    root.push((generation-1)&1);batches.push(root);
+    Ok(batches)
+}
+
 enum DataInput<'a>{
     Bytes(&'a [u8]),
     Relocate(Child),
@@ -410,6 +453,20 @@ impl<D:BlockDevice> Storage<'_,D>{
             if !new_groups.is_disjoint(forbidden_groups) || new_groups.len()>=old_groups.len(){
                 return Err(Error::InvalidContext);
             }
+        }
+
+        // Ask the lower device to admit the full schedule BEFORE reading
+        // source payloads or sealing/staging any record. Dynamic CoW
+        // holds the exclusive map lease and enforces each batch and pin.
+        // Raw/legacy devices return false: their existing inner allocation
+        // preflight still applies, but no outer reservation is claimed.
+        {
+            let batches=catalog_batches(self.geometry,&plan.slots,generation)?;
+            let mut refs=Vec::new();
+            refs.try_reserve_exact(batches.len()).map_err(|_|Error::InvalidContext)?;
+            refs.extend(batches.iter().map(|b|b.as_slice()));
+            self.sequence_admitted=self.device.begin_write_sequence(&refs)
+                .map_err(|_|Error::InvalidContext)?;
         }
 
         // Stream at most one Packed physical group of ciphertext.
