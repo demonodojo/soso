@@ -4,7 +4,6 @@
 //! Only a genuine missing entry permits searching a lower layer.
 use super::*;
 
-pub const MAX_LAYERS:usize=8;
 const RESERVED:&str=".socker-ocultos";
 
 pub struct Layers<'a>{
@@ -25,7 +24,6 @@ impl<'a> Layers<'a>{
         &mut self,mut lower:ReadView<'s,'d,'id,D,A>)->Result<()>
     {
         self.check()?;
-        if self.layers.len()>=MAX_LAYERS{return Err(ViewError::Limit);}
         if !lower.mounts.is_empty(){return Err(ViewError::InvalidPath);}
         if !same_identity(self.layers[0].identity(),lower.identity){return Err(ViewError::Denied);}
         let pin=lower.storage.active_pin;
@@ -129,32 +127,59 @@ impl Catalog for Layers<'_>{
         let result=self.resolve(path).map(|(stat,_)|stat);
         self.finish(result)
     }
-    fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
-        let entries=self.directory_entries(path,limit)?;
-        Ok(entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect())
-    }
-    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{
+    fn listable_directory(&mut self,path:&str)->Result<()>{
         let result=(||{
-            if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
             let (stat,active)=self.resolve(path)?;
             if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
-            let mut names=BTreeMap::new();
+            for i in active{self.layers[i].listable_directory(path)?;}
+            Ok(())
+        })();
+        self.finish(result)
+    }
+
+    fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>{
+        let result=(||{
+            let (stat,active)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            let mut best:Option<(String,bool)>=None;
+            // Each active layer supplies its lexical successor.
+            // Equal names keep the higher priority entry, even a
+            // whiteout. Every active layer must authorize enumeration.
             for i in active{
-                for (name,hidden) in self.layers[i].directory_entries(path,MAX_DIR_ENTRIES)?{
+                if let Some((name,hidden))=self.layers[i].next_entry(path,after)?{
                     if name==RESERVED{return Err(ViewError::InvalidPath);}
-                    names.entry(name).or_insert(hidden);
-                    if names.len()>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
+                    if best.as_ref().is_none_or(|(p,_)|name.as_str()<p.as_str()){
+                        best=Some((name,hidden));
+                    }
                 }
             }
-            if names.values().filter(|&&hidden|!hidden).count()>limit{return Err(ViewError::Limit);}
-            Ok(names.into_iter().collect())
+            Ok(best)
+        })();
+        self.finish(result)
+    }
+
+    fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
+        let result=(||{
+            let mut names=Vec::new();
+            let mut cursor:Option<String>=None;
+            while let Some((name,hidden))=self.next_entry(path,cursor.as_deref())?{
+                if !hidden{
+                    if names.len()==limit{return Err(ViewError::Limit);}
+                    let mut owned=String::new();
+                    owned.try_reserve_exact(name.len()).map_err(|_|ViewError::Limit)?;
+                    owned.push_str(&name);
+                    names.try_reserve(1).map_err(|_|ViewError::Limit)?;
+                    names.push(owned);
+                }
+                cursor=Some(name);
+            }
+            Ok(names)
         })();
         self.finish(result)
     }
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
         out.fill(0);
         let result=(||{
-            if out.len()>MAX_READ_BYTES{return Err(ViewError::Limit);}
             let (stat,active)=self.resolve(path)?;
             if stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
             // Never try another layer if this read is denied or fails.
