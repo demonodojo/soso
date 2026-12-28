@@ -1640,12 +1640,22 @@ fn seguridad_red(arg: Option<&String>) -> u8 {
     let fd = sys::open("/etc/socker", abi::O_RDONLY);
     if fd < 0 { return 1; }
     let mut copies = alloc::vec::Vec::new();
+    // The FD quota is derived from system resources, not 256 slots.
+    // Reserve bookkeeping before dup so the test cannot leak an untracked FD.
     loop {
+        if copies.try_reserve(1).is_err() {
+            println!("SEC_FD_EXHAUST_BOOKKEEPING_FAILED count={}", copies.len());
+            return 1;
+        }
         let copy = sys::raw4(abi::SYS_DUP, fd as u64, 0, 0, 0);
         if copy == -abi::EMFILE { break; }
-        if copy < 0 || copies.len() >= 256 { return 1; }
+        if copy < 0 {
+            println!("SEC_FD_EXHAUST_FAILED fd={copy} count={}", copies.len());
+            return 1;
+        }
         copies.push(copy as u64);
     }
+    println!("SEC_FD_EXHAUST_OK duplicates={}", copies.len());
     // A full descriptor table must not publish a file or allocate a cache
     // reference for each rejected open. Check the name after freeing a slot.
     let rejected = "/tmp/sec-fd-full";
