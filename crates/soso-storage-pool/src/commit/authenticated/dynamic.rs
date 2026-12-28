@@ -258,6 +258,45 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
         return Ok((pin,candidate,bytes));
     }
 }
+// Pure planning shared by single publication and sequence admission.
+// No authority reads/CAS, device writes or fallback on corruption.
+fn plan_transaction<A:LocationAuthority>(authority:&A,expected:LocationPin,old:&Allocator,
+    mut candidate:Allocator,lender:Option<VolumeId>)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+        check_bank(&candidate,expected)?;
+        if candidate.volumes[&expected.bank_volume].extents!=old.volumes[&expected.bank_volume].extents{
+            return Err(CommitError::RetainedExtent);
+        }
+        validate_transition(old,&candidate)?;
+        if let Some(id)=lender{
+            if old.volumes.get(&id).and_then(|v|v.encrypted).is_none(){
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
+        let headroom=metadata_headroom(old,&candidate,lender)?;
+        candidate.remove_registry(expected.bank_volume).map_err(CommitError::Allocation)?;
+        let generation=expected.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        // Compare both exact layouts BEFORE any I/O. Compact if the
+        // delta would not save writes or its retained prefix exceeds
+        // twice a fresh base. This is a soft compaction policy, not a
+        // capacity limit: if only the delta fits, use it instead.
+        let full=build(authority,expected.device,expected.map.binding,
+            generation,old,clone_map(&candidate)?,headroom);
+        let delta=build_delta(authority,expected,old,candidate,headroom);
+        let (next,candidate,bytes)=match (full,delta){
+            (Ok(full),Ok(delta))=>{
+                if delta.0.record_blocks()<full.0.record_blocks() &&
+                    delta.0.bank_blocks<=full.0.bank_blocks.saturating_mul(2){delta}else{full}
+            },
+            (Ok(full),Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)))=>full,
+            (Ok(full),Err(CommitError::Image(ImageError::TooLarge)))=>full,
+            (Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)),Ok(delta))=>delta,
+            (Err(CommitError::Image(ImageError::TooLarge)),Ok(delta))=>delta,
+            (Err(e),_)|(_,Err(e))=>return Err(e),
+        };
+        expected.successor(next)?;
+        Ok((next,candidate,bytes))
+
+}
 fn fresh<D:BlockDevice>(dev:&mut D,n:u64,out:&mut Block)->Result<(),CommitError>{
     out.fill(0);dev.invalidate_block(n);
     if dev.read_block(n,out).is_err() || dev.last_read_cached(){
@@ -499,40 +538,17 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         }
         self.apply_inner(expected,candidate,writes,None)
     }
-    fn apply_inner(&mut self,expected:LocationPin,mut candidate:Allocator,writes:&[NewBlock<'_>],lender:Option<VolumeId>)
+    fn apply_inner(&mut self,expected:LocationPin,candidate:Allocator,writes:&[NewBlock<'_>],lender:Option<VolumeId>)
         ->Result<LocationPin,CommitError>{
         if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
-        check_bank(&candidate,expected)?;
-        if candidate.volumes[&expected.bank_volume].extents!=self.active.volumes[&expected.bank_volume].extents{
-            return Err(CommitError::RetainedExtent);
-        }
-        validate_transition(&self.active,&candidate)?;
-        if let Some(id)=lender{
-            if self.active.volumes.get(&id).and_then(|v|v.encrypted).is_none(){
-                return Err(CommitError::InvalidDataWrite);
-            }
-        }
-        let headroom=metadata_headroom(&self.active,&candidate,lender)?;
-        candidate.remove_registry(expected.bank_volume).map_err(CommitError::Allocation)?;
-        let generation=expected.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
-        // Compare both exact layouts BEFORE any I/O. Compact if the
-        // delta would not save writes or its retained prefix exceeds
-        // twice a fresh base. This is a soft compaction policy, not a
-        // capacity limit: if only the delta fits, use it instead.
-        let full=build(&self.authority,expected.device,expected.map.binding,
-            generation,&self.active,clone_map(&candidate)?,headroom);
-        let delta=build_delta(&self.authority,expected,&self.active,candidate,headroom);
-        let (next,candidate,bytes)=match (full,delta){
-            (Ok(full),Ok(delta))=>{
-                if delta.0.record_blocks()<full.0.record_blocks() &&
-                    delta.0.bank_blocks<=full.0.bank_blocks.saturating_mul(2){delta}else{full}
-            },
-            (Ok(full),Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)))=>full,
-            (Ok(full),Err(CommitError::Image(ImageError::TooLarge)))=>full,
-            (Err(CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace)),Ok(delta))=>delta,
-            (Err(CommitError::Image(ImageError::TooLarge)),Ok(delta))=>delta,
-            (Err(e),_)|(_,Err(e))=>return Err(e),
-        };
+        let planned=plan_transaction(&self.authority,expected,&self.active,candidate,lender)?;
+        self.commit_planned(expected,planned,writes)
+    }
+    // Private plans are produced exclusively by plan_transaction.
+    fn commit_planned(&mut self,expected:LocationPin,planned:(LocationPin,Allocator,Vec<u8>),
+        writes:&[NewBlock<'_>])->Result<LocationPin,CommitError>{
+        if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
+        let (next,candidate,bytes)=planned;
         expected.successor(next)?;
         let mut writes_by_physical=BTreeMap::new();
         for w in writes{
@@ -733,6 +749,49 @@ pub struct DynamicEncryptedDevice<'a,D:BlockDevice,A:LocationAuthority>{pool:&'a
 impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
     fn ready(&self)->Result<(),CommitError>{
         if self.failed || self.pool.encrypted_allocation(self.loc.owner)?!=self.loc{return Err(CommitError::Poisoned);}Ok(())
+    }
+    /// Admit every batch under the same exclusive pool loan before the
+    /// first device write. Each batch is still an independent durable map
+    /// publication; a power cut can leave a committed prefix. The caller
+    /// must keep the outer root unpublished until all batches succeed.
+    /// No persistent reservation or guarantee against hardware failure.
+    pub fn write_sequence(&mut self,batches:&[&[(u64,&Block)]])->Result<(),CommitError>{
+        self.ready()?;
+        let initial=self.pool.pin()?;
+        let mut prior=initial;
+        let mut active=clone_map(&self.pool.active)?;
+        let mut pins=Vec::new();
+        pins.try_reserve_exact(batches.len()).map_err(|_|ImageError::TooLarge)?;
+        for &batch in batches{
+            if batch.is_empty(){pins.push(prior);continue;}
+            if batch.iter().any(|(n,_)|*n>=self.loc.blocks){return Err(CommitError::InvalidDataWrite);}
+            let mut candidate=clone_map(&active)?;
+            crate::commit::authenticated::encrypted::prepare_batch(&mut candidate,self.loc.volume,batch)?;
+            let (next,map,_)=plan_transaction(&self.pool.authority,prior,&active,candidate,Some(self.loc.volume))?;
+            pins.push(next);prior=next;active=map;
+        }
+        drop(active);
+        // Keep only expected pins, not one full allocator per batch.
+        // Replan deterministically against each committed predecessor
+        // and reject any mismatch BEFORE writing that batch.
+        let result=(||{
+            if self.pool.authority.current()?!=initial{return Err(CommitError::Conflict);}
+            for (&batch,expected_next) in batches.iter().zip(pins){
+                if batch.is_empty(){continue;}
+                let prior=self.pool.pin()?;
+                let mut candidate=clone_map(&self.pool.active)?;
+                crate::commit::authenticated::encrypted::prepare_batch(&mut candidate,self.loc.volume,batch)?;
+                let planned=plan_transaction(&self.pool.authority,prior,&self.pool.active,candidate,Some(self.loc.volume))?;
+                if planned.0!=expected_next{return Err(CommitError::Conflict);}
+                let mut blocks=Vec::new();
+                blocks.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
+                for &(n,data) in batch{blocks.push(NewBlock{volume:self.loc.volume,logical:n,data});}
+                self.pool.commit_planned(prior,planned,&blocks)?;
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.failed=true;self.pool.fenced=true;}
+        result
     }
     fn write_batch(&mut self,writes:&[(u64,&Block)])->Result<(),CommitError>{
         self.ready()?;
