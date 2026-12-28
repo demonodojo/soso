@@ -422,6 +422,81 @@ mod tests{
     }
 
     #[test]
+    fn located_quota_filesystem_validates_before_nv_and_enforces_after_reopen(){
+        extern crate std;
+        use sosofs::{Sosofs,builder::build_image,layout::{ROOT_INODE,InodePermissions,FT_DIR},
+            migration::{publish_copy,OfflineV12},permissions::{Identity,AuthorizationError}};
+        let dir=std::env::temp_dir().join(alloc::format!("soso-located-quota-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut src=MemBlockDevice::new(512);
+        build_image(&dir,&mut src).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        let mut fs=Sosofs::mount(src).unwrap();
+        let root=fs.mkdir(ROOT_INODE,"quota",1).unwrap();
+        fs.create_file(root,"one",b"x",1).unwrap();
+        fs.create_file(root,"two",b"",1).unwrap();
+        let mut src=fs.into_device();
+        let mut dst=MemBlockDevice::new(512);
+        publish_copy(&mut src,&mut dst,1024,|ino,i|Ok(InodePermissions{
+            uid:if ino==ROOT_INODE{0}else{1000},gid:1000,
+            mode:if i.file_type==FT_DIR{0o755}else{0o600}
+        })).unwrap();
+        // Confirm the physical root identity used by the policy.
+        let mut offline=OfflineV12::open(dst,1024).unwrap();
+        assert_eq!(offline.fs().resolve("/quota").unwrap(),root);
+        let mut dst=offline.into_device();
+        let p=|rev,blocks|SharedVolumePolicy::new(ID,rev,alloc::vec![SharedVolumePolicyEntry{
+            root_inode:root,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:4096,data_blocks:blocks,metadata_items:32,
+            }}]).unwrap();
+        let mut nv=Nv{value:INITIAL,cut:Cut::None,writes:0};
+        let mut checkpoint=MemBlockDevice::new(2);
+        // Registry on a separately provisioned backing device. The
+        // physical identity/range is trusted setup in this fixture.
+        let mut disk=Medium{disk:MemBlockDevice::new(128),cut:Cut::None};
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+            let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+            let initial=p(1,1);
+            let location=quota.initial_region(1).unwrap();
+            let auth=quota.prepare_initial(location,signed(&initial,1),&initial).unwrap();
+            let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+            {
+                let mut store=lease.open(location).unwrap();
+                quota.initialize(INITIAL,auth,location,signed(&initial,1),&initial,&mut store).unwrap();
+            }
+            let id=Identity{uid:1000,gid:1000,groups:&[]};
+            {
+                let mut mounted=quota.open_filesystem(&mut dst,1024,&mut lease).unwrap();
+                assert_eq!(mounted.authorized(id,0o022).replace("/quota/two",b"y",0),
+                    Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+            }
+            let old=quota.current().unwrap();
+            let lower=p(2,0);
+            assert!(matches!(quota.update_filesystem_offline(&mut dst,1024,&mut lease,&old,
+                signed(&lower,2),&lower),Err(FsError::NoSpace)));
+            assert_eq!(quota.current().unwrap(),old);
+            let higher=p(2,2);
+            let mut mounted=quota.update_filesystem_offline(&mut dst,1024,&mut lease,&old,
+                signed(&higher,2),&higher).unwrap();
+            mounted.authorized(id,0o022).replace("/quota/two",b"y",0).unwrap();
+        }
+        assert_eq!(nv.writes,2);
+        {
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+            let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+            let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+            assert_eq!(quota.recover_auto(&mut lease).unwrap().1,p(2,2));
+            let mut mounted=quota.open_filesystem(&mut dst,1024,&mut lease).unwrap();
+            let id=Identity{uid:1000,gid:1000,groups:&[]};
+            assert_eq!(mounted.authorized(id,0o022).create("/quota/three",b"z",0,0o600,false),
+                Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        }
+    }
+
+    #[test]
     fn located_quota_refuses_wrong_domain_arena_signature_and_validation_before_write(){
         let mut nv=Nv{value:INITIAL,cut:Cut::None,writes:0};
         let mut checkpoint=MemBlockDevice::new(2);

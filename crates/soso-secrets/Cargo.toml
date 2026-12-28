@@ -22,6 +22,7 @@ soso-hw = { path = "../soso-hw" }
 hmac = { version = "0.12.1", default-features = false }
 
 [dev-dependencies]
+sosofs = { path = "../sosofs", features = ["std"] }
 ed25519-dalek = { version = "2.1", default-features = false }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 signature = { version = "3", default-features = false }
