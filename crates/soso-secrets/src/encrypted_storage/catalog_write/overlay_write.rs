@@ -129,6 +129,80 @@ fn remove_regular(items:&mut Vec<Item>,index:usize)->Result<u64,Error>{
 }
 
 impl<D:BlockDevice> Storage<'_,D>{
+    /// Materialize a visible lower directory and missing ancestors.
+    /// This is a merge directory, not an opaque or recursive copy:
+    /// untouched children remain visible through the read-only lower.
+    pub fn overlay_materialize_directory<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<(u64,RootPin),Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (parent,name,_)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            if dirent_index(&items,parent,name).is_some(){return Err(Error::InvalidContext);}
+            let stat=lower.stat(path).map_err(map_view)?;
+            if stat.file_type!=layout::FT_DIR || stat.permissions.mode & !0o1777!=0
+                || !permissions::permits(identity,stat.permissions,Access::SEARCH){
+                return Err(Error::Authentication);
+            }
+            let ino=next;
+            next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+            let entry=dirent_key(&items,parent,name)?;
+            items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.push(Item{key:entry,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_DIR,
+                size:0,mtime:stat.mtime,nlink:1,permissions:stat.permissions}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,&[],next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Create a new upper regular file, using authenticated ownership
+    /// and umask. A whiteout may be consumed, but a visible lower name
+    /// must use copy-up instead. Parents can be materialized atomically.
+    pub fn overlay_create_file<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,mode:u16,umask:u16,content:&[u8],mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<(u64,RootPin),Error>
+    {
+        let result=(||{
+            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let permissions=permissions::creation_permissions(identity,p,mode,umask,false)
+                .ok_or(Error::Authentication)?;
+            if dirent_index(&items,parent,name).is_none(){no_lower_destination(lower,path)?;}
+            let k=create_dirent_key(&mut items,parent,name)?;
+            let ino=next;
+            next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+            items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.push(Item{key:k,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
+                size:content.len() as u64,mtime,nlink:1,permissions}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,content,next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Trusted offline operation: copy a visible lower regular file into
     /// the upper, optionally replacing its contents or renaming it as
     /// part of the same publication. Source and destination are absolute
