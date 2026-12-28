@@ -10,6 +10,7 @@ pub mod ssh;
 mod tcp_user;
 mod memory;
 pub(crate) use memory::reserved_pages as reserved_buffer_pages;
+pub(crate) use memory::Refusal;
 #[cfg(feature="v12-test-root")]
 pub(crate) fn buffer_budget_diagnostic()->Result<(),&'static str>{
     memory::diagnostic()?;
@@ -1396,7 +1397,16 @@ fn poll_user_tcp(
     }
 }
 
+/// What a full table or budget returns, without hiding a busy accounting.
+fn or_busy(code: i64, other: i64) -> i64 {
+    if code == memory::BUSY { code } else { other }
+}
+
 pub fn tcp_listen(port: u16, backlog: usize) -> Result<usize, i64> {
+    memory::retry_busy(|| tcp_listen_once(port, backlog))
+}
+
+fn tcp_listen_once(port: u16, backlog: usize) -> Result<usize, i64> {
     // El contenedor se lee antes del candado de red (orden PROCS → red).
     let contenedor = crate::task::current_contenedor();
     // IP propia (C5): el listen va forzado a ella; sin IP propia, todas.
@@ -1468,7 +1478,7 @@ pub fn tcp_listen(port: u16, backlog: usize) -> Result<usize, i64> {
     }
     let slot = user_tcp
         .alloc_ip(sockets, tcp_user::TcpRole::Listening, port, None, contenedor, ext_bind)
-        .map_err(|_| -soso_abi::EMFILE)?;
+        .map_err(|e| or_busy(e, -soso_abi::EMFILE))?;
     if let Some(entry) = user_tcp.entries[slot].as_mut() {
         entry.loop_listener = true;
         entry.backlog = backlog;
@@ -1493,6 +1503,10 @@ pub fn tcp_listen(port: u16, backlog: usize) -> Result<usize, i64> {
 }
 
 pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
+    memory::retry_busy(|| tcp_connect_once(remote))
+}
+
+fn tcp_connect_once(remote: soso_abi::SockAddr) -> Result<usize, i64> {
     if loopback::is_loopback_addr(&remote.addr) {
         return tcp_connect_loopback(remote.port);
     }
@@ -1550,7 +1564,7 @@ pub fn tcp_connect(remote: soso_abi::SockAddr) -> Result<usize, i64> {
             Some(ep),
             contenedor,
         )
-        .map_err(|_| -soso_abi::EMFILE)?;
+        .map_err(|e| or_busy(e, -soso_abi::EMFILE))?;
     Ok(slot)
 }
 
@@ -1580,10 +1594,10 @@ fn tcp_connect_a(
             loopback::LoopSide::Client,cont_origen)
     }{
         Ok(slot)=>slot,
-        Err(())=>{
+        Err(e)=>{
             loopback::close_side(pair_id,loopback::LoopSide::Client);
             loopback::close_side(pair_id,loopback::LoopSide::Server);
-            return Err(-soso_abi::ENOMEM);
+            return Err(or_busy(e, -soso_abi::ENOMEM));
         }
     };
     let server_slot = match {
@@ -1592,12 +1606,12 @@ fn tcp_connect_a(
             loopback::LoopSide::Server,cont_destino)
     }{
         Ok(slot)=>slot,
-        Err(())=>{
+        Err(e)=>{
             tcp_user::REFERENCIAS[client_slot].store(0,core::sync::atomic::Ordering::Release);
             let NetStack { sockets, user_tcp, .. } = &mut *n;
             user_tcp.free(sockets,client_slot);
             loopback::close_side(pair_id,loopback::LoopSide::Server);
-            return Err(-soso_abi::ENOMEM);
+            return Err(or_busy(e, -soso_abi::ENOMEM));
         }
     };
     let efimero = tcp_user::puerto_efimero();
@@ -2317,6 +2331,10 @@ fn ip_interfaz(n: &NetStack) -> [u8; 4] {
 
 /// `SYS_UDP_BIND`: ocupa un slot ligado a `local`.
 pub fn udp_bind(local: soso_abi::SockAddr) -> Result<usize, i64> {
+    memory::retry_busy(|| udp_bind_once(local))
+}
+
+fn udp_bind_once(local: soso_abi::SockAddr) -> Result<usize, i64> {
     let contenedor = crate::task::current_contenedor();
     // IP propia (C5): un bind a 0.0.0.0 dentro de un contenedor con IP va
     // forzado a esa dirección, como el `listen` de TCP.
@@ -2431,6 +2449,10 @@ pub fn udp_local(slot: usize) -> Result<soso_abi::SockAddr, i64> {
 
 /// `SYS_UDP_SEND_TO`. Corre en la syscall (sin `PROCS`): coge la red.
 pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Result<u64, i64> {
+    memory::retry_busy(|| udp_send_once(slot, datos, destino))
+}
+
+fn udp_send_once(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Result<u64, i64> {
     if destino.port == 0 {
         return Err(-soso_abi::EINVAL);
     }
@@ -2508,7 +2530,7 @@ pub fn udp_send_to(slot: usize, datos: &[u8], destino: soso_abi::SockAddr) -> Re
                     && (ligada == [0; 4] || ligada == destino.addr
                         || destino.addr[0] == 127 && ligada[0] == 127)
             };
-            user_udp.entregar(destino.port, origen, datos, acepta);
+            user_udp.entregar(destino.port, origen, datos, acepta)?;
             return Ok(datos.len() as u64);
         }
         // Sin handle de smoltcp: 127.x, o la IP de una subred propia (C7).

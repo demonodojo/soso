@@ -1785,20 +1785,21 @@ fn process_memory_pages(procs:&[Process],cont:u64,excluir:Option<u64>)->u64{
 /// race the accounting snapshot and ledger update. Other subsystems
 /// still need an audit of every page-growth path outside PROCS.
 pub(crate) fn try_network_memory_admission<T>(owner:u64,pages:u64,
-    record:impl FnOnce()->Result<T,()>)->Result<T,()>{
+    record:impl FnOnce()->Result<T,crate::net::Refusal>)->Result<T,crate::net::Refusal>{
+    use crate::net::Refusal;
     if owner==0{return record();}
-    let procs=PROCS.try_lock().ok_or(())?;
+    let procs=PROCS.try_lock().ok_or(Refusal::Busy)?;
     if !procs.iter().any(|p|p.contenedor==owner && !matches!(p.state,State::Zombie(_))){
-        return Err(());
+        return Err(Refusal::NoMemory);
     }
     let limit=procs.iter().filter(|p|p.contenedor==owner && p.mem_tope_paginas!=0)
         .map(|p|p.mem_tope_paginas).min();
     if let Some(limit)=limit{
-        let used=shm::try_reserved_pages(owner).ok_or(())?
-            .saturating_add(pipe::try_reserved_pages(owner).ok_or(())?)
+        let used=shm::try_reserved_pages(owner).ok_or(Refusal::Busy)?
+            .saturating_add(pipe::try_reserved_pages(owner).ok_or(Refusal::Busy)?)
             .saturating_add(crate::net::reserved_buffer_pages(owner))
             .saturating_add(process_memory_pages(&procs,owner,None));
-        if pages>limit.saturating_sub(used){return Err(());}
+        if pages>limit.saturating_sub(used){return Err(Refusal::NoMemory);}
     }
     // Keep PROCS alive across the actual accounting mutation; no
     // network I/O or allocation of socket buffers in this callback.
