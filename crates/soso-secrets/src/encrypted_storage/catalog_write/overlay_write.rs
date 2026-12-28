@@ -704,8 +704,9 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// into a new opaque upper destination and hide its source in one
     /// root publication. Refuse mixed trees that still merge with the
     /// lower, rather than silently dropping their inherited children.
-    /// Lower-only trees are bounded to 256 nodes and the upper physical
-    /// capacity; data streams block by block and preserves sparse holes.
+    /// Lower-only trees are limited by admitted catalog geometry and
+    /// physical capacity, not an arbitrary node count. Data streams
+    /// block by block and preserves sparse holes.
     pub fn overlay_rename_directory<LD:BlockDevice,LA:RootAuthority>(
         &mut self,authority:&mut impl RootAuthority,key:&DataKey,
         lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
@@ -727,6 +728,12 @@ impl<D:BlockDevice> Storage<'_,D>{
             if dst_visible{no_lower_destination(lower,destination)?;}
             let record_limit=usize::try_from(max_slots.min(self.geometry.record_capacity()))
                 .map_err(|_|Error::InvalidContext)?;
+            // Each leaf record holds at most CAPACITY items. This
+            // deliberately generous bound limits planning memory using
+            // the admitted destination geometry; the exact allocation
+            // plan below also charges branches, bitmap, live groups
+            // and the physical reservation floor.
+            let item_limit=record_limit.saturating_mul(encrypted_catalog::CAPACITY);
             let mut sources:Vec<(String,u64)>=Vec::new();
             let mut updates=Vec::new();
             if let Some(i)=dirent_index(&items,src,name){
@@ -762,10 +769,16 @@ impl<D:BlockDevice> Storage<'_,D>{
                 items.sort_by_key(|i|i.key);
                 let mut pending=Vec::new();
                 pending.push((String::from(source),dst,String::from(target),true));
-                let mut nodes=0usize;
                 while let Some((path,parent,name,root))=pending.pop(){
-                    nodes+=1;
-                    if nodes>256 || path.len()>MAX_PATH_BYTES{return Err(Error::InvalidContext);}
+                    if path.len()>MAX_PATH_BYTES{return Err(Error::InvalidContext);}
+                    // Every pending node needs an inode and a dirent;
+                    // include already planned extents and root opacity.
+                    let required=items.len().checked_add(updates.len())
+                        .and_then(|n|pending.len().checked_add(1)
+                            .and_then(|p|p.checked_mul(2)).and_then(|p|n.checked_add(p)))
+                        .and_then(|n|n.checked_add(usize::from(root)))
+                        .ok_or(Error::InvalidContext)?;
+                    if required>item_limit{return Err(Error::InvalidContext);}
                     let stat=lower.stat(&path).map_err(map_view)?;
                     let directory=stat.file_type==layout::FT_DIR;
                     if (!directory && stat.file_type!=layout::FT_FILE)
@@ -782,9 +795,11 @@ impl<D:BlockDevice> Storage<'_,D>{
                     items.sort_by_key(|i|i.key);
                     if directory{
                         if root{mark_opaque(&mut items,ino)?;}
-                        let names=lower.list(&path,256).map_err(map_view)?;
-                        if nodes.checked_add(pending.len()).and_then(|n|n.checked_add(names.len()))
-                            .is_none_or(|n|n>256){return Err(Error::InvalidContext);}
+                        let used=items.len().checked_add(updates.len())
+                            .and_then(|n|pending.len().checked_mul(2).and_then(|p|n.checked_add(p)))
+                            .ok_or(Error::InvalidContext)?;
+                        let remaining=item_limit.checked_sub(used).ok_or(Error::InvalidContext)?/2;
+                        let names=lower.copy_child_names(&path,remaining).map_err(map_view)?;
                         pending.try_reserve(names.len()).map_err(|_|Error::InvalidContext)?;
                         for name in names{
                             check_name(&name)?;
@@ -796,7 +811,11 @@ impl<D:BlockDevice> Storage<'_,D>{
                             pending.push((child_path,ino,name,false));
                         }
                     }else{
-                        let remaining=record_limit.checked_sub(updates.len()).ok_or(Error::InvalidContext)?;
+                        let used=items.len().checked_add(updates.len())
+                            .and_then(|n|pending.len().checked_mul(2).and_then(|p|n.checked_add(p)))
+                            .ok_or(Error::InvalidContext)?;
+                        let remaining=record_limit.checked_sub(updates.len()).ok_or(Error::InvalidContext)?
+                            .min(item_limit.checked_sub(used).ok_or(Error::InvalidContext)?);
                         let offsets=lower.copy_offsets(&path,remaining).map_err(map_view)?;
                         let source=sources.len();
                         sources.try_reserve(1).map_err(|_|Error::InvalidContext)?;
