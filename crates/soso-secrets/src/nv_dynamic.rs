@@ -36,6 +36,25 @@ impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
         let r=self.journal.check_unused(initial).map_err(|_|CommitError::Io);
         if r.is_err(){self.fenced=true;}r
     }
+    /// One explicit provisioning operation. Reject unauthorized pin or
+    /// already-used NV before the first map write. A failed stage or
+    /// ambiguous initialization fences the authority; no automatic retry.
+    pub fn initialize_on_device<D:block_dev::BlockDevice>(&mut self,dev:&mut D,
+        initial:[u8;32],authorized:[u8;32],pin:LocationPin,
+        allocator:&soso_storage_pool::Allocator)->Result<(),CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let result=(||{
+            let c=self.checkpoint(pin)?;
+            if c.revision!=1 || digest(&c.payload)!=authorized ||
+                soso_storage_pool::commit::authenticated::dynamic::initial_pin(
+                    self,self.device,self.pool,allocator)?!=pin{
+                return Err(CommitError::Conflict);
+            }
+            self.check_unused(initial)?;
+            soso_storage_pool::commit::authenticated::dynamic::seed(dev,self,pin,allocator)?;
+            self.initialize(initial,authorized,pin)
+        })();if result.is_err(){self.fenced=true;}result
+    }
     pub fn initialize(&mut self,initial:[u8;32],authorized:[u8;32],pin:LocationPin)
         ->Result<(),CommitError>{
         if self.fenced{return Err(CommitError::Poisoned);}

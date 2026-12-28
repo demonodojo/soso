@@ -300,7 +300,7 @@ mod tests{
 
     #[test]
     fn encrypted_raw_relocation_preserves_root_and_recovers_location_nv_cut(){
-        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation}},
+        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation,SelectedMount}},
             block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
         use sosofs::layout::InodePermissions;
         struct RawRoot{request:GenesisRequest,pin:Option<RootPin>}
@@ -359,6 +359,16 @@ mod tests{
                 let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
                 let mut reloc=Relocation::new(j,config).unwrap();
                 assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                {
+                    let SelectedMount::Frozen(mut dev,mut frozen)=reloc.open_selected(
+                        &mut pool,Some((&mut source,config.source)),&mut root,&key).unwrap()
+                        else{panic!("raw source must be frozen");};
+                    assert_eq!(frozen.current().unwrap(),pin);
+                    assert!(frozen.compare_exchange(pin,pin).is_err());
+                    assert!(dev.write_block(0,&[0;BLOCK_SIZE]).is_err());
+                    let mut storage=Storage::attach_current(&mut dev,&mut frozen).unwrap();
+                    storage.verify_current(&key,64).unwrap();
+                }
                 assert_eq!(reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).is_ok(),cut==0);
                 if cut!=0{assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());}
             }
@@ -376,7 +386,9 @@ mod tests{
                 reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
             }
             assert!(reloc.check_raw(config.source,pin).is_err());
-            let (mut dev,mut root)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+            let SelectedMount::Pooled(mut dev,mut root)=reloc.open_selected(
+                &mut pool,None::<(&mut MemBlockDevice,[u8;32])>,&mut root,&key).unwrap()
+                else{panic!("committed location must select pool");};
             let mut s=Storage::attach_current(&mut dev,&mut root).unwrap();
             let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
             let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut root,&key,id,1,64).unwrap();
@@ -390,45 +402,56 @@ mod tests{
     #[test]
     fn dynamic_pool_location_nv_grows_reuses_and_recovers_exact_bank(){
         use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        use soso_storage_pool::device::lease::DeviceLease;
         let device=[10;32];let owner=[11;32];
         for cut in 0..=2{
-            let mut disk=MemBlockDevice::new(514);
+            let mut disk=MemBlockDevice::new(532);
+            disk.data_mut()[2*BLOCK_SIZE..16*BLOCK_SIZE].fill(0xa5);
+            disk.data_mut()[530*BLOCK_SIZE..].fill(0x5a);
             let mut nv=Nv::new(Domain::DynamicPool,owner);
-            // The raw pool is isolated from the two independent NV slots.
-            let mut slots=MemBlockDevice::new(2);
+            // One disk with a bounded data/metadata region and isolated
+            // NV journal slots, all under the same exclusive lease.
             let mut base=Allocator::new(16,514).unwrap();
             base.create_volume(1,514).unwrap();
             let first;
             {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
                 let mut s=BlockSlots::new(&mut slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
                 let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
-                auth.check_unused(INITIAL).unwrap();
                 first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
-                dynamic::seed(&mut disk,&auth,first,&base).unwrap();
-                auth.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+                let mut region=region;
+                auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
             }
             let old;
             {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
                 let mut s=BlockSlots::new(&mut slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
                 let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
-                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
                 assert_eq!(pool.pin().unwrap(),first);
                 let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
                 a.allocate(1,0,1,1).unwrap();
                 old=pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x41;BLOCK_SIZE]}]).unwrap();
                 assert_ne!(old.bank_start,first.bank_start);
             }
-            let from=(old.bank_start-16) as usize*BLOCK_SIZE;
+            let from=old.bank_start as usize*BLOCK_SIZE;
             let to=from+old.bank_blocks as usize*BLOCK_SIZE;
             let source=disk.data()[from..to].to_vec();
             nv.fail=cut;
             {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
                 let mut s=BlockSlots::new(&mut slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
                 let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
-                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
                 let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
                 // More than one page of canonical extent records.
                 for i in 1..=180{a.allocate(1,i*2,1,1).unwrap();}
@@ -440,10 +463,13 @@ mod tests{
             assert_eq!(&disk.data()[from..to],source.as_slice());
             nv.fail=0;
             {
+                let mut lease=DeviceLease::new(&mut disk,532).unwrap();
+                let (region,extra)=lease.split_dynamic(16,514,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
                 let mut s=BlockSlots::new(&mut slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
                 let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
-                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,532,16,514).unwrap();
                 let pin=pool.pin().unwrap();let mut out=[0;BLOCK_SIZE];
                 assert_eq!(pin.map.generation,old.map.generation+u64::from(cut!=1));
                 assert_eq!(pin.bank_blocks,if cut==1{1}else{2});
@@ -462,6 +488,8 @@ mod tests{
                     assert_eq!(small.bank_blocks,1);
                 }
             }
+            assert!(disk.data()[2*BLOCK_SIZE..16*BLOCK_SIZE].iter().all(|b|*b==0xa5));
+            assert!(disk.data()[530*BLOCK_SIZE..].iter().all(|b|*b==0x5a));
         }
     }
 

@@ -53,6 +53,22 @@ impl Definition{
         Ok(h.finalize().into())
     }
 }
+/// Validate a complete independently provisioned authority set BEFORE
+/// constructing journals. A physical NV index may not be reused across
+/// roles or devices within the same TPM, even when its domain-separated
+/// binding differs. Multiple volumes may use the same domain only with
+/// independent indices. Trusted setup authenticates each TPM identity.
+pub fn validate_independent_definitions(definitions:&[Definition])->Result<(),Error>{
+    if definitions.is_empty(){return Err(Error::InvalidContext);}
+    for (i,d) in definitions.iter().enumerate(){
+        d.binding()?;
+        if definitions[..i].iter().any(|other|
+            other.tpm_identity==d.tpm_identity && (other.index==d.index || other.name==d.name)){
+            return Err(Error::InvalidContext);
+        }
+    }
+    Ok(())
+}
 fn mac(key:&[u8;32],data:&[u8])->[u8;32]{
     let mut m=Hmac::<Sha256>::new_from_slice(key).expect("fixed HMAC key size");
     m.update(data);
@@ -232,6 +248,18 @@ mod tests{
         fn exchange(&mut self,_:&[u8],_:&mut [u8])->Result<usize,Error>{
             self.calls+=1;Err(Error::Authentication)
         }
+    }
+    #[test]
+    fn nv_definition_set_rejects_physical_index_aliases_across_domains(){
+        let a=definition(Domain::PoolMap);
+        let mut b=Definition{domain:Domain::DynamicPool,..a.clone()};
+        assert_ne!(a.binding().unwrap(),b.binding().unwrap());
+        assert!(validate_independent_definitions(&[a.clone(),b.clone()]).is_err());
+        b.index+=1;
+        b.name[2]^=1;
+        assert!(validate_independent_definitions(&[a.clone(),b.clone()]).is_ok());
+        let c=Definition{domain:Domain::Custody,device:[9;16],..b.clone()};
+        assert!(validate_independent_definitions(&[a,b,c]).is_err());
     }
     #[test]
     fn nv_client_binds_role_hardware_definition_and_fences_errors(){
