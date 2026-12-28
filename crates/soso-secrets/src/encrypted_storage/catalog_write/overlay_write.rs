@@ -1,0 +1,231 @@
+//! Offline writable upper layer over one independently verified lower
+//! scope. Only regular files and existing upper parent directories.
+//! All name/data/whiteout changes publish in one upper root CAS;
+//! the lower is borrowed read-only for the complete exclusive lease.
+//! No syscall, multi-writer, recursive directory copy-up or cross-mount rename.
+use super::*;
+use crate::encrypted_storage::read_view::{ReadView,ViewError,MAX_PATH_BYTES,MAX_COMPONENTS,MAX_READ_BYTES};
+use sosofs::permissions::{self,Access,Identity};
+use zeroize::Zeroizing;
+
+fn map_view(e:ViewError)->Error{
+    match e{ViewError::Storage(e)=>e,ViewError::Denied=>Error::Authentication,
+        _=>Error::InvalidContext}
+}
+fn metadata(items:&[Item],ino:u64)->Result<(u8,layout::InodePermissions),Error>{
+    match &items[inode_index(items,ino)?].value{
+        Value::Inode{file_type,permissions,..}=>Ok((*file_type,*permissions)),
+        _=>Err(Error::InvalidEnvelope),
+    }
+}
+fn parent<'a>(items:&[Item],scope:u64,path:&'a str,id:Identity<'_>)
+    ->Result<(u64,&'a str,layout::InodePermissions),Error>
+{
+    if path.len()>MAX_PATH_BYTES || !path.starts_with('/') || path=="/"{
+        return Err(Error::InvalidContext);
+    }
+    let mut parts=path[1..].split('/').peekable();
+    let mut ino=scope;
+    let mut count=0;
+    while let Some(name)=parts.next(){
+        count+=1;
+        if count>MAX_COMPONENTS{return Err(Error::InvalidContext);}
+        check_name(name)?;
+        let (kind,p)=metadata(items,ino)?;
+        if kind!=layout::FT_DIR || !permissions::permits(id,p,Access::SEARCH){
+            return Err(Error::Authentication);
+        }
+        if parts.peek().is_none(){
+            if !permissions::permits(id,p,Access::CHANGE_DIRECTORY){
+                return Err(Error::Authentication);
+            }
+            return Ok((ino,name,p));
+        }
+        let index=dirent_index(items,ino,name).ok_or(Error::InvalidContext)?;
+        let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+        ino=*child;
+    }
+    Err(Error::InvalidContext)
+}
+fn no_lower_destination<D:BlockDevice,A:RootAuthority>(
+    lower:&mut ReadView<'_,'_,'_,D,A>,path:&str)->Result<(),Error>
+{
+    match lower.stat(path){
+        Err(ViewError::NotFound|ViewError::Whiteout)=>Ok(()),
+        Ok(_)=>Err(Error::InvalidContext),
+        Err(e)=>Err(map_view(e)),
+    }
+}
+fn remove_regular(items:&mut Vec<Item>,index:usize)->Result<u64,Error>{
+    let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+    let ino=*child;
+    let n=inode_index(items,ino)?;
+    let Value::Inode{file_type,nlink,..}=&mut items[n].value else{return Err(Error::InvalidEnvelope);};
+    if *file_type!=layout::FT_FILE || *nlink==0{return Err(Error::InvalidContext);}
+    let links=*nlink;
+    if links>1{*nlink-=1;}
+    // caller replaces the dirent with whiteout first, or uses its key
+    // to find the marker again after deletion. Inode IDs never reused.
+    items.remove(index);
+    if links==1{items.retain(|i|i.key.inode!=ino);}
+    Ok(ino)
+}
+
+impl<D:BlockDevice> Storage<'_,D>{
+    /// Trusted offline operation: copy a visible lower regular file into
+    /// the upper, optionally replacing its contents or renaming it as
+    /// part of the same publication. Source and destination are absolute
+    /// paths relative to their respective authorized scopes. For now
+    /// every upper parent must already exist, and destination cannot
+    /// overwrite a visible name. Special mode bits are not copied.
+    /// The caller must exclusively own both volume leases, and must
+    /// reacquire views after publication. No lower writes.
+    pub fn overlay_copy_up<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        source:&str,destination:Option<&str>,replacement:Option<&[u8]>,mtime:u64,
+        max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (src_parent,src_name,src_permissions)=parent(&items,upper_scope,source,identity)?;
+            // A live upper entry or a negative entry already shadows the
+            // lower. Never copy a hidden file into the namespace.
+            if dirent_index(&items,src_parent,src_name).is_some(){return Err(Error::InvalidContext);}
+            let stat=lower.stat(source).map_err(map_view)?;
+            if stat.file_type!=layout::FT_FILE || stat.permissions.mode & !0o777!=0
+                || !permissions::permits(identity,stat.permissions,Access::READ)
+                || stat.size>MAX_READ_BYTES as u64
+                || replacement.is_some_and(|b|b.len()>MAX_READ_BYTES)
+            {return Err(Error::Authentication);}
+            if replacement.is_some() && !permissions::permits(identity,stat.permissions,Access::WRITE){
+                return Err(Error::Authentication);
+            }
+            let target=destination.unwrap_or(source);
+            let renaming=target!=source;
+            if renaming && !permissions::permits_remove(identity,src_permissions,stat.permissions){
+                return Err(Error::Authentication);
+            }
+            let (dst_parent,dst_name,_)=parent(&items,upper_scope,target,identity)?;
+            if renaming{
+                if dirent_index(&items,dst_parent,dst_name).is_some(){return Err(Error::InvalidContext);}
+                no_lower_destination(lower,target)?;
+            }
+            let mut bytes=Zeroizing::new(Vec::new());
+            bytes.try_reserve_exact(stat.size as usize).map_err(|_|Error::InvalidContext)?;
+            bytes.resize(stat.size as usize,0);
+            if lower.read(source,0,&mut bytes[..]).map_err(map_view)?!=bytes.len(){
+                return Err(Error::Authentication);
+            }
+            let data=replacement.unwrap_or(&bytes[..]);
+            let ino=graph.next_inode().ok_or(Error::Authentication)?;
+            let next=ino.checked_add(1).ok_or(Error::InvalidContext)?;
+            let dst_key=dirent_key(&items,dst_parent,dst_name)?;
+            items.try_reserve(3).map_err(|_|Error::InvalidContext)?;
+            if renaming{
+                let src_key=dirent_key(&items,src_parent,src_name)?;
+                // Distinct names can collide in the same directory.
+                items.push(Item{key:src_key,value:Value::Whiteout{name:src_name.as_bytes().to_vec()}});
+                items.sort_by_key(|i|i.key);
+            }
+            let dst_key=if renaming{dirent_key(&items,dst_parent,dst_name)?}else{dst_key};
+            touch_dir(&mut items,src_parent,mtime)?;
+            touch_dir(&mut items,dst_parent,mtime)?;
+            items.push(Item{key:dst_key,value:Value::Dirent{child:ino,name:dst_name.as_bytes().to_vec()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
+                size:data.len() as u64,mtime,nlink:1,permissions:stat.permissions}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,data,next,
+                max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Remove one visible regular-file name in the overlay. If it is
+    /// upper-owned, update nlink/reclaim extents and insert a negative
+    /// entry in the SAME transaction. If lower-only, insert just the
+    /// marker. Do not expose a lower name after unlink.
+    pub fn overlay_unlink<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)->Result<RootPin,Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (parent,name,p)=parent(&items,upper_scope,path,identity)?;
+            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            let entry=if let Some(index)=dirent_index(&items,parent,name){
+                let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+                let (kind,victim)=metadata(&items,*child)?;
+                if kind!=layout::FT_FILE || !permissions::permits_remove(identity,p,victim){
+                    return Err(Error::Authentication);
+                }
+                let k=items[index].key;
+                remove_regular(&mut items,index)?;
+                k
+            }else{
+                let stat=lower.stat(path).map_err(map_view)?;
+                if stat.file_type!=layout::FT_FILE || !permissions::permits_remove(identity,p,stat.permissions){
+                    return Err(Error::Authentication);
+                }
+                dirent_key(&items,parent,name)?
+            };
+            items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.push(Item{key:entry,value:Value::Whiteout{name:name.as_bytes().to_vec()}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,0,&[],next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Rename an upper regular file without overwriting a visible target.
+    /// The source name becomes a persistent whiteout in the same CAS.
+    /// Hardlinks and immutable existing extents retain their inode ID.
+    pub fn overlay_rename_upper<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        source:&str,destination:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (src,name,p)=parent(&items,upper_scope,source,identity)?;
+            let (dst,target,_)=parent(&items,upper_scope,destination,identity)?;
+            let index=dirent_index(&items,src,name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+            let child=*child;
+            let (kind,victim)=metadata(&items,child)?;
+            if kind!=layout::FT_FILE || !permissions::permits_remove(identity,p,victim){
+                return Err(Error::Authentication);
+            }
+            if dirent_index(&items,dst,target).is_some(){return Err(Error::InvalidContext);}
+            no_lower_destination(lower,destination)?;
+            let k=dirent_key(&items,dst,target)?;
+            items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+            items[index].value=Value::Whiteout{name:name.as_bytes().to_vec()};
+            touch_dir(&mut items,src,mtime)?;
+            touch_dir(&mut items,dst,mtime)?;
+            items.push(Item{key:k,value:Value::Dirent{child,name:target.as_bytes().to_vec()}});
+            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,child,&[],next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+}
