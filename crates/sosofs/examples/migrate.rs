@@ -103,7 +103,8 @@ fn policy_fn<D: BlockDevice>(policy: Policy, source: &mut D)
     Ok(match policy {
         Policy::Locked => Box::new(locked_policy),
         Policy::Production(p) => {
-            let facts = classify(source,geometry_work_limit(source)).map_err(fs_error)?;
+            let limit=geometry_work_limit(source);
+            let facts=classify(source,limit).map_err(fs_error)?;
             Box::new(move |ino, item| p.permissions(&facts, ino, item))
         }
     })
@@ -243,15 +244,15 @@ fn in_place_checked(target_path: &Path, backup_path: &Path, migrate: Option<Poli
                 let policy = policy_fn(policy, &mut backup)?;
                 return realign::migrate(target.file, bytes, backup_path, &mut backup, plan, policy);
             } else {
-                return in_place_aligned(target, backup, Some(policy), partition);
+                return in_place_aligned(target, backup, Some(policy), partition, parent);
             },
         }
     }
-    in_place_aligned(target, backup, migrate, partition)
+    in_place_aligned(target, backup, migrate, partition, parent)
 }
 
 #[cfg(unix)]
-fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy>, partition: Option<usize>) -> Result<()> {
+fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy>, partition: Option<usize>, scratch_dir:&Path) -> Result<()> {
     use sosofs::migration::{stage_in_place_on_disk, recover_in_place};
     target.select_partition(partition)?;
     if partition.is_some() && target.blocks != backup.blocks {
@@ -266,7 +267,7 @@ fn in_place_aligned(mut target: Image, mut backup: Image, migrate: Option<Policy
     {
         let policy = policy_fn(policy, &mut backup)?;
         let limit=geometry_work_limit(&backup);
-        let (_temp,mut work)=scratch_image(&mut backup,&std::env::temp_dir(),limit)?;
+        let (_temp,mut work)=scratch_image(&mut backup,scratch_dir,limit)?;
         let report = stage_in_place_on_disk(&mut backup,&mut work,&mut target,limit,policy)
             .map_err(|e| format!("migration stopped: {e:?}; retain backup and inspect/recover offline"))?;
         println!("{report:?}; experimental v12 image, NOT bootable; retain backup");
@@ -431,7 +432,8 @@ fn run(args: &[String]) -> Result<()> {
             image.file.try_lock_shared().map_err(|e|format!("source lock: {e:?}"))?;
             let limit=geometry_work_limit(&image);
             let policy=policy_fn(policy,&mut image)?;
-            let (_temp,mut work)=scratch_image(&mut image,&std::env::temp_dir(),limit)?;
+            let dir=Path::new(src).parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let (_temp,mut work)=scratch_image(&mut image,dir,limit)?;
             println!("{:?}",prepare_on_disk(&mut image,&mut work,limit,policy).map_err(fs_error)?);
             Ok(())
         }
