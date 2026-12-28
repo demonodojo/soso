@@ -545,10 +545,17 @@ pub struct VerificationReport {
 /// Verify a completed offline copy against its original. Require matching
 /// v12 slots, identical keys and legacy payloads, valid permission metadata,
 /// identical extent bytes and matching extent CRCs. Not a general fsck.
+// Successor in the canonical (inode, kind, offset) key order.
+fn next_catalog_key(key:Key)->Option<Key>{
+    if let Some(offset)=key.offset.checked_add(1){return Some(Key{offset,..key});}
+    if let Some(kind)=key.kind.checked_add(1){return Some(Key{kind,offset:0,..key});}
+    key.inode.checked_add(1).map(|inode|Key{inode,kind:0,offset:0})
+}
+
 pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut T, limit: usize)
     -> Result<VerificationReport, FsError> {
     use zerocopy::FromBytes;
-    if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
+    if limit == 0 { return Err(FsError::NoSpace); }
     let source_plan = preflight(source)?;
     let mut a = [0; BLOCK_SIZE];
     let mut b = [0; BLOCK_SIZE];
@@ -568,55 +575,71 @@ pub fn verify_copy<S: BlockDevice, T: BlockDevice>(source: &mut S, target: &mut 
     preflight(&mut target)?;
     let mut src = Sosofs::mount(ReadOnly(source))?;
     let mut dst = Sosofs::mount(target)?;
-    let originals = inode_payloads(&mut src, limit)?;
-    let migrated = inode_payloads(&mut dst, limit)?;
-    if originals.len() != migrated.len() { return Err(FsError::Corrupt); }
-    let mut old = alloc::vec::Vec::new();
-    let mut new = alloc::vec::Vec::new();
-    src.scan_range(Key::MIN, Key::MAX, &mut old)?;
-    dst.scan_range(Key::MIN, Key::MAX, &mut new)?;
-    if old.len() != new.len() { return Err(FsError::Corrupt); }
-    let mut extents = 0usize;
-    let mut data_blocks = 0u64;
-    let mut seen = alloc::collections::BTreeSet::new();
-    for ((ok, op), (nk, np)) in old.iter().zip(new.iter()) {
-        if ok != nk { return Err(FsError::Corrupt); }
+    // Validate tree structure, minima and ordering before using the
+    // keyed search cursor. Keep only the current item from either tree.
+    walk_tree(&mut src,limit,|_|Ok(()))?;
+    walk_tree(&mut dst,limit,|_|Ok(()))?;
+    let mut inodes=0usize;
+    let mut extents=0usize;
+    let mut data_blocks=0u64;
+    let mut seen=Vec::new();
+    seen.try_reserve_exact(src.bitmap.len()).map_err(|_|FsError::NoSpace)?;
+    seen.resize(src.bitmap.len(),0u8);
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(EXTENT_MAX_BLOCKS as usize*BLOCK_SIZE).map_err(|_|FsError::NoSpace)?;
+    let mut cursor=Some(Key::MIN);
+    while let Some(min)=cursor{
+        let old=src.find_first_keyed(min,Key::MAX,&mut |_,_|true)?;
+        let new=dst.find_first_keyed(min,Key::MAX,&mut |_,_|true)?;
+        let ((ok,op),(nk,np))=match (old,new){
+            (None,None)=>break,
+            (Some(old),Some(new))=>(old,new),
+            _=>return Err(FsError::Corrupt),
+        };
+        if ok!=nk{return Err(FsError::Corrupt);}
+        cursor=next_catalog_key(ok);
         match ok.kind {
             KIND_INODE => {
                 if op[..24] != np[..24] || op[40..] != np[40..]
-                    || InodePermissions::decode(np).is_none() {
+                    || InodePermissions::decode(&np).is_none() {
                     return Err(FsError::Corrupt);
                 }
+                inodes=inodes.checked_add(1).ok_or(FsError::Corrupt)?;
             }
             KIND_DIRENT => if op != np { return Err(FsError::Corrupt); },
             KIND_EXTENT => {
                 if op != np { return Err(FsError::Corrupt); }
-                let (extent, _) = ExtentItem::read_from_prefix(op).map_err(|_| FsError::Corrupt)?;
+                let (extent, _) = ExtentItem::read_from_prefix(&op).map_err(|_| FsError::Corrupt)?;
                 let start = extent.start_block.get();
                 let n = u64::from(extent.block_count.get());
                 if start < 2 || n == 0 || n > EXTENT_MAX_BLOCKS
                     || start.checked_add(n).is_none_or(|end| end > source_plan.blocks) {
                     return Err(FsError::Corrupt);
                 }
-                let mut bytes = alloc::vec![0; n as usize * BLOCK_SIZE];
+                bytes.resize(n as usize*BLOCK_SIZE,0);
                 for i in 0..n {
                     let block = start + i;
-                    if !src.bloque_en_uso(block) || !dst.bloque_en_uso(block)
-                        || !seen.insert(block) { return Err(FsError::Corrupt); }
-                    src.dev.read_block(block, &mut a).map_err(|_| FsError::Io)?;
-                    dst.dev.read_block(block, &mut b).map_err(|_| FsError::Io)?;
+                    let cell=seen.get_mut(usize::try_from(block/8).map_err(|_|FsError::Corrupt)?)
+                        .ok_or(FsError::Corrupt)?;
+                    let mask=1u8<<(block%8);
+                    if !src.bloque_en_uso(block) || !dst.bloque_en_uso(block) || *cell&mask!=0{
+                        return Err(FsError::Corrupt);
+                    }
+                    *cell|=mask;
+                    uncached(&mut src.dev,block,&mut a)?;
+                    uncached(&mut dst.dev,block,&mut b)?;
                     if a != b { return Err(FsError::Corrupt); }
                     let offset = i as usize * BLOCK_SIZE;
                     bytes[offset..offset + BLOCK_SIZE].copy_from_slice(&a);
                 }
                 if crate::crc32c(&bytes) != extent.crc.get() { return Err(FsError::Corrupt); }
-                extents += 1;
-                data_blocks += n;
+                extents=extents.checked_add(1).ok_or(FsError::Corrupt)?;
+                data_blocks=data_blocks.checked_add(n).ok_or(FsError::Corrupt)?;
             }
             _ => return Err(FsError::Corrupt),
         }
     }
-    Ok(VerificationReport { generation: sb.generation.get(), inodes: originals.len(), extents, data_blocks })
+    Ok(VerificationReport { generation: sb.generation.get(), inodes, extents, data_blocks })
 }
 
 
