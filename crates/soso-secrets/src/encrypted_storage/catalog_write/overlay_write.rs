@@ -52,16 +52,35 @@ fn parent<'a>(items:&[Item],scope:u64,path:&'a str,id:Identity<'_>)
 /// in the lower. All new nodes remain in the in-memory candidate until
 /// the enclosing operation publishes. Never consume a whiteout during
 /// implicit parent creation. Preserve ordinary ownership and mode.
+fn is_opaque(items:&[Item],ino:u64)->bool{
+    items.binary_search_by_key(&encrypted_catalog::opaque_key(ino),|i|i.key)
+        .is_ok_and(|i|matches!(&items[i].value,Value::OpaqueDirectory))
+}
+
+fn mark_opaque(items:&mut Vec<Item>,ino:u64)->Result<(),Error>{
+    let key=encrypted_catalog::opaque_key(ino);
+    match items.binary_search_by_key(&key,|i|i.key){
+        Ok(i) if matches!(&items[i].value,Value::OpaqueDirectory)=>Ok(()),
+        Ok(_)=>Err(Error::InvalidContext),
+        Err(i)=>{
+            items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+            items.insert(i,Item{key,value:Value::OpaqueDirectory});
+            Ok(())
+        },
+    }
+}
+
 fn materialize_parent<'a,D:BlockDevice,A:RootAuthority>(
     items:&mut Vec<Item>,next:&mut u64,scope:u64,path:&'a str,
     id:Identity<'_>,lower:&mut ReadView<'_,'_,'_,D,A>,mtime:u64
-)->Result<(u64,&'a str,layout::InodePermissions),Error>{
+)->Result<(u64,&'a str,layout::InodePermissions,bool),Error>{
     if path.len()>MAX_PATH_BYTES || !path.starts_with('/') || path=="/"{
         return Err(Error::InvalidContext);
     }
     let mut parts=path[1..].split('/').peekable();
     let mut ino=scope;
     let mut prefix=String::new();
+    let mut lower_visible=true;
     let mut count=0;
     while let Some(name)=parts.next(){
         count+=1;
@@ -71,11 +90,12 @@ fn materialize_parent<'a,D:BlockDevice,A:RootAuthority>(
         if kind!=layout::FT_DIR || !permissions::permits(id,p,Access::SEARCH){
             return Err(Error::Authentication);
         }
+        if is_opaque(items,ino){lower_visible=false;}
         if parts.peek().is_none(){
             if !permissions::permits(id,p,Access::CHANGE_DIRECTORY){
                 return Err(Error::Authentication);
             }
-            return Ok((ino,name,p));
+            return Ok((ino,name,p,lower_visible));
         }
         prefix.push('/');prefix.push_str(name);
         if let Some(index)=dirent_index(items,ino,name){
@@ -86,6 +106,7 @@ fn materialize_parent<'a,D:BlockDevice,A:RootAuthority>(
         if !permissions::permits(id,p,Access::CHANGE_DIRECTORY){
             return Err(Error::Authentication);
         }
+        if !lower_visible{return Err(Error::InvalidContext);}
         let stat=lower.stat(&prefix).map_err(map_view)?;
         if stat.file_type!=layout::FT_DIR || stat.permissions.mode & !0o1777!=0
             || !permissions::permits(id,stat.permissions,Access::SEARCH)
@@ -143,8 +164,9 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (parent,name,_)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let (parent,name,_,visible)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             if dirent_index(&items,parent,name).is_some(){return Err(Error::InvalidContext);}
+            if !visible{return Err(Error::InvalidContext);}
             let stat=lower.stat(path).map_err(map_view)?;
             if stat.file_type!=layout::FT_DIR || stat.permissions.mode & !0o1777!=0
                 || !permissions::permits(identity,stat.permissions,Access::SEARCH){
@@ -167,10 +189,8 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
-    /// Create an ordinary merge directory that is genuinely absent.
-    /// A whiteout over an existing lower directory cannot be consumed
-    /// here: doing so could resurrect hidden descendants. Opaque
-    /// directory creation is deliberately not yet supported.
+    /// Create a new opaque directory. A whiteout can be consumed only
+    /// together with the opacity barrier, never resurrecting children.
     pub fn overlay_mkdir<LD:BlockDevice,LA:RootAuthority>(
         &mut self,authority:&mut impl RootAuthority,key:&DataKey,
         lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
@@ -182,10 +202,10 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let (parent,name,p,visible)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             let permissions=permissions::creation_permissions(identity,p,mode,umask,true)
                 .ok_or(Error::Authentication)?;
-            no_lower_destination(lower,path)?;
+            if visible && dirent_index(&items,parent,name).is_none(){no_lower_destination(lower,path)?;}
             let entry=create_dirent_key(&mut items,parent,name)?;
             let ino=next;
             next=next.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -194,6 +214,8 @@ impl<D:BlockDevice> Storage<'_,D>{
             items.push(Item{key:entry,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
             items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_DIR,
                 size:0,mtime,nlink:1,permissions}});
+            items.sort_by_key(|i|i.key);
+            mark_opaque(&mut items,ino)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let pin=self.commit_catalog_file(authority,&graph,key,items,ino,&[],next,max_slots,min_remaining_physical)?;
             lower.check_overlay_source(identity,pin).map_err(map_view)?;
@@ -218,7 +240,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let (parent,name,p,visible)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             let entry=dirent_index(&items,parent,name);
             let mut hidden=BTreeSet::new();
             let victim=if let Some(index)=entry{
@@ -231,13 +253,14 @@ impl<D:BlockDevice> Storage<'_,D>{
                 for item in &items{
                     if item.key.inode!=child{continue;}
                     match &item.value{
-                        Value::Inode{..}=>{},
+                        Value::Inode{..}|Value::OpaqueDirectory=>{},
                         Value::Whiteout{name}=>{hidden.insert(name.clone());},
                         _=>return Err(Error::InvalidContext),
                     }
                 }
                 Some(child)
             }else{None};
+            if visible && !victim.is_some_and(|ino|is_opaque(&items,ino)){
             match lower.stat(path){
                 Ok(stat) if stat.file_type==layout::FT_DIR=>{
                     if victim.is_none() && !permissions::permits_remove(identity,p,stat.permissions){
@@ -252,6 +275,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 Ok(_)|Err(ViewError::NotFound|ViewError::Whiteout)=>return Err(Error::InvalidContext),
                 Err(e)=>return Err(map_view(e)),
             }
+            }else if victim.is_none(){return Err(Error::InvalidContext);}
             let key_entry=if let Some(index)=entry{
                 let k=items.remove(index).key;
                 let child=victim.ok_or(Error::Authentication)?;
@@ -285,10 +309,10 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let (parent,name,p,visible)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             let permissions=permissions::creation_permissions(identity,p,mode,umask,false)
                 .ok_or(Error::Authentication)?;
-            if dirent_index(&items,parent,name).is_none(){no_lower_destination(lower,path)?;}
+            if visible && dirent_index(&items,parent,name).is_none(){no_lower_destination(lower,path)?;}
             let k=create_dirent_key(&mut items,parent,name)?;
             let ino=next;
             next=next.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -349,10 +373,11 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (src_parent,src_name,src_permissions)=materialize_parent(&mut items,&mut next,upper_scope,source,identity,lower,mtime)?;
+            let (src_parent,src_name,src_permissions,src_visible)=materialize_parent(&mut items,&mut next,upper_scope,source,identity,lower,mtime)?;
             // A live upper entry or a negative entry already shadows the
             // lower. Never copy a hidden file into the namespace.
             if dirent_index(&items,src_parent,src_name).is_some(){return Err(Error::InvalidContext);}
+            if !src_visible{return Err(Error::InvalidContext);}
             let stat=lower.stat(source).map_err(map_view)?;
             if stat.file_type!=layout::FT_FILE || stat.permissions.mode & !0o777!=0
                 || !permissions::permits(identity,stat.permissions,Access::READ)
@@ -367,10 +392,10 @@ impl<D:BlockDevice> Storage<'_,D>{
             if renaming && !permissions::permits_remove(identity,src_permissions,stat.permissions){
                 return Err(Error::Authentication);
             }
-            let (dst_parent,dst_name,_)=materialize_parent(&mut items,&mut next,upper_scope,target,identity,lower,mtime)?;
+            let (dst_parent,dst_name,_,dst_visible)=materialize_parent(&mut items,&mut next,upper_scope,target,identity,lower,mtime)?;
             if renaming{
                 if dirent_index(&items,dst_parent,dst_name).is_some(){return Err(Error::InvalidContext);}
-                no_lower_destination(lower,target)?;
+                if dst_visible{no_lower_destination(lower,target)?;}
             }
             // Allocate final capacity before reading any plaintext.
             // Reallocating a populated Vec could leave an unwiped copy
@@ -432,7 +457,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let (parent,name,p,visible)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
             let entry=if let Some(index)=dirent_index(&items,parent,name){
                 let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
                 let (kind,victim)=metadata(&items,*child)?;
@@ -649,7 +674,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let mut items=self.collect_catalog_items(&graph,key)?;
             let (src,name,p)=parent(&items,upper_scope,source,identity)?;
             let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-            let (dst,target,_)=materialize_parent(&mut items,&mut next,upper_scope,destination,identity,lower,mtime)?;
+            let (dst,target,_,dst_visible)=materialize_parent(&mut items,&mut next,upper_scope,destination,identity,lower,mtime)?;
             let index=dirent_index(&items,src,name).ok_or(Error::InvalidContext)?;
             let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
             let child=*child;
@@ -658,7 +683,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 return Err(Error::Authentication);
             }
             if dirent_index(&items,dst,target).is_some(){return Err(Error::InvalidContext);}
-            no_lower_destination(lower,destination)?;
+            if dst_visible{no_lower_destination(lower,destination)?;}
             let k=dirent_key(&items,dst,target)?;
             items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
             items[index].value=Value::Whiteout{name:name.as_bytes().to_vec()};
