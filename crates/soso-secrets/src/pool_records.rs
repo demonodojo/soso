@@ -460,14 +460,21 @@ mod tests{
                 assert_eq!(&out,b"encrypted");
             }
             assert_eq!(root.current().unwrap(),advanced);
-            let authorized=retained.restore_commitment(config,advanced).unwrap();
+            let mut receipt_nv=Nv::new(Domain::OtaRestore,[18;32]);
+            let mut receipt_disk=MemBlockDevice::new(2);
+            let kernel=[19;32];
+            let authorized=retained.recorded_restore_commitment(config,advanced,kernel,[18;32]).unwrap();
             let before_wrong=pool.snapshot().unwrap();
             let mut wrong=authorized;wrong[0]^=1;
             {
                 let mut slots=BlockSlots::new(&mut rs).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
                 let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
-                assert!(retention.restore(&mut reloc,&mut pool,&mut root,&key,advanced,wrong).is_err());
+                let mut receipt_slots=BlockSlots::new(&mut receipt_disk).unwrap();
+                let mut receipt=nv_checkpoint::Journal::new(&mut receipt_nv,&mut receipt_slots,Domain::OtaRestore,[18;32]).unwrap();
+                assert!(retention.restore_recorded(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,advanced,kernel,wrong).is_err());
+                assert_eq!(receipt.current_or_unused(INITIAL).unwrap(),None);
             }
             assert_eq!(root.current().unwrap(),advanced);
             assert_eq!(pool.snapshot().unwrap(),before_wrong);
@@ -477,10 +484,6 @@ mod tests{
             let mut slots=BlockSlots::new(&mut ls).unwrap();
             let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
             let mut reloc=Relocation::new(j,config).unwrap();
-            let mut receipt_nv=Nv::new(Domain::OtaRestore,[18;32]);
-            let mut receipt_disk=MemBlockDevice::new(2);
-            let kernel=[19;32];
-            let authorized=retained.recorded_restore_commitment(config,advanced,kernel,[18;32]).unwrap();
             root.fail=cut;
             {
                 let mut slots=BlockSlots::new(&mut rs).unwrap();

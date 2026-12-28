@@ -282,12 +282,10 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             Ok(record)
         })();if result.is_err(){self.fenced=true;}result
     }
-    /// Legacy experimental offline rootfs restore without a durable
-    /// receipt. For an OTA coordinator use restore_recorded instead.
-    /// Does not select a kernel,
-    /// write EFI, reclaim retention or authorize production OTA. The
-    /// caller must quiesce all consumers and hold all independent leases.
-    pub fn restore<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+    /// Internal catalog writer only, invoked with RecordingRoot by
+    /// restore_recorded. Never expose a second unjournaled OTA entrypoint.
+    /// Does not select a kernel, write EFI or reclaim retention.
+    fn restore_catalog_inner<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
         expected:RootPin,authorized:[u8;32])->Result<RootPin,Error>{
         let result=(||{

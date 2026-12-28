@@ -115,7 +115,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let retained=digest(&record.checkpoint(config,self.transaction)?.payload);
             let mut recording=RecordingRoot{root:&mut *authority,journal:&mut *journal,config,expected,
                 retained,kernel,authorization:authorized,initial,attempted:false};
-            let next=self.restore(reloc,pool,&mut recording,key,expected,
+            let next=self.restore_catalog_inner(reloc,pool,&mut recording,key,expected,
                 record.restore_commitment(config,expected)?)?;
             let receipt=RestoreReceipt::decode(config,&journal.current()?,authorized)?;
             if receipt!=(RestoreReceipt{retained,kernel,predecessor:expected,successor:next}){
