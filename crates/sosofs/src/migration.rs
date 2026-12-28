@@ -5,6 +5,9 @@ use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use alloc::vec::Vec;
 
+mod disk_scratch;
+pub use disk_scratch::{ScratchGeometry,scratch_geometry,prepare_on_disk,publish_copy_on_disk};
+
 /// Legacy small-mount budget retained for explicit constrained callers.
 pub const KERNEL_LIMIT: usize = 16_384;
 /// Legacy streaming budget; full kernel mounts use actual geometry.
@@ -458,7 +461,13 @@ pub fn publish_copy<S: BlockDevice, T: BlockDevice, F>(
     source: &mut S, destination: &mut T, limit: usize, policy: F,
 ) -> Result<PreparationReport, FsError>
 where F: FnMut(u64, &InodeItem) -> Result<InodePermissions, FsError> {
-    let (report, mut scratch) = stage(source, limit, None, policy)?;
+    let (report,scratch)=stage(source,limit,None,policy)?;
+    publish_staged_copy(report,scratch,destination)
+}
+
+fn publish_staged_copy<S:BlockDevice,T:BlockDevice>(
+    report:PreparationReport,mut scratch:S,destination:&mut T,
+)->Result<PreparationReport,FsError>{
     if destination.block_count() != scratch.block_count() {
         return Err(FsError::Corrupt);
     }
@@ -729,7 +738,7 @@ pub fn recover_in_place<B: BlockDevice, T: BlockDevice>(
     for slot in 0..2 { uncached(backup, slot, &mut headers[slot as usize])?; }
     let latest = latest_legacy_slot(&headers)?;
     let mut original = Sosofs::mount(ReadOnly(&mut *backup))?;
-    inode_payloads(&mut original, limit)?;
+    walk_inode_payloads(&mut original,limit,|_,_|Ok(()))?;
     let frozen = original.frozen.clone();
     let old = original.sb;
     drop(original);
@@ -1588,11 +1597,12 @@ pub struct OfflineV12<D: BlockDevice>(Sosofs<D>);
 #[cfg(feature = "std")]
 impl<D: BlockDevice> OfflineV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > OFFLINE_LIMIT { return Err(FsError::NoSpace); }
-        let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
-        for (_, payload) in inode_payloads(&mut fs, limit)? {
-            if InodePermissions::decode(&payload).is_none() { return Err(FsError::Corrupt); }
-        }
+        if limit==0{return Err(FsError::NoSpace);}
+        let mut fs=Sosofs::mount_format(dev,MAGIC_V12)?;
+        walk_inode_payloads(&mut fs,limit,|_,payload|{
+            if InodePermissions::decode(payload).is_none(){return Err(FsError::Corrupt);}
+            Ok(())
+        })?;
         Ok(Self(fs))
     }
     pub fn fs(&mut self) -> &mut Sosofs<D> { &mut self.0 }
