@@ -4,7 +4,7 @@
 //! static entry count or implicit downgrade to the legacy profile.
 use super::*;
 use crate::pool_records::{Records,Selected};
-use soso_storage_pool::commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority}};
+use soso_storage_pool::commit::authenticated::classified::RegistryPool;
 
 pub struct PoolQuota<'a,N,S,V>{records:Records<'a,N,S>,volume:[u8;16],verify:V}
 impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
@@ -28,7 +28,7 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         auth.extend_from_slice(signed.record());auth.extend_from_slice(signed.signature());
         Ok(auth)
     }
-    fn current<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    fn current(&mut self,pool:&mut impl RegistryPool)
         ->Result<(Selected,SharedVolumePolicy),Error>{
         let (s,bytes)=self.records.recover(pool)?;
         if s.authorization.len()!=ANCHOR_BYTES+HYBRID_SIGNATURE_BYTES{return Err(Error::Authentication);}
@@ -42,7 +42,7 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         self.validate(1,&bytes,signed)?;
         Ok(self.records.genesis_digest(&bytes,&Self::auth(signed)?))
     }
-    pub fn initialize<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn initialize(&mut self,pool:&mut impl RegistryPool,
         initial:[u8;32],authorized:[u8;32],signed:&SignedAnchor,policy:&SharedVolumePolicy)
         ->Result<(),Error>{
         if self.prepare_initial(signed,policy)?!=authorized{return Err(Error::Authentication);}
@@ -54,7 +54,7 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
     /// a fresh hybrid signature over the identical entries at revision+1.
     /// No policy change is bundled with relocation. Source is read-only
     /// and must remain reserved until independent NV recovery succeeds.
-    pub fn migrate_arena<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn migrate_arena(&mut self,pool:&mut impl RegistryPool,
         geometry:soso_storage_pool::device::Geometry,arena:RegistryArena,source:&mut dyn RegistrySlots,
         expected_revision:u64,signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
@@ -77,13 +77,13 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         if current.entries()!=next.entries(){return Err(Error::Authentication);}
         Ok(self.records.migrate(pool,&old,&bytes,&Self::auth(signed)?)?.revision)
     }
-    pub fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    pub fn recover(&mut self,pool:&mut impl RegistryPool)
         ->Result<(u64,SharedVolumePolicy),Error>{
         let (s,p)=self.current(pool)?;Ok((s.revision,p))
     }
     /// Caller validates actual committed filesystem under the exclusive
     /// volume lease. No root removal or ownership transfer in this profile.
-    pub fn publish<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn publish(&mut self,pool:&mut impl RegistryPool,
         expected_revision:u64,signed:&SignedAnchor,next:&SharedVolumePolicy,
         validate:impl FnOnce(&SharedVolumePolicy)->Result<(),Error>)->Result<u64,Error>{
         let (old,current)=self.current(pool)?;
@@ -100,14 +100,14 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         let s=self.records.publish(pool,&old,&bytes,&Self::auth(signed)?)?;
         Ok(s.revision)
     }
-    pub fn open_filesystem<D:DataIo,A:MapAuthority,F:BlockDevice>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn open_filesystem<F:BlockDevice>(&mut self,pool:&mut impl RegistryPool,
         dev:F,limit:usize)->Result<sosofs::migration::RestrictedV12<F>,sosofs::FsError>{
         let (rev,policy)=self.recover(pool).map_err(|_|sosofs::FsError::Corrupt)?;
         sosofs::migration::RestrictedV12::open_streaming_with_shared_policy(
             dev,limit,&policy.encode()?,self.volume,rev)
     }
-    pub fn update_filesystem_offline<D:DataIo,A:MapAuthority,F:BlockDevice>(&mut self,
-        pool:&mut AuthenticatedSession<D,A>,dev:F,limit:usize,expected_revision:u64,
+    pub fn update_filesystem_offline<F:BlockDevice>(&mut self,
+        pool:&mut impl RegistryPool,dev:F,limit:usize,expected_revision:u64,
         signed:&SignedAnchor,next:&SharedVolumePolicy)
         ->Result<sosofs::migration::RestrictedV12<F>,sosofs::FsError>{
         let (rev,current)=self.recover(pool).map_err(|_|sosofs::FsError::Corrupt)?;
@@ -119,7 +119,7 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
                 Ok(())
             })
     }
-    pub fn reclaim<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    pub fn reclaim(&mut self,pool:&mut impl RegistryPool)
         ->Result<u64,Error>{
         let (s,_)=self.current(pool)?;
         self.records.reclaim(pool,&s)

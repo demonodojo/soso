@@ -43,6 +43,13 @@ impl<L:BlockDevice,D:BlockDevice,A:MapAuthority> DataLog<L,D,A>{
         let old=&self.log.active;
         let v=old.volumes.get(&id).ok_or(CommitError::Allocation(crate::Error::UnknownVolume))?;
         if v.registry.is_some() || v.encrypted.is_some(){return Err(CommitError::InvalidDataWrite);}
+        self.read_inner(id,logical,out)
+    }
+    // Private classified readers validate their locator before reaching
+    // this method. Do not expose it through the ordinary volume API.
+    fn read_inner(&mut self,id:VolumeId,logical:u64,out:&mut DataBlock)->Result<(),CommitError>{
+        out.fill(0);self.check()?;
+        let old=&self.log.active;
         let physical=old.translate(id,logical).map_err(CommitError::Allocation)?;
         if let Some(p)=physical{
             if let Err(e)=read_fresh(&mut self.data,p-old.start,out){
@@ -71,6 +78,13 @@ impl<L:BlockDevice,D:BlockDevice,A:MapAuthority> DataLog<L,D,A>{
                 return Err(CommitError::InvalidDataWrite);
             }
         }
+        self.publish_inner(expected,candidate,writes)
+    }
+    fn publish_inner(&mut self,expected:MapPin,candidate:Allocator,writes:&[NewBlock<'_>])
+        ->Result<MapPin,CommitError>{
+        self.check()?;
+        if self.log.pin()?!=expected{return Err(CommitError::StaleGeneration);}
+        let old=&self.log.active;
         validate_transition(old,&candidate)?;
         let (next,bytes)=super::super::encode(&self.log.authority,expected,old,&candidate,
             self.log.map_capacity,available(self.log.end,self.log.blocks)?)?;

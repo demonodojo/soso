@@ -6,7 +6,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use crate::{digest,Error,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
-use soso_storage_pool::commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority,RegistryAllocation}};
+use soso_storage_pool::commit::{authenticated::{classified::RegistryPool,RegistryAllocation}};
 use block_dev::BLOCK_SIZE;
 const MAGIC:&[u8;8]=b"SOSOPR01";
 const HEADER:usize=136;
@@ -89,7 +89,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
     /// The typed caller has authenticated and decoded the legacy source
     /// and validated the exact successor. Keep the old arena untouched.
     /// On any ambiguous failure discard both sessions and recover NV.
-    pub(crate) fn migrate<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub(crate) fn migrate(&mut self,pool:&mut impl RegistryPool,
         old:&Checkpoint,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
         let result=(||{
             self.check(pool)?;
@@ -110,13 +110,13 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
     pub(crate) fn genesis_digest(&self,bytes:&[u8],auth:&[u8])->[u8;32]{
         genesis_digest(self.journal.domain(),self.pool,self.journal.binding(),bytes,auth)
     }
-    fn check<D:DataIo,A:MapAuthority>(&self,pool:&AuthenticatedSession<D,A>)->Result<(),Error>{
+    fn check(&self,pool:&impl RegistryPool)->Result<(),Error>{
         if self.fenced || pool.pin().map_err(|_|Error::Authentication)?.binding!=self.pool{
             return Err(Error::Authentication);
         }
         Ok(())
     }
-    fn recover_inner<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    fn recover_inner(&mut self,pool:&mut impl RegistryPool)
         ->Result<(Selected,Vec<u8>),Error>{
         self.check(pool)?;
         let c=self.journal.current()?;
@@ -128,13 +128,13 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         if bytes.len()!=selected.len || digest(&bytes)!=selected.digest{return Err(Error::Authentication);}
         Ok((selected,bytes))
     }
-    pub(crate) fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    pub(crate) fn recover(&mut self,pool:&mut impl RegistryPool)
         ->Result<(Selected,Vec<u8>),Error>{
         let result=self.recover_inner(pool);
         if result.is_err(){self.fenced=true;}
         result
     }
-    fn stage<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    fn stage(&mut self,pool:&mut impl RegistryPool,
         revision:u64,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
         if bytes.is_empty() || auth.len()>nv_checkpoint::MAX_PAYLOAD-HEADER{
             return Err(Error::InvalidContext);
@@ -147,7 +147,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         selected.checkpoint()?;
         Ok(selected)
     }
-    pub(crate) fn initialize<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub(crate) fn initialize(&mut self,pool:&mut impl RegistryPool,
         initial:[u8;32],authorized:[u8;32],bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
         let result=(||{
             self.check(pool)?;
@@ -169,7 +169,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
     /// capacity/quota wrapper, including verification of the old value.
     /// No cleanup after a failed/ambiguous publication. Old and new
     /// allocations remain pinned by PoolMap until registry recovery.
-    pub(crate) fn publish<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub(crate) fn publish(&mut self,pool:&mut impl RegistryPool,
         expected:&Selected,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
         let result=(||{
             let (old,_)=self.recover_inner(pool)?;
@@ -188,7 +188,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         if result.is_err(){self.fenced=true;}
         result
     }
-    pub(crate) fn reclaim<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub(crate) fn reclaim(&mut self,pool:&mut impl RegistryPool,
         expected:&Selected)->Result<u64,Error>{
         let result=(||{
             let (current,_)=self.recover_inner(pool)?;
@@ -205,6 +205,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    use soso_storage_pool::commit::authenticated::AuthenticatedSession;
     use crate::{capacity::{Pool,PoolLedger,Registry,Reservation},
         quota_registry::PoolQuota,nv_checkpoint::BlockSlots,nv_pool::Authority,block::Layout};
     use block_dev::{Block,BlockDevice,BlockError,MemBlockDevice};

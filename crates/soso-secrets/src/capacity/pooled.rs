@@ -6,7 +6,7 @@
 //! of the same physical extents.
 use super::*;
 use crate::pool_records::{Records,Selected};
-use soso_storage_pool::{device::Geometry,commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority}}};
+use soso_storage_pool::{device::Geometry,commit::authenticated::classified::RegistryPool};
 
 pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool,geometry:Geometry}
 impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
@@ -23,7 +23,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         }
         Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry})
     }
-    fn check_geometry<D:DataIo,A:MapAuthority>(&self,pool:&AuthenticatedSession<D,A>)->Result<(),Error>{
+    fn check_geometry(&self,pool:&impl RegistryPool)->Result<(),Error>{
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
         // Compare the independently provisioned data geometry on
         // every access. Setup also excludes NV checkpoint regions and
@@ -33,7 +33,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         }
         Ok(())
     }
-    fn current<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    fn current(&mut self,pool:&mut impl RegistryPool)
         ->Result<(Selected,Registry),Error>{
         self.check_geometry(pool)?;
         let (s,bytes)=self.records.recover(pool)?;
@@ -44,7 +44,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         if registry.pool!=self.reservations{return Err(Error::InvalidContext);}
         Ok(self.records.genesis_digest(&registry.encode()?,&[]))
     }
-    pub fn initialize<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn initialize(&mut self,pool:&mut impl RegistryPool,
         initial:[u8;32],authorized:[u8;32],registry:&Registry)->Result<(),Error>{
         self.check_geometry(pool)?;
         if self.prepare_initial(registry)?!=authorized{return Err(Error::Authentication);}
@@ -54,7 +54,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
     /// Explicit one-way migration of the selected arena record. Preserve
     /// every reservation and advance the existing independent NV exactly
     /// once. The trusted administrator retains the arena until recovery.
-    pub fn migrate_arena<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn migrate_arena(&mut self,pool:&mut impl RegistryPool,
         arena:RegistryArena,source:&mut dyn RegistrySlots,expected_revision:u64)
         ->Result<u64,Error>{
         self.check_geometry(pool)?;
@@ -72,17 +72,17 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         let next=self.records.migrate(pool,&old,&registry.encode()?,&[])?;
         Ok(next.revision)
     }
-    pub fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    pub fn recover(&mut self,pool:&mut impl RegistryPool)
         ->Result<(u64,Registry),Error>{
         let (s,r)=self.current(pool)?;Ok((s.revision,r))
     }
-    pub fn grant<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,device:[u8;16])
+    pub fn grant(&mut self,pool:&mut impl RegistryPool,device:[u8;16])
         ->Result<Grant,Error>{
         let (s,r)=self.current(pool)?;
         let reservation=*r.entries.iter().find(|e|e.device==device).ok_or(Error::Authentication)?;
         Ok(Grant{pool:self.reservations,revision:s.revision,reservation})
     }
-    pub fn register<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn register(&mut self,pool:&mut impl RegistryPool,
         expected_revision:u64,entry:Reservation)->Result<Grant,Error>{
         let (old,mut r)=self.current(pool)?;
         if old.revision!=expected_revision{return Err(Error::Authentication);}
@@ -92,7 +92,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         let next=self.records.publish(pool,&old,&r.encode()?,&[])?;
         Ok(Grant{pool:self.reservations,revision:next.revision,reservation:entry})
     }
-    pub fn change_floor<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+    pub fn change_floor(&mut self,pool:&mut impl RegistryPool,
         grant:Grant,authority:&mut impl RootAuthority,graph:&VerifiedGraph,floor:u64)->Result<(),Error>{
         if self.grant(pool,grant.reservation.device)?!=grant{return Err(Error::Authentication);}
         let pin=authority.current()?;
@@ -113,7 +113,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
     }
     /// Reclaim predecessors/orphans only after recovering the exact
     /// committed registry and validating its canonical reservation set.
-    pub fn reclaim<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
+    pub fn reclaim(&mut self,pool:&mut impl RegistryPool)
         ->Result<u64,Error>{
         let (current,_)=self.current(pool)?;
         self.records.reclaim(pool,&current)
