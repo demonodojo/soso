@@ -341,6 +341,39 @@ mod tests {
     }
 
     #[test]
+    fn provisioned_journal_accepts_more_than_default_entries_and_checks_capacity(){
+        use block_dev::MemBlockDevice;
+        let initial=policy(1).encode().unwrap();
+        let mut authority=AnchorOnly(PolicyAnchor{volume_id:ID,revision:1,slot:0,digest:sha256(&initial)});
+        let count=600usize;
+        let next=SharedVolumePolicy::new(ID,2,(2..2+count as u64)
+            .map(|ino|SharedVolumePolicyEntry{root_inode:ino,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:1,data_blocks:1,metadata_items:8,
+            }}).collect()).unwrap();
+        let mut small=MemBlockDevice::new(JOURNAL_BLOCKS);
+        small.data_mut()[..initial.len()].copy_from_slice(&initial);
+        let before=small.clone();
+        {
+            let mut store=BlockPolicyJournal::new(&mut small,&mut authority).unwrap();
+            assert_eq!(prepare_successor(&mut store,ID,1,&next),Err(FsError::NoSpace));
+            assert_eq!(publish(&mut store,ID,1,&next,|_|Ok(())),Err(FsError::NoSpace));
+        }
+        assert_eq!(small.data(),before.data());
+        let blocks=journal_blocks_for_entries(count).unwrap();
+        let mut device=MemBlockDevice::new(blocks);
+        device.data_mut()[..initial.len()].copy_from_slice(&initial);
+        let old=device.clone();
+        {
+            let mut store=BlockPolicyJournal::new(&mut device,&mut authority).unwrap();
+            publish(&mut store,ID,1,&next,|_|Ok(())).unwrap();
+            assert_eq!(recover(&mut store,ID).unwrap().1,next);
+        }
+        let mut replay=old;
+        let mut store=BlockPolicyJournal::new(&mut replay,&mut authority).unwrap();
+        assert_eq!(recover(&mut store,ID),Err(FsError::Corrupt));
+    }
+
+    #[test]
     fn journal_cut_recovers_only_the_authorized_revision() {
         for cut in [Cut::TornWrite,Cut::BeforeFlush,Cut::AfterFlush,Cut::BeforeAnchor,
                     Cut::AfterAnchor,Cut::BadReadback] {
