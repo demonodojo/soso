@@ -97,6 +97,53 @@ impl<'a,D:block_dev::BlockDevice,A:PolicyAuthority> BlockPolicyJournal<'a,D,A> {
         Ok(Self{device,authority,slot_blocks,capacity})
     }
 }
+impl<D:block_dev::BlockDevice,A:PolicyAuthority> BlockPolicyJournal<'_,D,A>{
+    /// Plan the unchanged quota policy at the next revision for external
+    /// signing. Target capacity is from trusted provisioning.
+    pub fn prepare_relocation(&mut self,volume:[u8;16],expected_revision:u64,
+        target_blocks:u64)->Result<PolicyAnchor,FsError>{
+        let (old,mut policy)=recover(self,volume)?;
+        if old.revision!=expected_revision || target_blocks<=self.device.block_count()
+            || target_blocks%2!=0{return Err(FsError::Corrupt);}
+        let capacity=usize::try_from(target_blocks/2).ok()
+            .and_then(|n|n.checked_mul(block_dev::BLOCK_SIZE)).ok_or(FsError::NoSpace)?;
+        policy.revision=old.revision.checked_add(1).ok_or(FsError::Corrupt)?;
+        let bytes=policy.encode()?;
+        if bytes.len()>capacity{return Err(FsError::NoSpace);}
+        Ok(PolicyAnchor{volume_id:volume,revision:policy.revision,
+            slot:1-old.slot,digest:self.sha256(&bytes)})
+    }
+
+    /// Relocate without changing any quotas. Target must be independently
+    /// reserved and disjoint from source, volume and authority storage.
+    /// The caller holds all leases, has authorized the exact successor
+    /// (including signatures required by its authority), and fences
+    /// all writers. Keep both regions until the authority selects the
+    /// successor. Unlike the capacity ledger, PolicyAnchor commits
+    /// content, NOT physical location; setup must retain the trusted
+    /// mapping of the active region and its geometry.
+    pub fn relocate<T:block_dev::BlockDevice>(&mut self,target:&mut T,
+        volume:[u8;16],expected_revision:u64,authorized:PolicyAnchor)
+        ->Result<PolicyAnchor,FsError>{
+        let planned=self.prepare_relocation(volume,expected_revision,target.block_count())?;
+        if planned!=authorized{return Err(FsError::Corrupt);}
+        let (old,mut policy)=recover(self,volume)?;
+        if old.revision!=expected_revision{return Err(FsError::Corrupt);}
+        policy.revision=planned.revision;
+        let bytes=policy.encode()?;
+        if self.sha256(&bytes)!=planned.digest{return Err(FsError::Corrupt);}
+        let mut destination=BlockPolicyJournal::new(target,&mut *self.authority)?;
+        if destination.read_anchor()?!=old{return Err(FsError::Corrupt);}
+        destination.write_slot(planned.slot,&bytes)?;
+        destination.flush_slots()?;
+        if read_record(&mut destination,planned.slot)?!=bytes{return Err(FsError::Corrupt);}
+        destination.compare_exchange_anchor(old,planned)?;
+        let (confirmed,actual)=recover(&mut destination,volume)?;
+        if confirmed!=planned || actual!=policy{return Err(FsError::Corrupt);}
+        Ok(confirmed)
+    }
+}
+
 impl<D:block_dev::BlockDevice,A:PolicyAuthority> PolicyJournal for BlockPolicyJournal<'_,D,A> {
     fn read_anchor(&mut self)->Result<PolicyAnchor,FsError>{self.authority.read_anchor()}
     fn capacity_bytes(&self)->usize{self.capacity}
