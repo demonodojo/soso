@@ -411,6 +411,8 @@ pub mod credentials;
 pub(crate) mod elevacion;
 pub(crate) mod pila;
 pub(crate) mod v12_io;
+#[cfg(feature="v12-test-root")]
+mod sparse_fds;
 // Compile the experimental dispatch contract only with the isolated RAM fixture.
 #[cfg(feature = "v12-test-encrypted-ram")]
 #[allow(dead_code)]
@@ -5062,6 +5064,8 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         if !child.legacy_cloexec(319){return Err("high fd fork flag lost");}
         child.set_legacy_cloexec(319,false);
         if !table.legacy_cloexec(319){return Err("fork shared flags");}
+        sparse_fds::diagnostic()?;
+        crate::println!("V12_SPARSE_FDS_OK");
         crate::println!("V12_DYNAMIC_FDS_OK");
     }
     let probe = AtomicU64::new(u64::MAX - 1);
