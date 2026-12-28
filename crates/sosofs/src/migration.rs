@@ -6,6 +6,8 @@ use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use alloc::vec::Vec;
 
 pub(crate) mod disk_scratch;
+mod disk_check;
+pub use disk_check::{check_v12_on_disk,integrity_workspace_blocks};
 pub use disk_scratch::{ScratchGeometry,scratch_geometry,prepare_on_disk,publish_copy_on_disk};
 #[cfg(any(feature="std",test))]
 pub use disk_scratch::stage_in_place_on_disk;
