@@ -818,6 +818,9 @@ mod tests{
                 let too_large:Vec<_>=(1..=64).map(|n|(n,&y)).collect();
                 assert!(dev.write_sequence(&[&[(0,&x)],&too_large]).is_err());
                 assert!(dev.write_sequence(&[&[(0,&x)],&[(1,&y),(1,&x)]]).is_err());
+                let addresses:Vec<_>=(1..=64).collect();
+                assert!(dev.begin_write_sequence(&[&[0],&addresses]).is_err());
+                assert!(dev.begin_write_sequence(&[&[0],&[1,1]]).is_err());
                 let mut out=[0xff;BLOCK_SIZE];dev.read_block(0,&mut out).unwrap();
                 assert_eq!(out,[0;BLOCK_SIZE]);
             }
@@ -832,7 +835,11 @@ mod tests{
             let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
             {
                 let mut dev=pool.borrow_encrypted(loc).unwrap();
-                dev.write_sequence(&[&[(0,&x),(2,&x)],&[],&[(0,&y),(4,&y)]]).unwrap();
+                assert!(dev.begin_write_sequence(&[&[0,2],&[],&[0,4]]).unwrap());
+                dev.write_block_batch(&[(0,&x),(2,&x)]).unwrap();
+                dev.write_block_batch(&[(0,&y),(4,&y)]).unwrap();
+                dev.flush().unwrap();
+                dev.finish_write_sequence().unwrap();
             }
             selected=pool.pin().unwrap();
             assert_eq!(selected.map.generation,before.map.generation+2);
@@ -842,8 +849,17 @@ mod tests{
         let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
         let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
         assert_eq!(pool.pin().unwrap(),selected);
+        {
+            // A mismatching batch must not publish. The loan is fenced;
+            // dropping it permits a fresh loan of the still-selected map.
+            let mut dev=pool.borrow_encrypted(loc).unwrap();
+            assert!(dev.begin_write_sequence(&[&[3]]).unwrap());
+            assert!(dev.write_block(5,&x).is_err());
+            assert!(dev.finish_write_sequence().is_err());
+        }
+        assert_eq!(pool.pin().unwrap(),selected);
         let mut dev=pool.borrow_encrypted(loc).unwrap();
-        for (n,value) in [(0,y),(1,[0;BLOCK_SIZE]),(2,x),(4,y)]{
+        for (n,value) in [(0,y),(1,[0;BLOCK_SIZE]),(2,x),(3,[0;BLOCK_SIZE]),(4,y),(5,[0;BLOCK_SIZE])]{
             let mut out=[0;BLOCK_SIZE];dev.read_block(n,&mut out).unwrap();assert_eq!(out,value);
         }
     }

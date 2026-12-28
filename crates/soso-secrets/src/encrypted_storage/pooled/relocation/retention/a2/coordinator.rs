@@ -179,3 +179,73 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use block_dev::MemBlockDevice;
+    use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+    struct Nv{value:[u8;32],cut:u8}
+    impl WireNvDigest for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],sosofs::FsError>{
+            if old!=self.value || self.cut==1{return Err(sosofs::FsError::Io);}
+            let mut input=[0;64];input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);self.value=digest(&input);
+            if self.cut==2{return Err(sosofs::FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{Domain::OtaCoordinator}
+        fn binding(&self)->[u8;32]{[21;32]}
+    }
+    #[test]
+    fn coordinator_nv_cut_preserves_intent_or_exact_published_successor(){
+        let config=Config{source:[1;32],pool:[2;32],request:GenesisRequest{
+            device:[3;16],binding:[4;32],key_epoch:1,layout:Layout::Pairs,physical_blocks:64},
+            guarantee:64,floor:0};
+        let old=RootPin{device:[3;16],binding:[4;32],key_epoch:1,generation:7,digest:[5;32]};
+        let next=RootPin{generation:8,digest:[6;32],..old};
+        let foreign=RootPin{digest:[11;32],..next};
+        let intent=Progress::initial(Intent{transaction:[8;32],kernel:[9;32],receipt:[10;32],
+            authorization:[12;32],predecessor:old});
+        let published=intent.observe(Recovery::RestoreKernel{root:next}).unwrap();
+        let initial=[7;32];
+        assert_eq!(intent.observe(Recovery::RootNotPublished).unwrap(),intent);
+        assert!(published.observe(Recovery::RootNotPublished).is_err());
+        assert!(published.observe(Recovery::OldPairVerified{root:foreign}).is_err());
+        let pair=published.observe(Recovery::OldPairVerified{root:next}).unwrap();
+        assert_eq!(pair.stage,Stage::PairVerified);
+        assert!(pair.observe(Recovery::FinishJournal{root:next}).is_err());
+        for cut in [0,1,2]{
+            let mut nv=Nv{value:initial,cut:0};let mut disk=MemBlockDevice::new(2);
+            let first=intent.checkpoint(config).unwrap();
+            let second=published.checkpoint(config).unwrap();
+            {
+                let mut slots=nv_checkpoint::BlockSlots::new(&mut disk).unwrap();
+                let mut j=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::OtaCoordinator,[21;32]).unwrap();
+                j.initialize(initial,&first).unwrap();
+            }
+            nv.cut=cut;
+            {
+                let mut slots=nv_checkpoint::BlockSlots::new(&mut disk).unwrap();
+                let mut j=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::OtaCoordinator,[21;32]).unwrap();
+                assert_eq!(j.compare_exchange(&first,&second).is_ok(),cut==0);
+            }
+            nv.cut=0;
+            let mut slots=nv_checkpoint::BlockSlots::new(&mut disk).unwrap();
+            let mut j=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::OtaCoordinator,[21;32]).unwrap();
+            let current=j.current().unwrap();
+            let recovered=Progress::decode(config,&current).unwrap();
+            assert_eq!(recovered,if cut==1{intent}else{published});
+            // After reopening, the exact observed complete pair can
+            // monotonically advance even if the previous CAS was torn.
+            let final_progress=recovered.observe(Recovery::OldPairVerified{root:next}).unwrap();
+            let final_checkpoint=final_progress.checkpoint(config).unwrap();
+            j.compare_exchange(&current,&final_checkpoint).unwrap();
+            assert_eq!(Progress::decode(config,&j.current().unwrap()).unwrap(),final_progress);
+        }
+    }
+}
