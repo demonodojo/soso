@@ -1994,6 +1994,134 @@ mod tests {
         assert_eq!(ua.current().unwrap(),old);
     }
 
+    fn large_stream_fixture(id:u8,layout:Layout)->(MemBlockDevice,DataKey,FreshAuthority){
+        let blocks=match layout{Layout::Pairs=>402,Layout::Packed=>422};
+        let request=GenesisRequest{device:[id;16],binding:[id+16;32],key_epoch:1,
+            layout,physical_blocks:blocks};
+        let mut device=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,512,root_permissions()).unwrap();
+        (device,key,authority)
+    }
+
+    #[test]
+    fn catalog_overlay_stream_large_file_preserves_sparse_holes_and_atomic_patch(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(28,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(29,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let data=alloc::vec![0x37u8;70*BLOCK_SIZE+17];
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"large",root_permissions(),1,&data,512,0).unwrap();
+        }
+        let far=(1u64<<30)+3;
+        {
+            let mut us=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let mut uv=ReadView::open(&mut us,&mut ua,&uk,id,1,512).unwrap();
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.overlay_write_at(&mut la,&lk,&mut uv,id,1,"/large",far,b"L",2,512,0).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        let old=ua.current().unwrap();
+        let before=upper.clone();
+        let patch=(1u64<<31)+BLOCK_SIZE as u64-1;
+        let ino;
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                // Exact allocation preflight must reject without writes.
+                assert!(s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,1,"/large",patch,
+                    b"XY",3,512,400).is_err());
+            }
+            assert_eq!(upper.data(),before.data());
+            assert_eq!(ua.current().unwrap(),old);
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let (new,pin)=s.overlay_copy_up_at(&mut ua,&uk,&mut lv,id,1,"/large",patch,
+                    b"XY",3,512,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+                ino=new;
+            }
+        }
+        assert_eq!(lower.data(),lower_before.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let g=s.verify_current(&uk,512).unwrap();
+        assert_eq!(g.references().values().filter(|c|c.kind==block::Kind::Data && c.owner==ino).count(),74);
+        let mut out=[9u8;8];
+        for offset in [0,64*BLOCK_SIZE as u64,70*BLOCK_SIZE as u64+9]{
+            assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,offset,&mut out).unwrap(),8);
+            assert_eq!(out,[0x37;8]);
+        }
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,70*BLOCK_SIZE as u64+16,&mut out).unwrap(),8);
+        assert_eq!(out,[0x37,0,0,0,0,0,0,0]);
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,far-3,&mut out).unwrap(),8);
+        assert_eq!(out,[0,0,0,b'L',0,0,0,0]);
+        assert_eq!(s.read_catalog_file(&mut ua,&g,&uk,ino,patch-2,&mut out).unwrap(),4);
+        assert_eq!(out,[0,0,b'X',b'Y',0,0,0,0]);
+    }
+
+    struct StreamRevoker<'a>{
+        device:MemBlockDevice,
+        revoked:&'a core::cell::Cell<bool>,
+        writes:usize,
+    }
+    impl BlockDevice for StreamRevoker<'_>{
+        fn block_count(&self)->u64{self.device.block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{self.device.read_block(b,buf)}
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.device.write_block(b,buf)?;
+            self.writes+=1;
+            if self.writes==6{self.revoked.set(true);}
+            Ok(())
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+    }
+
+    #[test]
+    fn catalog_overlay_stream_revocation_after_staging_never_publishes_partial_file(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (upper,uk,mut ua)=large_stream_fixture(30,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(31,Layout::Packed);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"large",root_permissions(),1,
+                &alloc::vec![7u8;70*BLOCK_SIZE],512,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let lower_before=lower.clone();
+        let lower_pin=la.current().unwrap();
+        let revoked=core::cell::Cell::new(false);
+        let mut la=Revocable{inner:la,revoked:&revoked};
+        let mut upper=StreamRevoker{device:upper,revoked:&revoked,writes:0};
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,1,"/large",Some("/new"),
+                None,2,512,0).is_err());
+        }
+        assert!(revoked.get());
+        assert_eq!(upper.writes,6);
+        assert_eq!(ua.current().unwrap(),old);
+        assert_eq!(lower.data(),lower_before.data());
+        revoked.set(false);
+        assert_eq!(la.current().unwrap(),lower_pin);
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut view=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+        assert_eq!(view.stat("/new"),Err(ViewError::NotFound));
+        assert_eq!(view.stat("/large"),Err(ViewError::NotFound));
+        assert!(view.list("/",0).unwrap().is_empty());
+    }
+
     #[test]
     fn catalog_overlay_nested_copy_up_and_sparse_partial_writes_keep_unaffected_extents(){
         use super::read_view::{ReadView,ViewError};
