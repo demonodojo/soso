@@ -15,6 +15,8 @@ const ENTRY:usize=88;
 /// Compatibility limit of the original inline checkpoint, not a pool limit.
 pub const INLINE_MAX_VOLUMES:usize=(nv_checkpoint::MAX_PAYLOAD-HEADER)/ENTRY;
 mod external;
+mod arena;
+pub use arena::{RegistryArena,RegistryLocation,ArenaLease,ArenaStore};
 pub use external::{RegistrySlots,BlockRegistry,registry_blocks_for_entries};
 
 fn encoded_len(count:usize)->Result<usize,Error>{

@@ -6,6 +6,8 @@ use super::*;
 use block_dev::BLOCK_SIZE;
 const MAGIC:&[u8;8]=b"SOSOCR02";
 const DESCRIPTOR_BYTES:usize=96;
+const LOCATED_MAGIC:&[u8;8]=b"SOSOCR03";
+const LOCATED_BYTES:usize=136;
 
 /// Trusted storage adapter for a physically separate reserved region.
 /// Both slots, the index and the pool must share an exclusive lease.
@@ -14,6 +16,9 @@ const DESCRIPTOR_BYTES:usize=96;
 pub trait RegistrySlots{
     fn binding(&self)->[u8;32];
     fn slot_blocks(&self)->u64;
+    /// Optional physical locator bound by the NV checkpoint. Legacy
+    /// independently provisioned adapters keep their original format.
+    fn location(&self)->Option<RegistryLocation>{None}
     fn read(&mut self,slot:u8,len:usize)->Result<Vec<u8>,Error>;
     fn write(&mut self,slot:u8,bytes:&[u8])->Result<(),Error>;
     fn flush(&mut self)->Result<(),Error>;
@@ -94,15 +99,42 @@ fn descriptor(store:&dyn RegistrySlots,revision:u64,bytes:&[u8])->Result<Vec<u8>
     if bytes.len()<HEADER || bytes.len()>capacity_bytes(store)?{
         return Err(Error::InvalidContext);
     }
+    let location=store.location();
+    if let Some(loc)=location{
+        if loc.binding()!=store.binding() || loc.blocks()/2!=store.slot_blocks(){
+            return Err(Error::InvalidContext);
+        }
+    }
     let mut out=Vec::new();
-    out.try_reserve_exact(DESCRIPTOR_BYTES).map_err(|_|Error::InvalidContext)?;
-    out.extend_from_slice(MAGIC);
+    out.try_reserve_exact(if location.is_some(){LOCATED_BYTES}else{DESCRIPTOR_BYTES})
+        .map_err(|_|Error::InvalidContext)?;
+    out.extend_from_slice(if location.is_some(){LOCATED_MAGIC}else{MAGIC});
     out.extend_from_slice(&revision.to_le_bytes());
     out.extend_from_slice(&u64::try_from(bytes.len()).map_err(|_|Error::InvalidContext)?.to_le_bytes());
     out.extend_from_slice(&store.slot_blocks().to_le_bytes());
     out.extend_from_slice(&store.binding());
     out.extend_from_slice(&digest(bytes));
+    if let Some(loc)=location{
+        out.extend_from_slice(&loc.arena_binding());
+        out.extend_from_slice(&loc.start().to_le_bytes());
+    }
     Ok(out)
+}
+
+/// Called only on a checkpoint recovered from the independent journal,
+/// never on a locator read from the registry medium.
+pub(super) fn located_region(arena:RegistryArena,checkpoint:&Checkpoint)->Result<RegistryLocation,Error>{
+    let p=&checkpoint.payload;
+    if p.len()!=LOCATED_BYTES || &p[..8]!=LOCATED_MAGIC ||
+        u64::from_le_bytes(p[8..16].try_into().unwrap())!=checkpoint.revision ||
+        p[96..128]!=arena.binding(){return Err(Error::Authentication);}
+    let blocks=u64::from_le_bytes(p[24..32].try_into().unwrap())
+        .checked_mul(2).ok_or(Error::Authentication)?;
+    let loc=arena.region(u64::from_le_bytes(p[128..136].try_into().unwrap()),blocks)?;
+    let len=u64::from_le_bytes(p[16..24].try_into().unwrap());
+    if p[32..64]!=loc.binding() || len<HEADER as u64 ||
+        len.div_ceil(BLOCK_SIZE as u64)>blocks/2{return Err(Error::Authentication);}
+    Ok(loc)
 }
 
 pub(super) fn stage(store:&mut dyn RegistrySlots,revision:u64,bytes:&[u8])->Result<Vec<u8>,Error>{
@@ -119,10 +151,18 @@ pub(super) fn stage(store:&mut dyn RegistrySlots,revision:u64,bytes:&[u8])->Resu
 
 pub(super) fn recover(store:&mut dyn RegistrySlots,checkpoint:&Checkpoint)->Result<Vec<u8>,Error>{
     let p=&checkpoint.payload;
-    if p.len()!=DESCRIPTOR_BYTES || &p[..8]!=MAGIC ||
+    let location=store.location();
+    let (size,magic)=if location.is_some(){(LOCATED_BYTES,LOCATED_MAGIC)}else{(DESCRIPTOR_BYTES,MAGIC)};
+    if p.len()!=size || &p[..8]!=magic ||
         u64::from_le_bytes(p[8..16].try_into().unwrap())!=checkpoint.revision ||
         u64::from_le_bytes(p[24..32].try_into().unwrap())!=store.slot_blocks() ||
         p[32..64]!=store.binding(){return Err(Error::Authentication);}
+    if let Some(loc)=location{
+        if p[96..128]!=loc.arena_binding() ||
+            u64::from_le_bytes(p[128..136].try_into().unwrap())!=loc.start(){
+            return Err(Error::Authentication);
+        }
+    }
     let len=usize::try_from(u64::from_le_bytes(p[16..24].try_into().unwrap()))
         .map_err(|_|Error::InvalidEnvelope)?;
     if len<HEADER || len>capacity_bytes(store)?{return Err(Error::InvalidEnvelope);}
