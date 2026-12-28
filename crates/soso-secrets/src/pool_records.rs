@@ -303,12 +303,15 @@ mod tests{
         use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation,SelectedMount,retention::Retention}},
             block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
         use sosofs::layout::InodePermissions;
-        struct RawRoot{request:GenesisRequest,pin:Option<RootPin>}
+        struct RawRoot{request:GenesisRequest,pin:Option<RootPin>,fail:u8}
         impl RootAuthority for RawRoot{
             fn current(&mut self)->Result<RootPin,Error>{self.pin.ok_or(Error::Authentication)}
             fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
                 if self.pin!=Some(old) || old.generation.checked_add(1)!=Some(next.generation){return Err(Error::Authentication);}
-                self.pin=Some(next);Ok(())
+                if self.fail==1{return Err(Error::Authentication);}
+                self.pin=Some(next);
+                if self.fail==2{return Err(Error::Authentication);}
+                Ok(())
             }
             fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
         }
@@ -327,7 +330,7 @@ mod tests{
             let key=DataKey::generate(request.device,request.binding,1).unwrap();
             let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
             let mut source=MemBlockDevice::new(64);
-            let mut root=RawRoot{request,pin:None};
+            let mut root=RawRoot{request,pin:None,fail:0};
             encrypted_storage::provision_empty_catalog(&mut source,&mut root,&key,request,64,permissions).unwrap();
             let original_inode={
                 let mut s=Storage::attach_current(&mut source,&mut root).unwrap();
@@ -457,6 +460,53 @@ mod tests{
                 assert_eq!(&out,b"encrypted");
             }
             assert_eq!(root.current().unwrap(),advanced);
+            let authorized=retained.restore_commitment(config,advanced).unwrap();
+            let before_wrong=pool.snapshot().unwrap();
+            let mut wrong=authorized;wrong[0]^=1;
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                assert!(retention.restore(&mut reloc,&mut pool,&mut root,&key,advanced,wrong).is_err());
+            }
+            assert_eq!(root.current().unwrap(),advanced);
+            assert_eq!(pool.snapshot().unwrap(),before_wrong);
+            // Rejecting authorization fences both selectors; reopen
+            // from the independently authenticated journals.
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            root.fail=cut;
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                assert_eq!(retention.restore(&mut reloc,&mut pool,&mut root,&key,advanced,authorized).is_ok(),cut==0);
+            }
+            root.fail=0;
+            let current=root.current().unwrap();
+            assert_eq!(current.generation,advanced.generation+u64::from(cut!=1));
+            if cut==1{assert_eq!(current,advanced);}
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            {
+                let (mut dev,mut live)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut s=Storage::attach_current(&mut dev,&mut live).unwrap();
+                let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut live,&key,id,1,64).unwrap();
+                let mut out=[0;9];
+                let expected:&[u8]=if cut==1{b"new data"}else{b"encrypted"};
+                assert_eq!(view.read("/original",0,&mut out).unwrap(),expected.len());
+                assert_eq!(&out[..expected.len()],expected);
+            }
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                assert_eq!(retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap(),retained);
+            }
             assert_eq!(source.data(),source_bytes.as_slice());
         }
     }
