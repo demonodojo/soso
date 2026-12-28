@@ -513,8 +513,12 @@ pub struct Manifiesto {
 
 /// Validate exactly the literal fields accepted by the experimental kernel.
 pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
-    let fields:Vec<&str>=spec.split('|').collect();
-    if fields.len()<3 || fields.len()>10 || mounts.len()>=63 ||
+    let mut fields=Vec::new();
+    for field in spec.split('|'){
+        fields.try_reserve(1).map_err(|_|String::from("sin memoria para montaje v12"))?;
+        fields.push(field);
+    }
+    if fields.len()<3 ||
         fields.iter().any(|p|!p.starts_with('/') || *p=="/" || p.len()>4096 ||
             p[1..].split('/').any(|c|c.is_empty() || c=="." || c==".." || c.len()>255 ||
                 c.contains(['\0','\r','\n','\t']))) {
@@ -529,7 +533,11 @@ pub fn agregar_v12_mount(mounts:&mut Vec<String>,spec:&str)->Result<(),String> {
     if mounts.iter().any(|m|m.split('|').next()==Some(fields[0])) {
         return Err("destino v12 repetido".into());
     }
-    mounts.push(spec.into());
+    let mut owned=String::new();
+    owned.try_reserve_exact(spec.len()).map_err(|_|String::from("sin memoria para montaje v12"))?;
+    owned.push_str(spec);
+    mounts.try_reserve(1).map_err(|_|String::from("sin memoria para montaje v12"))?;
+    mounts.push(owned);
     Ok(())
 }
 fn validar_v12_mounts(mounts:&[String],layers:&[String],quota:u64,volumes:&[(String,String)],binds:&[(String,String,bool)])->Result<(),String> {
