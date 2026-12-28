@@ -15,7 +15,7 @@ pub const MAX_MOUNTS:usize=63;
 pub mod namespace;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ViewError{Denied,InvalidPath,NotFound,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
+pub enum ViewError{Denied,InvalidPath,NotFound,Whiteout,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
 impl From<Error> for ViewError{
     fn from(e:Error)->Self{Self::Storage(e)}
 }
@@ -62,7 +62,11 @@ impl<D:BlockDevice> Storage<'_,D>{
                 Node::Leaf(items)=>{
                     for item in items{
                         if item.key<lower || item.key>upper{continue;}
-                        let Value::Dirent{child,name}=item.value else{return Err(Error::InvalidEnvelope.into());};
+                        let (child,name)=match item.value{
+                            Value::Dirent{child,name}=>(child,name),
+                            Value::Whiteout{name}=>(0,name),
+                            _=>return Err(Error::InvalidEnvelope.into()),
+                        };
                         if !visit(child,&name)?{return Ok(());}
                     }
                 },
@@ -175,6 +179,7 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
                 Ok(true)
             })?;
             ino=found.ok_or(ViewError::NotFound)?;
+            if ino==0{return Err(ViewError::Whiteout);}
             stat=self.inode(ino)?;
             // No implicit traversal outside the scope through symlinks.
             if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
@@ -220,6 +225,13 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     /// Return names only, bounded by the caller's limit and a fixed
     /// ceiling. Never return partial listing after an authentication error.
     pub fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
+        let entries=self.directory_entries(path,limit)?;
+        Ok(entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect())
+    }
+
+    // Negative entries are not visible names. Only the private layer
+    // resolver may inspect them; account for them in the work limit.
+    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{
         let result=(||{
             if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
             let (ino,stat)=self.resolve(path)?;
@@ -228,14 +240,14 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
                 return Err(ViewError::Denied);
             }
             let mut names=Vec::new();
-            self.storage.visit_dirents(&self.graph,self.key,ino,|_,name|{
+            self.storage.visit_dirents(&self.graph,self.key,ino,|child,name|{
                 if names.len()==limit{return Err(ViewError::Limit);}
                 let name=core::str::from_utf8(name).map_err(|_|Error::InvalidEnvelope)?;
                 names.try_reserve(1).map_err(|_|ViewError::Limit)?;
-                names.push(String::from(name));
+                names.push((String::from(name),child==0));
                 Ok(true)
             })?;
-            names.sort_unstable();
+            names.sort_unstable_by(|a,b|a.0.cmp(&b.0));
             Ok(names)
         })();
         self.finish(result)
