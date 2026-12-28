@@ -11,6 +11,19 @@ impl<T> SparseSlots<T>{
     pub(super) fn new()->Self{Self{slots:Vec::new()}}
     fn index(&self,fd:usize)->Result<usize,usize>{self.slots.binary_search_by_key(&fd,|s|s.fd)}
     pub(super) fn len(&self)->usize{self.slots.len()}
+    pub(super) fn capacity(&self)->usize{self.slots.capacity()}
+    pub(super) fn allocated_bytes(&self)->usize{
+        self.slots.capacity().saturating_mul(Self::slot_size())
+    }
+    /// Exact growth for a memory-capped container. No geometric over-
+    /// allocation can consume another task's remaining page budget.
+    pub(super) fn reserve_bounded(&mut self,count:usize,maximum:usize)->Result<(),i64>{
+        let required=self.slots.len().checked_add(count).ok_or(-abi::ENOMEM)?;
+        if required<=self.slots.capacity(){return Ok(());}
+        if required>maximum{return Err(-abi::ENOMEM);}
+        if maximum==usize::MAX{return self.reserve(count);}
+        self.slots.try_reserve_exact(count).map_err(|_|-abi::ENOMEM)
+    }
     pub(super) fn count_below(&self,limit:usize)->usize{self.slots.partition_point(|s|s.fd<limit)}
     pub(super) const fn slot_size()->usize{core::mem::size_of::<Slot<T>>()}
     pub(super) fn get_mut(&mut self,fd:usize)->Option<&mut T>{

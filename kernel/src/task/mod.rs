@@ -298,6 +298,9 @@ pub struct TablaFdsDentro(
     // Legacy mutable Option access may leave an empty slot. Track only
     // potentially vacant slots; clean tables need no linear pruning.
     core::cell::Cell<FdVacancies>,
+    // Maximum backing slots for the current PROCS-locked admission.
+    // usize::MAX means no configured container memory limit.
+    core::cell::Cell<usize>,
 );
 
 #[derive(Clone,Copy)]
@@ -322,7 +325,8 @@ impl TablaFds {
         Self(alloc::sync::Arc::new(TablaFdsDentro(
             core::cell::UnsafeCell::new(sparse_fds::SparseSlots::new()),
             core::cell::Cell::new(Self::default_limits()),
-            core::cell::Cell::new(FdVacancies::Clean))))
+            core::cell::Cell::new(FdVacancies::Clean),
+            core::cell::Cell::new(usize::MAX))))
     }
     fn slots(&self)->&sparse_fds::SparseSlots<Option<Fd>>{
         // SAFETY: PROCS serializes all access to a shared table.
@@ -365,6 +369,22 @@ impl TablaFds {
             FdVacancies::Many=>self.iter().filter(|v|v.is_some()).count(),
         }
     }
+    /// Charge the allocated backing Vec, not just live descriptor count.
+    /// A shared table is charged once; retained capacity stays charged.
+    fn storage_pages(&self)->u64{
+        u64::try_from(self.slots().allocated_bytes().div_ceil(4096)).unwrap_or(u64::MAX)
+    }
+    fn set_memory_room(&self,pages:u64){
+        if pages==u64::MAX{self.0.3.set(usize::MAX);return;}
+        let total=self.storage_pages().saturating_add(pages);
+        let bytes=usize::try_from(total.saturating_mul(4096)).unwrap_or(usize::MAX);
+        let max=bytes/sparse_fds::SparseSlots::<Option<Fd>>::slot_size().max(1);
+        self.0.3.set(max.max(self.slots().capacity()));
+    }
+    fn reserve_memory(&mut self,count:usize)->Result<(),i64>{
+        let maximum=self.0.3.get();
+        self.slots_mut().reserve_bounded(count,maximum)
+    }
     pub(super) fn limits(&self)->(usize,usize){self.0.1.get()}
     pub(super) fn limit(&self)->usize{self.limits().0}
     pub(super) fn set_limits(&self,soft:usize,hard:usize)->Result<(),i64>{
@@ -401,7 +421,7 @@ impl TablaFds {
     fn reserve_storage(&mut self,fd:usize)->Result<(),i64>{
         if fd>=FD_NUMBER_BOUND{return Err(-soso_abi::EMFILE);}
         self.prune();
-        if self.get(fd).is_none(){self.slots_mut().reserve(1)?;}
+        if self.get(fd).is_none(){self.reserve_memory(1)?;}
         Ok(())
     }
     pub(super) fn reserve_slot(&mut self,fd:usize)->Result<(),i64>{
@@ -411,7 +431,7 @@ impl TablaFds {
     pub(super) fn reserve_free(&mut self,count:usize)->Result<(),i64>{
         if count>self.available(){return Err(-soso_abi::EMFILE);}
         self.prune();
-        self.slots_mut().reserve(count)
+        self.reserve_memory(count)
     }
     /// Only call after reserving under PROCS or replacing an existing
     /// entry. No allocation can take place here; reset slot CLOEXEC.
@@ -422,10 +442,12 @@ impl TablaFds {
             Err(_)=>panic!("descriptor installed without reservation"),
         }
     }
-    fn fork_empty(&self)->Result<Self,i64>{
+    fn fork_empty(&self,available_pages:u64)->Result<Self,i64>{
         let mut child=Self::nueva(Vec::new());
         child.0.1.set(self.limits());
-        child.slots_mut().reserve(self.len())?;
+        child.set_memory_room(available_pages);
+        child.reserve_memory(self.len())?;
+        if child.storage_pages()>available_pages{return Err(-soso_abi::ENOMEM);}
         Ok(child)
     }
     pub(super) fn legacy_cloexec(&self,index:usize)->bool{
@@ -1467,8 +1489,10 @@ pub fn tcsetpgrp(pgid_vista: u64) -> Result<(), i64> {
 pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> R {
     let pid = current_pid();
     let mut procs = PROCS.lock();
-    let p = procs.iter_mut().find(|p| p.pid == pid).expect("sin proceso actual");
-    f(p)
+    let i=procs.iter().position(|p|p.pid==pid).expect("sin proceso actual");
+    let available=memoria_disponible(&procs,procs[i].contenedor,procs[i].mem_tope_paginas,None);
+    procs[i].fds.set_memory_room(available);
+    f(&mut procs[i])
 }
 
 // ---- vista de PIDs y topes del contenedor (socker C1) ----
@@ -1736,6 +1760,9 @@ fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<
     let mut used = shm::reserved_pages(cont);
     for (i, p) in procs.iter().enumerate() {
         if p.contenedor != cont { continue; }
+        if !procs[..i].iter().any(|q|q.contenedor==cont && q.fds.id()==p.fds.id()){
+            used=used.saturating_add(p.fds.storage_pages());
+        }
         let Some(space) = p.space.as_ref() else { continue; };
         let id = space.id();
         if Some(id) == excluir || procs[..i].iter().any(|q| q.contenedor == cont
@@ -1750,6 +1777,7 @@ pub(crate) fn with_current_memoria<R>(f: impl FnOnce(&mut Process, u64) -> R) ->
     let mut procs = PROCS.lock();
     let i = procs.iter().position(|p| p.pid == pid).expect("sin proceso actual");
     let available = memoria_disponible(&procs, procs[i].contenedor, procs[i].mem_tope_paginas, None);
+    procs[i].fds.set_memory_room(available);
     f(&mut procs[i], available)
 }
 
@@ -3085,7 +3113,10 @@ pub fn spawn_console_io_cwd(
         // A spawn cannot escape the parent's resource policy.
         fds.0.1.set(parent.fds.limits());
     }
+    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.paginas());
+    fds.set_memory_room(if mem_tope==0{u64::MAX}else{fd_pages});
     fds.reserve_free(stdio_fds.slot_count())?;
+    if mem_tope!=0 && fds.storage_pages()>fd_pages{return Err(-abi::ENOMEM);}
     stdio_fds.reissue_v12(source,target,child_credentials)?;
     if let Some(candidate)=prepared_overlay.take() {
         // No fallible work after publication: PROCS remains held until
@@ -4045,6 +4076,8 @@ extern "C" fn schedule_inner() -> ! {
                 }
                 if accept {
                     // Do not dequeue a child if it cannot be installed.
+                    let available=memoria_disponible(&procs,procs[i].contenedor,procs[i].mem_tope_paginas,None);
+                    procs[i].fds.set_memory_room(available);
                     if procs[i].fds.reserve_free(1).is_err() {
                         procs[i].ctx.rax = (-soso_abi::EMFILE) as u64;
                         procs[i].state = State::Runnable;
@@ -4981,7 +5014,8 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     // Reserve a new table identity before issuing any delegated lease.
     // First admit every distinct v12 open description, then clone legacy
     // pipe references. On error all newly issued leases are dropped.
-    let mut fds=p.fds.fork_empty()?;
+    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.paginas())};
+    let mut fds=p.fds.fork_empty(fd_pages)?;
     let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
         epoch: parent_space.id(), namespace: p.contenedor };
     let target = sosofs::permissions::DescriptorOwner { process: fds.id(),
@@ -5106,7 +5140,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
             return Err("fd quota invalidated an existing descriptor");
         }
         if table.set_limits(320,hard+1).is_ok(){return Err("fd hard limit escalation");}
-        let mut child=table.fork_empty().map_err(|_|"fd fork reserve")?;
+        let mut child=table.fork_empty(u64::MAX).map_err(|_|"fd fork reserve")?;
         if child.limits()!=table.limits() || child.len()!=0 || child.id()==table.id(){
             return Err("fd fork quota or identity lost");
         }
