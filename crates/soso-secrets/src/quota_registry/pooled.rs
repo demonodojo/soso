@@ -50,6 +50,33 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
             &Self::auth(signed)?)?;
         Ok(())
     }
+    /// One-way migration of an authenticated arena selection, requiring
+    /// a fresh hybrid signature over the identical entries at revision+1.
+    /// No policy change is bundled with relocation. Source is read-only
+    /// and must remain reserved until independent NV recovery succeeds.
+    pub fn migrate_arena<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        geometry:soso_storage_pool::device::Geometry,arena:RegistryArena,source:&mut dyn RegistrySlots,
+        expected_revision:u64,signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
+        let map=pool.snapshot().map_err(|_|Error::Authentication)?;
+        if map.start!=geometry.data_start() || map.blocks!=geometry.data_blocks(){
+            return Err(Error::InvalidContext);
+        }
+        let old=self.records.legacy_checkpoint()?;
+        if old.revision!=expected_revision || arena.quota_volume()!=Some(self.volume){
+            return Err(Error::Authentication);
+        }
+        let selected=super::decode(arena,&old,&self.verify)?;
+        let loc=selected.location();let region=geometry.region();
+        if loc.start()<region.end && region.start<loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?{
+            return Err(Error::InvalidContext);
+        }
+        let current=super::read(&selected,source)?;
+        let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+        let bytes=next.encode().map_err(|_|Error::InvalidContext)?;
+        self.validate(revision,&bytes,signed)?;
+        if current.entries()!=next.entries(){return Err(Error::Authentication);}
+        Ok(self.records.migrate(pool,&old,&bytes,&Self::auth(signed)?)?.revision)
+    }
     pub fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
         ->Result<(u64,SharedVolumePolicy),Error>{
         let (s,p)=self.current(pool)?;Ok((s.revision,p))

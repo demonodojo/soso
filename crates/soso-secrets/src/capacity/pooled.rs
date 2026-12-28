@@ -51,6 +51,27 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         self.records.initialize(pool,initial,authorized,&registry.encode()?,&[])?;
         Ok(())
     }
+    /// Explicit one-way migration of the selected arena record. Preserve
+    /// every reservation and advance the existing independent NV exactly
+    /// once. The trusted administrator retains the arena until recovery.
+    pub fn migrate_arena<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        arena:RegistryArena,source:&mut dyn RegistrySlots,expected_revision:u64)
+        ->Result<u64,Error>{
+        self.check_geometry(pool)?;
+        let old=self.records.legacy_checkpoint()?;
+        if old.revision!=expected_revision{return Err(Error::Authentication);}
+        let loc=external::located_region(arena,&old)?;
+        let region=self.geometry.region();
+        if loc.pool()!=self.reservations || loc.quota_volume().is_some() ||
+            source.location()!=Some(loc) || (loc.start()<region.end &&
+                region.start<loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?){
+            return Err(Error::Authentication);
+        }
+        let bytes=external::recover(source,&old)?;
+        let registry=Registry::decode(self.reservations,&bytes)?;
+        let next=self.records.migrate(pool,&old,&registry.encode()?,&[])?;
+        Ok(next.revision)
+    }
     pub fn recover<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>)
         ->Result<(u64,Registry),Error>{
         let (s,r)=self.current(pool)?;Ok((s.revision,r))

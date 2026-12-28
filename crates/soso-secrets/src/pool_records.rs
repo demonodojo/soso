@@ -78,6 +78,35 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
             pool==[0;32] || journal.binding()==pool{return Err(Error::InvalidContext);}
         Ok(Self{journal,pool,fenced:false})
     }
+    /// Explicit migration only. A pooled selection is never treated as
+    /// legacy, and a missing/corrupt checkpoint is never treated as unused.
+    pub(crate) fn legacy_checkpoint(&mut self)->Result<Checkpoint,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let c=self.journal.current()?;
+        if c.payload.starts_with(MAGIC){return Err(Error::Authentication);}
+        Ok(c)
+    }
+    /// The typed caller has authenticated and decoded the legacy source
+    /// and validated the exact successor. Keep the old arena untouched.
+    /// On any ambiguous failure discard both sessions and recover NV.
+    pub(crate) fn migrate<D:DataIo,A:MapAuthority>(&mut self,pool:&mut AuthenticatedSession<D,A>,
+        old:&Checkpoint,bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.legacy_checkpoint()?!=*old{return Err(Error::Authentication);}
+            let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            // No pooled selection exists for this owner in the current NV.
+            // Thus abandoned prior migration allocations may be reclaimed.
+            pool.reclaim_registries(self.journal.binding(),None).map_err(|_|Error::Authentication)?;
+            let next=self.stage(pool,revision,bytes,auth)?;
+            self.journal.compare_exchange(old,&next.checkpoint()?)?;
+            let (confirmed,actual)=self.recover_inner(pool)?;
+            if confirmed!=next || actual!=bytes{return Err(Error::Authentication);}
+            Ok(next)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
     pub(crate) fn genesis_digest(&self,bytes:&[u8],auth:&[u8])->[u8;32]{
         genesis_digest(self.journal.domain(),self.pool,self.journal.binding(),bytes,auth)
     }
