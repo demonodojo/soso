@@ -4,7 +4,7 @@
 //! the lower is borrowed read-only for the complete exclusive lease.
 //! No syscall, multi-writer, recursive directory copy-up or cross-mount rename.
 use super::*;
-use crate::encrypted_storage::read_view::{ReadView,ViewError,MAX_PATH_BYTES,MAX_COMPONENTS,MAX_READ_BYTES};
+use crate::encrypted_storage::read_view::{ReadView,ViewError,MAX_PATH_BYTES};
 use sosofs::permissions::{self,Access,Identity};
 use alloc::string::String;
 
@@ -26,10 +26,7 @@ fn parent<'a>(items:&[Item],scope:u64,path:&'a str,id:Identity<'_>)
     }
     let mut parts=path[1..].split('/').peekable();
     let mut ino=scope;
-    let mut count=0;
     while let Some(name)=parts.next(){
-        count+=1;
-        if count>MAX_COMPONENTS{return Err(Error::InvalidContext);}
         check_name(name)?;
         let (kind,p)=metadata(items,ino)?;
         if kind!=layout::FT_DIR || !permissions::permits(id,p,Access::SEARCH){
@@ -80,10 +77,7 @@ fn materialize_parent<'a,D:BlockDevice,A:RootAuthority>(
     let mut ino=scope;
     let mut prefix=String::new();
     let mut lower_visible=true;
-    let mut count=0;
     while let Some(name)=parts.next(){
-        count+=1;
-        if count>MAX_COMPONENTS{return Err(Error::InvalidContext);}
         check_name(name)?;
         let (kind,p)=metadata(items,ino)?;
         if kind!=layout::FT_DIR || !permissions::permits(id,p,Access::SEARCH){
@@ -265,7 +259,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                     if victim.is_none() && !permissions::permits_remove(identity,p,stat.permissions){
                         return Err(Error::Authentication);
                     }
-                    for name in lower.list(path,crate::encrypted_storage::read_view::MAX_DIR_ENTRIES).map_err(map_view)?{
+                    for name in lower.copy_child_names(path,hidden.len()).map_err(map_view)?{
                         if !hidden.contains(name.as_bytes()){return Err(Error::InvalidContext);}
                     }
                 },
@@ -303,7 +297,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         ->Result<(u64,RootPin),Error>
     {
         let result=(||{
-            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
@@ -348,8 +341,8 @@ impl<D:BlockDevice> Storage<'_,D>{
     }
 
     /// Copy a lower file and patch a byte range in the same upper CAS.
-    /// Source and result may be large or sparse; only the patch is
-    /// bounded to 256 KiB. Data is authenticated and copied one block at a time.
+    /// Source, result and patch are limited by the physical transaction
+    /// budget; data is authenticated and copied one block at a time.
     pub fn overlay_copy_up_at<LD:BlockDevice,LA:RootAuthority>(
         &mut self,authority:&mut impl RootAuthority,key:&DataKey,
         lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
@@ -380,8 +373,6 @@ impl<D:BlockDevice> Storage<'_,D>{
             let stat=lower.stat(source).map_err(map_view)?;
             if stat.file_type!=layout::FT_FILE || stat.permissions.mode & !0o777!=0
                 || !permissions::permits(identity,stat.permissions,Access::READ)
-                || replacement.is_some_and(|b|b.len()>MAX_READ_BYTES)
-                || patch.is_some_and(|(_,b)|b.len()>MAX_READ_BYTES)
             {return Err(Error::Authentication);}
             if (replacement.is_some() || patch.is_some()) && !permissions::permits(identity,stat.permissions,Access::WRITE){
                 return Err(Error::Authentication);
@@ -527,7 +518,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
-    /// Write a bounded byte range into an existing upper regular file.
+    /// Write a byte range into an existing upper regular file.
     /// Only touched extents are replaced; unrelated references survive.
     /// A gap beyond EOF remains sparse and reads as zero. No append
     /// race: the caller holds the complete exclusive volume lease.
@@ -538,7 +529,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         ->Result<RootPin,Error>
     {
         let result=(||{
-            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
             let end=offset.checked_add(content.len() as u64).ok_or(Error::InvalidContext)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
@@ -671,7 +661,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         ->Result<RootPin,Error>
     {
         let result=(||{
-            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
             let mut items=self.collect_catalog_items(&graph,key)?;
