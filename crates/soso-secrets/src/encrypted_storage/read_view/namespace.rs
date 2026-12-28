@@ -9,6 +9,13 @@ mod layers;
 pub use layers::Layers;
 pub mod handles;
 
+// Private anchors carry backend and layer identity, never user-provided
+// inode numbers. A merged directory cannot use a single-layer anchor.
+#[derive(Clone,Copy)]
+struct CatalogAnchor{layer:Option<usize>,ino:u64}
+#[derive(Clone,Copy)]
+struct NamespaceAnchor{mount:usize,catalog:CatalogAnchor}
+
 // Private object-safe adapter: only the verified ReadView can be
 // installed. Different devices and authorities need not share a type.
 trait Catalog {
@@ -22,19 +29,31 @@ trait Catalog {
     fn listable_directory(&mut self,path:&str)->Result<()>;
     fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>;
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>;
-    fn direct_anchor(&mut self,_path:&str,_dir:bool)->Result<Option<u64>>{Ok(None)}
-    fn direct_relative(&mut self,_ino:u64,_path:&str,_dir:bool)->Result<u64>{Err(ViewError::Denied)}
-    fn direct_stat(&mut self,_ino:u64)->Result<Stat>{Err(ViewError::Denied)}
-    fn direct_read(&mut self,_ino:u64,_offset:u64,out:&mut [u8])->Result<usize>{out.fill(0);Err(ViewError::Denied)}
-    fn direct_next(&mut self,_ino:u64,_after:Option<&str>)->Result<Option<(String,bool)>>{Err(ViewError::Denied)}
+    fn direct_anchor(&mut self,_path:&str,_dir:bool)->Result<Option<CatalogAnchor>>{Ok(None)}
+    fn direct_relative(&mut self,_anchor:CatalogAnchor,_path:&str,_dir:bool)->Result<CatalogAnchor>{Err(ViewError::Denied)}
+    fn direct_stat(&mut self,_anchor:CatalogAnchor)->Result<Stat>{Err(ViewError::Denied)}
+    fn direct_read(&mut self,_anchor:CatalogAnchor,_offset:u64,out:&mut [u8])->Result<usize>{out.fill(0);Err(ViewError::Denied)}
+    fn direct_next(&mut self,_anchor:CatalogAnchor,_after:Option<&str>)->Result<Option<(String,bool)>>{Err(ViewError::Denied)}
 }
 impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn check(&mut self)->Result<()>{ReadView::check(self)}
-    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<u64>>{ReadView::direct_anchor(self,path,dir)}
-    fn direct_relative(&mut self,ino:u64,path:&str,dir:bool)->Result<u64>{ReadView::direct_relative(self,ino,path,dir)}
-    fn direct_stat(&mut self,ino:u64)->Result<Stat>{ReadView::direct_stat(self,ino)}
-    fn direct_read(&mut self,ino:u64,offset:u64,out:&mut [u8])->Result<usize>{ReadView::direct_read(self,ino,offset,out)}
-    fn direct_next(&mut self,ino:u64,after:Option<&str>)->Result<Option<(String,bool)>>{ReadView::direct_next(self,ino,after)}
+    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<CatalogAnchor>>{
+        Ok(ReadView::direct_anchor(self,path,dir)?.map(|ino|CatalogAnchor{layer:None,ino}))
+    }
+    fn direct_relative(&mut self,anchor:CatalogAnchor,path:&str,dir:bool)->Result<CatalogAnchor>{
+        if anchor.layer.is_some(){return Err(ViewError::Denied);}
+        Ok(CatalogAnchor{layer:None,ino:ReadView::direct_relative(self,anchor.ino,path,dir)?})
+    }
+    fn direct_stat(&mut self,anchor:CatalogAnchor)->Result<Stat>{
+        if anchor.layer.is_some(){return Err(ViewError::Denied);}ReadView::direct_stat(self,anchor.ino)
+    }
+    fn direct_read(&mut self,anchor:CatalogAnchor,offset:u64,out:&mut [u8])->Result<usize>{
+        out.fill(0);if anchor.layer.is_some(){return Err(ViewError::Denied);}
+        ReadView::direct_read(self,anchor.ino,offset,out)
+    }
+    fn direct_next(&mut self,anchor:CatalogAnchor,after:Option<&str>)->Result<Option<(String,bool)>>{
+        if anchor.layer.is_some(){return Err(ViewError::Denied);}ReadView::direct_next(self,anchor.ino,after)
+    }
     fn identity(&self)->Identity<'_>{self.identity}
     fn pins(&self,out:&mut Vec<RootPin>){out.push(self.storage.active_pin);}
     fn searchable_directory(&mut self,path:&str)->Result<()>{ReadView::searchable_directory(self,path)}
@@ -197,22 +216,36 @@ impl<'a> Namespace<'a>{
         self.finish(result)
     }
 
-    // Only the descriptor table may hold these inode anchors; mount
-    // transitions and merged directories need a richer anchor first.
-    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<u64>>{
-        self.ready()?;
-        if self.mounts.len()!=1{return Ok(None);}
-        let result=self.mounts[0].catalog.direct_anchor(path,dir);
+    // Anchor within the selected mount. A directory with nested mounts
+    // must keep its namespace path so open_at cannot bypass a mount.
+    // The catalog may decline an anchor for a merged directory.
+    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<NamespaceAnchor>>{
+        let result=(||{
+            self.ready()?;
+            let (mount,len)=self.route(path)?;
+            if dir && self.mounts.iter().any(|m|m.destination!=path &&
+                relative(path,&m.destination).is_some()){
+                return Ok(None);
+            }
+            let suffix=if len==path.len(){"/"}else{&path[len..]};
+            Ok(self.mounts[mount].catalog.direct_anchor(suffix,dir)?
+                .map(|catalog|NamespaceAnchor{mount,catalog}))
+        })();
         self.finish(result)
     }
-    fn with_direct<T>(&mut self,f:impl FnOnce(&mut dyn Catalog)->Result<T>)->Result<T>{
+    fn with_direct<T>(&mut self,anchor:NamespaceAnchor,
+        f:impl FnOnce(&mut dyn Catalog,CatalogAnchor)->Result<T>)->Result<T>{
         self.ready()?;
-        if self.mounts.len()!=1{return Err(ViewError::Denied);}
-        let result=f(self.mounts[0].catalog.as_mut());
+        let mount=self.mounts.get_mut(anchor.mount).ok_or(ViewError::Denied)?;
+        let result=f(mount.catalog.as_mut(),anchor.catalog);
         self.finish(result)
     }
-    fn direct_next_name(&mut self,ino:u64,after:Option<&str>)->Result<Option<String>>{
-        self.with_direct(|catalog|{
+    fn direct_relative(&mut self,anchor:NamespaceAnchor,path:&str,dir:bool)->Result<NamespaceAnchor>{
+        let catalog=self.with_direct(anchor,|backend,ino|backend.direct_relative(ino,path,dir))?;
+        Ok(NamespaceAnchor{mount:anchor.mount,catalog})
+    }
+    fn direct_next_name(&mut self,anchor:NamespaceAnchor,after:Option<&str>)->Result<Option<String>>{
+        self.with_direct(anchor,|catalog,ino|{
             let mut hidden:Option<String>=None;
             loop{
                 match catalog.direct_next(ino,hidden.as_deref().or(after))?{

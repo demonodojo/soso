@@ -30,7 +30,7 @@ type HResult<T>=core::result::Result<T,HandleError>;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Kind{File,Directory}
-struct Entry{serial:u64,path:String,anchor:Option<u64>,kind:Kind,cursor:u64,dir_cursor:Option<String>}
+struct Entry{serial:u64,path:String,anchor:Option<NamespaceAnchor>,kind:Kind,cursor:u64,dir_cursor:Option<String>}
 
 pub struct Table<'a>{
     namespace:Namespace<'a>,
@@ -91,7 +91,7 @@ impl<'a> Table<'a>{
         if self.entries[index].kind!=kind{return Err(HandleError::WrongKind);}
         Ok(())
     }
-    fn insert(&mut self,path:String,anchor:Option<u64>,kind:Kind)->HResult<Handle>{
+    fn insert(&mut self,path:String,anchor:Option<NamespaceAnchor>,kind:Kind)->HResult<Handle>{
         if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
         let serial=self.next;
         self.next=serial.checked_add(1).ok_or(HandleError::Limit)?;
@@ -136,8 +136,7 @@ impl<'a> Table<'a>{
             relative_path.len()>MAX_PATH_BYTES{return Err(ViewError::InvalidPath.into());}
         if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
         if let Some(ino)=self.entries[i].anchor{
-            let result=self.namespace.with_direct(|catalog|
-                catalog.direct_relative(ino,relative_path,kind==Kind::Directory));
+            let result=self.namespace.direct_relative(ino,relative_path,kind==Kind::Directory);
             let anchor=self.finish(result)?;
             return self.insert(String::new(),Some(anchor),kind);
         }
@@ -158,7 +157,7 @@ impl<'a> Table<'a>{
         self.check(owner)?;
         let i=self.index(handle)?;
         let result=if let Some(ino)=self.entries[i].anchor{
-            self.namespace.with_direct(|catalog|catalog.direct_stat(ino))
+            self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_stat(anchor))
         }else{self.namespace.stat(&self.entries[i].path)};
         self.finish(result)
     }
@@ -169,7 +168,7 @@ impl<'a> Table<'a>{
             let i=self.index(handle)?;
             self.kind(i,Kind::File)?;
             let result=if let Some(ino)=self.entries[i].anchor{
-                self.namespace.with_direct(|catalog|catalog.direct_read(ino,offset,out))
+                self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_read(anchor,offset,out))
             }else{self.namespace.read(&self.entries[i].path,offset,out)};
             self.finish(result)
         })();
@@ -184,7 +183,7 @@ impl<'a> Table<'a>{
             self.kind(i,Kind::File)?;
             let offset=self.entries[i].cursor;
             let result=if let Some(ino)=self.entries[i].anchor{
-                self.namespace.with_direct(|catalog|catalog.direct_read(ino,offset,out))
+                self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_read(anchor,offset,out))
             }else{self.namespace.read(&self.entries[i].path,offset,out)};
             let n=self.finish(result)?;
             self.entries[i].cursor=offset.checked_add(n as u64).ok_or(HandleError::Limit)?;

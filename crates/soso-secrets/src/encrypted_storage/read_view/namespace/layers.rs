@@ -101,6 +101,45 @@ impl Catalog for Layers<'_>{
         }
         Ok(())
     }
+    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<CatalogAnchor>>{
+        let result=(||{
+            let (stat,active)=self.resolve(path)?;
+            if dir && stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !dir && stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
+            // A merged directory needs all visible parents. A single
+            // visible backend cannot acquire another lower descendant.
+            if dir && active.len()!=1{return Ok(None);}
+            let index=*active.first().ok_or(ViewError::NotFound)?;
+            let anchor=self.layers[index].direct_anchor(path,dir)?;
+            Ok(anchor.map(|a|CatalogAnchor{layer:Some(index),ino:a.ino}))
+        })();
+        self.finish(result)
+    }
+    fn direct_relative(&mut self,anchor:CatalogAnchor,path:&str,dir:bool)->Result<CatalogAnchor>{
+        let result=(||{
+            self.check()?;
+            let index=anchor.layer.ok_or(ViewError::Denied)?;
+            let backend=self.layers.get_mut(index).ok_or(ViewError::Denied)?;
+            let child=backend.direct_relative(CatalogAnchor{layer:None,ino:anchor.ino},path,dir)?;
+            Ok(CatalogAnchor{layer:Some(index),ino:child.ino})
+        })();self.finish(result)
+    }
+    fn direct_stat(&mut self,anchor:CatalogAnchor)->Result<Stat>{
+        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
+            .ok_or(ViewError::Denied)?.direct_stat(CatalogAnchor{layer:None,ino:anchor.ino})})();
+        self.finish(result)
+    }
+    fn direct_read(&mut self,anchor:CatalogAnchor,offset:u64,out:&mut [u8])->Result<usize>{
+        out.fill(0);
+        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
+            .ok_or(ViewError::Denied)?.direct_read(CatalogAnchor{layer:None,ino:anchor.ino},offset,out)})();
+        let result=self.finish(result);if result.is_err(){out.fill(0);}result
+    }
+    fn direct_next(&mut self,anchor:CatalogAnchor,after:Option<&str>)->Result<Option<(String,bool)>>{
+        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
+            .ok_or(ViewError::Denied)?.direct_next(CatalogAnchor{layer:None,ino:anchor.ino},after)})();
+        self.finish(result)
+    }
     fn identity(&self)->Identity<'_>{self.layers[0].identity()}
     fn pins(&self,out:&mut Vec<RootPin>){
         for layer in &self.layers{layer.pins(out);}
