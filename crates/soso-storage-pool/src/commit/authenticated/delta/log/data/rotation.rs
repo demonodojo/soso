@@ -61,6 +61,40 @@ impl<B:BlockDevice,S:BankAuthority> BlockDevice for Banks<B,S>{
     fn last_read_cached(&self)->bool{self.devices[self.selected.bank as usize].last_read_cached()}
 }
 
+/// Read-only sizing for a future authenticated bank relocation.
+/// A candidate range is not reserved, and grants NO permission for I/O.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct GrowthPlan{
+    pub expected:MapPin,
+    pub next:MapPin,
+    pub current_map_bytes:usize,
+    pub next_map_bytes:usize,
+    pub base_blocks:u64,
+    pub delta_blocks:u64,
+    pub active_free_blocks:u64,
+    pub alternate_blocks:u64,
+    pub jointly_free_run:Option<u64>,
+}
+impl GrowthPlan{
+    pub fn required_bank_blocks(self)->u64{self.base_blocks+self.delta_blocks}
+}
+
+/// First-fit over the intersection of both free maps, bounded by the
+/// remaining unreserved space in BOTH. A block released or allocated
+/// by the planned transaction is not available for metadata staging.
+/// No on-disk write or allocation occurs here.
+fn joint_free_run(old:&Allocator,next:&Allocator,blocks:u64)->Option<u64>{
+    if blocks==0 || blocks>old.shared_free_blocks().min(next.shared_free_blocks()){return None;}
+    let mut left=old.free.iter();let mut right=next.free.iter();
+    let mut a=left.next();let mut b=right.next();
+    while let (Some((&s,&n)),Some((&t,&m)))=(a,b){
+        let end=(s+n).min(t+m);let start=s.max(t);
+        if end.saturating_sub(start)>=blocks{return Some(start);}
+        if s+n<=t+m{a=left.next();}else{b=right.next();}
+    }
+    None
+}
+
 pub struct Rotating<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority>{
     session:DataLog<Banks<B,S>,D,A>,
 }
@@ -83,6 +117,26 @@ impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,
     pub fn pin(&self)->Result<MapPin,CommitError>{self.session.pin()}
     pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{self.session.snapshot()}
     pub fn bank(&self)->Result<BankPin,CommitError>{self.pin()?;Ok(self.session.log.dev.selected)}
+    /// Size a base plus the exact next delta without the currently
+    /// provisioned bank/codec budget. The format's checked lengths
+    /// still apply. The plan is tied to both complete map pins and is
+    /// only advisory until a separate location/ownership commit exists.
+    pub fn plan_growth(&self,expected:MapPin,candidate:&Allocator)->Result<GrowthPlan,CommitError>{
+        if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
+        let log=&self.session.log;
+        let old=&log.active;
+        let current_map_bytes=image::encoded_len(old,usize::MAX)?;
+        let next_map_bytes=image::encoded_len(candidate,usize::MAX)?;
+        let (next,delta)=super::super::super::encode(&log.authority,expected,old,candidate,
+            usize::MAX,usize::MAX)?;
+        let base_blocks=end_of(0,current_map_bytes,u64::MAX)?;
+        let combined=end_of(base_blocks,delta.len(),u64::MAX)?;
+        Ok(GrowthPlan{expected,next,current_map_bytes,next_map_bytes,base_blocks,
+            delta_blocks:combined-base_blocks,
+            active_free_blocks:log.blocks.checked_sub(log.end).ok_or(CommitError::Corrupt)?,
+            alternate_blocks:log.dev.devices[1-log.dev.selected.bank as usize].block_count(),
+            jointly_free_run:joint_free_run(old,candidate,combined)})
+    }
     pub fn read(&mut self,id:VolumeId,logical:u64,out:&mut DataBlock)->Result<(),CommitError>{
         self.session.read(id,logical,out)
     }

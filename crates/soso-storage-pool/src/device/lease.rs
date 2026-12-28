@@ -56,16 +56,19 @@ impl IncrementalGeometry{
         // Compare erased lease addresses only; the two input borrow
         // lifetimes need not be equal, and no pointer is dereferenced.
         let lease_address=core::ptr::from_ref(data.lease).cast::<()>();
-        let check=|r:&Region<'_,'_,D>,(start,blocks):(u64,u64)|{
-            !r.absolute && r.start==start && r.end==start+blocks &&
-                r.lease.blocks==self.device_blocks && !r.lease.failed.get() &&
-                core::ptr::from_ref(r.lease).cast::<()>()==lease_address
-        };
         let ranges=self.ranges();
-        if !check(&banks[0],ranges[0]) || !check(&banks[1],ranges[1]) || !check(data,ranges[2]){
+        if !Self::matches_region(&banks[0],ranges[0],self.device_blocks,lease_address) ||
+            !Self::matches_region(&banks[1],ranges[1],self.device_blocks,lease_address) ||
+            !Self::matches_region(data,ranges[2],self.device_blocks,lease_address){
             return Err(CommitError::Geometry);
         }
         Ok(())
+    }
+    fn matches_region<D:BlockDevice>(r:&Region<'_,'_,D>,(start,blocks):(u64,u64),
+        device_blocks:u64,lease_address:*const ())->bool{
+        !r.absolute && r.start==start && r.end==start+blocks &&
+            r.lease.blocks==device_blocks && !r.lease.failed.get() &&
+            core::ptr::from_ref(r.lease).cast::<()>()==lease_address
     }
 }
 pub struct DeviceLease<'d,D>{dev:RefCell<&'d mut D>,blocks:u64,failed:Cell<bool>}

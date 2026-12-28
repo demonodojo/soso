@@ -1395,6 +1395,14 @@ mod tests {
             let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
             let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
             a.allocate(1,1,1,1).unwrap();
+            let plan=s.plan_growth(first,&a).unwrap();
+            assert_eq!(plan.expected,first);
+            assert_eq!(plan.next.generation,first.generation+1);
+            assert_eq!(plan.required_bank_blocks(),4);
+            assert_eq!(plan.active_free_blocks,0);
+            assert_eq!(plan.alternate_blocks,4);
+            assert_eq!(plan.jointly_free_run,Some(10));
+            assert_eq!(s.pin().unwrap(),first);
             let result=s.publish(first,a,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]);
             assert_eq!(result.is_ok(),cut==0);
             if cut!=0{assert_eq!(s.pin(),Err(CommitError::Poisoned));}
@@ -1415,7 +1423,10 @@ mod tests {
             let r=s.stage_registry([9;32],b"record").unwrap();
             assert_eq!(s.read_registry(r,6).unwrap(),b"record");
             let e=s.create_encrypted([8;32],16,8,0).unwrap();
-            {let mut d=s.borrow_encrypted(e).unwrap();d.write_block(0,&[0x55;DATA_BLOCK_BYTES]).unwrap();}
+            let before_batch=s.pin().unwrap();
+            {let mut d=s.borrow_encrypted(e).unwrap();
+                d.write_block_batch(&[(0,&[0x55;DATA_BLOCK_BYTES]),(1,&[0x56;DATA_BLOCK_BYTES])]).unwrap();}
+            assert_eq!(s.pin().unwrap().generation,before_batch.generation+1);
             assert!(s.read(e.volume,0,&mut out).is_err());
             assert_eq!(s.read_registry(r,6).unwrap(),b"record");
             assert_eq!(s.reclaim_registries([9;32],None).unwrap(),1);
@@ -1423,6 +1434,7 @@ mod tests {
             let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
             let mut d=s.borrow_encrypted(e).unwrap();d.read_block(0,&mut out).unwrap();
             assert_eq!(out,[0x55;DATA_BLOCK_BYTES]);
+            d.read_block(1,&mut out).unwrap();assert_eq!(out,[0x56;DATA_BLOCK_BYTES]);
         }
     }
 
