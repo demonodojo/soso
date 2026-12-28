@@ -154,6 +154,47 @@ fn multi_volume_fixture(){
     assert_eq!(table.read_dir(owner,dir),Err(HandleError::Revoked));
     crate::println!("V12_ENCRYPTED_RAM_HANDLES_OK");
 }
+fn writable_upper_fixture(){
+    let upper_req=GenesisRequest{device:[8;16],binding:[9;32],key_epoch:1,
+        layout:Layout::Pairs,physical_blocks:98};
+    let lower_req=GenesisRequest{device:[10;16],binding:[11;32],key_epoch:1,
+        layout:Layout::Packed,physical_blocks:122};
+    let mut upper=MemBlockDevice::new(upper_req.physical_blocks);
+    let mut lower=MemBlockDevice::new(lower_req.physical_blocks);
+    let mut ua=RamAuthority{request:upper_req,current:None};
+    let mut la=RamAuthority{request:lower_req,current:None};
+    let uk=DataKey::generate(upper_req.device,upper_req.binding,1).expect("upper key");
+    let lk=DataKey::generate(lower_req.device,lower_req.binding,1).expect("lower key");
+    let dir=InodePermissions{uid:1000,gid:100,mode:0o750};
+    let file=InodePermissions{mode:0o640,..dir};
+    provision_empty_catalog(&mut upper,&mut ua,&uk,upper_req,128,dir).expect("upper");
+    provision_empty_catalog(&mut lower,&mut la,&lk,lower_req,128,dir).expect("lower");
+    {
+        let mut s=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        s.create_catalog_file(&mut la,&lk,1,"original",file,1,b"lower",128,0)
+            .expect("lower file");
+    }
+    let lower_pin=la.current().expect("lower pin");
+    {
+        let mut ls=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).expect("lower view");
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_copy_up(&mut ua,&uk,&mut lv,id,1,"/original",Some("/renamed"),
+                Some(b"upper"),2,128,0).expect("copy-up and rename");
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper reattach");
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,128).expect("upper view");
+        let mut out=[0u8;5];
+        assert_eq!(uv.read("/renamed",0,&mut out).expect("upper read"),5);
+        assert_eq!(&out,b"upper");
+        assert_eq!(uv.stat("/original"),Err(ViewError::Whiteout));
+        assert_eq!(lv.read("/original",0,&mut out).expect("lower read"),5);
+        assert_eq!(&out,b"lower");
+    }
+    assert_eq!(la.current().expect("lower pin"),lower_pin);
+}
 pub fn run()->!{
     if !qemu::bajo_hypervisor(){qemu::exit(ExitCode::Failed);}
     fixture(Layout::Pairs);
@@ -162,5 +203,7 @@ pub fn run()->!{
     crate::println!("V12_ENCRYPTED_RAM_PACKED_OK");
     multi_volume_fixture();
     crate::println!("V12_ENCRYPTED_RAM_MULTI_VOLUME_OK");
+    writable_upper_fixture();
+    crate::println!("V12_ENCRYPTED_RAM_COPY_UP_OK");
     qemu::exit(ExitCode::Success)
 }
