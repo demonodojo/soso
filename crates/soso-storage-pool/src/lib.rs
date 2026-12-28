@@ -52,6 +52,14 @@ pub struct Usage {
     pub policy: Policy,
 }
 
+/// Ownership of an immutable registry allocation. Birth is its creating
+/// authenticated pool generation, never a caller-selected reusable ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegistryTag {
+    pub owner: [u8;32],
+    pub birth: u64,
+}
+
 /// Portable in-memory metadata image, not an on-disk encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeSnapshot {
@@ -59,6 +67,7 @@ pub struct VolumeSnapshot {
     pub capacity: u64,
     pub policy: Policy,
     pub extents: Vec<Extent>,
+    pub registry: Option<RegistryTag>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,6 +82,7 @@ struct Volume {
     policy: Policy,
     used: u64,
     extents: BTreeMap<u64, Extent>,
+    registry: Option<RegistryTag>,
 }
 
 /// All ranges are half-open, in 4 KiB blocks. The allocator owns only
@@ -115,6 +125,7 @@ impl Allocator {
             policy: Policy { limit: capacity, guarantee: 0 },
             used: 0,
             extents: BTreeMap::new(),
+            registry: None,
         });
         Ok(())
     }
@@ -130,6 +141,7 @@ impl Allocator {
                 capacity: v.capacity,
                 policy: v.policy,
                 extents: v.extents.values().copied().collect(),
+                registry: v.registry,
             }).collect(),
         }
     }
@@ -152,8 +164,35 @@ impl Allocator {
         // Apply all guarantees only after reconstructing the actual usage.
         for v in &image.volumes {
             a.set_policy(v.id, v.policy).map_err(|_| Error::InvalidSnapshot)?;
+            if let Some(tag)=v.registry {
+                a.mark_registry(v.id,tag).map_err(|_|Error::InvalidSnapshot)?;
+            }
         }
         Ok(a)
+    }
+
+    /// Internal trusted metadata classification. Immutable registries
+    /// occupy their entire logical capacity and have no unmet guarantee.
+    fn mark_registry(&mut self,id:VolumeId,tag:RegistryTag)->Result<(),Error>{
+        if tag.owner==[0;32] || tag.birth==0 ||
+            self.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth==tag.birth)){
+            return Err(Error::InvalidPolicy);
+        }
+        let v=self.volumes.get_mut(&id).ok_or(Error::UnknownVolume)?;
+        if v.registry.is_some() || v.used!=v.capacity ||
+            v.policy!=(Policy{limit:v.capacity,guarantee:0}){
+            return Err(Error::InvalidPolicy);
+        }
+        v.registry=Some(tag);
+        Ok(())
+    }
+
+    fn remove_registry(&mut self,id:VolumeId)->Result<(),Error>{
+        let v=self.volumes.get(&id).ok_or(Error::UnknownVolume)?;
+        if v.registry.is_none(){return Err(Error::InvalidPolicy);}
+        let v=self.volumes.remove(&id).expect("validated registry");
+        for e in v.extents.values(){self.return_run(e.physical,e.blocks);}
+        Ok(())
     }
 
     fn restore_extent(&mut self, id: VolumeId, e: Extent) -> Result<(), Error> {

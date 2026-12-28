@@ -3,10 +3,12 @@
 //! CRC32C detects accidental corruption, not malicious tampering.
 
 use alloc::vec::Vec;
-use crate::{Allocator, Extent, Policy, Snapshot, VolumeSnapshot};
+use crate::{Allocator, Extent, Policy, RegistryTag, Snapshot, VolumeSnapshot};
 
 const MAGIC: &[u8; 8] = b"SOSPIMG1";
 const VERSION: u32 = 1;
+const REGISTRY_VERSION:u32=2;
+const REGISTRY_FIELDS:usize=40;
 const HEADER: usize = 48;
 const VOLUME: usize = 40;
 const EXTENT: usize = 24;
@@ -58,8 +60,9 @@ pub fn encode(a: &Allocator, generation: u64) -> Result<Vec<u8>, ImageError> {
 pub fn encoded_len(a:&Allocator,capacity:usize)->Result<usize,ImageError>{
     let volumes=a.volumes.len();
     u32::try_from(volumes).map_err(|_|ImageError::TooLarge)?;
+    let volume_bytes=VOLUME+if a.volumes.values().any(|v|v.registry.is_some()){REGISTRY_FIELDS}else{0};
     let mut len=HEADER.checked_add(CHECKSUM)
-        .and_then(|n|volumes.checked_mul(VOLUME).and_then(|v|n.checked_add(v)))
+        .and_then(|n|volumes.checked_mul(volume_bytes).and_then(|v|n.checked_add(v)))
         .ok_or(ImageError::TooLarge)?;
     for v in a.volumes.values(){
         u32::try_from(v.extents.len()).map_err(|_|ImageError::TooLarge)?;
@@ -77,7 +80,11 @@ pub fn encode_with_capacity(a:&Allocator,generation:u64,capacity:usize)->Result<
     let mut buf=Vec::new();
     buf.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
     buf.extend_from_slice(MAGIC);
-    put_u32(&mut buf, VERSION);
+    let registry=a.volumes.values().any(|v|v.registry.is_some());
+    if a.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth>generation)){
+        return Err(ImageError::Invalid);
+    }
+    put_u32(&mut buf, if registry{REGISTRY_VERSION}else{VERSION});
     put_u32(&mut buf, 0); // required features
     put_u64(&mut buf, generation);
     put_u64(&mut buf, a.start);
@@ -91,6 +98,10 @@ pub fn encode_with_capacity(a:&Allocator,generation:u64,capacity:usize)->Result<
         put_u64(&mut buf, v.policy.guarantee);
         put_u32(&mut buf, v.extents.len() as u32);
         put_u32(&mut buf, 0); // reserved
+        if registry{
+            let tag=v.registry.unwrap_or(RegistryTag{owner:[0;32],birth:0});
+            buf.extend_from_slice(&tag.owner);put_u64(&mut buf,tag.birth);
+        }
         for e in v.extents.values() {
             put_u64(&mut buf, e.logical);
             put_u64(&mut buf, e.physical);
@@ -153,9 +164,11 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
     if &r.take::<8>()? != MAGIC {
         return Err(ImageError::Invalid);
     }
-    if r.u32()? != VERSION || r.u32()? != 0 {
+    let version=r.u32()?;
+    if !matches!(version,VERSION|REGISTRY_VERSION) || r.u32()? != 0 {
         return Err(ImageError::Unsupported);
     }
+    let volume_bytes=VOLUME+if version==REGISTRY_VERSION{REGISTRY_FIELDS}else{0};
     let generation = r.u64()?;
     if generation == 0 {
         return Err(ImageError::Invalid);
@@ -167,10 +180,10 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
     if r.u32()? as usize != bytes.len() {
         return Err(ImageError::Invalid);
     }
-    if count > capacity.saturating_sub(HEADER+CHECKSUM)/VOLUME {
+    if count > capacity.saturating_sub(HEADER+CHECKSUM)/volume_bytes {
         return Err(ImageError::TooLarge);
     }
-    if count > r.remaining() / VOLUME {
+    if count > r.remaining() / volume_bytes {
         return Err(ImageError::Invalid);
     }
     let mut volumes=Vec::new();
@@ -194,7 +207,13 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
         if total_extents > capacity.saturating_sub(HEADER+CHECKSUM)/EXTENT {
             return Err(ImageError::TooLarge);
         }
-        let remaining_headers = (count - i - 1) * VOLUME;
+        let registry=if version==REGISTRY_VERSION{
+            let owner=r.take::<32>()?;let birth=r.u64()?;
+            if owner==[0;32] && birth==0{None}
+            else if owner!=[0;32] && birth!=0 && birth<=generation{Some(RegistryTag{owner,birth})}
+            else{return Err(ImageError::Invalid);}
+        }else{None};
+        let remaining_headers = (count - i - 1) * volume_bytes;
         if r.remaining() < remaining_headers
             || n > (r.remaining() - remaining_headers) / EXTENT
         {
@@ -214,10 +233,11 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             extents.push(Extent { logical, physical, blocks });
         }
         volumes.push(VolumeSnapshot {
-            id, capacity: volume_capacity, policy: Policy { limit, guarantee }, extents,
+            id, capacity: volume_capacity, policy: Policy { limit, guarantee }, extents, registry,
         });
     }
-    if r.remaining() != 0 {
+    if r.remaining()!=0 || (version==REGISTRY_VERSION &&
+        !volumes.iter().any(|v|v.registry.is_some())){
         return Err(ImageError::Invalid);
     }
     let image = Snapshot { start, blocks, volumes };
