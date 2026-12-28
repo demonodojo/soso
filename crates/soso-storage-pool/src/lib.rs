@@ -62,7 +62,7 @@ pub struct RegistryTag {
 
 /// Separate classification for mutable root-authenticated volumes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64 }
+pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64, pub floor:u64 }
 
 /// Portable in-memory metadata image, not an on-disk encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,7 +204,8 @@ impl Allocator {
             return Err(Error::InvalidPolicy);
         }
         let v=self.volumes.get_mut(&id).ok_or(Error::UnknownVolume)?;
-        if v.registry.is_some() || v.encrypted.is_some() || v.policy.limit!=v.capacity{
+        if v.registry.is_some() || v.encrypted.is_some() || v.policy.limit!=v.capacity ||
+            tag.floor>v.capacity || tag.floor>v.policy.guarantee{
             return Err(Error::InvalidPolicy);
         }
         v.encrypted=Some(tag);Ok(())

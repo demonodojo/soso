@@ -1241,9 +1241,9 @@ mod tests {
     fn authenticated_encrypted_volume_is_sparse_and_not_registry_collectable(){
         use block_dev::BlockDevice;
         let mut s=authenticated_initial();
-        let loc=s.create_encrypted([7;32],32,20).unwrap();
+        let loc=s.create_encrypted([7;32],32,20,2).unwrap();
         assert_eq!(s.encrypted_allocation([7;32]).unwrap(),loc);
-        assert!(s.create_encrypted([7;32],32,20).is_err());
+        assert!(s.create_encrypted([7;32],32,20,2).is_err());
         let registry=s.stage_registry([7;32],&[6;DATA_BLOCK_BYTES]).unwrap();
         let mut out=[0xff;DATA_BLOCK_BYTES];
         assert_eq!(s.read(loc.volume,0,&mut out),Err(CommitError::InvalidDataWrite));

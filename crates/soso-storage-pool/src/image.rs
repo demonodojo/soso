@@ -10,7 +10,7 @@ const VERSION: u32 = 1;
 const REGISTRY_VERSION:u32=2;
 const REGISTRY_FIELDS:usize=40;
 const ENCRYPTED_VERSION:u32=3;
-const ENCRYPTED_FIELDS:usize=48;
+const ENCRYPTED_FIELDS:usize=56;
 const HEADER: usize = 48;
 const VOLUME: usize = 40;
 const EXTENT: usize = 24;
@@ -102,8 +102,8 @@ pub fn encode_with_capacity(a:&Allocator,generation:u64,capacity:usize)->Result<
         put_u32(&mut buf, v.extents.len() as u32);
         put_u32(&mut buf, 0); // reserved
         if encrypted{
-            let (kind,owner,birth)=if let Some(t)=v.encrypted{(2u64,t.owner,t.birth)}else if let Some(t)=v.registry{(1,t.owner,t.birth)}else{(0,[0;32],0)};
-            put_u64(&mut buf,kind);buf.extend_from_slice(&owner);put_u64(&mut buf,birth);
+            let (kind,owner,birth,floor)=if let Some(t)=v.encrypted{(2u64,t.owner,t.birth,t.floor)}else if let Some(t)=v.registry{(1,t.owner,t.birth,0)}else{(0,[0;32],0,0)};
+            put_u64(&mut buf,kind);buf.extend_from_slice(&owner);put_u64(&mut buf,birth);put_u64(&mut buf,floor);
         }else if registry{
             let tag=v.registry.unwrap_or(RegistryTag{owner:[0;32],birth:0});
             buf.extend_from_slice(&tag.owner);put_u64(&mut buf,tag.birth);
@@ -214,11 +214,11 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             return Err(ImageError::TooLarge);
         }
         let (registry,encrypted)=if version==ENCRYPTED_VERSION{
-            let kind=r.u64()?;let owner=r.take::<32>()?;let birth=r.u64()?;
+            let kind=r.u64()?;let owner=r.take::<32>()?;let birth=r.u64()?;let floor=r.u64()?;
             match kind{
-                0 if owner==[0;32] && birth==0=>(None,None),
-                1 if owner!=[0;32] && birth!=0 && birth<=generation=>(Some(RegistryTag{owner,birth}),None),
-                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth})),
+                0 if owner==[0;32] && birth==0 && floor==0=>(None,None),
+                1 if owner!=[0;32] && birth!=0 && birth<=generation && floor==0=>(Some(RegistryTag{owner,birth}),None),
+                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth,floor})),
                 _=>return Err(ImageError::Invalid),
             }
         }else if version==REGISTRY_VERSION{

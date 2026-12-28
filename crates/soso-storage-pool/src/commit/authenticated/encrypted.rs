@@ -6,23 +6,23 @@ use super::*;
 use block_dev::{Block,BlockDevice,BlockError};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct EncryptedAllocation{pub pool:[u8;32],pub owner:[u8;32],pub birth:u64,pub volume:VolumeId,pub blocks:u64}
+pub struct EncryptedAllocation{pub pool:[u8;32],pub owner:[u8;32],pub birth:u64,pub volume:VolumeId,pub blocks:u64,pub floor:u64,pub guarantee:u64}
 
 impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
-    pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64)->Result<EncryptedAllocation,CommitError>{
+    pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
         let pin=self.pin()?;let birth=pin.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
         let mut a=self.candidate()?;
         let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
-        a.mark_encrypted(id,crate::EncryptedTag{owner,birth}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
         self.apply_inner(pin,a,&[])?;
-        Ok(EncryptedAllocation{pool:pin.binding,owner,birth,volume:id,blocks})
+        Ok(EncryptedAllocation{pool:pin.binding,owner,birth,volume:id,blocks,floor,guarantee})
     }
     pub fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
         let pin=self.pin()?;
         let (&id,v)=self.session.active.allocator.volumes.iter().find(|(_,v)|v.encrypted.is_some_and(|t|t.owner==owner)).ok_or(CommitError::Corrupt)?;
-        Ok(EncryptedAllocation{pool:pin.binding,owner,birth:v.encrypted.ok_or(CommitError::Corrupt)?.birth,volume:id,blocks:v.capacity})
+        Ok(EncryptedAllocation{pool:pin.binding,owner,birth:v.encrypted.ok_or(CommitError::Corrupt)?.birth,volume:id,blocks:v.capacity,floor:v.encrypted.ok_or(CommitError::Corrupt)?.floor,guarantee:v.policy.guarantee})
     }
     pub fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<EncryptedDevice<'_,D,A>,CommitError>{
         if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
