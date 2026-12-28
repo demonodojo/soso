@@ -19,7 +19,8 @@ trait Catalog {
     fn stat(&mut self,path:&str)->Result<Stat>;
     fn opaque_directory(&mut self,path:&str)->Result<bool>;
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>;
-    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>;
+    fn listable_directory(&mut self,path:&str)->Result<()>;
+    fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>;
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>;
 }
 impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
@@ -30,7 +31,8 @@ impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn stat(&mut self,path:&str)->Result<Stat>{ReadView::stat(self,path)}
     fn opaque_directory(&mut self,path:&str)->Result<bool>{ReadView::opaque_directory(self,path)}
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{ReadView::list(self,path,limit)}
-    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{ReadView::directory_entries(self,path,limit)}
+    fn listable_directory(&mut self,path:&str)->Result<()>{ReadView::listable_directory(self,path)}
+    fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>{ReadView::next_entry(self,path,after)}
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
         ReadView::read(self,path,offset,out)
     }
@@ -130,7 +132,7 @@ impl<'a> Namespace<'a>{
     fn admit(&mut self,destination:&str,mut catalog:Box<dyn Catalog+'a>)->Result<()>{
         let result=(||{
             self.check()?;
-            if self.sealed || destination=="/" || self.mounts.len()>MAX_MOUNTS
+            if self.sealed || destination=="/"
                 || components(destination)?.any(|p|p==".socker-ocultos")
             {return Err(ViewError::InvalidPath);}
             if !same_identity(self.mounts[0].catalog.identity(),catalog.identity()){
@@ -191,6 +193,37 @@ impl<'a> Namespace<'a>{
             let (i,len)=self.route(path)?;
             let suffix=if len==path.len(){"/"}else{&path[len..]};
             self.mounts[i].catalog.stat(suffix)
+        })();
+        self.finish(result)
+    }
+
+    // Opening a directory is independent of its number of entries.
+    fn listable_directory(&mut self,path:&str)->Result<()>{
+        let result=(||{
+            self.ready()?;
+            let (i,len)=self.route(path)?;
+            let suffix=if len==path.len(){"/"}else{&path[len..]};
+            self.mounts[i].catalog.listable_directory(suffix)
+        })();
+        self.finish(result)
+    }
+
+    /// Return the next visible name in lexical order. The sealed
+    /// namespace and its immutable pins make this cursor stable.
+    pub fn next_name(&mut self,path:&str,after:Option<&str>)->Result<Option<String>>{
+        let result=(||{
+            self.ready()?;
+            let (i,len)=self.route(path)?;
+            let suffix=if len==path.len(){"/"}else{&path[len..]};
+            let mut hidden_cursor:Option<String>=None;
+            loop{
+                let cursor=hidden_cursor.as_deref().or(after);
+                match self.mounts[i].catalog.next_entry(suffix,cursor)?{
+                    Some((name,true))=>hidden_cursor=Some(name),
+                    Some((name,false))=>return Ok(Some(name)),
+                    None=>return Ok(None),
+                }
+            }
         })();
         self.finish(result)
     }
