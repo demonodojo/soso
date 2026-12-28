@@ -93,11 +93,33 @@ fn free_id(a:&Allocator)->Result<VolumeId,CommitError>{
     }
     Ok(id)
 }
-// Ordered prefix of jointly free runs. Both maps' outstanding
-// guarantees must remain satisfiable. Do not consume a range freed by
-// this transaction, even if it is free in the candidate.
-fn joint_runs(old:&Allocator,next:&Allocator,blocks:u64)->Result<Vec<crate::Extent>,CommitError>{
-    if blocks==0 || blocks>old.shared_free_blocks().min(next.shared_free_blocks()){
+// Budget the entire staged transaction against the still-selected map.
+// New data blocks may use their own old unused guarantees; the remainder
+// consumes shared headroom. Retiring old extents does not make them
+// available for staging. Only the authenticated encrypted writer can
+// lend its unused guarantee to metadata, and only until publication.
+fn metadata_headroom(old:&Allocator,next:&Allocator,lender:Option<VolumeId>)
+    ->Result<u64,CommitError>{
+    let mut shared=old.shared_free_blocks();
+    let mut loan=0;
+    for (&id,v) in &next.volumes{
+        let newly_allocated=v.extents.values().filter(|&&e|!unchanged(old,id,e))
+            .try_fold(0u64,|sum,e|sum.checked_add(e.blocks).ok_or(CommitError::Geometry))?;
+        let own=old.volumes.get(&id).map_or(0,|p|p.policy.guarantee.saturating_sub(p.used));
+        shared=shared.checked_sub(newly_allocated.saturating_sub(own))
+            .ok_or(CommitError::Allocation(crate::Error::ReservedSpace))?;
+        if lender==Some(id){
+            loan=own.saturating_sub(newly_allocated);
+        }
+    }
+    shared.checked_add(loan).ok_or(CommitError::Geometry)
+}
+
+// Ordered prefix of jointly free runs. Respect the remaining staging
+// budget and the successor's permanent guarantees. Never consume a
+// range freed by this transaction.
+fn joint_runs(old:&Allocator,next:&Allocator,blocks:u64,headroom:u64)->Result<Vec<crate::Extent>,CommitError>{
+    if blocks==0 || blocks>headroom.min(next.shared_free_blocks()){
         return Err(CommitError::Allocation(crate::Error::ReservedSpace));
     }
     let mut runs=Vec::new();let mut logical=0;
@@ -166,11 +188,11 @@ fn check_bank(a:&Allocator,pin:LocationPin)->Result<(),CommitError>{
 /// repeat until the exact encoded size fits. No arbitrary attempt cap:
 /// each iteration grows the requested physical pages or terminates.
 fn build(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32],generation:u64,
-    old:&Allocator,mut candidate:Allocator)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+    old:&Allocator,mut candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
     let id=free_id(&candidate)?;
     let mut blocks=1;
     let len=loop{
-        let runs=joint_runs(old,&candidate,blocks)?;
+        let runs=joint_runs(old,&candidate,blocks,headroom)?;
         reserve(&mut candidate,id,device,METADATA_BIRTH,&runs,blocks)?;
         let len=image::encoded_len(&candidate,usize::MAX)?;
         let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
@@ -199,12 +221,12 @@ impl<A:LocationAuthority> MapAuthority for HashOnly<'_,A>{
     fn sha256(&self,bytes:&[u8])->[u8;32]{self.0.sha256(bytes)}
 }
 fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Allocator,
-    mut candidate:Allocator)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
+    mut candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
     let id=old_pin.bank_volume;
     let previous=old.volumes.get(&id).ok_or(CommitError::Corrupt)?;
     let mut pages=1;
     loop{
-        let mut runs=joint_runs(old,&candidate,pages)?;
+        let mut runs=joint_runs(old,&candidate,pages,headroom)?;
         for e in &mut runs{e.logical=e.logical.checked_add(old_pin.bank_blocks).ok_or(CommitError::Geometry)?;}
         let total=old_pin.bank_blocks.checked_add(pages).ok_or(CommitError::Geometry)?;
         let mut all=Vec::new();
@@ -339,7 +361,7 @@ pub fn initial_pin(authority:&impl LocationAuthority,device:[u8;32],pool:[u8;32]
     if a.free_blocks()!=a.total_blocks() || a.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
         return Err(CommitError::RetainedExtent);
     }
-    Ok(build(authority,device,pool,1,a,clone_map(a)?)?.0)
+    Ok(build(authority,device,pool,1,a,clone_map(a)?,a.shared_free_blocks())?.0)
 }
 /// Stage explicit authorized genesis on a disposable device, BEFORE
 /// initializing its independently proven unused location NV. Caller
@@ -349,7 +371,7 @@ pub fn seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,authorize
     ->Result<(),CommitError>{
     if initial_pin(authority,authorized.device,authorized.map.binding,a)?!=authorized ||
         dev.block_count()!=authorized.blocks{return Err(CommitError::Conflict);}
-    let (_,candidate,bytes)=build(authority,authorized.device,authorized.map.binding,1,a,clone_map(a)?)?;
+    let (_,candidate,bytes)=build(authority,authorized.device,authorized.map.binding,1,a,clone_map(a)?,a.shared_free_blocks())?;
     let mut page=[0;BLOCK_SIZE];
     for i in 0..authorized.bank_blocks{
         let p=physical(&candidate,authorized.bank_volume,i)?;
@@ -415,9 +437,9 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
                 return Err(CommitError::InvalidDataWrite);
             }
         }
-        self.apply_inner(expected,candidate,writes)
+        self.apply_inner(expected,candidate,writes,None)
     }
-    fn apply_inner(&mut self,expected:LocationPin,mut candidate:Allocator,writes:&[NewBlock<'_>])
+    fn apply_inner(&mut self,expected:LocationPin,mut candidate:Allocator,writes:&[NewBlock<'_>],lender:Option<VolumeId>)
         ->Result<LocationPin,CommitError>{
         if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
         check_bank(&candidate,expected)?;
@@ -425,6 +447,12 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
             return Err(CommitError::RetainedExtent);
         }
         validate_transition(&self.active,&candidate)?;
+        if let Some(id)=lender{
+            if self.active.volumes.get(&id).and_then(|v|v.encrypted).is_none(){
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
+        let headroom=metadata_headroom(&self.active,&candidate,lender)?;
         candidate.remove_registry(expected.bank_volume).map_err(CommitError::Allocation)?;
         let generation=expected.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
         // Compare both exact layouts BEFORE any I/O. Compact if the
@@ -432,8 +460,8 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         // twice a fresh base. This is a soft compaction policy, not a
         // capacity limit: if only the delta fits, use it instead.
         let full=build(&self.authority,expected.device,expected.map.binding,
-            generation,&self.active,clone_map(&candidate)?);
-        let delta=build_delta(&self.authority,expected,&self.active,candidate);
+            generation,&self.active,clone_map(&candidate)?,headroom);
+        let delta=build_delta(&self.authority,expected,&self.active,candidate,headroom);
         let (next,candidate,bytes)=match (full,delta){
             (Ok(full),Ok(delta))=>{
                 if delta.0.record_blocks()<full.0.record_blocks() &&
@@ -539,7 +567,7 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         for (i,page) in pages.iter().enumerate(){
             writes.push(NewBlock{volume:id,logical:i as u64,data:page});
         }
-        self.apply_inner(expected,a,&writes)?;
+        self.apply_inner(expected,a,&writes,None)?;
         let loc=RegistryAllocation{pool:expected.map.binding,owner,birth,volume:id,blocks};
         self.check_registry(loc)?;
         if self.read_registry(loc,bytes.len())?!=bytes{
@@ -596,7 +624,7 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
             blocks+=a.used_blocks(id).map_err(CommitError::Allocation)?;
             a.remove_registry(id).map_err(CommitError::Allocation)?;
         }
-        self.apply_inner(expected,a,&[])?;
+        self.apply_inner(expected,a,&[],None)?;
         Ok(blocks)
     }
 
@@ -627,7 +655,7 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
         a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
-        self.apply_inner(pin,a,&[])?;
+        self.apply_inner(pin,a,&[],None)?;
         Ok(EncryptedAllocation{pool:pin.map.binding,owner,birth,volume:id,blocks,floor,guarantee})
     }
     pub fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
@@ -654,7 +682,7 @@ impl<D:BlockDevice,A:LocationAuthority> DynamicEncryptedDevice<'_,D,A>{
         let mut blocks=Vec::new();
         blocks.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
         for &(n,data) in writes{blocks.push(NewBlock{volume:self.loc.volume,logical:n,data});}
-        self.pool.apply_inner(pin,a,&blocks)?;Ok(())
+        self.pool.apply_inner(pin,a,&blocks,Some(self.loc.volume))?;Ok(())
     }
 }
 impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'_,D,A>{
@@ -673,4 +701,36 @@ impl<D:BlockDevice,A:LocationAuthority> BlockDevice for DynamicEncryptedDevice<'
         let result=self.write_batch(writes);if result.is_err(){self.failed=true;}result.map_err(|_|BlockError::Io)
     }
     fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
+}
+
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::*;
+    #[test]
+    fn dynamic_metadata_headroom_accounts_for_data_and_own_loan() {
+        let mut old=Allocator::new(0,12).unwrap();
+        old.create_volume(1,8).unwrap();
+        old.create_volume(2,4).unwrap();
+        old.set_policy(1,crate::Policy{limit:8,guarantee:6}).unwrap();
+        old.set_policy(2,crate::Policy{limit:4,guarantee:4}).unwrap();
+        old.allocate(1,0,2,1).unwrap();
+        let mut next=clone_map(&old).unwrap();
+        // One replacement and one new hole are staged using volume 1's
+        // four remaining guaranteed blocks. Only two may be lent again.
+        super::super::encrypted::prepare_batch(&mut next,1,&[(0,&[1;DATA_BLOCK_BYTES]),(2,&[2;DATA_BLOCK_BYTES])]).unwrap();
+        validate_transition(&old,&next).unwrap();
+        assert_eq!(metadata_headroom(&old,&next,None).unwrap(),2);
+        assert_eq!(metadata_headroom(&old,&next,Some(1)).unwrap(),4);
+        // A new volume cannot consume shared space twice by retiring
+        // another old extent. Even if the candidate is valid alone,
+        // staging must preserve the predecessor's guarantees.
+        let mut next=clone_map(&old).unwrap();
+        next.create_volume(3,12).unwrap();
+        next.set_policy(2,crate::Policy{limit:4,guarantee:0}).unwrap();
+        next.allocate(3,0,3,1).unwrap();
+        validate_transition(&old,&next).unwrap();
+        assert_eq!(metadata_headroom(&old,&next,None),
+            Err(CommitError::Allocation(crate::Error::ReservedSpace)));
+    }
 }
