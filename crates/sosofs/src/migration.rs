@@ -5660,6 +5660,48 @@ mod tests {
     }
 
     #[test]
+    fn overlay_descriptor_budget_is_aggregate_across_processes(){
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,AuthorizationError};
+        let mut src=image_with_blocks(512);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,512,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,512).unwrap();
+        editor.set_permissions(ROOT_INODE,InodePermissions{uid:0,gid:0,mode:0o1777}).unwrap();
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut v=editor.authorized(id,0o022);
+            for p in ["/base","/upper"]{v.create(p,b"",0,0o755,true).unwrap();}
+            v.create("/base/file",b"x",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),512).unwrap();
+        let table=OverlayMountTable::new(fs.prepare_overlay_roots(id,"/upper",&["/base"],0).unwrap());
+        fs.admit_overlay_mounts(1,id,table,&[]).unwrap();
+        fs.set_overlay_descriptor_limit(1,Some(2)).unwrap();
+        let a=DescriptorOwner{process:1,epoch:1,namespace:1};
+        let b=DescriptorOwner{process:2,epoch:1,namespace:1};
+        let x=fs.open_mounted_read_descriptor(a,id,"/file",true).unwrap();
+        let y=fs.open_mounted_read_descriptor(b,id,"/file",true).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),2);
+        assert_eq!(fs.duplicate_descriptor(a,x,id,FileAccess::Read),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        assert_eq!(fs.open_mounted_read_descriptor(b,id,"/file",true),
+            Err(AuthorizationError::Filesystem(FsError::NoSpace)));
+        fs.set_overlay_descriptor_limit(1,Some(1)).unwrap();
+        fs.close_descriptor(a,x,id).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),1);
+        assert!(fs.open_mounted_read_descriptor(a,id,"/file",true).is_err());
+        fs.revoke_descriptors(b);
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),0);
+        let z=fs.open_mounted_read_descriptor(a,id,"/file",true).unwrap();
+        fs.retire_overlay_namespace(1).unwrap();
+        assert_eq!(fs.overlay_descriptor_usage(1).unwrap(),1);
+        assert!(fs.close_descriptor(b,y,id).is_err());
+        fs.close_descriptor(a,z,id).unwrap();
+        fs.reap_overlay_namespaces().unwrap();
+        assert!(fs.overlay_descriptor_usage(1).is_err());
+    }
+
+    #[test]
     fn v12_shared_volume_limit_is_common_and_survives_retired_leases() {
         use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,FileAccess,
             SharedVolumeLimits,AuthorizationError,OverlayUpdate};

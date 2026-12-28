@@ -1238,6 +1238,69 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_encrypted_volume_is_sparse_and_not_registry_collectable(){
+        use block_dev::BlockDevice;
+        let mut s=authenticated_initial();
+        let loc=s.create_encrypted([7;32],32,20).unwrap();
+        assert_eq!(s.encrypted_allocation([7;32]).unwrap(),loc);
+        assert!(s.create_encrypted([7;32],32,20).is_err());
+        let registry=s.stage_registry([7;32],&[6;DATA_BLOCK_BYTES]).unwrap();
+        let mut out=[0xff;DATA_BLOCK_BYTES];
+        assert_eq!(s.read(loc.volume,0,&mut out),Err(CommitError::InvalidDataWrite));
+        let mut bad=loc;bad.birth+=1;
+        assert!(s.borrow_encrypted(bad).is_err());
+        {
+            let mut view=s.borrow_encrypted(loc).unwrap();
+            assert_eq!(view.block_count(),32);
+            view.read_block(0,&mut out).unwrap();assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            view.write_block(0,&[0x43;DATA_BLOCK_BYTES]).unwrap();
+            view.write_block(0,&[0x51;DATA_BLOCK_BYTES]).unwrap();
+            view.write_block(31,&[0x93;DATA_BLOCK_BYTES]).unwrap();
+            view.flush().unwrap();
+        }
+        let snapshot=s.snapshot().unwrap();
+        let volume=snapshot.volumes.iter().find(|v|v.id==loc.volume).unwrap();
+        assert_eq!(volume.extents.iter().map(|e|e.blocks).sum::<u64>(),2);
+        let pin=s.pin().unwrap();
+        let mut a=Allocator::restore(8,100,&snapshot).unwrap();
+        a.release_range(loc.volume,0,1).unwrap();
+        assert_eq!(s.apply(pin,a,&[]),Err(CommitError::RetainedExtent));
+        assert_eq!(s.reclaim_registries([7;32],None).unwrap(),1);
+        assert!(s.read_registry(registry,DATA_BLOCK_BYTES).is_err());
+        let (mut io,nv)=s.into_parts();io.crash();
+        let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        assert_eq!(s.encrypted_allocation([7;32]).unwrap(),loc);
+        let mut view=s.borrow_encrypted(loc).unwrap();
+        view.read_block(0,&mut out).unwrap();assert_eq!(out,[0x51;DATA_BLOCK_BYTES]);
+        view.read_block(31,&mut out).unwrap();assert_eq!(out,[0x93;DATA_BLOCK_BYTES]);
+    }
+
+    #[test]
+    fn authenticated_delta_replays_only_changed_volumes_and_rejects_wrong_pins(){
+        let mut base=Allocator::new(8,1000).unwrap();
+        for id in 1..=128{base.create_volume(id,100).unwrap();}
+        base.allocate(1,0,2,1).unwrap();
+        let nv=MapNv{pin:None,cut:0};
+        // Initial pin helper only permits empty maps. Construct the
+        // equivalent committed map pin with the test-only hash oracle.
+        use authenticated::MapAuthority;
+        let old=authenticated::MapPin{binding:MAP_BINDING,generation:2,slot:1,
+            digest:nv.sha256(&image::encode(&base,2).unwrap())};
+        let mut next=Allocator::restore(8,1000,&base.snapshot()).unwrap();
+        next.allocate(128,0,1,1).unwrap();
+        let cap=image::MAX_IMAGE_BYTES;
+        let (pin,bytes)=authenticated::delta::encode(&nv,old,&base,&next,cap,cap).unwrap();
+        assert!(bytes.len()<image::encode(&next,3).unwrap().len()/4);
+        assert_eq!(authenticated::delta::replay(&nv,old,&base,pin,&bytes,cap,cap).unwrap().snapshot(),
+            next.snapshot());
+        assert!(authenticated::delta::replay(&nv,old,&base,old,&bytes,cap,cap).is_err());
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&bytes,cap,bytes.len()-1).is_err());
+        let mut corrupt=bytes.clone();let last=corrupt.len()-1;corrupt[last]^=1;
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&corrupt,cap,cap).is_err());
+        assert!(authenticated::delta::replay(&nv,old,&base,pin,&bytes[..bytes.len()-1],cap,cap).is_err());
+    }
+
+    #[test]
     fn authenticated_registry_allocations_are_immutable_and_incarnation_checked(){
         let mut s=authenticated_initial();
         let loc=s.stage_registry([9;32],&[7;DATA_BLOCK_BYTES+1]).unwrap();
