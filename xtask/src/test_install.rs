@@ -22,6 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::test::{esperar_en_fichero, ssh_exec, ssh_guion, ssh_guion_hasta};
+use soso_update_core::txn::bootrec::BootLayout;
 
 #[path = "test_conversion.rs"]
 pub(crate) mod conversion;
@@ -231,7 +232,7 @@ pub fn run(test_v12: bool) {
     }
 
     // --- 3b. la ESP del destino quedó finalizada ---------------------------
-    for (nombre, r) in comprobar_esp_instalada(&target) {
+    for (nombre, r) in comprobar_esp_instalada(&target, BootLayout::Legacy) {
         let ok = r.is_ok();
         marca(
             &match r {
@@ -634,11 +635,9 @@ fn fase_arranque_solo(
     if !log.contains("fs: sosofs grow") {
         return Err("el rootfs instalado no creció hasta su partición (falta «fs: sosofs grow»)".into());
     }
-    if !log.contains("hwscan: inventario sin cambios") {
-        return Err(format!(
-            "arranque nativo debería omitir hwscan (falta «inventario sin cambios»); \
-             ¿falta /etc/soso-hw en el clon?"
-        ));
+    // El clon sale del PC, así que el primer arranque hace el inventario.
+    if !log.contains("hw-inv: inventario en /etc/soso-hw") {
+        return Err("el primer arranque no guardó el inventario de hardware".into());
     }
     // U2: el destino tiene que saber que es una instalación, no un live.
     if !log.contains("modo: installed") {
@@ -669,13 +668,19 @@ fn fase_arranque_solo(
             "la instalación no escribe /var/log/kernel.log: {salida:?}"
         ));
     }
-    Ok(())
+    drop(_guard);
+    // Y el segundo lo aprovecha.
+    let otra = serial.with_file_name("boot3-otra-vez.log");
+    let _ = std::fs::remove_file(&otra);
+    let _guard = Matar(lanzar(code, vars, &otra, Discos::SoloDestino { target })?);
+    esperar_en_fichero(&otra, "hwscan: inventario sin cambios", Duration::from_secs(240))
+        .map_err(|e| format!("el segundo arranque debería omitir hwscan: {e}; ver {}", otra.display()))
 }
 
 /// U2: la ESP del destino queda finalizada — sin `SOSOLOG.TXT` y con la
 /// identidad declarada. Se comprueba sobre la imagen, desde el host, con la
 /// misma lógica que usa el kernel.
-fn comprobar_esp_instalada(target: &Path) -> Vec<(String, Result<(), String>)> {
+fn comprobar_esp_instalada(target: &Path, registro: BootLayout) -> Vec<(String, Result<(), String>)> {
     use espfat_core::{FatError, Sectores, Volumen};
 
     struct Img {
@@ -727,7 +732,8 @@ fn comprobar_esp_instalada(target: &Path) -> Vec<(String, Result<(), String>)> {
                     n11[..8].try_into().unwrap(),
                     n11[8..].try_into().unwrap(),
                 );
-                let r = match vol.localizar(&nombre, &ext, h.tamano) {
+                let tamano = if h.nombre == "SOSOTXN.BIN" { registro.size() } else { h.tamano };
+                let r = match vol.localizar(&nombre, &ext, tamano) {
                     Ok(_) => Ok(()),
                     Err(e) => Err(format!(
                         "{} no es utilizable tras instalar ({e:?}) — hace falta para {}",

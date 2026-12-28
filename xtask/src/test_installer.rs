@@ -151,7 +151,7 @@ fn check_disk(pc: &Machine, disk: &Path, networks: &str) -> Result<Vec<String>, 
     sgdisk_verify(disk)?;
     let report = check_v12(Root::open(disk, None)?, OFFLINE_LIMIT).map_err(|e| format!("fsck v12: {e:?}"))?;
     println!("      raíz v12: {} ficheros y directorios, {} bloques sin dueño", report.inodes, report.unreferenced_blocks);
-    for (name, result) in comprobar_esp_instalada(disk) {
+    for (name, result) in comprobar_esp_instalada(disk, BootLayout::Native) {
         result.map_err(|e| format!("{name}: {e}"))?;
     }
     let esp = gpt_part_lba(disk, 1).ok_or("sin ESP")?;
