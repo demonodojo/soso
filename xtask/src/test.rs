@@ -7281,7 +7281,8 @@ pub fn run_encrypted_catalog_ram() {
     for marker in ["V12_ENCRYPTED_RAM_PAIRS_OK", "V12_ENCRYPTED_RAM_PACKED_OK",
         "V12_ENCRYPTED_RAM_MULTI_VOLUME_OK", "V12_ENCRYPTED_RAM_HANDLES_OK",
         "V12_ENCRYPTED_RAM_COPY_UP_OK", "V12_ENCRYPTED_RAM_SPARSE_WRITE_OK",
-        "V12_ENCRYPTED_RAM_OPAQUE_RENAME_OK"] {
+        "V12_ENCRYPTED_RAM_OPAQUE_RENAME_OK",
+        "V12_ENCRYPTED_RAM_STREAM_COPY_OK"] {
         assert!(output.contains(marker), "missing {marker}; logs: {}", dir.display());
     }
     println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
