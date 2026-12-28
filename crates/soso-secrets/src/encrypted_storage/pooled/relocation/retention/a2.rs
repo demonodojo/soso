@@ -10,6 +10,7 @@ use soso_update_core::{txn::{TxnId,TxnState,bootrec::{BoundBootRecord,Decision},
 pub enum Recovery{
     RootNotPublished,
     RestoreKernel{root:RootPin},
+    FinishJournal{root:RootPin},
     OldPairVerified{root:RootPin},
 }
 
@@ -74,6 +75,8 @@ impl Binding{
         h.update(b"soso A2 retained kernel pair v1\0");
         h.update(esp_identity);h.update(decision.id.0);
         h.update(bound.release_metadata_digest());h.update(bound.transaction_metadata_digest());
+        let floor=decision.version_minima.as_ref().ok_or(Error::Authentication)?;
+        h.update((floor.len() as u64).to_le_bytes());h.update(floor.as_bytes());
         for image in [&pair.old_kernel,&pair.new_kernel]{
             h.update(image.size.to_le_bytes());h.update(image.hash.as_bytes());
         }
@@ -111,19 +114,96 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         let result=(||{
             if self.transaction!=binding.id.0{return Err(Error::Authentication);}
             match self.recover_recorded(reloc,pool,authority,key,journal,expected,binding.commitment,authorized)?{
-                RestoreOutcome::NotPublished(_)=>Ok(Recovery::RootNotPublished),
+                RestoreOutcome::NotPublished(_)=>{
+                    if binding.state!=TxnState::Revirtiendo{return Err(Error::Authentication);}
+                    Ok(Recovery::RootNotPublished)
+                },
                 RestoreOutcome::Published(r)=>{
-                    if binding.phase!=Phase::Restored{return Ok(Recovery::RestoreKernel{root:r.successor});}
+                    if binding.phase!=Phase::Restored{
+                        if binding.state!=TxnState::Revirtiendo{return Err(Error::Authentication);}
+                        return Ok(Recovery::RestoreKernel{root:r.successor});
+                    }
                     // Even a durable Restored phase does not prove that the
                     // installed bytes survived or belong to this ESP.
                     verify_image(&binding.kernel,read_installed)?;
-                    if binding.state!=TxnState::Revertido{
-                        return Err(Error::Authentication);
-                    }
                     if authority.current()?!=r.successor{return Err(Error::Authentication);}
+                    if binding.state==TxnState::Revirtiendo{
+                        return Ok(Recovery::FinishJournal{root:r.successor});
+                    }
                     Ok(Recovery::OldPairVerified{root:r.successor})
                 }
             }
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use soso_update_core::txn::{bootrec::{BootRecord,NATIVE_BOOTREC_SIZE,NATIVE_SLOT_SIZE},
+        journal::{Accion,Entrada,Progreso},metadata::{NativeMetadata,FileMetadata}};
+    use alloc::collections::BTreeMap;
+
+    fn fixture()->(Vec<u8>,A2Journal,Vec<u8>,Vec<u8>){
+        let id=TxnId::from_manifest(b"A2 manifest");
+        let mut j=A2Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Revirtiendo;j.seq=8;
+        j.kernel_anterior=Some(Contenido::de(b"old kernel"));
+        j.kernel_nuevo=Some(Contenido::de(b"new kernel"));
+        j.entradas.push(Entrada{accion:Accion::Reemplazar,progreso:Progreso::Aplicado,
+            path:"etc/soso-release".into(),nuevo:Some(Contenido::de(b"1.1.0")),
+            respaldo:Some(Contenido::de(b"1.0.0"))});
+        let mut files=BTreeMap::new();
+        files.insert("etc/soso-release".into(),FileMetadata{uid:0,gid:0,mode:0o644,mtime:0});
+        let inventory=NativeMetadata::new(&j,files.clone(),files).unwrap().format(&j).unwrap();
+        let mut first=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        first.elevar_suelo("1.0.0").unwrap();
+        let mut second=first.clone();second.seq=2;second.decision=Decision::Revertir;
+        let mut boot=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        for record in [first,second]{
+            let offset=record.ranura()*NATIVE_SLOT_SIZE;
+            let bytes=BoundBootRecord::new(record,sha256(b"publisher"),sha256(&inventory)).unwrap().format().unwrap();
+            boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(&bytes);
+        }
+        let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
+            j.kernel_nuevo.clone().unwrap(),j.kernel_anterior.clone().unwrap()).unwrap();
+        let mut raw=kernel_pair::Record::format_empty();
+        for phase in [Phase::Staged,Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted,Phase::Reverting]{
+            if phase!=Phase::Staged{pair=pair.advance(phase).unwrap();}
+            let offset=soso_update_core::record::ranura(pair.seq,kernel_pair::SLOTS)*kernel_pair::SLOT_SIZE;
+            raw[offset..offset+kernel_pair::SLOT_SIZE].copy_from_slice(&pair.format_slot().unwrap());
+        }
+        (boot,j,raw,inventory)
+    }
+
+    fn bind(boot:&[u8],j:&A2Journal,pair:&[u8],inventory:&[u8],esp:[u8;32],kernel:&[u8])
+        ->Result<Binding,Error>{
+        let journal=j.format();
+        let mut copies=[None,None];copies[(j.seq%2) as usize]=Some(journal.as_slice());
+        Binding::from_durable(boot,copies,pair,b"A2 manifest",b"publisher",inventory,esp,sha256(b"publisher"),
+            |offset,out|{
+                let from=offset as usize;
+                let bytes=kernel.get(from..from+out.len()).ok_or(Error::Authentication)?;
+                out.copy_from_slice(bytes);Ok(())
+            })
+    }
+
+    #[test]
+    fn a2_binding_rejects_kernel_and_inventory_substitution_and_tracks_restored_phase(){
+        let (boot,mut j,mut pair,inventory)=fixture();
+        let before=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        assert_eq!(before.phase,Phase::Reverting);
+        assert!(bind(&boot,&j,&pair,&inventory,[7;32],b"bad kernel").is_err());
+        assert!(bind(&boot,&j,&pair,b"wrong",[7;32],b"old kernel").is_err());
+        let foreign=bind(&boot,&j,&pair,&inventory,[8;32],b"old kernel").unwrap();
+        assert_ne!(before.commitment(),foreign.commitment());
+        let next=kernel_pair::pick(&pair).unwrap().advance(Phase::Restored).unwrap();
+        let offset=soso_update_core::record::ranura(next.seq,kernel_pair::SLOTS)*kernel_pair::SLOT_SIZE;
+        pair[offset..offset+kernel_pair::SLOT_SIZE].copy_from_slice(&next.format_slot().unwrap());
+        j.estado=TxnState::Revertido;j.seq+=1;j.entradas[0].progreso=Progreso::Restaurado;
+        let after=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        assert_eq!(after.phase,Phase::Restored);
+        assert_eq!(before.commitment(),after.commitment());
     }
 }
