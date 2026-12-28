@@ -1,0 +1,87 @@
+//! Experimental sparse descriptor storage. Occupied slots only; the
+//! numeric value of an FD never determines the amount of storage.
+//! All operations require the caller's existing process-table lock.
+//! Integration must migrate ownership/close/dup/fork/exec together.
+use alloc::vec::Vec;
+use soso_abi as abi;
+
+struct Slot<T>{fd:usize,value:T,cloexec:bool}
+pub(super) struct SparseSlots<T>{slots:Vec<Slot<T>>}
+impl<T> SparseSlots<T>{
+    pub(super) fn new()->Self{Self{slots:Vec::new()}}
+    fn index(&self,fd:usize)->Result<usize,usize>{self.slots.binary_search_by_key(&fd,|s|s.fd)}
+    pub(super) fn len(&self)->usize{self.slots.len()}
+    pub(super) fn get(&self,fd:usize)->Option<&T>{self.index(fd).ok().map(|i|&self.slots[i].value)}
+    pub(super) fn flags(&self,fd:usize)->Option<bool>{self.index(fd).ok().map(|i|self.slots[i].cloexec)}
+    pub(super) fn set_cloexec(&mut self,fd:usize,value:bool)->Result<(),i64>{
+        let i=self.index(fd).map_err(|_|-abi::EBADF)?;
+        self.slots[i].cloexec=value;Ok(())
+    }
+    /// Find a free number without scanning the numeric holes.
+    pub(super) fn first_free(&self,min:usize,limit:usize)->Result<usize,i64>{
+        if min>=limit{return Err(-abi::EMFILE);}
+        let mut next=min;
+        let start=self.slots.partition_point(|s|s.fd<min);
+        for slot in &self.slots[start..]{
+            if slot.fd>next{break;}
+            next=next.checked_add(1).ok_or(-abi::EMFILE)?;
+            if next>=limit{return Err(-abi::EMFILE);}
+        }
+        Ok(next)
+    }
+    /// Reserve before acquiring an external resource. Reservations
+    /// are capacity only and require the lock to remain held until
+    /// installation; not a token surviving lock release.
+    pub(super) fn reserve(&mut self,count:usize)->Result<(),i64>{
+        self.slots.try_reserve(count).map_err(|_|-abi::ENOMEM)
+    }
+    pub(super) fn install_reserved(&mut self,fd:usize,limit:usize,value:T,cloexec:bool)
+        ->Result<Option<T>,(i64,T)>{
+        if fd>=limit{return Err((-abi::EBADF,value));}
+        let slot=Slot{fd,value,cloexec};
+        match self.index(fd){
+            Ok(i)=>Ok(Some(core::mem::replace(&mut self.slots[i],slot).value)),
+            Err(i)=>{
+                if self.slots.len()==self.slots.capacity(){return Err((-abi::ENOMEM,slot.value));}
+                self.slots.insert(i,slot);Ok(None)
+            },
+        }
+    }
+    pub(super) fn remove(&mut self,fd:usize)->Option<T>{
+        self.index(fd).ok().map(|i|self.slots.remove(i).value)
+    }
+    pub(super) fn iter(&self)->impl Iterator<Item=(usize,&T,bool)>{
+        self.slots.iter().map(|s|(s.fd,&s.value,s.cloexec))
+    }
+    /// Remove one CLOEXEC slot at a time; the caller owns the value
+    /// and performs the established deferred close outside PROCS.
+    pub(super) fn take_cloexec(&mut self)->Option<(usize,T)>{
+        let i=self.slots.iter().position(|s|s.cloexec)?;
+        let slot=self.slots.remove(i);Some((slot.fd,slot.value))
+    }
+}
+
+#[cfg(feature="v12-test-root")]
+pub(super) fn diagnostic()->Result<(),&'static str>{
+    let mut slots=SparseSlots::new();
+    let high=super::FD_NUMBER_BOUND.checked_sub(1).ok_or("fd range")?;
+    if high<320{return Err("fd range too small");}
+    slots.reserve(3).map_err(|_|"sparse reserve")?;
+    slots.install_reserved(0,high+1,1u64,false).map_err(|_|"sparse install")?;
+    slots.install_reserved(high,high+1,2,true).map_err(|_|"sparse high install")?;
+    if slots.len()!=2 || slots.get(high)!=Some(&2) ||
+        slots.first_free(0,high+1)!=Ok(1) ||
+        slots.first_free(high,high+1)!=Err(-abi::EMFILE){
+        return Err("sparse fd lookup");
+    }
+    slots.set_cloexec(0,true).map_err(|_|"sparse flags")?;
+    if slots.flags(high)!=Some(true) || slots.take_cloexec()!=Some((0,1)) ||
+        slots.first_free(0,high+1)!=Ok(0){return Err("sparse close");}
+    if slots.install_reserved(high,high+1,3,false).map_err(|_|"sparse dup2")?!=Some(2){
+        return Err("sparse replacement");
+    }
+    if slots.take_cloexec().is_some() || slots.remove(high)!=Some(3) || slots.len()!=0{
+        return Err("sparse teardown");
+    }
+    Ok(())
+}
