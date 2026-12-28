@@ -1057,6 +1057,20 @@ mod tests {
     }
 
     #[test]
+    fn v12_mount_parser_accepts_more_than_old_mount_and_layer_caps(){
+        let mut mounts=Vec::new();
+        for i in 0..70{
+            let mut spec=format!("/mount-{i}|/upper-{i}");
+            for j in 0..12{spec.push_str(&format!("|/lower-{i}-{j}"));}
+            agregar_v12_mount(&mut mounts,&spec).unwrap();
+        }
+        assert_eq!(mounts.len(),70);
+        assert!(agregar_v12_mount(&mut mounts,"/mount-0|/u|/l").is_err());
+        assert!(agregar_v12_mount(&mut mounts,"/bad/../x|/u|/l").is_err());
+        assert_eq!(mounts.len(),70);
+    }
+
+    #[test]
     fn phase_b_storage_admission_is_order_independent_and_atomic() {
         let limits = Some((Some(8), Some(32), Some(16), Some(2)));
         let mut m = Manifiesto::nuevo("demo", Base::Vacia);
