@@ -189,6 +189,44 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
+    /// Replace/truncate an existing upper regular file with DAC checks.
+    /// No new inode or name is allocated, and existing hardlinks remain.
+    pub fn overlay_replace_upper<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,content:&[u8],mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (parent,name,_)=parent(&items,upper_scope,path,identity)?;
+            let entry=dirent_index(&items,parent,name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=&items[entry].value else{return Err(Error::InvalidContext);};
+            let child=*child;
+            let (kind,p)=metadata(&items,child)?;
+            if kind!=layout::FT_FILE || p.mode & !0o777!=0 ||
+                !permissions::permits(identity,p,Access::WRITE){return Err(Error::Authentication);}
+            let index=inode_index(&items,child)?;
+            let Value::Inode{size,mtime:time,..}=&mut items[index].value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            *size=content.len() as u64;
+            *time=mtime;
+            items.retain(|i|i.key.inode!=child || !matches!(&i.value,Value::Extent(_)));
+            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,child,content,next,
+                max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Rename an upper regular file without overwriting a visible target.
     /// The source name becomes a persistent whiteout in the same CAS.
     /// Hardlinks and immutable existing extents retain their inode ID.
