@@ -781,6 +781,74 @@ mod tests{
     }
 
     #[test]
+    fn dynamic_pool_sequence_admits_all_batches_before_writing(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(64);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let a=Allocator::new(0,64).unwrap();
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            let pin=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&pin.encode().unwrap()),pin,&a).unwrap();
+        }
+        let (loc,before);
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+            loc=pool.create_encrypted([12;32],128,0,0).unwrap();
+            before=pool.pin().unwrap();
+        }
+        let original=disk.data().to_vec();let nv_before=nv.value;
+        let x=[0x41;BLOCK_SIZE];let y=[0x42;BLOCK_SIZE];
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+            {
+                let mut dev=pool.borrow_encrypted(loc).unwrap();
+                // First batch fits; a later batch has more holes than
+                // physical blocks. The first must not reach disk or NV.
+                let too_large:Vec<_>=(1..=64).map(|n|(n,&y)).collect();
+                assert!(dev.write_sequence(&[&[(0,&x)],&too_large]).is_err());
+                assert!(dev.write_sequence(&[&[(0,&x)],&[(1,&y),(1,&x)]]).is_err());
+                let mut out=[0xff;BLOCK_SIZE];dev.read_block(0,&mut out).unwrap();
+                assert_eq!(out,[0;BLOCK_SIZE]);
+            }
+            assert_eq!(pool.pin().unwrap(),before);
+        }
+        assert_eq!(nv.value,nv_before);assert_eq!(disk.data(),original.as_slice());
+        let selected;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+            {
+                let mut dev=pool.borrow_encrypted(loc).unwrap();
+                dev.write_sequence(&[&[(0,&x),(2,&x)],&[],&[(0,&y),(4,&y)]]).unwrap();
+            }
+            selected=pool.pin().unwrap();
+            assert_eq!(selected.map.generation,before.map.generation+2);
+        }
+        let mut s=BlockSlots::new(&mut slots).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+        let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+        let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+        assert_eq!(pool.pin().unwrap(),selected);
+        let mut dev=pool.borrow_encrypted(loc).unwrap();
+        for (n,value) in [(0,y),(1,[0;BLOCK_SIZE]),(2,x),(4,y)]{
+            let mut out=[0;BLOCK_SIZE];dev.read_block(n,&mut out).unwrap();assert_eq!(out,value);
+        }
+    }
+
+    #[test]
     fn dynamic_pool_classified_registries_and_encrypted_cow_share_map(){
         use soso_storage_pool::commit::authenticated::{
             dynamic::{self,Dynamic},RegistryAllocation,
