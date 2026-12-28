@@ -167,6 +167,109 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
+    /// Create an ordinary merge directory that is genuinely absent.
+    /// A whiteout over an existing lower directory cannot be consumed
+    /// here: doing so could resurrect hidden descendants. Opaque
+    /// directory creation is deliberately not yet supported.
+    pub fn overlay_mkdir<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,mode:u16,umask:u16,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<(u64,RootPin),Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let permissions=permissions::creation_permissions(identity,p,mode,umask,true)
+                .ok_or(Error::Authentication)?;
+            no_lower_destination(lower,path)?;
+            let entry=create_dirent_key(&mut items,parent,name)?;
+            let ino=next;
+            next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+            items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.push(Item{key:entry,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_DIR,
+                size:0,mtime,nlink:1,permissions}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,&[],next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok((ino,pin))
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Remove an empty directory in the combined two-layer view.
+    /// Negative entries inside an otherwise empty upper directory can
+    /// be reclaimed only with the parent whiteout in the same commit.
+    /// The caller needs permission to enumerate a lower directory;
+    /// inability to prove emptiness never counts as empty.
+    pub fn overlay_rmdir<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,mtime:u64,max_slots:u64,min_remaining_physical:u64)->Result<RootPin,Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+            let (parent,name,p)=materialize_parent(&mut items,&mut next,upper_scope,path,identity,lower,mtime)?;
+            let entry=dirent_index(&items,parent,name);
+            let mut hidden=BTreeSet::new();
+            let victim=if let Some(index)=entry{
+                let Value::Dirent{child,..}=&items[index].value else{return Err(Error::InvalidContext);};
+                let child=*child;
+                let (kind,perms)=metadata(&items,child)?;
+                if kind!=layout::FT_DIR || !permissions::permits_remove(identity,p,perms)
+                    || !permissions::permits(identity,perms,Access::LIST_DIRECTORY)
+                {return Err(Error::Authentication);}
+                for item in &items{
+                    if item.key.inode!=child{continue;}
+                    match &item.value{
+                        Value::Inode{..}=>{},
+                        Value::Whiteout{name}=>{hidden.insert(name.clone());},
+                        _=>return Err(Error::InvalidContext),
+                    }
+                }
+                Some(child)
+            }else{None};
+            match lower.stat(path){
+                Ok(stat) if stat.file_type==layout::FT_DIR=>{
+                    if victim.is_none() && !permissions::permits_remove(identity,p,stat.permissions){
+                        return Err(Error::Authentication);
+                    }
+                    for name in lower.list(path,crate::encrypted_storage::read_view::MAX_DIR_ENTRIES).map_err(map_view)?{
+                        if !hidden.contains(name.as_bytes()){return Err(Error::InvalidContext);}
+                    }
+                },
+                Ok(_) if victim.is_some()=>{}, // upper directory shadows lower non-directory
+                Err(ViewError::NotFound|ViewError::Whiteout) if victim.is_some()=>{},
+                Ok(_)|Err(ViewError::NotFound|ViewError::Whiteout)=>return Err(Error::InvalidContext),
+                Err(e)=>return Err(map_view(e)),
+            }
+            let key_entry=if let Some(index)=entry{
+                let k=items.remove(index).key;
+                let child=victim.ok_or(Error::Authentication)?;
+                items.retain(|i|i.key.inode!=child);
+                k
+            }else{dirent_key(&items,parent,name)?};
+            items.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+            touch_dir(&mut items,parent,mtime)?;
+            items.push(Item{key:key_entry,value:Value::Whiteout{name:name.as_bytes().to_vec()}});
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_catalog_file(authority,&graph,key,items,0,&[],next,max_slots,min_remaining_physical)?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Create a new upper regular file, using authenticated ownership
     /// and umask. A whiteout may be consumed, but a visible lower name
     /// must use copy-up instead. Parents can be materialized atomically.
