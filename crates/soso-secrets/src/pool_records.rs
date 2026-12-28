@@ -299,6 +299,95 @@ mod tests{
     }
 
     #[test]
+    fn encrypted_raw_relocation_preserves_root_and_recovers_location_nv_cut(){
+        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation}},
+            block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
+        use sosofs::layout::InodePermissions;
+        struct RawRoot{request:GenesisRequest,pin:Option<RootPin>}
+        impl RootAuthority for RawRoot{
+            fn current(&mut self)->Result<RootPin,Error>{self.pin.ok_or(Error::Authentication)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=Some(old) || old.generation.checked_add(1)!=Some(next.generation){return Err(Error::Authentication);}
+                self.pin=Some(next);Ok(())
+            }
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        }
+        impl GenesisAuthority for RawRoot{
+            fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{
+                if r!=self.request || self.pin.is_some(){return Err(Error::Authentication);}Ok(())
+            }
+            fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+            fn initialize(&mut self,r:GenesisRequest,pin:RootPin)->Result<(),Error>{
+                self.authorize_empty(r)?;self.pin=Some(pin);Ok(())
+            }
+        }
+        for cut in [0,1,2]{
+            let request=GenesisRequest{device:[11;16],binding:[12;32],key_epoch:1,
+                layout:Layout::Pairs,physical_blocks:64};
+            let key=DataKey::generate(request.device,request.binding,1).unwrap();
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let mut source=MemBlockDevice::new(64);
+            let mut root=RawRoot{request,pin:None};
+            encrypted_storage::provision_empty_catalog(&mut source,&mut root,&key,request,64,permissions).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut source,&mut root).unwrap();
+                s.create_catalog_file(&mut root,&key,1,"original",permissions,1,b"encrypted",64,0).unwrap();
+            }
+            let pin=root.current().unwrap();
+            let source_bytes=source.data().to_vec();
+            let config=Config{source:[13;32],pool:POOL,request,guarantee:64,floor:0};
+            let mut location=Nv::new(Domain::VolumeLocation,[14;32]);
+            let mut ls=MemBlockDevice::new(2);
+            {
+                let mut slots=BlockSlots::new(&mut ls).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+                let mut reloc=Relocation::new(j,config).unwrap();
+                reloc.initialize_raw(INITIAL,Relocation::<Nv,BlockSlots<'_,MemBlockDevice>>::prepare_raw(config,pin).unwrap(),pin).unwrap();
+            }
+            let mut disk=MemBlockDevice::new(512);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut ms=MemBlockDevice::new(2);
+            initialize_pool(&mut disk,&mut map,&mut ms);
+            let g=geometry();
+            let mut map_slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut map_slots,Domain::PoolMap,MAP).unwrap();
+            let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                Authority::new(j,POOL).unwrap(),POOL,g.data_start(),g.data_blocks()).unwrap();
+            location.fail=cut;
+            {
+                let mut slots=BlockSlots::new(&mut ls).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+                let mut reloc=Relocation::new(j,config).unwrap();
+                assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                assert_eq!(reloc.migrate(&mut pool,&mut source,config.source,&mut root,&key).is_ok(),cut==0);
+                if cut!=0{assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());}
+            }
+            location.fail=0;
+            assert_eq!(root.current().unwrap(),pin);
+            assert_eq!(source.data(),source_bytes.as_slice());
+            // The ordinary pooled attach must never find migration owners.
+            assert!(encrypted_storage::pooled::attach(&mut pool,&mut root,request).is_err());
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            if cut==1{
+                assert!(reloc.check_raw(config.source,pin).is_ok());
+                assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
+                reloc.migrate(&mut pool,&mut source,config.source,&mut root,&key).unwrap();
+            }
+            assert!(reloc.check_raw(config.source,pin).is_err());
+            let (mut dev,mut root)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+            let mut s=Storage::attach_current(&mut dev,&mut root).unwrap();
+            let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut root,&key,id,1,64).unwrap();
+            let mut out=[0;9];
+            assert_eq!(view.read("/original",0,&mut out).unwrap(),9);
+            assert_eq!(&out,b"encrypted");
+            assert_eq!(source.data(),source_bytes.as_slice());
+        }
+    }
+
+    #[test]
     fn rotating_pool_real_nv_selectors_publish_quota_on_one_device(){
         use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
             commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
