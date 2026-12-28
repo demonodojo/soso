@@ -106,39 +106,81 @@ impl Catalog for Layers<'_>{
             let (stat,active)=self.resolve(path)?;
             if dir && stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
             if !dir && stat.file_type!=layout::FT_FILE{return Err(ViewError::NotFile);}
-            // A merged directory needs all visible parents. A single
-            // visible backend cannot acquire another lower descendant.
-            if dir && active.len()!=1{return Ok(None);}
-            let index=*active.first().ok_or(ViewError::NotFound)?;
-            let anchor=self.layers[index].direct_anchor(path,dir)?;
-            Ok(anchor.map(|a|CatalogAnchor{layer:Some(index),ino:a.ino}))
-        })();
-        self.finish(result)
-    }
-    fn direct_relative(&mut self,anchor:CatalogAnchor,path:&str,dir:bool)->Result<CatalogAnchor>{
-        let result=(||{
-            self.check()?;
-            let index=anchor.layer.ok_or(ViewError::Denied)?;
-            let backend=self.layers.get_mut(index).ok_or(ViewError::Denied)?;
-            let child=backend.direct_relative(CatalogAnchor{layer:None,ino:anchor.ino},path,dir)?;
-            Ok(CatalogAnchor{layer:Some(index),ino:child.ino})
+            let mut rows=Vec::new();
+            rows.try_reserve_exact(active.len()).map_err(|_|ViewError::Limit)?;
+            for index in active{
+                let Some(anchor)=self.layers[index].direct_anchor(path,dir)? else{return Ok(None);};
+                rows.push((index,anchor.single()?));
+            }
+            Ok(Some(CatalogAnchor::Layers(rows)))
         })();self.finish(result)
     }
-    fn direct_stat(&mut self,anchor:CatalogAnchor)->Result<Stat>{
-        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
-            .ok_or(ViewError::Denied)?.direct_stat(CatalogAnchor{layer:None,ino:anchor.ino})})();
+    fn direct_relative(&mut self,anchor:&CatalogAnchor,path:&str,dir:bool)->Result<CatalogAnchor>{
+        let result=(||{
+            self.check()?;
+            if path.is_empty() || path.len()>MAX_PATH_BYTES{return Err(ViewError::InvalidPath);}
+            let mut parents=Vec::new();
+            parents.try_reserve_exact(anchor.layers()?.len()).map_err(|_|ViewError::Limit)?;
+            parents.extend_from_slice(anchor.layers()?);
+            // The original path-based adapter required SEARCH on every
+            // visible parent at open_at. Preserve that admission rule.
+            for &(i,ino) in &parents{self.layers[i].direct_search(ino)?;}
+            for part in path.split('/'){
+                if part.is_empty() || part=="." || part==".." || part==RESERVED ||
+                    part.len()>layout::NAME_MAX || part.as_bytes().contains(&0){
+                    return Err(ViewError::InvalidPath);
+                }
+                let mut visible=Vec::new();
+                visible.try_reserve_exact(parents.len()).map_err(|_|ViewError::Limit)?;
+                for (i,parent) in parents{
+                    match self.layers[i].direct_child(parent,part){
+                        Err(ViewError::NotFound)=>continue,
+                        Err(ViewError::Whiteout)=>break,
+                        Err(e)=>return Err(e),
+                        Ok((ino,stat))=>{
+                            if visible.is_empty(){
+                                visible.push((i,ino));
+                                if stat.file_type!=layout::FT_DIR || self.layers[i].direct_opaque(ino)?{break;}
+                            }else if stat.file_type==layout::FT_DIR{
+                                visible.push((i,ino));
+                                if self.layers[i].direct_opaque(ino)?{break;}
+                            }else{break;}
+                        }
+                    }
+                }
+                if visible.is_empty(){return Err(ViewError::NotFound);}
+                parents=visible;
+            }
+            for &(i,ino) in &parents{self.layers[i].direct_access(ino,dir)?;}
+            Ok(CatalogAnchor::Layers(parents))
+        })();self.finish(result)
+    }
+    fn direct_stat(&mut self,anchor:&CatalogAnchor)->Result<Stat>{
+        let result=(||{self.check()?;let &(i,ino)=anchor.layers()?.first().ok_or(ViewError::Denied)?;
+            self.layers[i].direct_stat(&CatalogAnchor::Single(ino))})();
         self.finish(result)
     }
-    fn direct_read(&mut self,anchor:CatalogAnchor,offset:u64,out:&mut [u8])->Result<usize>{
+    fn direct_read(&mut self,anchor:&CatalogAnchor,offset:u64,out:&mut [u8])->Result<usize>{
         out.fill(0);
-        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
-            .ok_or(ViewError::Denied)?.direct_read(CatalogAnchor{layer:None,ino:anchor.ino},offset,out)})();
+        let result=(||{self.check()?;let rows=anchor.layers()?;
+            if rows.len()!=1{return Err(ViewError::NotFile);}
+            let (i,ino)=rows[0];self.layers[i].direct_read(&CatalogAnchor::Single(ino),offset,out)})();
         let result=self.finish(result);if result.is_err(){out.fill(0);}result
     }
-    fn direct_next(&mut self,anchor:CatalogAnchor,after:Option<&str>)->Result<Option<(String,bool)>>{
-        let result=(||{self.check()?;self.layers.get_mut(anchor.layer.ok_or(ViewError::Denied)?)
-            .ok_or(ViewError::Denied)?.direct_next(CatalogAnchor{layer:None,ino:anchor.ino},after)})();
-        self.finish(result)
+    fn direct_next(&mut self,anchor:&CatalogAnchor,after:Option<&str>)->Result<Option<(String,bool)>>{
+        let result=(||{
+            self.check()?;
+            let mut best:Option<(String,bool)>=None;
+            for &(i,ino) in anchor.layers()?{
+                if let Some((name,hidden))=self.layers[i].direct_next(&CatalogAnchor::Single(ino),after)?{
+                    if name==RESERVED{return Err(ViewError::InvalidPath);}
+                    if best.as_ref().is_none_or(|(p,_)|name.as_str()<p.as_str()){
+                        best=Some((name,hidden));
+                    }
+                }
+            }
+            Ok(best)
+        })();self.finish(result)
     }
     fn identity(&self)->Identity<'_>{self.layers[0].identity()}
     fn pins(&self,out:&mut Vec<RootPin>){

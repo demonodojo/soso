@@ -266,6 +266,54 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         })();
         self.finish(result)
     }
+    // Internal single-component resolution for a layered inode anchor.
+    // SEARCH is checked on the actual parent, and no final READ/LIST
+    // permission is needed until the visible winner has been selected.
+    fn direct_child(&mut self,parent:u64,part:&str)->Result<(u64,Stat)>{
+        let result=(||{
+            self.check()?;
+            if !self.mounts.is_empty() || part.is_empty() || part=="." || part==".." ||
+                part==".socker-ocultos" || part.len()>layout::NAME_MAX ||
+                part.contains('/') || part.as_bytes().contains(&0){
+                return Err(ViewError::InvalidPath);
+            }
+            let stat=self.inode(parent)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+                return Err(ViewError::Denied);
+            }
+            let mut child=None;
+            self.storage.visit_dirents(&self.graph,self.key,parent,|ino,name|{
+                if name==part.as_bytes(){child=Some(ino);return Ok(false);}
+                Ok(true)
+            })?;
+            let ino=child.ok_or(ViewError::NotFound)?;
+            if ino==0{return Err(ViewError::Whiteout);}
+            let stat=self.inode(ino)?;
+            if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+            Ok((ino,stat))
+        })();self.finish(result)
+    }
+    fn direct_opaque(&mut self,ino:u64)->Result<bool>{
+        let result=(||{
+            self.check()?;
+            if self.inode(ino)?.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            Ok(self.storage.find_item(&self.graph,self.key,encrypted_catalog::opaque_key(ino))?
+                .is_some_and(|item|matches!(item.value,Value::OpaqueDirectory)))
+        })();self.finish(result)
+    }
+    fn direct_access(&mut self,ino:u64,dir:bool)->Result<()>{
+        let result=(||{self.check()?;let stat=self.inode(ino)?;self.anchor_access(stat,dir)})();
+        self.finish(result)
+    }
+    fn direct_search(&mut self,ino:u64)->Result<()>{
+        let result=(||{
+            self.check()?;let stat=self.inode(ino)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){return Err(ViewError::Denied);}
+            Ok(())
+        })();self.finish(result)
+    }
     fn direct_stat(&mut self,ino:u64)->Result<Stat>{
         let result=(||{self.check()?;self.inode(ino)})();
         self.finish(result)

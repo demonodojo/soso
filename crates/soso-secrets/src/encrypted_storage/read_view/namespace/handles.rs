@@ -135,7 +135,7 @@ impl<'a> Table<'a>{
         if relative_path.is_empty() || relative_path.starts_with('/') ||
             relative_path.len()>MAX_PATH_BYTES{return Err(ViewError::InvalidPath.into());}
         if self.entries.len()>=self.limit{return Err(HandleError::Limit);}
-        if let Some(ino)=self.entries[i].anchor{
+        if let Some(ino)=self.entries[i].anchor.as_ref(){
             let result=self.namespace.direct_relative(ino,relative_path,kind==Kind::Directory);
             let anchor=self.finish(result)?;
             return self.insert(String::new(),Some(anchor),kind);
@@ -156,7 +156,7 @@ impl<'a> Table<'a>{
     pub fn stat(&mut self,owner:TaskOwner,handle:Handle)->HResult<Stat>{
         self.check(owner)?;
         let i=self.index(handle)?;
-        let result=if let Some(ino)=self.entries[i].anchor{
+        let result=if let Some(ino)=self.entries[i].anchor.as_ref(){
             self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_stat(anchor))
         }else{self.namespace.stat(&self.entries[i].path)};
         self.finish(result)
@@ -167,7 +167,7 @@ impl<'a> Table<'a>{
             self.check(owner)?;
             let i=self.index(handle)?;
             self.kind(i,Kind::File)?;
-            let result=if let Some(ino)=self.entries[i].anchor{
+            let result=if let Some(ino)=self.entries[i].anchor.as_ref(){
                 self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_read(anchor,offset,out))
             }else{self.namespace.read(&self.entries[i].path,offset,out)};
             self.finish(result)
@@ -182,7 +182,7 @@ impl<'a> Table<'a>{
             let i=self.index(handle)?;
             self.kind(i,Kind::File)?;
             let offset=self.entries[i].cursor;
-            let result=if let Some(ino)=self.entries[i].anchor{
+            let result=if let Some(ino)=self.entries[i].anchor.as_ref(){
                 self.namespace.with_direct(ino,|catalog,anchor|catalog.direct_read(anchor,offset,out))
             }else{self.namespace.read(&self.entries[i].path,offset,out)};
             let n=self.finish(result)?;
@@ -206,7 +206,7 @@ impl<'a> Table<'a>{
         self.check(owner)?;
         let i=self.index(handle)?;
         self.kind(i,Kind::Directory)?;
-        let result=if let Some(ino)=self.entries[i].anchor{
+        let result=if let Some(ino)=self.entries[i].anchor.as_ref(){
             self.namespace.direct_next_name(ino,self.entries[i].dir_cursor.as_deref())
         }else{self.namespace.next_name(&self.entries[i].path,self.entries[i].dir_cursor.as_deref())};
         let next=self.finish(result)?;
