@@ -1161,11 +1161,9 @@ fn with_fd<R>(fd: u64, f: impl FnOnce(&mut Fd) -> Result<R, i64>) -> Result<R, i
 }
 
 fn alloc_fd(p:&mut super::Process,fd:Fd)->Result<u64,i64>{
-    let limit=p.fds.limit();
-    let index=p.fds.iter().take(limit).position(|s|s.is_none()).unwrap_or(p.fds.len());
-    p.fds.reserve_through(index.checked_add(1).ok_or(-abi::EMFILE)?)?;
-    if index==p.fds.len(){p.fds.push(Some(fd));}else{p.fds[index]=Some(fd);}
-    p.fds.set_legacy_cloexec(index,false);
+    let index=p.fds.first_free(0)?;
+    p.fds.reserve_slot(index)?;
+    p.fds.replace_reserved(index,Some(fd));
     Ok(index as u64)
 }
 
@@ -1404,22 +1402,14 @@ impl Drop for ChildStdio {
                 let Some(fd) = fds.get_mut(child_slot).and_then(|s| s.take()) else {
                     continue;
                 };
-                if parent_slot >= p.fds.len() {
-                    if p.fds.reserve_storage(parent_slot+1).is_err(){
-                        let cuota=alloc::sync::Arc::new((p.disco_tope_bytes,p.raiz.clone()));
-                        defer_exec_close(p,fd,&cuota);
-                        continue;
-                    }
-                    p.fds.resize_with(parent_slot+1,||None);
-                }
-                // A sibling may have reused the slot while spawn was in
-                // progress. Do not overwrite that descriptor or its flags.
-                if p.fds[parent_slot].is_some() {
-                    let cuota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
-                    defer_exec_close(p, fd, &cuota);
+                // Do not overwrite a descriptor reused by a sibling.
+                if p.fds.get(parent_slot).is_some_and(|s|s.is_some())
+                    || p.fds.reserve_storage(parent_slot).is_err(){
+                    let cuota=alloc::sync::Arc::new((p.disco_tope_bytes,p.raiz.clone()));
+                    defer_exec_close(p,fd,&cuota);
                     continue;
                 }
-                p.fds[parent_slot] = Some(fd);
+                p.fds.replace_reserved(parent_slot,Some(fd));
                 p.fds.set_legacy_cloexec(parent_slot, cloexec);
             }
         });
@@ -1817,7 +1807,7 @@ pub(super) fn close_death_file(owner_pid: u64, fd: Fd) {
     let _ = drop_fd_con(owner_pid, &cuota, fd);
 }
 
-fn close_all_fds(fds: &mut Vec<Option<Fd>>, owner_pid: u64) {
+fn close_all_fds(fds: &mut super::TablaFds, owner_pid: u64) {
     // Preserve synchronous publication before wait/exit and the existing
     // teardown quota policy (writes already checked it). Do not recurse into
     // PROCS to retrieve a quota while the caller owns the process table.
@@ -2354,13 +2344,11 @@ fn open_v12_at(path: super::v12_io::AtPath<'_>, flags: u64, requested: u16, cloe
                 || space.id() != owner.epoch || p.credentials != credentials {
                 return Err(-abi::EACCES);
             }
-            let slot=p.fds.iter().take(p.fds.limit()).position(|f|f.is_none())
-                .unwrap_or(p.fds.len());
-            p.fds.reserve_through(slot.checked_add(1).ok_or(-abi::EMFILE)?)?;
+            let slot=p.fds.first_free(0)?;
+            p.fds.reserve_slot(slot)?;
             let lease = super::v12_io::open_mutating(path, owner, credentials, flags, requested, p.v12_scope, nofollow)?;
             let fd = Some(Fd::V12Read { lease, pos: alloc::sync::Arc::new(spin::Mutex::new(0)), cloexec });
-            if slot == p.fds.len() { p.fds.push(fd); } else { p.fds[slot] = fd; }
-            p.fds.set_legacy_cloexec(slot, false);
+            p.fds.replace_reserved(slot,fd);
             Ok(slot as u64)
         });
     }
@@ -5714,8 +5702,7 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         // dup2(fd, fd) must not close, publish or clone the descriptor.
         if oldfd == newfd { return Ok((newfd, None)); }
         if newfd>=p.fds.limit() as u64{return Err(-abi::EBADF);}
-        p.fds.reserve_through(newfd as usize+1)?;
-        if p.fds.len()<=newfd as usize{p.fds.resize_with(newfd as usize+1,||None);}
+        p.fds.reserve_slot(newfd as usize)?;
         let mut close_outside = None;
         if let Some(prev) = p.fds.get_mut(newfd as usize).and_then(|s| s.take()) {
             match prev {
@@ -5727,10 +5714,9 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> Result<u64, i64> {
         }
         // Clone only after any fallible publication of the old target.
         // On failure no extra PTY/pipe/socket/cache reference is leaked.
-        let cloned = clone_fd(p.fds[oldfd as usize].as_ref().ok_or(-abi::EBADF)?);
+        let cloned = clone_fd(p.fds.get(oldfd as usize).and_then(|s|s.as_ref()).ok_or(-abi::EBADF)?);
         // Keep replacement atomic with respect to the shared FD table.
-        p.fds[newfd as usize] = Some(cloned);
-        p.fds.set_legacy_cloexec(newfd as usize, false);
+        p.fds.replace_reserved(newfd as usize,Some(cloned));
         Ok((newfd, close_outside))
     })?;
     // PROCS is released. Preserve synchronous close semantics for dup2.
@@ -6675,28 +6661,21 @@ fn linux_v12_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64,i64> {
                     return Err(-abi::EPERM);
                 }
                 let start = arg as usize;
-                let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
-                    .unwrap_or(p.fds.len().max(start));
-                if index >= p.fds.limit() { return Err(-abi::EMFILE); }
+                let index=p.fds.first_free(start)?;
                 // Reserve before cloning: clone_fd bumps pipe/socket counts.
-                p.fds.reserve_through(index+1)?;
-                let copia = clone_fd(p.fds[fd as usize].as_ref().ok_or(-abi::EBADF)?);
-                if index >= p.fds.len() { p.fds.resize_with(index + 1, || None); }
-                p.fds[index] = Some(copia);
+                p.fds.reserve_slot(index)?;
+                let copia=clone_fd(p.fds.get(fd as usize).and_then(|s|s.as_ref()).ok_or(-abi::EBADF)?);
+                p.fds.replace_reserved(index,Some(copia));
                 p.fds.set_legacy_cloexec(index, cmd == 1030);
                 return Ok(index as u64);
             };
             let epoch = p.space.as_ref().ok_or(-abi::ESRCH)?.id();
             let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(), epoch, namespace: p.contenedor };
             lease.sync(owner, p.credentials)?;
-            let start = arg as usize;
-            let index = (start..p.fds.len()).find(|&i| p.fds[i].is_none())
-                .unwrap_or(p.fds.len().max(start));
-            if index >= p.fds.limit() { return Err(-abi::EMFILE); }
-            let duplicate = Fd::V12Read { lease: lease.clone(), pos: pos.clone(), cloexec: cmd == 1030 };
-            p.fds.reserve_through(index+1)?;
-            if index>=p.fds.len(){p.fds.resize_with(index+1,||None);}
-            p.fds[index] = Some(duplicate);
+            let duplicate=Fd::V12Read{lease:lease.clone(),pos:pos.clone(),cloexec:cmd==1030};
+            let index=p.fds.first_free(arg as usize)?;
+            p.fds.reserve_slot(index)?;
+            p.fds.replace_reserved(index,Some(duplicate));
             p.fds.set_legacy_cloexec(index, false);
             Ok(index as u64)
         });

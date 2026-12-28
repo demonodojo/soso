@@ -293,8 +293,7 @@ pub enum Fd {
 pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 
 pub struct TablaFdsDentro(
-    core::cell::UnsafeCell<Vec<Option<Fd>>>,
-    core::cell::UnsafeCell<Vec<bool>>,
+    core::cell::UnsafeCell<sparse_fds::SparseSlots<Option<Fd>>>,
     core::cell::Cell<(usize,usize)>,
 );
 
@@ -313,66 +312,85 @@ impl TablaFds {
         ((hard/64).max(4),hard)
     }
     pub fn nueva(fds:Vec<Option<Fd>>)->Self{
-        // All nonempty table construction uses the fallible path.
         assert!(fds.is_empty());
         Self(alloc::sync::Arc::new(TablaFdsDentro(
-            core::cell::UnsafeCell::new(fds),core::cell::UnsafeCell::new(Vec::new()),
+            core::cell::UnsafeCell::new(sparse_fds::SparseSlots::new()),
             core::cell::Cell::new(Self::default_limits()))))
     }
-    pub(super) fn limits(&self)->(usize,usize){self.0.2.get()}
+    fn slots(&self)->&sparse_fds::SparseSlots<Option<Fd>>{
+        // SAFETY: PROCS serializes all access to a shared table.
+        unsafe{&*self.0.0.get()}
+    }
+    fn slots_mut(&mut self)->&mut sparse_fds::SparseSlots<Option<Fd>>{
+        unsafe{&mut *self.0.0.get()}
+    }
+    pub fn get(&self,fd:usize)->Option<&Option<Fd>>{self.slots().get(fd)}
+    pub fn get_mut(&mut self,fd:usize)->Option<&mut Option<Fd>>{self.slots_mut().get_mut(fd)}
+    pub fn iter(&self)->impl Iterator<Item=&Option<Fd>>{self.slots().values()}
+    pub fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<Fd>>{self.slots_mut().values_mut()}
+    fn indexed(&self)->impl Iterator<Item=(usize,&Option<Fd>)>{
+        self.slots().iter().map(|(fd,value,_)|(fd,value))
+    }
+    pub fn len(&self)->usize{self.iter().filter(|v|v.is_some()).count()}
+    pub(super) fn limits(&self)->(usize,usize){self.0.1.get()}
     pub(super) fn limit(&self)->usize{self.limits().0}
-    /// Unprivileged callers can lower the hard limit, and adjust soft
-    /// within it. No descriptor is implicitly closed when lowering it.
     pub(super) fn set_limits(&self,soft:usize,hard:usize)->Result<(),i64>{
         if soft>hard{return Err(-soso_abi::EINVAL);}
         if hard>self.limits().1{return Err(-soso_abi::EPERM);}
-        self.0.2.set((soft,hard));Ok(())
+        self.0.1.set((soft,hard));Ok(())
     }
     pub(super) fn available(&self)->usize{
         let limit=self.limit();
-        self.iter().take(limit).filter(|s|s.is_none()).count()
-            .saturating_add(limit.saturating_sub(self.len()))
+        limit.saturating_sub(self.indexed().filter(|(fd,v)|*fd<limit && v.is_some()).count())
     }
-    /// Reserve BOTH arrays before an operation can acquire an external
-    /// resource or publish a filesystem mutation. A failed reservation
-    /// may retain capacity but never installs a descriptor.
-    pub(super) fn reserve_through(&mut self,len:usize)->Result<(),i64>{
-        if len>self.limit(){return Err(-soso_abi::EMFILE);}
-        self.reserve_storage(len)
+    fn prune(&mut self){self.slots_mut().retain(|v|v.is_some());}
+    pub(super) fn first_free(&mut self,min:usize)->Result<usize,i64>{
+        let limit=self.limit();
+        self.prune();
+        self.slots().first_free(min,limit)
     }
-    fn reserve_storage(&mut self,len:usize)->Result<(),i64>{
-        if len>FD_NUMBER_BOUND{return Err(-soso_abi::EMFILE);}
-        let extra=len.saturating_sub(self.len());
-        self.try_reserve(extra).map_err(|_|-soso_abi::ENOMEM)?;
-        let flags=unsafe{&mut *self.0.1.get()};
-        flags.try_reserve(len.saturating_sub(flags.len())).map_err(|_|-soso_abi::ENOMEM)?;
-        if flags.len()<len{flags.resize(len,false);}
+    // Restoration of a previously transferred descriptor may exceed
+    // a subsequently lowered limit; still enforce the ABI range.
+    fn reserve_storage(&mut self,fd:usize)->Result<(),i64>{
+        if fd>=FD_NUMBER_BOUND{return Err(-soso_abi::EMFILE);}
+        self.prune();
+        if self.get(fd).is_none(){self.slots_mut().reserve(1)?;}
         Ok(())
+    }
+    pub(super) fn reserve_slot(&mut self,fd:usize)->Result<(),i64>{
+        if fd>=self.limit(){return Err(-soso_abi::EMFILE);}
+        self.reserve_storage(fd)
     }
     pub(super) fn reserve_free(&mut self,count:usize)->Result<(),i64>{
         if count>self.available(){return Err(-soso_abi::EMFILE);}
-        let free=self.iter().take(self.limit()).filter(|s|s.is_none()).count();
-        let needed=self.len().checked_add(count.saturating_sub(free)).ok_or(-soso_abi::EMFILE)?;
-        if needed>self.len(){self.reserve_through(needed)?;}
-        Ok(())
+        self.prune();
+        self.slots_mut().reserve(count)
+    }
+    /// Only call after reserving under PROCS or replacing an existing
+    /// entry. No allocation can take place here; reset slot CLOEXEC.
+    fn replace_reserved(&mut self,fd:usize,value:Option<Fd>)->Option<Fd>{
+        if value.is_none(){return self.slots_mut().remove(fd).flatten();}
+        match self.slots_mut().install_reserved(fd,FD_NUMBER_BOUND,value,false){
+            Ok(previous)=>previous.flatten(),
+            Err(_)=>panic!("descriptor installed without reservation"),
+        }
     }
     fn fork_empty(&self)->Result<Self,i64>{
         let mut child=Self::nueva(Vec::new());
-        child.0.2.set(self.limits());
-        // Existing live descriptors above a subsequently lowered soft
-        // limit remain valid and are inherited; no new high FD is issued.
-        child.reserve_storage(self.len())?;
-        child.resize_with(self.len(),||None);
+        child.0.1.set(self.limits());
+        child.slots_mut().reserve(self.len())?;
         Ok(child)
     }
-    // Per-slot flags for non-v12 descriptors, under the PROCS lock.
     pub(super) fn legacy_cloexec(&self,index:usize)->bool{
-        unsafe{(&*self.0.1.get()).get(index).copied().unwrap_or(false)}
+        self.slots().flags(index).unwrap_or(false)
     }
     pub(super) fn set_legacy_cloexec(&mut self,index:usize,value:bool){
-        // Every slot is reserved before insertion, including fork/spawn.
-        if let Some(flag)=unsafe{(&mut *self.0.1.get()).get_mut(index)}{*flag=value;}
-        else{debug_assert!(!value);}
+        if self.get(index).is_some_and(|s|s.is_none()){
+            self.slots_mut().remove(index);
+            debug_assert!(!value);
+        }else if self.slots_mut().set_cloexec(index,value).is_err(){
+            debug_assert!(!value);
+        }
     }
 
     /// La misma tabla para un hilo nuevo del proceso.
@@ -392,26 +410,10 @@ impl TablaFds {
     }
 }
 
-impl core::ops::Deref for TablaFds {
-    type Target = Vec<Option<Fd>>;
-    fn deref(&self) -> &Vec<Option<Fd>> {
-        // SAFETY: ver `TablaFds`.
-        unsafe { &*self.0.0.get() }
-    }
-}
-
-impl core::ops::DerefMut for TablaFds {
-    fn deref_mut(&mut self) -> &mut Vec<Option<Fd>> {
-        // SAFETY: ver `TablaFds`.
-        unsafe { &mut *self.0.0.get() }
-    }
-}
-
 pub mod credentials;
 pub(crate) mod elevacion;
 pub(crate) mod pila;
 pub(crate) mod v12_io;
-#[cfg(feature="v12-test-root")]
 mod sparse_fds;
 // Compile the experimental dispatch contract only with the isolated RAM fixture.
 #[cfg(feature = "v12-test-encrypted-ram")]
@@ -3034,9 +3036,9 @@ pub fn spawn_console_io_cwd(
     let target=sosofs::permissions::DescriptorOwner {process:fds.id(),epoch:space.id(),namespace:contenedor};
     if let Some((parent,_))=source{
         // A spawn cannot escape the parent's resource policy.
-        fds.0.2.set(parent.fds.limits());
+        fds.0.1.set(parent.fds.limits());
     }
-    fds.reserve_through(stdio_fds.slot_count())?;
+    fds.reserve_free(stdio_fds.slot_count())?;
     stdio_fds.reissue_v12(source,target,child_credentials)?;
     if let Some(candidate)=prepared_overlay.take() {
         // No fallible work after publication: PROCS remains held until
@@ -3045,7 +3047,9 @@ pub fn spawn_console_io_cwd(
         let roots=live_v12_roots(&procs)?;
         v12_io::publish_overlay_spawn(contenedor,candidate,credentials_padre,&roots)?;
     }
-    *fds=stdio_fds.into_fds();
+    for (index,fd) in stdio_fds.into_fds().into_iter().enumerate(){
+        if fd.is_some(){fds.replace_reserved(index,fd);}
+    }
     recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
     let presupuesto_cpu = if contenedor != 0 && !nueva_raiz {
         procs.iter().find(|p| p.contenedor == contenedor).map(|p| p.presupuesto_cpu)
@@ -4844,7 +4848,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
             alloc::collections::BTreeMap::new();
         let mut out = Vec::new();
         out.try_reserve(p.fds.len()).map_err(|_|-abi::ENOMEM)?;
-        for (index,slot) in p.fds.iter().enumerate() {
+        for (index,slot) in p.fds.indexed() {
             if let Some(Fd::V12Read{lease,pos,cloexec}) = slot {
                 if *cloexec { out.push((index,None)); continue; }
                 let key = alloc::sync::Arc::as_ptr(lease) as usize;
@@ -4873,7 +4877,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     let close_quota = alloc::sync::Arc::new((p.disco_tope_bytes, p.raiz.clone()));
     for (index,fd) in replacements {
         p.fds.set_legacy_cloexec(index, false);
-        if let Some(old) = core::mem::replace(&mut p.fds[index], fd) {
+        if let Some(old) = p.fds.replace_reserved(index,fd) {
             if matches!(old, Fd::V12Read { .. }) { stale_v12.push(old); }
             else { syscall::defer_exec_close(p, old, &close_quota); }
         }
@@ -4937,7 +4941,7 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
         epoch: space.id(), namespace: p.contenedor };
     let credentials = p.credentials.child();
     let mut delegated: alloc::collections::BTreeMap<usize, alloc::sync::Arc<v12_io::ReadLease>> = alloc::collections::BTreeMap::new();
-    for (i, slot) in p.fds.iter().enumerate() {
+    for (i, slot) in p.fds.indexed() {
         if let Some(Fd::V12Read { lease, pos, cloexec }) = slot {
             let key = alloc::sync::Arc::as_ptr(lease) as usize;
             let child_lease = if let Some(existing) = delegated.get(&key) {
@@ -4947,12 +4951,12 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
                 delegated.insert(key, child.clone());
                 child
             };
-            fds[i] = Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec });
+            fds.replace_reserved(i,Some(Fd::V12Read { lease: child_lease, pos: pos.clone(), cloexec: *cloexec }));
         }
     }
-    for (i, slot) in p.fds.iter().enumerate() {
+    for (i, slot) in p.fds.indexed() {
         if !matches!(slot, Some(Fd::V12Read { .. })) {
-            fds[i] = slot.as_ref().map(syscall::clone_fd);
+            fds.replace_reserved(i,slot.as_ref().map(syscall::clone_fd));
             fds.set_legacy_cloexec(i, p.fds.legacy_cloexec(i));
         }
     }
@@ -5041,7 +5045,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         if hard<320{return Err("insufficient heap for FD scalability fixture");}
         table.set_limits(320,hard).map_err(|_|"fd policy")?;
         table.reserve_free(320).map_err(|_|"fd allocation")?;
-        table.resize_with(320,||Some(Fd::Tty));
+        for fd in 0..320{table.replace_reserved(fd,Some(Fd::Tty));}
         table.set_legacy_cloexec(319,true);
         let mut shared=table.compartir();
         if !shared.legacy_cloexec(319) || shared.id()!=table.id(){
@@ -5051,20 +5055,28 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         if table.legacy_cloexec(319){return Err("shared flag not updated");}
         table.set_legacy_cloexec(319,true);
         table.set_limits(128,hard).map_err(|_|"fd limit lowering")?;
-        if table.available()!=0 || table.reserve_free(1).is_ok() || table[319].is_none(){
+        if table.available()!=0 || table.reserve_free(1).is_ok() || table.get(319).is_none_or(|v|v.is_none()){
             return Err("fd quota invalidated an existing descriptor");
         }
         if table.set_limits(320,hard+1).is_ok(){return Err("fd hard limit escalation");}
         let mut child=table.fork_empty().map_err(|_|"fd fork reserve")?;
-        if child.limits()!=table.limits() || child.len()!=320 || child.id()==table.id(){
+        if child.limits()!=table.limits() || child.len()!=0 || child.id()==table.id(){
             return Err("fd fork quota or identity lost");
         }
-        child[319]=Some(Fd::Tty);
+        child.replace_reserved(319,Some(Fd::Tty));
         child.set_legacy_cloexec(319,table.legacy_cloexec(319));
         if !child.legacy_cloexec(319){return Err("high fd fork flag lost");}
         child.set_legacy_cloexec(319,false);
         if !table.legacy_cloexec(319){return Err("fork shared flags");}
         sparse_fds::diagnostic()?;
+        let mut actual=TablaFds::nueva(Vec::new());
+        let high=actual.limits().1-1;
+        actual.set_limits(high+1,high+1).map_err(|_|"high quota")?;
+        actual.reserve_slot(high).map_err(|_|"high reserve")?;
+        actual.replace_reserved(high,Some(Fd::Tty));
+        if actual.len()!=1 || actual.slots().len()!=1 || actual.first_free(0)!=Ok(0){
+            return Err("real table is not sparse");
+        }
         crate::println!("V12_SPARSE_FDS_OK");
         crate::println!("V12_DYNAMIC_FDS_OK");
     }

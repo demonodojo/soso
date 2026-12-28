@@ -1,7 +1,7 @@
-//! Experimental sparse descriptor storage. Occupied slots only; the
+//! Sparse descriptor storage. Occupied slots only; the
 //! numeric value of an FD never determines the amount of storage.
 //! All operations require the caller's existing process-table lock.
-//! Integration must migrate ownership/close/dup/fork/exec together.
+//! The process adapter reserves storage before acquiring resources.
 use alloc::vec::Vec;
 use soso_abi as abi;
 
@@ -11,6 +11,14 @@ impl<T> SparseSlots<T>{
     pub(super) fn new()->Self{Self{slots:Vec::new()}}
     fn index(&self,fd:usize)->Result<usize,usize>{self.slots.binary_search_by_key(&fd,|s|s.fd)}
     pub(super) fn len(&self)->usize{self.slots.len()}
+    pub(super) fn get_mut(&mut self,fd:usize)->Option<&mut T>{
+        let i=self.index(fd).ok()?;Some(&mut self.slots[i].value)
+    }
+    pub(super) fn values(&self)->impl Iterator<Item=&T>{self.slots.iter().map(|s|&s.value)}
+    pub(super) fn values_mut(&mut self)->impl Iterator<Item=&mut T>{self.slots.iter_mut().map(|s|&mut s.value)}
+    pub(super) fn retain(&mut self,mut keep:impl FnMut(&T)->bool){
+        self.slots.retain(|s|keep(&s.value));
+    }
     pub(super) fn get(&self,fd:usize)->Option<&T>{self.index(fd).ok().map(|i|&self.slots[i].value)}
     pub(super) fn flags(&self,fd:usize)->Option<bool>{self.index(fd).ok().map(|i|self.slots[i].cloexec)}
     pub(super) fn set_cloexec(&mut self,fd:usize,value:bool)->Result<(),i64>{
