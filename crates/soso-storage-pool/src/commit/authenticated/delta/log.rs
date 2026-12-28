@@ -3,10 +3,11 @@
 //! The independent MapPin selects the exact final map; never select a
 //! record just because it has the highest generation on disk.
 //!
-//! METADATA ONLY: not the live DataSession backend. No data extent I/O,
-//! data/reader retirement or compaction is implied. A caller must not
-//! use this publisher to authorize live data mapping changes until an
-//! integrated CoW data protocol supplies that durability contract.
+//! The standalone Log publisher permits only metadata-only updates.
+//! DataLog owns an additional exclusive bounded data device and adds
+//! the CoW staging/flush protocol. Neither is the installed backend;
+//! log compaction and kernel device/reader leases remain separate.
+pub mod data;
 use super::*;
 use block_dev::{Block,BlockDevice,BLOCK_SIZE};
 const RECORD_MAGIC:&[u8;8]=b"SOSPLOG1";
@@ -168,7 +169,16 @@ impl<D:BlockDevice,A:MapAuthority> Log<D,A>{
             self.map_capacity,available(self.end,self.blocks)?)?;
         self.fenced=true;
         if self.authority.current()?!=expected{return Err(CommitError::Conflict);}
-        let end=write_record(&mut self.dev,&self.authority,self.end,self.blocks,DELTA,next,&bytes)?;
+        self.append_prepared(expected,next,candidate,&bytes)
+    }
+
+    // Only called after all data has been durably staged (if applicable),
+    // while the same exclusive session is fenced.
+    fn append_prepared(&mut self,expected:MapPin,next:MapPin,candidate:Allocator,bytes:&[u8])
+        ->Result<MapPin,CommitError>{
+        if !self.fenced || self.pin!=expected{return Err(CommitError::Conflict);}
+        if self.authority.current()?!=expected{return Err(CommitError::Conflict);}
+        let end=write_record(&mut self.dev,&self.authority,self.end,self.blocks,DELTA,next,bytes)?;
         self.authority.compare_exchange(expected,next)?;
         if self.authority.current()?!=next{return Err(CommitError::Conflict);}
         let (kind,pin,actual,confirmed_end)=read_record(&mut self.dev,&self.authority,self.end,self.blocks)?;
