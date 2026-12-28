@@ -110,6 +110,7 @@ pub struct RegistryAllocation{
 }
 
 pub mod encrypted;
+pub mod delta;
 
 /// Sole authenticated I/O session. Never export the underlying legacy
 /// session, raw device or mutable active map. Caller must hold the
