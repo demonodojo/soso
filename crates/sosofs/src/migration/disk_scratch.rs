@@ -54,7 +54,7 @@ pub fn scratch_geometry<D:BlockDevice>(source:&mut D,limit:usize)->Result<Scratc
     ScratchGeometry::new(blocks,records)
 }
 
-pub(super) struct DiskScratch<'a,'w,D,W>{
+pub(crate) struct DiskScratch<'a,'w,D,W>{
     source:&'a mut D,
     work:&'w mut W,
     geometry:ScratchGeometry,
@@ -82,7 +82,7 @@ impl<D:BlockDevice,W:BlockDevice> DiskScratch<'_,'_,D,W>{
     }
     /// Visit only staged blocks, scanning presence pages rather than
     /// reading one bitmap page for every block of a large sparse image.
-    fn visit_staged(&mut self,mut visit:impl FnMut(u64,&Block)->Result<(),FsError>)
+    pub(crate) fn visit_staged(&mut self,mut visit:impl FnMut(u64,&Block)->Result<(),FsError>)
         ->Result<(),FsError>{
         let mut bits=[0;BLOCK_SIZE];
         let mut data=[0;BLOCK_SIZE];
@@ -146,7 +146,7 @@ impl<D:BlockDevice,W:BlockDevice> BlockDevice for DiskScratch<'_,'_,D,W>{
     fn flush(&mut self)->Result<(),BlockError>{self.work.flush()}
 }
 
-pub(super) fn stage_disk<'a,'w,D:BlockDevice,W:BlockDevice,F>(
+pub(crate) fn stage_disk<'a,'w,D:BlockDevice,W:BlockDevice,F>(
     source:&'a mut D,work:&'w mut W,limit:usize,mut policy:F,
 )->Result<(PreparationReport,DiskScratch<'a,'w,D,W>),FsError>
 where F:FnMut(u64,&InodeItem)->Result<InodePermissions,FsError>{
