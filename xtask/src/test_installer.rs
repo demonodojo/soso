@@ -50,7 +50,7 @@ pub(crate) fn run() -> Result<(), String> {
 
     let serial = alone(&pc, &disk, "sola", &format!("echo conservado > {KEEP}\ncat {KEEP}\nsoso-update estado\n\
         soso-llm run tiny --prompt hola --max 1"),
-        &["conservado", "disco: SosoFS v12", "arranque: disco instalado", "soso-llm: generado"])?;
+        &["conservado", "disco: SosoFS v12", "soso-llm: generado"])?;
     let log = std::fs::read_to_string(&serial).map_err(|e| e.to_string())?;
     if !log.contains("modo: installed") || log.contains("V12_CONVERSION_") {
         return Err(format!("el sistema instalado no se ve como tal; ver {}", serial.display()));

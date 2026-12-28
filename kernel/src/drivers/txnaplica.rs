@@ -254,25 +254,7 @@ fn recuperar_v12_readonly() -> bool {
                 return false;
             }
         }
-        // With a floor, read the actual root release, not just the two
-        // versions declared by the ESP. Never admit a pending decision.
-        let release = if rec.version_minima.is_some() {
-            match boot_read("/etc/soso-release") {
-                Ok(Some(bytes)) => Some(bytes),
-                _ => {
-                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
-                    return false;
-                }
-            }
-        } else { None };
-        let version = release.as_deref().and_then(|bytes| {
-            let text = core::str::from_utf8(bytes).ok()?;
-            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
-            let version = versions.next()?;
-            if versions.next().is_some() { return None; }
-            Some(version)
-        });
-        if !rec.permite_arranque_sin_recuperacion(version) {
+        if !decision_admitida(rec) {
             crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
             return false;
         }
@@ -282,6 +264,25 @@ fn recuperar_v12_readonly() -> bool {
         return false;
     }
     true
+}
+
+/// A closed decision, and with a floor also the actual root release: not just
+/// the two versions declared by the ESP. Never admits a pending decision.
+fn decision_admitida(rec: &BootRecord) -> bool {
+    let release = if rec.version_minima.is_some() {
+        match crate::task::v12_io::boot_read("/etc/soso-release") {
+            Ok(Some(bytes)) => Some(bytes),
+            _ => return false,
+        }
+    } else { None };
+    let version = release.as_deref().and_then(|bytes| {
+        let text = core::str::from_utf8(bytes).ok()?;
+        let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+        let version = versions.next()?;
+        if versions.next().is_some() { return None; }
+        Some(version)
+    });
+    rec.permite_arranque_sin_recuperacion(version)
 }
 
 #[cfg(feature = "v12-installed-root")]
@@ -309,8 +310,8 @@ fn admitir_prueba_conversion_con_esp_clasica() -> bool {
 }
 
 /// Admit an accredited v12 root whose ESP still uses the classic layout.
-/// The kernel pair must be settled and the legacy decision terminal; pending
-/// updates or an unreadable record keep the previous quarantine behavior.
+/// The kernel pair must be settled, and the legacy decision terminal and
+/// consistent with its release floor. Anything else keeps the quarantine.
 #[cfg(feature = "v12-installed-root")]
 fn admitir_v12_con_esp_clasica_cerrada() -> bool {
     let mut mailbox = alloc::vec![0; soso_abi::UPD_MAILBOX_SIZE];
@@ -329,10 +330,9 @@ fn admitir_v12_con_esp_clasica_cerrada() -> bool {
     }
     match leer_bootrec() {
         EstadoEsp::Ausente => {}
-        EstadoEsp::Registro(r)
-            if matches!(r.decision, Decision::Idle | Decision::Confirmado | Decision::Revertido) => {}
+        EstadoEsp::Registro(r) if decision_admitida(&r) => {}
         EstadoEsp::Registro(_) => {
-            crate::println!("V12_OTA_BOOT_REJECTED: pending classic ESP decision");
+            crate::println!("V12_OTA_BOOT_REJECTED: classic ESP decision or release floor");
             return false;
         }
         EstadoEsp::Roto => {
