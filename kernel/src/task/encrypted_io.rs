@@ -19,7 +19,7 @@ fn errno(e:HandleError)->i64{
         HandleError::View(e)=>match e{
             ViewError::Denied=>abi::EACCES,
             ViewError::InvalidPath|ViewError::Symlink=>abi::EINVAL,
-            ViewError::NotFound=>abi::ENOENT,
+            ViewError::NotFound|ViewError::Whiteout=>abi::ENOENT,
             ViewError::NotDirectory=>abi::ENOTDIR,
             ViewError::NotFile=>abi::EISDIR,
             ViewError::Limit=>abi::ENOSPC,
