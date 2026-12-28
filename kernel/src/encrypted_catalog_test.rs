@@ -243,6 +243,56 @@ fn writable_upper_fixture(){
     }
     assert_eq!(la.current().expect("lower pin"),lower_pin);
 }
+fn streaming_tree_fixture(){
+    let upper_req=GenesisRequest{device:[12;16],binding:[13;32],key_epoch:1,
+        layout:Layout::Pairs,physical_blocks:402};
+    let lower_req=GenesisRequest{device:[14;16],binding:[15;32],key_epoch:1,
+        layout:Layout::Packed,physical_blocks:422};
+    let mut upper=MemBlockDevice::new(upper_req.physical_blocks);
+    let mut lower=MemBlockDevice::new(lower_req.physical_blocks);
+    let mut ua=RamAuthority{request:upper_req,current:None};
+    let mut la=RamAuthority{request:lower_req,current:None};
+    let uk=DataKey::generate(upper_req.device,upper_req.binding,1).expect("upper key");
+    let lk=DataKey::generate(lower_req.device,lower_req.binding,1).expect("lower key");
+    let p=InodePermissions{uid:1000,gid:100,mode:0o750};
+    provision_empty_catalog(&mut upper,&mut ua,&uk,upper_req,512,p).expect("upper");
+    provision_empty_catalog(&mut lower,&mut la,&lk,lower_req,512,p).expect("lower");
+    let tree={
+        let mut s=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        s.create_catalog_directory(&mut la,&lk,1,"tree",p,1,512,0).expect("tree").0
+    };
+    {
+        let mut s=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        // Test input only. The copy path itself does not allocate this
+        // full plaintext buffer: it streams the verified records.
+        let bytes=alloc::vec![0x3bu8;70*4096+11];
+        s.create_catalog_file(&mut la,&lk,tree,"large",p,1,&bytes,512,0).expect("large file");
+    }
+    let old=ua.current().expect("old upper pin");
+    let lower_pin=la.current().expect("lower pin");
+    {
+        let mut ls=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).expect("lower view");
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            let pin=s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",
+                2,512,0).expect("stream lower tree");
+            assert_eq!(pin.generation,old.generation+1);
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper reattach");
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,512).expect("upper view");
+        assert_eq!(uv.stat("/moved/large").expect("large stat").size,70*4096+11);
+        assert_eq!(uv.stat("/tree"),Err(ViewError::Whiteout));
+        let mut out=[9u8;16];
+        assert_eq!(uv.read("/moved/large",70*4096,&mut out).expect("tail"),11);
+        assert_eq!(&out[..11],&[0x3b;11]);
+        assert_eq!(&out[11..],&[0;5]);
+        assert_eq!(lv.read("/tree/large",64*4096,&mut out).expect("lower read"),16);
+        assert_eq!(out,[0x3b;16]);
+    }
+    assert_eq!(la.current().expect("lower pin"),lower_pin);
+}
 pub fn run()->!{
     if !qemu::bajo_hypervisor(){qemu::exit(ExitCode::Failed);}
     fixture(Layout::Pairs);
@@ -255,5 +305,7 @@ pub fn run()->!{
     crate::println!("V12_ENCRYPTED_RAM_COPY_UP_OK");
     crate::println!("V12_ENCRYPTED_RAM_SPARSE_WRITE_OK");
     crate::println!("V12_ENCRYPTED_RAM_OPAQUE_RENAME_OK");
+    streaming_tree_fixture();
+    crate::println!("V12_ENCRYPTED_RAM_STREAM_COPY_OK");
     qemu::exit(ExitCode::Success)
 }
