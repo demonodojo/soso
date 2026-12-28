@@ -289,7 +289,11 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
             })?;
             let ino=child.ok_or(ViewError::NotFound)?;
             if ino==0{return Err(ViewError::Whiteout);}
-            let stat=self.inode(ino)?;
+            // A present dirent with a missing inode is corruption, not
+            // absence. In particular it must never expose a lower layer.
+            let stat=self.inode(ino).map_err(|e|if e==ViewError::NotFound{
+                ViewError::Storage(Error::Authentication)
+            }else{e})?;
             if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
             Ok((ino,stat))
         })();self.finish(result)
