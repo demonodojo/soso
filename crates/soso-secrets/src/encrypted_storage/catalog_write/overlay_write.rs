@@ -247,6 +247,76 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
+    /// Write a bounded byte range into an existing upper regular file.
+    /// Only touched extents are replaced; unrelated references survive.
+    /// A gap beyond EOF remains sparse and reads as zero. No append
+    /// race: the caller holds the complete exclusive volume lease.
+    pub fn overlay_write_at<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,offset:u64,content:&[u8],mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            if content.len()>MAX_READ_BYTES{return Err(Error::InvalidContext);}
+            let end=offset.checked_add(content.len() as u64).ok_or(Error::InvalidContext)?;
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (parent,name,_)=parent(&items,upper_scope,path,identity)?;
+            let entry=dirent_index(&items,parent,name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=&items[entry].value else{return Err(Error::InvalidContext);};
+            let child=*child;
+            let (kind,p)=metadata(&items,child)?;
+            if kind!=layout::FT_FILE || p.mode & !0o777!=0 ||
+                !permissions::permits(identity,p,Access::WRITE){return Err(Error::Authentication);}
+            if content.is_empty(){
+                lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+                return Ok(self.active_pin);
+            }
+            let index=inode_index(&items,child)?;
+            let Value::Inode{size,mtime:time,..}=&mut items[index].value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            *size=(*size).max(end);
+            *time=mtime;
+            let mut updates=Vec::new();
+            updates.try_reserve_exact(content.len().div_ceil(BLOCK_SIZE)+1)
+                .map_err(|_|Error::InvalidContext)?;
+            let mut done=0usize;
+            while done<content.len(){
+                let pos=offset.checked_add(done as u64).ok_or(Error::InvalidContext)?;
+                let start=pos/BLOCK_SIZE as u64*BLOCK_SIZE as u64;
+                // The extent codec requires the complete block range
+                // to be representable, even for a short EOF tail.
+                start.checked_add(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
+                let within=(pos-start) as usize;
+                let n=(content.len()-done).min(BLOCK_SIZE-within);
+                let k=Key{inode:child,kind:layout::KIND_EXTENT,offset:start};
+                let old=if let Ok(i)=items.binary_search_by_key(&k,|i|i.key){
+                    let Value::Extent(extent)=items.remove(i).value else{return Err(Error::InvalidEnvelope);};
+                    let record=RecordRef{physical:extent.slot,logical:start/BLOCK_SIZE as u64,
+                        generation:extent.generation,digest:extent.digest};
+                    let reference=Child{kind:block::Kind::Data,owner:child,record};
+                    if graph.references().get(&extent.slot)!=Some(&reference){
+                        return Err(Error::Authentication);
+                    }
+                    Some(reference)
+                }else{None};
+                updates.push(DataUpdate{key:k,input:DataInput::Patch{old,within,bytes:&content[done..done+n]}});
+                done+=n;
+            }
+            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
+                max_slots,min_remaining_physical,&BTreeSet::new())?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
     /// Replace/truncate an existing upper regular file with DAC checks.
     /// No new inode or name is allocated, and existing hardlinks remain.
     pub fn overlay_replace_upper<LD:BlockDevice,LA:RootAuthority>(
