@@ -75,6 +75,12 @@ on:
       - '.github/workflows/sosofs-migration.yml'
   workflow_dispatch:
 
+# Otro commit en el mismo PR deja sin sentido lo que corría con el anterior.
+# Lo demás (main, a mano, programado) nunca se cancela entre sí.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   migration-host:
     runs-on: ubuntu-latest
