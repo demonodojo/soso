@@ -2006,6 +2006,59 @@ mod tests {
     }
 
     #[test]
+    fn catalog_overlay_stream_tree_has_no_fixed_256_node_ceiling(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=large_stream_fixture(32,Layout::Pairs);
+        let (mut lower,lk,mut la)=large_stream_fixture(33,Layout::Packed);
+        let p=root_permissions();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let count=300;
+        let tree={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let (ino,_)=s.create_catalog_directory(&mut la,&lk,1,"tree",p,1,512,0).unwrap();
+            ino
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.seed_empty_files_for_test(&mut la,&lk,tree,count,p,512).unwrap();
+        }
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        let old=ua.current().unwrap();
+        let upper_before=upper.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
+            // The real destination capacity, not a hard-coded node
+            // ceiling, must reject an impossible reservation.
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",
+                    2,512,400).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),upper_before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let pin=s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",
+                    2,512,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+            }
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,512).unwrap();
+            let expected:Vec<alloc::string::String>=(0..count)
+                .map(|i|alloc::format!("file-{i:05}")).collect();
+            assert_eq!(uv.list("/moved",count).unwrap(),expected);
+            assert_eq!(uv.stat("/tree"),Err(ViewError::Whiteout));
+            assert_eq!(uv.stat("/moved/file-00299").unwrap().size,0);
+            assert_eq!(lv.list("/tree",count).unwrap(),expected);
+        }
+        assert_eq!(lower.data(),lower_before.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
     fn catalog_overlay_stream_large_file_preserves_sparse_holes_and_atomic_patch(){
         use super::read_view::ReadView;
         use sosofs::permissions::Identity;
