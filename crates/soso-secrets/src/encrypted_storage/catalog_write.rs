@@ -101,6 +101,43 @@ struct DataUpdate<'a>{
     input:DataInput<'a>,
 }
 
+// Catalog mutations start with no staged records. Extend the exact
+// initial data prefix in address order instead of rebuilding a full
+// allocation plan for every changed tree node. No writes or reserve
+// mutations occur here; plan_bitmap revalidates the complete prefix.
+pub(super) struct CatalogSlotCursor{
+    geometry:Geometry,next:u64,remaining:u64,floor:u64,
+}
+impl CatalogSlotCursor{
+    pub(super) fn new(geometry:Geometry,plan:&AllocationPlan,floor:u64)->Result<Self,Error>{
+        if plan.remaining_physical_blocks<floor{return Err(Error::InvalidContext);}
+        let next=match plan.slots.last(){Some(n)=>n.checked_add(1).ok_or(Error::InvalidContext)?,None=>2};
+        if next>geometry.slots(){return Err(Error::InvalidContext);}
+        Ok(Self{geometry,next,remaining:plan.remaining_physical_blocks,floor})
+    }
+    pub(super) fn take(&mut self,graph:&VerifiedGraph)->Result<u64,Error>{
+        let (per,cost)=match self.geometry.layout(){Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)};
+        if graph.root().geometry!=self.geometry.slots() || graph.root().layout!=self.geometry.layout(){
+            return Err(Error::Authentication);
+        }
+        while self.next<self.geometry.slots(){
+            // A partial group was already charged by the initial plan
+            // or this cursor. On a new group, skip any live reference.
+            if (self.next-2)%per==0{
+                let end=self.next.checked_add(per).ok_or(Error::InvalidContext)?;
+                if graph.references().range(self.next..end).next().is_some(){
+                    self.next=end;continue;
+                }
+                let remaining=self.remaining.checked_sub(cost).ok_or(Error::InvalidContext)?;
+                if remaining<self.floor{return Err(Error::InvalidContext);}
+                self.remaining=remaining;
+            }
+            let slot=self.next;self.next+=1;return Ok(slot);
+        }
+        Err(Error::InvalidContext)
+    }
+}
+
 impl<D:BlockDevice> Storage<'_,D>{
     fn write_base(&mut self,authority:&mut impl RootAuthority,key:&DataKey,max_slots:u64)
         ->Result<VerifiedGraph,Error>
@@ -322,8 +359,10 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=updates.len();
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
-        if item_count==0{return Err(Error::InvalidContext);}
+        if item_count==0 || !self.staged.is_empty(){return Err(Error::InvalidContext);}
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
+        let floor=min_remaining_physical.max(authority.physical_floor(old,self.geometry.physical_blocks())?);
+        let mut cursor=CatalogSlotCursor::new(self.geometry,&data_plan,floor)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
         // and exact planned addresses before any writes. Each is replaced
@@ -341,11 +380,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         // are deterministic under the exclusive lease.
         let mut tree_slots=Vec::new();
         let (_,retained)=self.build_catalog_tree(graph,key,&items,next_inode,
-            |storage,logical,_plain|{
-                let count=data_count.checked_add(tree_slots.len()).and_then(|n|n.checked_add(1))
-                    .ok_or(Error::InvalidContext)?;
-                let plan=storage.plan_free_records(authority,graph,count,min_remaining_physical)?;
-                let physical=*plan.slots.last().ok_or(Error::InvalidContext)?;
+            |_storage,logical,_plain|{
+                let physical=cursor.take(graph)?;
+                tree_slots.try_reserve(1).map_err(|_|Error::InvalidContext)?;
                 tree_slots.push(physical);
                 Ok(RecordRef{physical,logical,generation,digest:[1;32]})
             },forbidden_groups)?;
