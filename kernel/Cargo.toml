@@ -75,6 +75,10 @@ v12-test-model-pressure = ["v12-test-model-reclaim"]
 v12-test-desktop = ["v12-installed-root"]
 # Extended bounded WM test: real PTY terminals and native client.
 v12-test-desktop-apps = ["v12-test-desktop"]
+# Rescue-only: allow the SSH server to load the installed v12 credentials even
+# when the kernel/rootfs pair is incoherent (root stays quarantined/read-only).
+# Never include in a release.
+v12-ssh-rescue = []
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam

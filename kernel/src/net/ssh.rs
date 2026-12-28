@@ -63,20 +63,74 @@ static V12_BOOT_ALLOWED: AtomicBool = AtomicBool::new(false);
 static V12_MLDSA_SEED: Mutex<Option<[u8;32]>> = Mutex::new(None);
 static V12_MOTD: Once<Option<alloc::vec::Vec<u8>>> = Once::new();
 
+struct V12Credentials {
+    host_key: Option<alloc::vec::Vec<u8>>,
+    host_mldsa: Option<[u8; 32]>,
+    authorized: alloc::vec::Vec<u8>,
+    authorized_mldsa: alloc::vec::Vec<u8>,
+    motd: Option<alloc::vec::Vec<u8>>,
+}
+static V12_CREDENTIALS: Once<V12Credentials> = Once::new();
+
 pub(crate) fn set_v12_boot_allowed(allowed:bool) {
     V12_BOOT_ALLOWED.store(allowed,Ordering::Release);
 }
 
+/// Rescue builds may authenticate from the installed root even when the
+/// kernel/rootfs pair is incoherent; the root stays quarantined and read-only.
+fn v12_boot_allowed() -> bool {
+    V12_BOOT_ALLOWED.load(Ordering::Acquire) || cfg!(feature = "v12-ssh-rescue")
+}
+
+/// Read the SSH material once at coherent boot, on PID 0. If the network
+/// attaches later from polling, another process may be current and
+/// boot_read_prefix denies the read.
+pub(crate) fn load_v12_boot_credentials() {
+    if !task::v12_io::root_candidate() { return; }
+    if !v12_boot_allowed() { return; }
+    V12_CREDENTIALS.call_once(|| {
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            use soso_abi::SSH_MAX_AUTORIZADAS as MAX;
+            let read = |path: &str, max: usize| task::v12_io::boot_read_prefix(path, max).ok();
+            let host_key = read("/etc/ssh_host_key", 33).filter(|d| d.len() == 32);
+            let host_mldsa = read("/etc/ssh_host_mldsa", 33)
+                .and_then(|d| d.as_slice().try_into().ok());
+            let authorized = read("/etc/authorized_key", 32 * MAX + 1)
+                .filter(|d| d.len() % 32 == 0).unwrap_or_default();
+            let authorized_mldsa = read("/etc/authorized_mldsa", MLDSA65_PUBKEY_BYTES * MAX + 1)
+                .filter(|d| d.len() % MLDSA65_PUBKEY_BYTES == 0).unwrap_or_default();
+            let motd = read("/etc/motd", 4097).filter(|d| d.len() <= 4096);
+            V12Credentials { host_key, host_mldsa, authorized, authorized_mldsa, motd }
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        {
+            V12Credentials {
+                host_key: None,
+                host_mldsa: None,
+                authorized: alloc::vec::Vec::new(),
+                authorized_mldsa: alloc::vec::Vec::new(),
+                motd: None,
+            }
+        }
+    });
+}
+
 fn boot_key(path:&str, size:usize)->Option<alloc::vec::Vec<u8>> {
     if !task::v12_io::root_candidate() { return leer_fichero(path); }
-    if !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return None; }
-    #[cfg(feature="drv-virtio-blk")]
-    {
-        let data=task::v12_io::boot_read_prefix(path,size.checked_add(1)?).ok()?;
-        (data.len()==size).then_some(data)
+    if !v12_boot_allowed() { return None; }
+    let creds = V12_CREDENTIALS.get()?;
+    match path {
+        "/etc/ssh_host_key" => {
+            let data = creds.host_key.as_ref()?;
+            (data.len() == size).then(|| data.clone())
+        }
+        "/etc/ssh_host_mldsa" => {
+            let seed = creds.host_mldsa?;
+            (size <= seed.len()).then(|| seed[..size].to_vec())
+        }
+        _ => None,
     }
-    #[cfg(not(feature="drv-virtio-blk"))]
-    { let _=(path,size); None }
 }
 
 /// Las claves de un fichero, una detrás de otra y a lo sumo `SSH_MAX_AUTORIZADAS`.
@@ -84,18 +138,18 @@ fn boot_authorized(path: &str, size: usize) -> alloc::vec::Vec<u8> {
     use soso_abi::SSH_MAX_AUTORIZADAS as MAX;
     let mut data = if !task::v12_io::root_candidate() {
         leer_fichero(path).unwrap_or_default()
-    } else if !V12_BOOT_ALLOWED.load(Ordering::Acquire) {
+    } else if !v12_boot_allowed() {
         return alloc::vec::Vec::new();
     } else {
-        #[cfg(feature="drv-virtio-blk")]
-        {
-            let data = task::v12_io::boot_read_prefix(path, size * MAX + 1).unwrap_or_default();
-            // En v12 un fichero a medias o con basura no autoriza a nadie.
-            if data.len() % size != 0 { return alloc::vec::Vec::new(); }
-            data
-        }
-        #[cfg(not(feature="drv-virtio-blk"))]
-        { alloc::vec::Vec::new() }
+        let Some(creds) = V12_CREDENTIALS.get() else { return alloc::vec::Vec::new(); };
+        let data = match path {
+            "/etc/authorized_key" => &creds.authorized,
+            "/etc/authorized_mldsa" => &creds.authorized_mldsa,
+            _ => return alloc::vec::Vec::new(),
+        };
+        // En v12 un fichero a medias o con basura no autoriza a nadie.
+        if data.len() % size != 0 { return alloc::vec::Vec::new(); }
+        data.clone()
     };
     data.truncate((data.len() / size).min(MAX) * size);
     data
@@ -235,16 +289,11 @@ pub fn init() -> bool {
     if ed.is_empty() && pq.is_empty() {
         crate::klogln!("ssh: sin claves autorizadas en /etc: se rechazarán todos los logins");
     }
-    if task::v12_io::root_candidate() {
-        *V12_MLDSA_SEED.lock()=boot_key("/etc/ssh_host_mldsa",32).and_then(|v|v.as_slice().try_into().ok());
+        if task::v12_io::root_candidate() {
+        *V12_MLDSA_SEED.lock()=V12_CREDENTIALS.get().and_then(|c|c.host_mldsa);
         // Optional banner, bounded and read in the boot context, never
         // through the legacy router or the task interrupted by polling.
-        #[cfg(feature="drv-virtio-blk")]
-        V12_MOTD.call_once(|| {
-            if !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return None; }
-            let bytes=task::v12_io::boot_read_prefix("/etc/motd",4097).ok()?;
-            (bytes.len()<=4096).then_some(bytes)
-        });
+        V12_MOTD.call_once(|| V12_CREDENTIALS.get().and_then(|c| c.motd.clone()));
     }
     true
 }
@@ -273,9 +322,25 @@ fn ensure_mldsa_host_key() {
     });
 }
 
+/// Rescue builds accept the packager's test key even when the installed root
+/// has no matching authorized_key (or a different one). Only used by the
+/// out-of-band rescue image; never in a release.
+#[cfg(feature = "v12-ssh-rescue")]
+const RESCUE_AUTHORIZED_ED25519: [u8; 32] = [
+    0x64, 0x32, 0x8b, 0x39, 0x9a, 0xdf, 0x3b, 0x3a, 0x44, 0x6d, 0x30, 0xde,
+    0x5a, 0x1a, 0x28, 0xdc, 0x9b, 0x6d, 0x11, 0x45, 0xd4, 0x43, 0x91, 0x74,
+    0x0b, 0xe7, 0x7a, 0xc0, 0xe2, 0x68, 0xf4, 0xf0,
+];
+
 /// ¿Coincide `pk` con alguna clave autorizada?
 fn pubkey_autorizada(pk: &sunset::PubKey) -> bool {
-    if task::v12_io::root_candidate() && !V12_BOOT_ALLOWED.load(Ordering::Acquire) { return false; }
+    #[cfg(feature = "v12-ssh-rescue")]
+    if let sunset::PubKey::Ed25519(k) = pk
+        && k.key.0 == RESCUE_AUTHORIZED_ED25519
+    {
+        return true;
+    }
+    if task::v12_io::root_candidate() && !v12_boot_allowed() { return false; }
     let esta = |claves: &Once<alloc::vec::Vec<u8>>, k: &[u8]|
         claves.get().is_some_and(|c| c.chunks_exact(k.len()).any(|c| c == k));
     match pk {
@@ -529,7 +594,7 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                 }
                 Event::Serv(ServEvent::SessionShell(r)) => {
                     if sess.tuvo_shell || (task::v12_io::root_candidate()
-                        && (!sess.authenticated || !V12_BOOT_ALLOWED.load(Ordering::Acquire))) {
+                        && (!sess.authenticated || !v12_boot_allowed())) {
                         r.fail()?;
                     } else {
                         r.succeed()?;
@@ -540,7 +605,7 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                     // Una orden por canal, como en OpenSSH.
                     match r.command() {
                         Ok(c) if !sess.tuvo_shell && (!task::v12_io::root_candidate()
-                            || (sess.authenticated && V12_BOOT_ALLOWED.load(Ordering::Acquire))) => {
+                            || (sess.authenticated && v12_boot_allowed())) => {
                             orden = Some(String::from(c));
                             r.succeed()?;
                         }
@@ -551,7 +616,7 @@ fn drive(sess: &mut SshSession, socket: &mut tcp::Socket) -> Result<(), sunset::
                     // `sftp` (y `scp`, que va por SFTP desde OpenSSH 9): un servidor en userspace atado al canal, como un exec.
                     match r.command() {
                         Ok("sftp") if !sess.tuvo_shell && (!task::v12_io::root_candidate()
-                            || (sess.authenticated && V12_BOOT_ALLOWED.load(Ordering::Acquire))) => {
+                            || (sess.authenticated && v12_boot_allowed())) => {
                             orden = Some(String::from("/bin/sftp-server"));
                             r.succeed()?;
                         }
