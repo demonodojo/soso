@@ -80,4 +80,11 @@ impl<N:NvDigest,S:Slots> LocationAuthority for Authority<'_,N,S>{
         })();if r.is_err(){self.fenced=true;}r
     }
     fn sha256(&self,bytes:&[u8])->[u8;32]{digest(bytes)}
+    fn sha256_image(&self,a:&soso_storage_pool::Allocator,generation:u64,capacity:usize)
+        ->Result<[u8;32],soso_storage_pool::image::ImageError>{
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        soso_storage_pool::image::encode_to(a,generation,capacity,|part|h.update(part))?;
+        Ok(h.finalize().into())
+    }
 }

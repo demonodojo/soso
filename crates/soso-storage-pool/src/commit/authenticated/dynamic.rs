@@ -80,6 +80,12 @@ pub trait LocationAuthority{
     fn current(&mut self)->Result<LocationPin,CommitError>;
     fn compare_exchange(&mut self,old:LocationPin,next:LocationPin)->Result<(),CommitError>;
     fn sha256(&self,bytes:&[u8])->[u8;32];
+    /// Same digest as sha256(canonical SOSPIMG1 bytes). Authorities
+    /// with incremental SHA-256 may override this without allocating
+    /// a complete encoded image. The default preserves existing backends.
+    fn sha256_image(&self,a:&Allocator,generation:u64,capacity:usize)->Result<[u8;32],ImageError>{
+        Ok(self.sha256(&image::encode_with_capacity(a,generation,capacity)?))
+    }
 }
 
 fn clone_map(a:&Allocator)->Result<Allocator,CommitError>{
@@ -219,6 +225,9 @@ impl<A:LocationAuthority> MapAuthority for HashOnly<'_,A>{
     fn current(&mut self)->Result<MapPin,CommitError>{Err(CommitError::Conflict)}
     fn compare_exchange(&mut self,_:MapPin,_:MapPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
     fn sha256(&self,bytes:&[u8])->[u8;32]{self.0.sha256(bytes)}
+    fn sha256_image(&self,a:&Allocator,generation:u64,capacity:usize)->Result<[u8;32],ImageError>{
+        self.0.sha256_image(a,generation,capacity)
+    }
 }
 fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Allocator,
     mut candidate:Allocator,headroom:u64)->Result<(LocationPin,Allocator,Vec<u8>),CommitError>{
@@ -353,7 +362,7 @@ fn read_map<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,selected:
         if pin.record_offset()==0{
             if authority.sha256(&bytes)!=pin.map.digest{return Err(CommitError::Corrupt);}
             let (generation,a)=image::decode_with_capacity(&bytes,pin.start,pin.blocks,bytes.len())?;
-            if generation!=pin.map.generation || image::encode_with_capacity(&a,generation,bytes.len())?!=bytes{
+            if generation!=pin.map.generation || !image::matches_canonical(&a,generation,&bytes)?{
                 return Err(CommitError::Corrupt);
             }
             verify_locations(&a,pin,&locations)?;
