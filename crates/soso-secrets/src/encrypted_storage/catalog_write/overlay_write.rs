@@ -349,8 +349,8 @@ impl<D:BlockDevice> Storage<'_,D>{
     }
 
     /// Copy a lower file and patch a byte range in the same upper CAS.
-    /// This initial path is deliberately bounded to 256 KiB for both
-    /// source and result; existing upper files use sparse block writes.
+    /// Source and result may be large or sparse; only the patch is
+    /// bounded to 256 KiB. Data is authenticated and copied one block at a time.
     pub fn overlay_copy_up_at<LD:BlockDevice,LA:RootAuthority>(
         &mut self,authority:&mut impl RootAuthority,key:&DataKey,
         lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
@@ -381,8 +381,8 @@ impl<D:BlockDevice> Storage<'_,D>{
             let stat=lower.stat(source).map_err(map_view)?;
             if stat.file_type!=layout::FT_FILE || stat.permissions.mode & !0o777!=0
                 || !permissions::permits(identity,stat.permissions,Access::READ)
-                || stat.size>MAX_READ_BYTES as u64
                 || replacement.is_some_and(|b|b.len()>MAX_READ_BYTES)
+                || patch.is_some_and(|(_,b)|b.len()>MAX_READ_BYTES)
             {return Err(Error::Authentication);}
             if (replacement.is_some() || patch.is_some()) && !permissions::permits(identity,stat.permissions,Access::WRITE){
                 return Err(Error::Authentication);
@@ -397,26 +397,31 @@ impl<D:BlockDevice> Storage<'_,D>{
                 if dirent_index(&items,dst_parent,dst_name).is_some(){return Err(Error::InvalidContext);}
                 if dst_visible{no_lower_destination(lower,target)?;}
             }
-            // Allocate final capacity before reading any plaintext.
-            // Reallocating a populated Vec could leave an unwiped copy
-            // in the old allocation even with a Zeroizing owner.
-            let source_len=stat.size as usize;
-            let patch_end=if let Some((offset,patch_bytes))=patch{
-                let end=offset.checked_add(patch_bytes.len() as u64).ok_or(Error::InvalidContext)?;
-                if end>MAX_READ_BYTES as u64{return Err(Error::InvalidContext);}
-                end as usize
-            }else{0};
-            let len=source_len.max(patch_end);
-            let mut bytes=Zeroizing::new(Vec::new());
-            bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
-            bytes.resize(len,0);
-            if lower.read(source,0,&mut bytes[..source_len]).map_err(map_view)?!=source_len{
-                return Err(Error::Authentication);
+            let patch_end=match patch{
+                Some((offset,bytes))=>offset.checked_add(bytes.len() as u64)
+                    .ok_or(Error::InvalidContext)?,
+                None=>0,
+            };
+            let size=replacement.map_or(stat.size.max(patch_end),|b|b.len() as u64);
+            // Bound metadata by the admitted geometry; logical holes
+            // cost no data records, even for very large sparse files.
+            let record_limit=usize::try_from(max_slots.min(self.geometry.record_capacity()))
+                .map_err(|_|Error::InvalidContext)?;
+            let mut offsets=if replacement.is_none(){
+                lower.copy_offsets(source,record_limit).map_err(map_view)?
+            }else{Vec::new()};
+            if let Some((offset,bytes))=patch{
+                let mut start=offset/BLOCK_SIZE as u64*BLOCK_SIZE as u64;
+                let count=bytes.len().div_ceil(BLOCK_SIZE)+1;
+                offsets.try_reserve(count).map_err(|_|Error::InvalidContext)?;
+                while start<patch_end{
+                    offsets.push(start);
+                    start=start.checked_add(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
+                }
+                offsets.sort_unstable();
+                offsets.dedup();
             }
-            if let Some((offset,patch_bytes))=patch{
-                bytes[offset as usize..patch_end].copy_from_slice(patch_bytes);
-            }
-            let data=replacement.unwrap_or(&bytes[..]);
+            if offsets.len()>record_limit{return Err(Error::InvalidContext);}
             let ino=next;
             next=next.checked_add(1).ok_or(Error::InvalidContext)?;
             let dst_key=dirent_key(&items,dst_parent,dst_name)?;
@@ -432,10 +437,46 @@ impl<D:BlockDevice> Storage<'_,D>{
             touch_dir(&mut items,dst_parent,mtime)?;
             items.push(Item{key:dst_key,value:Value::Dirent{child:ino,name:dst_name.as_bytes().to_vec()}});
             items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
-                size:data.len() as u64,mtime,nlink:1,permissions:stat.permissions}});
-            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
-            let pin=self.commit_catalog_file(authority,&graph,key,items,ino,data,next,
-                max_slots,min_remaining_physical)?;
+                size,mtime,nlink:1,permissions:stat.permissions}});
+            let mut updates=Vec::new();
+            if let Some(bytes)=replacement{
+                updates.try_reserve_exact(bytes.len().div_ceil(BLOCK_SIZE))
+                    .map_err(|_|Error::InvalidContext)?;
+                for (i,chunk) in bytes.chunks(BLOCK_SIZE).enumerate(){
+                    updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,
+                        offset:i as u64*BLOCK_SIZE as u64},input:DataInput::Bytes(chunk)});
+                }
+            }else{
+                updates.try_reserve_exact(offsets.len()).map_err(|_|Error::InvalidContext)?;
+                for offset in offsets{
+                    updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset},
+                        input:DataInput::Stream{source:0,offset}});
+                }
+            }
+            let upper_pin=self.active_pin;
+            lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
+            let pin=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
+                max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
+                    lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
+                    let Some((id,offset))=request else{return Ok(());};
+                    if id!=0{return Err(Error::InvalidContext);}
+                    let expected=stat.size.saturating_sub(offset).min(BLOCK_SIZE as u64) as usize;
+                    if expected!=0 && lower.read(source,offset,&mut plain[..expected]).map_err(map_view)?!=expected{
+                        return Err(Error::Authentication);
+                    }
+                    if let Some((patch_offset,bytes))=patch{
+                        let end=offset.checked_add(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
+                        let from=offset.max(patch_offset);
+                        let to=end.min(patch_end);
+                        if from<to{
+                            let within=(from-offset) as usize;
+                            let start=(from-patch_offset) as usize;
+                            let len=(to-from) as usize;
+                            plain[within..within+len].copy_from_slice(&bytes[start..start+len]);
+                        }
+                    }
+                    Ok(())
+                })?;
             lower.check_overlay_source(identity,pin).map_err(map_view)?;
             Ok((ino,pin))
         })();
