@@ -65,6 +65,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                         let (child,name)=match item.value{
                             Value::Dirent{child,name}=>(child,name),
                             Value::Whiteout{name}=>(0,name),
+                            Value::OpaqueDirectory=>continue,
                             _=>return Err(Error::InvalidEnvelope.into()),
                         };
                         if !visit(child,&name)?{return Ok(());}
@@ -228,6 +229,20 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
                 return Err(ViewError::Denied);
             }
             Ok(())
+        })();
+        self.finish(result)
+    }
+
+    // Internal authenticated barrier lookup; never return the marker
+    // as a directory entry or infer opacity from absent data.
+    fn opaque_directory(&mut self,path:&str)->Result<bool>{
+        let result=(||{
+            let (ino,stat)=self.resolve(path)?;
+            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+            match self.storage.find_item(&self.graph,self.key,encrypted_catalog::opaque_key(ino))?{
+                Some(item) if matches!(item.value,Value::OpaqueDirectory)=>Ok(true),
+                _=>Ok(false),
+            }
         })();
         self.finish(result)
     }
