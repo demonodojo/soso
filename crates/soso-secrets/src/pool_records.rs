@@ -409,6 +409,175 @@ mod tests{
         }
     }
 
+    // Simulate a torn write and ambiguous flush; all earlier successful
+    // writes are durable in this model. Never retry I/O in the session.
+    struct DynamicCut<'a>{disk:&'a mut MemBlockDevice,step:usize,cut:usize}
+    impl BlockDevice for DynamicCut<'_>{
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
+        fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+            self.step+=1;
+            if self.step==self.cut{
+                let mut torn=[0;BLOCK_SIZE];self.disk.read_block(n,&mut torn)?;
+                torn[..BLOCK_SIZE/2].copy_from_slice(&bytes[..BLOCK_SIZE/2]);
+                self.disk.write_block(n,&torn)?;return Err(BlockError::Io);
+            }
+            self.disk.write_block(n,bytes)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{
+            self.step+=1;self.disk.flush()?;
+            if self.step==self.cut{return Err(BlockError::Io);}Ok(())
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_fragmented_base_and_authenticated_delta_replay(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(360);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let mut base=Allocator::new(0,360).unwrap();
+        base.create_volume(1,360).unwrap();
+        // Many unchanged volumes make a delta materially smaller than
+        // a full image. Start with one-page genesis for fragmentation.
+        let first;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+        }
+        let fragmented;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            let mut a=Allocator::restore(0,360,&pool.snapshot().unwrap()).unwrap();
+            for n in 0..359{a.allocate(1,n,1,1).unwrap();}
+            for n in (1..359).step_by(2){a.release_range(1,n,1).unwrap();}
+            fragmented=pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x41;BLOCK_SIZE]}]).unwrap();
+            let snapshot=pool.snapshot().unwrap();
+            let bank=snapshot.volumes.iter().find(|v|v.id==fragmented.bank_volume).unwrap();
+            assert!(bank.extents.len()>1);
+            assert_eq!(fragmented.bank_blocks,2);
+            assert_ne!(bank.extents[0].physical+bank.extents[0].blocks,bank.extents[1].physical);
+        }
+        let prefix=disk.data().to_vec();
+        let delta;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            let old=pool.snapshot().unwrap();
+            let mut a=Allocator::restore(0,360,&old).unwrap();
+            a.create_volume(3,8).unwrap();
+            delta=pool.publish(fragmented,a,&[]).unwrap();
+            assert_eq!(delta.bank_volume,fragmented.bank_volume);
+            assert_eq!(delta.bank_blocks,fragmented.bank_blocks+1);
+            let snapshot=pool.snapshot().unwrap();
+            let before=old.volumes.iter().find(|v|v.id==fragmented.bank_volume).unwrap();
+            let after=snapshot.volumes.iter().find(|v|v.id==delta.bank_volume).unwrap();
+            assert_eq!(&after.extents[..before.extents.len()],before.extents.as_slice());
+        }
+        // Old fragmented base is still required by the selected delta.
+        let mut address=fragmented.bank_start;
+        for _ in 0..fragmented.bank_blocks{
+            let off=address as usize*BLOCK_SIZE;
+            assert_eq!(&disk.data()[off..off+BLOCK_SIZE],&prefix[off..off+BLOCK_SIZE]);
+            address=u64::from_le_bytes(prefix[off..off+8].try_into().unwrap());
+        }
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            assert_eq!(pool.pin().unwrap(),delta);
+            let mut out=[0;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();
+            assert_eq!(out,[0x41;BLOCK_SIZE]);
+            let mut a=Allocator::restore(0,360,&pool.snapshot().unwrap()).unwrap();
+            a.release_range(1,0,360).unwrap();
+            let compact=pool.publish(delta,a,&[]).unwrap();
+            assert_eq!(compact.bank_blocks,1);
+        }
+        // After compaction, the old chain no longer participates in
+        // recovery; corruption there cannot force a rollback.
+        disk.data_mut()[fragmented.bank_start as usize*BLOCK_SIZE]^=1;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,360).unwrap();
+            let pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,360).unwrap();
+            assert_eq!(pool.pin().unwrap().map.generation,delta.map.generation+1);
+        }
+    }
+
+    #[test]
+    fn dynamic_pool_delta_write_flush_and_nv_cuts_preserve_selected_prefix(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        // Data write, data flush, delta write, delta flush, then NV
+        // before/after extend. One successful control, six failures.
+        for cut in 0..=6{
+            let mut disk=MemBlockDevice::new(64);
+            let mut nv=Nv::new(Domain::DynamicPool,owner);
+            let mut slots=MemBlockDevice::new(2);
+            let mut base=Allocator::new(0,64).unwrap();
+            for id in 1..=240{base.create_volume(id,64).unwrap();}
+            let first;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+                auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+            }
+            let old=disk.data().to_vec();
+            nv.fail=if cut>=5{(cut-4) as u8}else{0};
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                let mut pool=Dynamic::open(DynamicCut{disk:&mut disk,step:0,cut},auth,device,POOL,0,64).unwrap();
+                let mut a=Allocator::restore(0,64,&pool.snapshot().unwrap()).unwrap();
+                a.allocate(1,0,1,1).unwrap();
+                assert_eq!(pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x42;BLOCK_SIZE]}]).is_ok(),cut==0);
+                if cut!=0{assert!(pool.pin().is_err());}
+            }
+            let mut address=first.bank_start;
+            for _ in 0..first.bank_blocks{
+                let off=address as usize*BLOCK_SIZE;
+                assert_eq!(&disk.data()[off..off+BLOCK_SIZE],&old[off..off+BLOCK_SIZE]);
+                address=u64::from_le_bytes(old[off..off+8].try_into().unwrap());
+            }
+            nv.fail=0;
+            let committed=cut==0 || cut==6;
+            let selected;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+                selected=pool.pin().unwrap();
+                assert_eq!(selected.map.generation,first.map.generation+u64::from(committed));
+                assert_eq!(selected.bank_blocks,first.bank_blocks+u64::from(committed));
+                let mut out=[0;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();
+                assert_eq!(out,[if committed{0x42}else{0};BLOCK_SIZE]);
+            }
+            // Corrupt an authenticated pointer before replay. No fallback
+            // to a lower generation or scanning for another bank.
+            let off=selected.bank_start as usize*BLOCK_SIZE;
+            disk.data_mut()[off]^=1;
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            assert!(Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).is_err());
+        }
+    }
+
     #[test]
     fn dynamic_pool_location_nv_grows_reuses_and_recovers_exact_bank(){
         use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
