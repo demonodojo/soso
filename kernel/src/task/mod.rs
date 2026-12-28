@@ -1757,8 +1757,14 @@ fn container_task_room(procs: &[Process], cont: u64) -> bool {
 // SHM frames are conservatively charged in addition to mapped user pages.
 fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<u64>) -> u64 {
     if limit == 0 { return u64::MAX; }
-    let mut used = shm::reserved_pages(cont).saturating_add(pipe::reserved_pages(cont))
-        .saturating_add(crate::net::reserved_buffer_pages(cont));
+    let used = shm::reserved_pages(cont).saturating_add(pipe::reserved_pages(cont))
+        .saturating_add(crate::net::reserved_buffer_pages(cont))
+        .saturating_add(process_memory_pages(procs,cont,excluir));
+    limit.saturating_sub(used)
+}
+
+fn process_memory_pages(procs:&[Process],cont:u64,excluir:Option<u64>)->u64{
+    let mut used=0u64;
     for (i, p) in procs.iter().enumerate() {
         if p.contenedor != cont { continue; }
         if !procs[..i].iter().any(|q|q.contenedor==cont && q.fds.id()==p.fds.id()){
@@ -1770,7 +1776,33 @@ fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<
             && q.space.as_ref().is_some_and(|s| s.id() == id)) { continue; }
         used = used.saturating_add(space.paginas());
     }
-    limit.saturating_sub(used)
+    used
+}
+
+/// Network allocation may already own NET, and PROCS holders may ask
+/// NET for readiness/teardown. Never wait for PROCS or SHM/PIPES here.
+/// While PROCS is held, other admitted user/FD/SHM/pipe growth cannot
+/// race the accounting snapshot and ledger update. Other subsystems
+/// still need an audit of every page-growth path outside PROCS.
+pub(crate) fn try_network_memory_admission<T>(owner:u64,pages:u64,
+    record:impl FnOnce()->Result<T,()>)->Result<T,()>{
+    if owner==0{return record();}
+    let procs=PROCS.try_lock().ok_or(())?;
+    if !procs.iter().any(|p|p.contenedor==owner && !matches!(p.state,State::Zombie(_))){
+        return Err(());
+    }
+    let limit=procs.iter().filter(|p|p.contenedor==owner && p.mem_tope_paginas!=0)
+        .map(|p|p.mem_tope_paginas).min();
+    if let Some(limit)=limit{
+        let used=shm::try_reserved_pages(owner).ok_or(())?
+            .saturating_add(pipe::try_reserved_pages(owner).ok_or(())?)
+            .saturating_add(crate::net::reserved_buffer_pages(owner))
+            .saturating_add(process_memory_pages(&procs,owner,None));
+        if pages>limit.saturating_sub(used){return Err(());}
+    }
+    // Keep PROCS alive across the actual accounting mutation; no
+    // network I/O or allocation of socket buffers in this callback.
+    let result=record();drop(procs);result
 }
 
 pub(crate) fn with_current_memoria<R>(f: impl FnOnce(&mut Process, u64) -> R) -> R {

@@ -278,14 +278,16 @@ pub fn close_side(pair_id: usize, side: LoopSide) {
 
 #[cfg(feature="v12-test-root")]
 pub(crate) fn budget_diagnostic()->Result<(),&'static str>{
-    let client=u64::MAX;let server=u64::MAX-1;
-    let a=super::memory::reserved_pages(client);let b=super::memory::reserved_pages(server);
-    let pair=alloc_pair(client,server).map_err(|_|"loopback pair allocation")?;
-    let ca=super::memory::reserved_pages(client);let cb=super::memory::reserved_pages(server);
+    // Kernel-owned pair: no synthetic live container identity.
+    let owner=0;
+    let before=super::memory::reserved_pages(owner);
+    let pair=alloc_pair(owner,owner).map_err(|_|"loopback pair allocation")?;
+    let charged=super::memory::reserved_pages(owner);
     close_side(pair,LoopSide::Client);
-    let retained=super::memory::reserved_pages(client)==ca && super::memory::reserved_pages(server)==cb;
+    let retained=super::memory::reserved_pages(owner)==charged;
     close_side(pair,LoopSide::Server);
-    if !retained || ca<a+16 || cb<b+16 || super::memory::reserved_pages(client)!=a ||
-        super::memory::reserved_pages(server)!=b{return Err("loopback memory lifetime");}
+    if !retained || charged<before+32 || super::memory::reserved_pages(owner)!=before{
+        return Err("loopback memory lifetime");
+    }
     Ok(())
 }

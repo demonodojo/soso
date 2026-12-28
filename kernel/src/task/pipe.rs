@@ -103,6 +103,12 @@ pub(super) fn reserved_pages(owner:u64)->u64{
         .fold(0u64,|sum,p|sum.saturating_add(p.buf.capacity().div_ceil(4096) as u64))
 }
 
+pub(super) fn try_reserved_pages(owner:u64)->Option<u64>{
+    let pipes=PIPES.try_lock()?;
+    Some(pipes.iter().flatten().filter(|p|p.owner==owner)
+        .fold(0u64,|sum,p|sum.saturating_add(p.buf.capacity().div_ceil(4096) as u64)))
+}
+
 #[cfg(feature="v12-test-root")]
 pub(super) fn budget_diagnostic()->Result<(),&'static str>{
     let owner=u64::MAX;

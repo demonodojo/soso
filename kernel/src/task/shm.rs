@@ -235,3 +235,9 @@ pub fn reserved_pages(contenedor: u64) -> u64 {
     SEGMENTS.lock().iter().flatten().filter(|s| s.contenedor == contenedor)
         .fold(0u64, |sum, s| sum.saturating_add(s.len / 4096))
 }
+
+pub(super) fn try_reserved_pages(contenedor:u64)->Option<u64>{
+    let segs=SEGMENTS.try_lock()?;
+    Some(segs.iter().flatten().filter(|s|s.contenedor==contenedor)
+        .fold(0u64,|sum,s|sum.saturating_add(s.len/4096)))
+}
