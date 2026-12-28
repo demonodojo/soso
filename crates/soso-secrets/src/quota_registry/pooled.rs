@@ -61,15 +61,39 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         if map.start!=geometry.data_start() || map.blocks!=geometry.data_blocks(){
             return Err(Error::InvalidContext);
         }
+        let region=geometry.region();
+        // Legacy geometry does not retain the device size. The source
+        // locator and trusted physical setup still bind that size.
         let old=self.records.legacy_checkpoint()?;
+        let selected=super::decode(arena,&old,&self.verify)?;
+        arena.check_migration_regions(selected.location().pool().device_blocks,
+            &[(region.start,region.end-region.start)])?;
+        self.migrate_selected(pool,arena,source,expected_revision,signed,next,old)
+    }
+    /// Explicit migration to a rotating incremental pool. All three
+    /// provisioned ranges, including the inactive bank, must be outside
+    /// the raw reservations, whole source arena and its quota NV slots.
+    /// Caller holds the same exclusive physical lease and authenticates
+    /// the supplied geometry and the bank/pool bindings independently.
+    pub fn migrate_arena_incremental(&mut self,pool:&mut impl RegistryPool,
+        geometry:soso_storage_pool::device::lease::IncrementalGeometry,
+        arena:RegistryArena,source:&mut dyn RegistrySlots,expected_revision:u64,
+        signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
+        let map=pool.snapshot().map_err(|_|Error::Authentication)?;
+        if map.start!=geometry.data_start() || map.blocks!=geometry.data_blocks(){
+            return Err(Error::InvalidContext);
+        }
+        arena.check_migration_regions(geometry.device_blocks(),&geometry.ranges())?;
+        let old=self.records.legacy_checkpoint()?;
+        self.migrate_selected(pool,arena,source,expected_revision,signed,next,old)
+    }
+    fn migrate_selected(&mut self,pool:&mut impl RegistryPool,arena:RegistryArena,
+        source:&mut dyn RegistrySlots,expected_revision:u64,signed:&SignedAnchor,
+        next:&SharedVolumePolicy,old:Checkpoint)->Result<u64,Error>{
         if old.revision!=expected_revision || arena.quota_volume()!=Some(self.volume){
             return Err(Error::Authentication);
         }
         let selected=super::decode(arena,&old,&self.verify)?;
-        let loc=selected.location();let region=geometry.region();
-        if loc.start()<region.end && region.start<loc.start().checked_add(loc.blocks()).ok_or(Error::InvalidContext)?{
-            return Err(Error::InvalidContext);
-        }
         let current=super::read(&selected,source)?;
         let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
         let bytes=next.encode().map_err(|_|Error::InvalidContext)?;

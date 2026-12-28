@@ -61,6 +61,22 @@ impl RegistryArena{
         arena.binding=h.finalize().into();arena.quota=Some(volume);
         Ok(arena)
     }
+    /// Independently provisioned source arena and its two NV slots
+    /// must remain outside every destination metadata/data region.
+    pub(crate) fn check_migration_regions(self,device_blocks:u64,ranges:&[(u64,u64)])->Result<(),Error>{
+        if device_blocks!=self.pool.device_blocks{return Err(Error::InvalidContext);}
+        let pool_end=self.pool.end()?;
+        for &(start,blocks) in ranges{
+            let end=start.checked_add(blocks).ok_or(Error::InvalidContext)?;
+            if blocks==0 || end>device_blocks ||
+                overlap(start,end,self.start,self.start+self.blocks) ||
+                overlap(start,end,self.checkpoint_start,self.checkpoint_start+2) ||
+                overlap(start,end,self.pool.start,pool_end){
+                return Err(Error::InvalidContext);
+            }
+        }
+        Ok(())
+    }
     pub fn binding(self)->[u8;32]{self.binding}
     pub fn quota_volume(self)->Option<[u8;16]>{self.quota}
     pub(crate) fn region(self,start:u64,blocks:u64)->Result<RegistryLocation,Error>{
