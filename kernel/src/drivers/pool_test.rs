@@ -18,6 +18,7 @@ const SOURCE_FILE: &[u8] = b"pool workspace conversion fixture";
 const SEED: &[u8] = b"SOSO-POOL-QEMU-SEED-v1";
 const RECOVER: &[u8] = b"SOSO-POOL-QEMU-RECOVER-v1";
 const VERIFY: &[u8] = b"SOSO-POOL-QEMU-VERIFY-v1";
+const DYNAMIC: &[u8] = b"SOSO-POOL-QEMU-DYNAMIC-v1";
 const END: &[u8] = b"SOSO-POOL-QEMU-END-v1";
 
 struct TestNvme<'a> {
@@ -98,6 +99,99 @@ fn tagged(page: &[u8; BLOCK_SIZE], tag: &[u8]) -> bool {
     page.starts_with(tag) && page[tag.len()..].iter().all(|&b| b == 0)
 }
 
+
+ // The only physical adapter available to the dynamic fixture. All
+ // guard/source pages stay inaccessible even if a map is malformed.
+struct DynamicNvme<'a>{lease:&'a super::nvme::PoolNamespaceLease,per_page:u64}
+impl BlockDevice for DynamicNvme<'_>{
+    fn block_count(&self)->u64{PAGES}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{
+        if n==0 || n>=POOL_END{return Err(BlockError::OutOfRange);}
+        self.lease.read(n*self.per_page,out).map_err(|_|BlockError::Io)
+    }
+    fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+        if n==0 || n>=POOL_END{return Err(BlockError::OutOfRange);}
+        self.lease.write(n*self.per_page,bytes).map_err(|_|BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),BlockError>{self.lease.flush().map_err(|_|BlockError::Io)}
+}
+
+// Only the monotonic TPM digest is simulated; checkpoint slots, map,
+// data, readback and flush all use the real emulated NVMe namespace.
+// No persistence of this simulated NV across guest boots.
+struct FixtureNv{value:[u8;32]}
+impl sosofs::shared_policy::journal::authority::nv_extend::NvDigest for FixtureNv{
+    fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+    fn extend_once(&mut self,old:[u8;32],c:[u8;32])->Result<[u8;32],sosofs::FsError>{
+        use sha2::{Digest,Sha256};
+        if old!=self.value{return Err(sosofs::FsError::Io);}
+        let mut h=Sha256::new();h.update(old);h.update(c);self.value=h.finalize().into();Ok(self.value)
+    }
+}
+impl soso_secrets::nv_checkpoint::NvDigest for FixtureNv{
+    fn domain(&self)->soso_secrets::nv_checkpoint::Domain{soso_secrets::nv_checkpoint::Domain::DynamicPool}
+    fn binding(&self)->[u8;32]{[0x92;32]}
+}
+fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),&'static str>{
+    use sha2::{Digest,Sha256};
+    use soso_storage_pool::{device::lease::DeviceLease,
+        commit::authenticated::dynamic::{self,Dynamic,LocationAuthority}};
+    use soso_secrets::{nv_checkpoint::{BlockSlots,Domain,Journal},nv_dynamic::Authority};
+    let mut h=Sha256::new();
+    h.update(b"soso disposable NVMe fixture: soso-pool-test-only");
+    h.update((bytes as u64).to_le_bytes());h.update(PAGES.to_le_bytes());
+    let device:[u8;32]=h.finalize().into();
+    let pool_id=[0x91;32];
+    let start=3;let blocks=POOL_END-start;
+    let initial=[0x93;32];
+    let mut nv=FixtureNv{value:initial};
+    let mut disk=DynamicNvme{lease,per_page:(BLOCK_SIZE/bytes) as u64};
+    let mut physical=DeviceLease::new(&mut disk,PAGES).map_err(|_|"dynamic lease")?;
+    let (selected,allocation)={
+        let (mut region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"dynamic split")?;
+        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"dynamic slots")?;
+        let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"dynamic journal")?;
+        let mut auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"dynamic authority")?;
+        let a=Allocator::new(start,blocks).map_err(|_|"dynamic allocator")?;
+        let pin=dynamic::initial_pin(&auth,device,pool_id,&a).map_err(|_|"dynamic genesis pin")?;
+        let authorized=auth.sha256(&pin.encode().map_err(|_|"dynamic pin encoding")?);
+        auth.initialize_on_device(&mut region,initial,authorized,pin,&a).map_err(|_|"dynamic genesis")?;
+        let mut pool=Dynamic::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
+            .map_err(|_|"dynamic open")?;
+        let allocation=pool.create_encrypted([0x94;32],32,8,0).map_err(|_|"dynamic encrypted volume")?;
+        {
+            let mut view=pool.borrow_encrypted(allocation).map_err(|_|"dynamic encrypted loan")?;
+            view.write_block_batch(&[(0,&[0x51;BLOCK_SIZE]),(1,&[0x52;BLOCK_SIZE])])
+                .map_err(|_|"dynamic batch")?;
+            view.write_block(0,&[0x53;BLOCK_SIZE]).map_err(|_|"dynamic CoW")?;
+            view.flush().map_err(|_|"dynamic flush")?;
+        }
+        let mut out=[0;BLOCK_SIZE];
+        if pool.read(allocation.volume,0,&mut out).is_ok(){return Err("dynamic classified bypass");}
+        (pool.pin().map_err(|_|"dynamic selected pin")?,allocation)
+    };
+    {
+        let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"dynamic reopen split")?;
+        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"dynamic reopen slots")?;
+        let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"dynamic reopen journal")?;
+        let auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"dynamic reopen authority")?;
+        let mut pool=Dynamic::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
+            .map_err(|_|"dynamic reopen")?;
+        if pool.pin().map_err(|_|"dynamic reopened pin")?!=selected ||
+            pool.encrypted_allocation(allocation.owner).map_err(|_|"dynamic reopened allocation")?!=allocation{
+            return Err("dynamic recovered identity");
+        }
+        let mut view=pool.borrow_encrypted(allocation).map_err(|_|"dynamic reopened loan")?;
+        let mut out=[0;BLOCK_SIZE];
+        for (n,expected) in [(0,0x53),(1,0x52),(2,0)]{
+            view.read_block(n,&mut out).map_err(|_|"dynamic reopened read")?;
+            if out!=[expected;BLOCK_SIZE]{return Err("dynamic payload mismatch");}
+        }
+    }
+    crate::println!("POOL_NVME_DYNAMIC_OK sector={bytes}");
+    Ok(())
+}
+
 fn probe() -> Result<(), &'static str> {
     let evidence = super::nvme::pool_test_evidence().ok_or("not a tagged test NVMe")?;
     let bytes = evidence.lba_bytes as usize;
@@ -112,19 +206,21 @@ fn probe() -> Result<(), &'static str> {
     let per_page = (BLOCK_SIZE / bytes) as u64;
     let mut first = [0; BLOCK_SIZE];
     let mut last = [0; BLOCK_SIZE];
-    super::nvme::read_lba_slot(0, 0, &mut first)?;
-    super::nvme::read_lba_slot(0, (PAGES - 1) * per_page, &mut last)?;
+    let lease=super::nvme::acquire_pool_test_namespace()?;
+    lease.read(0, &mut first)?;
+    lease.read((PAGES - 1) * per_page, &mut last)?;
     if !tagged(&last, END) { return Err("missing end guard"); }
     // Reuse the buffer to avoid another 4 KiB stack allocation.
-    super::nvme::read_lba_slot(0, POOL_END * per_page, &mut last)?;
+    lease.read(POOL_END * per_page, &mut last)?;
     if !tagged(&last, SOURCE_GUARD) { return Err("missing source guard"); }
     let seed = tagged(&first, SEED);
     let recover = tagged(&first, RECOVER);
-    if !seed && !recover && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
-    let lease=super::nvme::acquire_pool_test_namespace()?;
+    let dynamic=tagged(&first,DYNAMIC);
+    if !seed && !recover && !dynamic && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
     // The raw path must not race the exclusive fixture.
     if super::nvme::read_lba_slot(0,0,&mut first).is_ok() ||
         super::nvme::flush_slot(0).is_ok(){return Err("missing namespace fence");}
+    if dynamic{return probe_dynamic(&lease,bytes);}
     let legacy_generation = if recover { None } else { Some(verify_legacy_source(&lease,per_page)?) };
     let g = Geometry::from_native_sectors(per_page, (POOL_END - 1) * per_page,
         evidence.namespace_lbas, bytes).map_err(|_| "pool geometry")?;

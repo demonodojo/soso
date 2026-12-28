@@ -29,7 +29,7 @@ legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.
 legacy-qemu-boot = ["legacy-qemu-entropy", "drv-virtio-blk"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
-storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
+storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool", "dep:soso-secrets"]
 # Only for the disposable secondary-image QEMU migration test.
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.

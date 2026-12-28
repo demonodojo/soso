@@ -1023,7 +1023,9 @@ pub(super) struct PoolNamespaceLease { slot:usize }
 pub(super) fn acquire_pool_test_namespace()->Result<PoolNamespaceLease,&'static str>{
     let evidence=pool_test_evidence().ok_or("not a pool test fixture")?;
     let mut ctrl=slot_ctrl(0).ok_or("nvme no init")?.lock();
-    if ctrl.pool_exclusive || ctrl.averiado || ctrl.n_lba!=evidence.namespace_lbas {
+    if ctrl.pool_exclusive || ctrl.averiado || !ctrl.pool_fixture || ctrl.nsid!=1 ||
+        ctrl.n_lba!=evidence.namespace_lbas ||
+        Some(evidence.lba_bytes)!=1u64.checked_shl(ctrl.lba_shift as u32) {
         return Err("NVMe pool lease unavailable");
     }
     #[cfg(feature = "v12-ota")]
