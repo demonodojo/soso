@@ -524,7 +524,8 @@ mod tests{
         let arena=RegistryArena::new_quota(raw,160,16,148,ID).unwrap();
         let p=policy(1,101);
         let next=SharedVolumePolicy::new(ID,2,p.entries().to_vec()).unwrap();
-        let binding=[10;32];
+        let physical=[10;32];
+        let binding=digest(&layout.binding_material(physical,POOL,4096).unwrap());
 
         let location;
         {
@@ -546,7 +547,7 @@ mod tests{
             let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
             let first=BankPin{binding,revision:1,bank:0,base:pin};
             ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
-            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
             let mut qs=BlockSlots::new(&mut qs).unwrap();
             let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
             
@@ -587,7 +588,7 @@ mod tests{
             let mut bs=BlockSlots::new(&mut bs).unwrap();
             let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
             let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
-            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
             let mut qs=BlockSlots::new(&mut qs).unwrap();
             let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
 
@@ -612,7 +613,7 @@ mod tests{
             let mut bs=BlockSlots::new(&mut bs).unwrap();
             let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
             let ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
-            let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+            let mut pool=Rotating::open_leased(banks,data,ma,ba,layout,physical,POOL,4096).unwrap();
             let mut qs=BlockSlots::new(&mut qs).unwrap();
             let mut source_lease=ArenaLease::new(arena,&mut source).unwrap();
 

@@ -270,6 +270,24 @@ impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,
     }
 }
 
+use crate::device::lease::{IncrementalGeometry,Region};
+impl<'a,'d,D:BlockDevice,A:MapAuthority,S:BankAuthority>
+    Rotating<Region<'a,'d,D>,Region<'a,'d,D>,A,S>{
+    /// Installed-profile entrypoint for explicitly leased ranges. The
+    /// selector binding is derived from the exact physical geometry,
+    /// ordered banks, independent device identity, pool and codec budget.
+    /// It must have been provisioned in the independent NV selector.
+    /// This does not discover or authenticate hardware by itself.
+    pub fn open_leased(banks:[Region<'a,'d,D>;2],data:Region<'a,'d,D>,
+        authority:A,selector:S,geometry:IncrementalGeometry,device:[u8;32],
+        pool_binding:[u8;32],map_capacity:usize)->Result<Self,CommitError>{
+        geometry.check_regions(&banks,&data)?;
+        let binding=authority.sha256(&geometry.binding_material(device,pool_binding,map_capacity)?);
+        Self::open(banks,data,authority,selector,binding,pool_binding,
+            geometry.data_start(),geometry.data_blocks(),map_capacity)
+    }
+}
+
 use crate::commit::authenticated::encrypted::EncryptedAllocation;
 impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,S>{
     pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{

@@ -30,6 +30,38 @@ impl IncrementalGeometry{
     pub fn data_blocks(self)->u64{self.data.1}
     pub fn device_blocks(self)->u64{self.device_blocks}
     pub fn ranges(self)->[(u64,u64);3]{[self.banks[0],self.banks[1],self.data]}
+    /// Canonical material for SHA-256 by the trusted map authority.
+    /// The caller independently authenticates the real device identity;
+    /// neither reported capacity nor a disk header establishes identity.
+    pub fn binding_material(self,device:[u8;32],pool:[u8;32],map_capacity:usize)
+        ->Result<[u8;136],CommitError>{
+        if device==[0;32] || pool==[0;32] || device==pool || map_capacity==0{
+            return Err(CommitError::Geometry);
+        }
+        let capacity=u64::try_from(map_capacity).map_err(|_|CommitError::Geometry)?;
+        let mut bytes=[0;136];
+        bytes[..8].copy_from_slice(b"SOSPGEO1");
+        bytes[8..40].copy_from_slice(&device);
+        bytes[40..72].copy_from_slice(&pool);
+        for (i,n) in [self.device_blocks,self.banks[0].0,self.banks[0].1,
+            self.banks[1].0,self.banks[1].1,self.data.0,self.data.1,capacity].into_iter().enumerate(){
+            bytes[72+i*8..80+i*8].copy_from_slice(&n.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+    /// Validate coordinates and shared exclusive lease, not merely the
+    /// lengths of the two banks and data view.
+    pub(crate) fn check_regions<D:BlockDevice>(self,banks:&[Region<'_,'_,D>;2],
+        data:&Region<'_,'_,D>)->Result<(),CommitError>{
+        for (r,(start,blocks)) in [&banks[0],&banks[1],data].into_iter().zip(self.ranges()){
+            if r.absolute || r.start!=start || r.end!=start+blocks ||
+                r.lease.blocks!=self.device_blocks || r.lease.failed.get() ||
+                !core::ptr::eq(r.lease,data.lease){
+                return Err(CommitError::Geometry);
+            }
+        }
+        Ok(())
+    }
 }
 pub struct DeviceLease<'d,D>{dev:RefCell<&'d mut D>,blocks:u64,failed:Cell<bool>}
 pub struct Region<'a,'d,D>{lease:&'a DeviceLease<'d,D>,start:u64,end:u64,absolute:bool}
@@ -126,6 +158,24 @@ impl<D:BlockDevice> BlockDevice for Region<'_,'_,D>{
 mod tests{
     use super::*;
     use block_dev::MemBlockDevice;
+    #[test]
+    fn installed_incremental_geometry_binds_order_coordinates_and_lease(){
+        let g=IncrementalGeometry::new(32,[(0,4),(4,4)],(8,16)).unwrap();
+        let other=IncrementalGeometry::new(32,[(4,4),(0,4)],(8,16)).unwrap();
+        let m=g.binding_material([1;32],[2;32],4096).unwrap();
+        assert_ne!(m,other.binding_material([1;32],[2;32],4096).unwrap());
+        assert_ne!(m,g.binding_material([3;32],[2;32],4096).unwrap());
+        assert_ne!(m,g.binding_material([1;32],[2;32],8192).unwrap());
+        let mut dev=MemBlockDevice::new(32);
+        let mut dev2=MemBlockDevice::new(32);
+        let mut lease=DeviceLease::new(&mut dev,32).unwrap();
+        let mut lease2=DeviceLease::new(&mut dev2,32).unwrap();
+        let (banks,data,_)=lease.split_incremental(g,&[]).unwrap();
+        let (_,foreign,_)=lease2.split_incremental(g,&[]).unwrap();
+        assert!(g.check_regions(&banks,&data).is_ok());
+        assert!(other.check_regions(&banks,&data).is_err());
+        assert!(g.check_regions(&banks,&foreign).is_err());
+    }
     #[test]
     fn installed_lease_rejects_overlap_and_preserves_guards(){
         let mut dev=MemBlockDevice::new(32);
