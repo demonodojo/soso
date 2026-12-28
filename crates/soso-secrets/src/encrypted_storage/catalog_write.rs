@@ -91,6 +91,7 @@ fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
 enum DataInput<'a>{
     Bytes(&'a [u8]),
     Relocate(Child),
+    Patch{old:Option<Child>,within:usize,bytes:&'a [u8]},
 }
 
 struct DataUpdate<'a>{
@@ -365,6 +366,15 @@ impl<D:BlockDevice> Storage<'_,D>{
                     plain
                 },
                 DataInput::Relocate(child)=>self.open_verified_record(graph,key,*child)?,
+                DataInput::Patch{old,within,bytes}=>{
+                    let end=within.checked_add(bytes.len()).ok_or(Error::InvalidContext)?;
+                    if end>BLOCK_SIZE{return Err(Error::InvalidContext);}
+                    let mut plain=if let Some(child)=old{
+                        self.open_verified_record(graph,key,*child)?
+                    }else{zeroize::Zeroizing::new([0;BLOCK_SIZE])};
+                    plain[*within..end].copy_from_slice(bytes);
+                    plain
+                },
             };
             let logical=update.key.offset/BLOCK_SIZE as u64;
             let record=self.stage(authority,graph,key,BlockContext{device:old.device,key_epoch:old.key_epoch,
