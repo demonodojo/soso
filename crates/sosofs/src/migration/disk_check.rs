@@ -388,3 +388,51 @@ mod tests{
         assert!(index.page(&mut work,INDEX_PER_PAGE).is_err());
     }
 }
+
+
+#[cfg(all(test,feature="std"))]
+mod filesystem_tests{
+    use super::*;
+    use block_dev::MemBlockDevice;
+    use crate::{builder::build_image,convert::convert_on_disk,policy::ProductionPolicy};
+
+    #[test]
+    fn indexed_fsck_matches_ram_on_multipage_catalog_with_hardlinks(){
+        let dir=std::env::temp_dir().join(format!("soso-indexed-fsck-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut dev=MemBlockDevice::new(2048);
+        build_image(&dir,&mut dev).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        let mut fs=Sosofs::mount(dev).unwrap();
+        let root=ROOT_INODE;
+        let mut parent=root;
+        for i in 0..24{
+            parent=fs.mkdir(parent,&format!("d{i}"),0).unwrap();
+        }
+        let linked=fs.create_file(parent,"linked",b"data",0).unwrap();
+        fs.link(linked,root,"alias").unwrap();
+        for i in 0..INDEX_PER_PAGE+8{
+            fs.create_file(parent,&format!("file{i}"),b"",0).unwrap();
+        }
+        let mut dev=fs.into_device();
+        let limit=geometry_work_limit(&dev);
+        let geometry=scratch_geometry(&mut dev,limit).unwrap();
+        let mut work=MemBlockDevice::new(geometry.required_blocks());
+        convert_on_disk(&mut dev,&mut work,limit,&ProductionPolicy::default()).unwrap();
+        let expected=check_v12(dev.clone(),limit).unwrap();
+        assert!(expected.inodes>INDEX_PER_PAGE);
+        let before=dev.clone();
+        let exact=claim_pages(dev.block_count())+
+            (expected.inodes as u64).div_ceil(INDEX_PER_PAGE as u64);
+        let mut short=MemBlockDevice::new(exact-1);
+        assert!(matches!(check_v12_on_disk(ReadOnly(&mut dev),&mut short,limit),
+            Err(FsError::NoSpace)));
+        let mut work=MemBlockDevice::new(exact);
+        work.data_mut().fill(0x5a);
+        for _ in 0..2{
+            assert_eq!(check_v12_on_disk(ReadOnly(&mut dev),&mut work,limit).unwrap(),expected);
+        }
+        assert_eq!(dev.data(),before.data());
+        assert!(integrity_workspace_blocks(dev.block_count())>=exact);
+    }
+}
