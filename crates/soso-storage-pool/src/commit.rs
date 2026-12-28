@@ -214,8 +214,8 @@ pub fn prepare<'a, S: SlotIo>(
     io: &'a mut S, start: u64, blocks: u64, expected: u64, candidate: &Allocator,
 ) -> Result<Prepared<'a, S>, CommitError> {
     let active = recover(io, start, blocks)?;
-    if active.allocator.volumes.values().any(|v|v.registry.is_some()) ||
-        candidate.volumes.values().any(|v|v.registry.is_some()){
+    if active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()) ||
+        candidate.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
         return Err(CommitError::RetainedExtent);
     }
     if active.generation != expected {
@@ -305,7 +305,7 @@ pub struct DataSession<D: DataIo> {
 impl<D: DataIo> DataSession<D> {
     pub fn open(mut io: D, start: u64, blocks: u64) -> Result<Self, CommitError> {
         let active = recover(&mut io, start, blocks)?;
-        if active.allocator.volumes.values().any(|v|v.registry.is_some()){
+        if active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
             return Err(CommitError::RetainedExtent);
         }
         let quarantined = match read_slot(&mut io, 1 - active.slot, start, blocks)? {
@@ -529,8 +529,8 @@ impl<D: DataIo> DataSession<D> {
         -> Result<u64, CommitError>
     {
         self.check()?;
-        if self.active.allocator.volumes.values().any(|v|v.registry.is_some()) ||
-            candidate.volumes.values().any(|v|v.registry.is_some()){
+        if self.active.allocator.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()) ||
+            candidate.volumes.values().any(|v|v.registry.is_some() || v.encrypted.is_some()){
             return Err(CommitError::RetainedExtent);
         }
         self.apply_map(expected,candidate,writes)

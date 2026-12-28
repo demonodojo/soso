@@ -109,6 +109,8 @@ pub struct RegistryAllocation{
     pub blocks:u64,
 }
 
+pub mod encrypted;
+
 /// Sole authenticated I/O session. Never export the underlying legacy
 /// session, raw device or mutable active map. Caller must hold the
 /// exclusive lease over device, NV authority and all consumers.
@@ -143,7 +145,7 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
     }
     pub fn read(&mut self,id:VolumeId,logical:u64,out:&mut DataBlock)->Result<(),CommitError>{
         out.fill(0);self.check()?;
-        if self.session.active.allocator.volumes.get(&id).is_some_and(|v|v.registry.is_some()){
+        if self.session.active.allocator.volumes.get(&id).is_some_and(|v|v.registry.is_some() || v.encrypted.is_some()){
             return Err(CommitError::InvalidDataWrite);
         }
         self.session.read(id,logical,out)
@@ -281,16 +283,17 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
         // can mutate them after the corresponding authority checks.
         let old=&self.session.active.allocator;
         for (&id,v) in &old.volumes{
-            if v.registry.is_some(){
+            if v.registry.is_some() || v.encrypted.is_some(){
                 let next=candidate.volumes.get(&id).ok_or(CommitError::RetainedExtent)?;
-                if next.registry!=v.registry || next.capacity!=v.capacity ||
+                if next.registry!=v.registry || next.encrypted!=v.encrypted || next.capacity!=v.capacity ||
                     next.policy!=v.policy || next.extents!=v.extents{
                     return Err(CommitError::RetainedExtent);
                 }
             }
         }
         for (&id,v) in &candidate.volumes{
-            if v.registry.is_some() && old.volumes.get(&id).and_then(|v|v.registry)!=v.registry{
+            if (v.registry.is_some() && old.volumes.get(&id).and_then(|v|v.registry)!=v.registry) ||
+                (v.encrypted.is_some() && old.volumes.get(&id).and_then(|v|v.encrypted)!=v.encrypted){
                 return Err(CommitError::InvalidDataWrite);
             }
         }

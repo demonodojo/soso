@@ -60,6 +60,10 @@ pub struct RegistryTag {
     pub birth: u64,
 }
 
+/// Separate classification for mutable root-authenticated volumes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64 }
+
 /// Portable in-memory metadata image, not an on-disk encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeSnapshot {
@@ -68,6 +72,7 @@ pub struct VolumeSnapshot {
     pub policy: Policy,
     pub extents: Vec<Extent>,
     pub registry: Option<RegistryTag>,
+    pub encrypted: Option<EncryptedTag>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,6 +88,7 @@ struct Volume {
     used: u64,
     extents: BTreeMap<u64, Extent>,
     registry: Option<RegistryTag>,
+    encrypted: Option<EncryptedTag>,
 }
 
 /// All ranges are half-open, in 4 KiB blocks. The allocator owns only
@@ -126,6 +132,7 @@ impl Allocator {
             used: 0,
             extents: BTreeMap::new(),
             registry: None,
+            encrypted: None,
         });
         Ok(())
     }
@@ -142,6 +149,7 @@ impl Allocator {
                 policy: v.policy,
                 extents: v.extents.values().copied().collect(),
                 registry: v.registry,
+                encrypted: v.encrypted,
             }).collect(),
         }
     }
@@ -167,6 +175,9 @@ impl Allocator {
             if let Some(tag)=v.registry {
                 a.mark_registry(v.id,tag).map_err(|_|Error::InvalidSnapshot)?;
             }
+            if let Some(tag)=v.encrypted{
+                a.mark_encrypted(v.id,tag).map_err(|_|Error::InvalidSnapshot)?;
+            }
         }
         Ok(a)
     }
@@ -175,16 +186,28 @@ impl Allocator {
     /// occupy their entire logical capacity and have no unmet guarantee.
     fn mark_registry(&mut self,id:VolumeId,tag:RegistryTag)->Result<(),Error>{
         if tag.owner==[0;32] || tag.birth==0 ||
-            self.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth==tag.birth)){
+            self.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth==tag.birth) || v.encrypted.is_some_and(|t|t.birth==tag.birth)){
             return Err(Error::InvalidPolicy);
         }
         let v=self.volumes.get_mut(&id).ok_or(Error::UnknownVolume)?;
-        if v.registry.is_some() || v.used!=v.capacity ||
+        if v.registry.is_some() || v.encrypted.is_some() || v.used!=v.capacity ||
             v.policy!=(Policy{limit:v.capacity,guarantee:0}){
             return Err(Error::InvalidPolicy);
         }
         v.registry=Some(tag);
         Ok(())
+    }
+
+    fn mark_encrypted(&mut self,id:VolumeId,tag:EncryptedTag)->Result<(),Error>{
+        if tag.owner==[0;32] || tag.birth==0 || self.volumes.values().any(|v|
+            v.registry.is_some_and(|t|t.birth==tag.birth) || v.encrypted.is_some_and(|t|t.birth==tag.birth || t.owner==tag.owner)){
+            return Err(Error::InvalidPolicy);
+        }
+        let v=self.volumes.get_mut(&id).ok_or(Error::UnknownVolume)?;
+        if v.registry.is_some() || v.encrypted.is_some() || v.policy.limit!=v.capacity{
+            return Err(Error::InvalidPolicy);
+        }
+        v.encrypted=Some(tag);Ok(())
     }
 
     fn remove_registry(&mut self,id:VolumeId)->Result<(),Error>{
