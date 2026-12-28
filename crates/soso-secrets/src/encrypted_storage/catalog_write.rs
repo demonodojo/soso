@@ -465,6 +465,33 @@ impl<D:BlockDevice> Storage<'_,D>{
         result
     }
 
+    /// Construct a broad authenticated directory in a single fixture
+    /// transaction, rather than performing hundreds of full validations.
+    /// Not exposed in production builds.
+    #[cfg(test)]
+    pub(super) fn seed_empty_files_for_test(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        parent:u64,count:usize,permissions:layout::InodePermissions,max_slots:u64)
+        ->Result<RootPin,Error>
+    {
+        let graph=self.write_base(authority,key,max_slots)?;
+        let mut next=graph.next_inode().ok_or(Error::Authentication)?;
+        let mut items=self.collect_catalog_items(&graph,key)?;
+        require_dir(&items,parent)?;
+        items.try_reserve(count.checked_mul(2).ok_or(Error::InvalidContext)?)
+            .map_err(|_|Error::InvalidContext)?;
+        for i in 0..count{
+            let name=alloc::format!("file-{i:05}");
+            let entry=dirent_key(&items,parent,&name)?;
+            let ino=next;
+            next=next.checked_add(1).ok_or(Error::InvalidContext)?;
+            items.push(Item{key:entry,value:Value::Dirent{child:ino,name:name.into_bytes()}});
+            items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
+                size:0,mtime:1,nlink:1,permissions}});
+            items.sort_by_key(|i|i.key);
+        }
+        self.commit_changes(authority,&graph,key,items,&[],next,max_slots,0,&BTreeSet::new())
+    }
+
     /// Privileged offline creation of a regular file. This is intentionally
     /// not an unprivileged path/DAC interface. The supplied floor protects
     /// this transaction's physical capacity, not a persistent volume quota.
