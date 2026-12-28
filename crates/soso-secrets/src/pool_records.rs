@@ -359,7 +359,7 @@ mod tests{
                 let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
                 let mut reloc=Relocation::new(j,config).unwrap();
                 assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
-                assert_eq!(reloc.migrate(&mut pool,&mut source,config.source,&mut root,&key).is_ok(),cut==0);
+                assert_eq!(reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).is_ok(),cut==0);
                 if cut!=0{assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());}
             }
             location.fail=0;
@@ -373,7 +373,7 @@ mod tests{
             if cut==1{
                 assert!(reloc.check_raw(config.source,pin).is_ok());
                 assert!(reloc.attach_pooled(&mut pool,&mut root).is_err());
-                reloc.migrate(&mut pool,&mut source,config.source,&mut root,&key).unwrap();
+                reloc.migrate_batched(&mut pool,&mut source,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
             }
             assert!(reloc.check_raw(config.source,pin).is_err());
             let (mut dev,mut root)=reloc.attach_pooled(&mut pool,&mut root).unwrap();

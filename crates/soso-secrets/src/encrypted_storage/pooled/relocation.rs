@@ -140,6 +140,27 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
     pub fn migrate<P:EncryptedPool,D:BlockDevice,A:RootAuthority>(&mut self,pool:&mut P,
         source:&mut D,source_binding:[u8;32],authority:&mut A,key:&DataKey)
         ->Result<EncryptedAllocation,Error>{
+        // Preserve the streaming single-block behavior for callers
+        // that have not provisioned an explicit copy memory budget.
+        self.migrate_batched(pool,source,source_binding,authority,key,Self::copy_unit())
+    }
+    fn copy_unit()->usize{
+        core::mem::size_of::<(u64,Block)>()+core::mem::size_of::<(u64,&Block)>()
+    }
+    /// Explicit copy memory budget for buffered ciphertext and its
+    /// borrowed write descriptors. Bounds temporary storage, not volume
+    /// size. A batch that cannot satisfy physical CoW headroom fails;
+    /// never silently retry after an ambiguous publication.
+    pub fn migrate_batched<P:EncryptedPool,D:BlockDevice,A:RootAuthority>(&mut self,pool:&mut P,
+        source:&mut D,source_binding:[u8;32],authority:&mut A,key:&DataKey,copy_memory_bytes:usize)
+        ->Result<EncryptedAllocation,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let unit=Self::copy_unit();
+        let limit=(copy_memory_bytes/unit).min(usize::try_from(self.config.request.physical_blocks)
+            .unwrap_or(usize::MAX));
+        if limit==0{return Err(Error::InvalidContext);}
+        let mut pages:Vec<(u64,Block)>=Vec::new();
+        pages.try_reserve_exact(limit).map_err(|_|Error::InvalidContext)?;
         let result=(||{
             let (old,selection)=self.selected()?;
             let config=self.config;
@@ -169,10 +190,19 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             config.check_allocation(allocation)?;
             {
                 let mut dest=pool.borrow_encrypted(allocation).map_err(|_|Error::Authentication)?;
-                for n in 0..r.physical_blocks{
-                    let bytes=read_fresh(source,n)?;
-                    if read_fresh(&mut dest,n)?!=bytes{
-                        dest.write_block(n,&bytes).map_err(|_|Error::Authentication)?;
+                let mut n=0u64;
+                while n<r.physical_blocks{
+                    pages.clear();
+                    while n<r.physical_blocks && pages.len()<limit{
+                        let bytes=read_fresh(source,n)?;
+                        if read_fresh(&mut dest,n)?!=bytes{pages.push((n,bytes));}
+                        n+=1;
+                    }
+                    if !pages.is_empty(){
+                        let mut writes=Vec::new();
+                        writes.try_reserve_exact(pages.len()).map_err(|_|Error::InvalidContext)?;
+                        writes.extend(pages.iter().map(|(n,page)|(*n,page)));
+                        dest.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
                     }
                 }
                 dest.flush().map_err(|_|Error::Authentication)?;

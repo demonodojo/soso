@@ -711,11 +711,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         let result=(||{
             self.check()?;
             if self.root_staged{return Err(Error::Authentication);}
+            // Packed sidecars are already held in memory. Batch their
+            // distinct logical blocks before the root durability barrier.
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(self.sidecars.len()).map_err(|_|Error::InvalidContext)?;
             for (&group,sidecar) in &self.sidecars{
-                let location=self.geometry.sidecar(group)?;
-                self.device.write_block(location,sidecar).map_err(|_|Error::Authentication)?;
-                self.device.invalidate_block(location);
+                writes.push((self.geometry.sidecar(group)?,sidecar));
             }
+            self.device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
+            for (location,_) in writes{self.device.invalidate_block(location);}
             self.device.flush().map_err(|_|Error::Authentication)
         })();
         if result.is_err(){self.fenced=true;}
