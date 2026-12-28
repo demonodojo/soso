@@ -659,6 +659,65 @@ mod tests{
     }
 
     #[test]
+    fn dynamic_pool_append_reauthenticates_retained_prefix_before_nv(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        // Corrupt a retained base page only AFTER successful pool open,
+        // when the first shadow data write occurs. Readback of the new
+        // delta alone would miss this; full retained-page auth must fail.
+        struct Damage<'a>{disk:&'a mut MemBlockDevice,target:u64,done:bool}
+        impl BlockDevice for Damage<'_>{
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
+            fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+                if !self.done{
+                    assert_ne!(n,self.target);
+                    self.disk.data_mut()[self.target as usize*BLOCK_SIZE]^=1;
+                    self.done=true;
+                }
+                self.disk.write_block(n,bytes)
+            }
+            fn flush(&mut self)->Result<(),BlockError>{self.disk.flush()}
+        }
+        let device=[10;32];let owner=[11;32];
+        let mut disk=MemBlockDevice::new(64);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut slots=MemBlockDevice::new(2);
+        let mut base=Allocator::new(0,64).unwrap();
+        for id in 1..=240{base.create_volume(id,64).unwrap();}
+        let first;
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+        }
+        let before=nv.value;
+        let retained=disk.data()[first.bank_start as usize*BLOCK_SIZE..(first.bank_start as usize+1)*BLOCK_SIZE].to_vec();
+        {
+            let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+            let mut pool=Dynamic::open(Damage{disk:&mut disk,target:first.bank_start,done:false},
+                auth,device,POOL,0,64).unwrap();
+            let mut a=Allocator::restore(0,64,&pool.snapshot().unwrap()).unwrap();
+            a.allocate(1,0,1,1).unwrap();
+            assert!(pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x42;BLOCK_SIZE]}]).is_err());
+            assert!(pool.pin().is_err());
+        }
+        assert_eq!(nv.value,before);
+        let off=first.bank_start as usize*BLOCK_SIZE;
+        disk.data_mut()[off..off+BLOCK_SIZE].copy_from_slice(&retained);
+        let mut s=BlockSlots::new(&mut slots).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+        let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,64).unwrap();
+        let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,64).unwrap();
+        assert_eq!(pool.pin().unwrap(),first);
+        let mut out=[0xff;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();
+        assert_eq!(out,[0;BLOCK_SIZE]);
+    }
+
+    #[test]
     fn dynamic_pool_delta_write_flush_and_nv_cuts_preserve_selected_prefix(){
         use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
         let device=[10;32];let owner=[11;32];
