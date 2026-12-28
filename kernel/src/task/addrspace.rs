@@ -109,12 +109,39 @@ pub struct MmapBook {
     revision: u64,
 }
 
+impl MmapBook{
+    fn storage_pages_for(capacity:usize)->u64{
+        u64::try_from(capacity.saturating_mul(core::mem::size_of::<MmapRegion>()).div_ceil(4096))
+            .unwrap_or(u64::MAX)
+    }
+    fn storage_pages(&self)->u64{Self::storage_pages_for(self.regions.capacity())}
+    /// Called under the same PROCS admission as the new mapping. Charge
+    /// the complete replacement allocation while the old list is live.
+    pub(super) fn reserve_region(&mut self,available:u64)->Result<(),i64>{
+        use soso_abi as abi;
+        if self.regions.len()<self.regions.capacity(){return Ok(());}
+        let minimum=self.regions.len().checked_add(1).ok_or(-abi::ENOMEM)?;
+        if Self::storage_pages_for(minimum)>available{return Err(-abi::ENOMEM);}
+        let preferred=self.regions.capacity().saturating_mul(2).max(minimum);
+        let capacity=if Self::storage_pages_for(preferred)<=available{preferred}else{minimum};
+        let mut next=Vec::new();
+        next.try_reserve_exact(capacity).map_err(|_|-abi::ENOMEM)?;
+        if Self::storage_pages_for(next.capacity())>available{return Err(-abi::ENOMEM);}
+        next.append(&mut self.regions);
+        self.regions=next;
+        Ok(())
+    }
+}
+
 struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
     // Serializes page-table operations within this address space.
     page_tables: Mutex<()>,
     mmap: Mutex<MmapBook>,
+    // Published under the mmap lock. PROCS accounting must not acquire
+    // that lock from a fault/reclaim path which may already own it.
+    mmap_pages: AtomicU64,
     brk: Mutex<Brk>,
     /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
     /// Se suma en cada mapeo nuevo y se resta en cada desmapeo; vale 0 cuando
@@ -262,6 +289,7 @@ impl AddrSpace {
                     next: soso_abi::MMAP_BASE,
                     revision: 0,
                 }),
+                mmap_pages: AtomicU64::new(0),
                 brk: Mutex::new(Brk::default()),
                 inodo_elf: AtomicU64::new(0),
                 linux_abi: AtomicBool::new(false),
@@ -351,7 +379,9 @@ impl AddrSpace {
         // Conservatively invalidate snapshots even for callers using this
         // mutable API for inspection. Never reuse a previous revision.
         book.revision = book.revision.checked_add(1).expect("mmap revision exhausted");
-        f(&mut book)
+        let result=f(&mut book);
+        self.inner.mmap_pages.store(book.storage_pages(),Ordering::Release);
+        result
     }
 
     pub(super) fn mmap_fault_snapshot(&self, addr: u64) -> Option<(MmapRegion, u64)> {
@@ -396,6 +426,12 @@ impl AddrSpace {
     /// páginas de las tablas, que no son del proceso.
     pub fn paginas(&self) -> u64 {
         self.inner.paginas.load(Ordering::Relaxed)
+    }
+
+    // Resident user mappings plus allocated mmap metadata. Page-table
+    // and other auxiliary backing still need separate accounting.
+    pub(super) fn accounted_pages(&self)->u64{
+        self.paginas().saturating_add(self.inner.mmap_pages.load(Ordering::Acquire))
     }
 
     /// Suma (o resta, si `resta`) páginas al contador. Saturante hacia abajo:
@@ -976,7 +1012,12 @@ impl AddrSpace {
     pub(crate) fn fork_linux_private(&self)->Option<Self>{
         if !self.is_linux_abi() || self.has_elf_tls() ||
             self.inner.inodo_elf.load(Ordering::Acquire)!=0 || self.paginas()>16384 {return None}
-        let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
+        let (regions,next)=self.with_mmap_mut(|b|{
+            let mut regions=Vec::new();
+            regions.try_reserve_exact(b.regions.len()).ok()?;
+            regions.extend_from_slice(&b.regions);
+            Some((regions,b.next))
+        })?;
         if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return None}
         let child=Self::new()?;
         // Parent table traversal and physical reads must exclude reclaim.

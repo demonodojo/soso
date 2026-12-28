@@ -3687,6 +3687,7 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let virt = space.with_mmap_mut(|book| {
             let virt = super::mmap::next_addr(&book.regions, addr, len_aligned).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.saturating_sub(extra))?;
             book.regions.push(super::mmap::MmapRegion {
                 virt_start: virt,
                 len: len_aligned,
@@ -3730,7 +3731,7 @@ fn mmap_model_readonly(addr:u64,len:u64,aligned:u64,offset:u64,ino:u64,size:u64,
             if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
                 return Err(-abi::EEXIST);
             }
-            book.regions.try_reserve(1).map_err(|_|-abi::ENOMEM)?;
+            book.reserve_region(available.saturating_sub(aligned/4096))?;
             book.regions.push(super::mmap::MmapRegion{
                 virt_start:base,len:aligned,inode:ino,file_offset:offset,file_len:end,
                 writable:false,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:true,
@@ -3758,8 +3759,11 @@ fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
             return Err(-abi::EACCES);
         }
         if aligned / 4096 > available { return Err(-abi::ENOMEM); }
-        let base = space.with_mmap_mut(|book|
-            super::mmap::next_addr(&book.regions, 0, aligned)).ok_or(-abi::ENOMEM)?;
+        let base=space.with_mmap_mut(|book|{
+            let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.saturating_sub(aligned/4096))?;
+            Ok::<u64,i64>(base)
+        })?;
         if (base..base+aligned).step_by(4096).any(|va| space.is_mapped(va)) {
             return Err(-abi::EEXIST);
         }
@@ -7163,6 +7167,7 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
         if aligned/4096 > available {return Err(-abi::ENOMEM)}
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let base=space.with_mmap_mut(|book|{
+            book.reserve_region(available.saturating_sub(aligned/4096))?;
             if fixed {
                 if book.regions.iter().any(|r|addr<r.virt_start.saturating_add(r.len)&&r.virt_start<addr+aligned) {
                     return Err(-abi::EEXIST)

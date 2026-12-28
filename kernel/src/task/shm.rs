@@ -8,7 +8,6 @@ use super::addrspace::{AddrSpace, UserProt};
 use super::mmap::{self, MmapRegion};
 use crate::mm;
 
-const SHM_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const SHM_MAX_SEGMENTS: usize = 32;
 
 struct Segment {
@@ -40,15 +39,21 @@ static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 static SEGMENTS: Mutex<Vec<Option<Segment>>> = Mutex::new(Vec::new());
 
 fn align_len(len: u64) -> Result<u64, i64> {
-    if len == 0 || len > SHM_MAX_BYTES {
+    // Limit only by representable mapping geometry; actual memory
+    // admission below charges frames plus the persistent frame index.
+    let aligned=len.checked_next_multiple_of(4096).ok_or(-soso_abi::EINVAL)?;
+    if aligned==0 || aligned>soso_abi::MMAP_LIMIT-soso_abi::MMAP_BASE{
         return Err(-soso_abi::EINVAL);
     }
-    len.checked_next_multiple_of(4096).ok_or(-soso_abi::EINVAL)
+    Ok(aligned)
 }
 
 pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Result<u64, i64> {
     let len = align_len(len)?;
-    let pages = (len / 4096) as usize;
+    let pages=usize::try_from(len/4096).map_err(|_|-soso_abi::ENOMEM)?;
+    if pages>mm::FRAME_ALLOC.get().ok_or(-soso_abi::ENOMEM)?.lock().free_frames(){
+        return Err(-soso_abi::ENOMEM);
+    }
     let mut segs = SEGMENTS.lock();
     if segs.len() >= SHM_MAX_SEGMENTS && !segs.iter().any(|s| s.is_none()) {
         return Err(-soso_abi::EMFILE);
@@ -157,7 +162,7 @@ pub fn map(id: u64, space: AddrSpace, contenedor: u64, available: u64) -> Result
 
     let virt_result = space.with_mmap_mut(|book| {
         let virt = mmap::next_addr(&book.regions, 0, len).ok_or(-soso_abi::ENOMEM)?;
-        book.regions.try_reserve(1).map_err(|_|-soso_abi::ENOMEM)?;
+        book.reserve_region(room.saturating_sub(list_pages::<PhysFrame<Size4KiB>>(frames.capacity())))?;
         book.regions.push(MmapRegion {
             virt_start: virt,
             len,
@@ -287,4 +292,17 @@ pub(super) fn try_reserved_pages(contenedor:u64)->Option<u64>{
     let segs=SEGMENTS.try_lock()?;
     Some(segs.iter().flatten().filter(|s|s.contenedor==contenedor)
         .fold(0u64,|sum,s|sum.saturating_add(s.reserved_pages())))
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn shm_length_uses_mapping_geometry_not_old_byte_ceiling(){
+        assert_eq!(align_len(64*1024*1024+1),Ok(64*1024*1024+4096));
+        assert!(align_len(0).is_err());
+        assert!(align_len(u64::MAX).is_err());
+        assert!(align_len(soso_abi::MMAP_LIMIT-soso_abi::MMAP_BASE+1).is_err());
+    }
 }

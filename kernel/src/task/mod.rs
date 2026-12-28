@@ -1774,7 +1774,7 @@ fn process_memory_pages(procs:&[Process],cont:u64,excluir:Option<u64>)->u64{
         let id = space.id();
         if Some(id) == excluir || procs[..i].iter().any(|q| q.contenedor == cont
             && q.space.as_ref().is_some_and(|s| s.id() == id)) { continue; }
-        used = used.saturating_add(space.paginas());
+        used = used.saturating_add(space.accounted_pages());
     }
     used
 }
@@ -3116,7 +3116,7 @@ pub fn spawn_console_io_cwd(
         }
     }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
-    if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
+    if space.accounted_pages() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
     let elevada = if let Some(decision) = decision {
@@ -3146,7 +3146,7 @@ pub fn spawn_console_io_cwd(
         // A spawn cannot escape the parent's resource policy.
         fds.0.1.set(parent.fds.limits());
     }
-    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.paginas());
+    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.accounted_pages());
     fds.set_memory_room(if mem_tope==0{u64::MAX}else{fd_pages});
     fds.reserve_free(stdio_fds.slot_count())?;
     if mem_tope!=0 && fds.storage_pages()>fd_pages{return Err(-abi::ENOMEM);}
@@ -4932,7 +4932,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     let next_credentials = if v12_io::root_test() { credentials.child() } else { credentials };
     let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,next_credentials,fetch).map_err(|_|-8)?;
     space.fijar_brk(brk);
-    if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
+    if limit!=0 && space.accounted_pages()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
     let pid=current_pid();
     x86_64::instructions::interrupts::disable();
@@ -4945,7 +4945,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         x86_64::instructions::interrupts::enable();
         return Err(-abi::EBUSY)
     }
-    if space.paginas()>memoria_disponible(&procs,procs[idx].contenedor,limit,Some(old_id)){
+    if space.accounted_pages()>memoria_disponible(&procs,procs[idx].contenedor,limit,Some(old_id)){
         drop(procs);
         x86_64::instructions::interrupts::enable();
         return Err(-abi::ENOMEM)
@@ -5039,15 +5039,15 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     }
     if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
     let available=memoria_disponible(&procs,p.contenedor,p.mem_tope_paginas,None);
-    if parent_space.paginas()>available{return Err(-abi::ENOMEM)}
+    if parent_space.accounted_pages()>available{return Err(-abi::ENOMEM)}
     let space=parent_space.fork_linux_private().ok_or(-abi::ENOMEM)?;
-    if space.paginas()>available{return Err(-abi::ENOMEM)}
+    if space.accounted_pages()>available{return Err(-abi::ENOMEM)}
     let pid=allocate_pid()?;
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
     // Reserve a new table identity before issuing any delegated lease.
     // First admit every distinct v12 open description, then clone legacy
     // pipe references. On error all newly issued leases are dropped.
-    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.paginas())};
+    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.accounted_pages())};
     let mut fds=p.fds.fork_empty(fd_pages)?;
     let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
         epoch: parent_space.id(), namespace: p.contenedor };
