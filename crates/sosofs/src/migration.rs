@@ -1905,6 +1905,102 @@ mod tests {
     }
 
     #[test]
+    fn disk_scratch_matches_memory_candidate_without_offline_ceiling(){
+        let mut source=image();
+        let before=source.clone();
+        let expected=prepare(&mut source,128,policy).unwrap();
+        let limit=OFFLINE_LIMIT+1;
+        let geometry=scratch_geometry(&mut source,limit).unwrap();
+        assert_eq!(geometry.inode_count(),expected.inodes);
+        let mut work=MemBlockDevice::new(geometry.required_blocks());
+        // Arbitrary stale workspace bytes must not participate in reads.
+        for b in 0..work.block_count(){
+            work.write_block(b,&[0x5a;BLOCK_SIZE]).unwrap();
+        }
+        let mut calls=0usize;
+        let actual=prepare_on_disk(&mut source,&mut work,limit,|ino,inode|{
+            calls+=1;policy(ino,inode)
+        }).unwrap();
+        assert_eq!(actual,expected);
+        assert_eq!(calls,expected.inodes);
+        assert_eq!(source.data(),before.data());
+        let mut small=MemBlockDevice::new(geometry.required_blocks()-1);
+        let initial=small.clone();
+        assert_eq!(prepare_on_disk(&mut source,&mut small,limit,policy),Err(FsError::NoSpace));
+        assert_eq!(small.data(),initial.data());
+        let mut target=MemBlockDevice::new(source.block_count());
+        let mut reference=MemBlockDevice::new(source.block_count());
+        publish_copy(&mut source,&mut reference,128,policy).unwrap();
+        publish_copy_on_disk(&mut source,&mut work,&mut target,limit,policy).unwrap();
+        assert_eq!(target.data(),reference.data());
+        assert_eq!(verify_copy(&mut source,&mut target,limit).unwrap().inodes,expected.inodes);
+        assert_eq!(source.data(),before.data());
+    }
+
+    #[test]
+    fn disk_scratch_each_workspace_write_or_flush_cut_leaves_destination_untouched(){
+        let mut source=image();
+        let before=source.clone();
+        let blocks=scratch_geometry(&mut source,128).unwrap().required_blocks();
+        let new_work=|cut,torn|CrashDisk{durable:MemBlockDevice::new(blocks),
+            pending:alloc::collections::BTreeMap::new(),ops:0,cut,torn};
+        let mut complete=new_work(usize::MAX,false);
+        prepare_on_disk(&mut source,&mut complete,128,policy).unwrap();
+        assert!(complete.pending.is_empty());
+        for torn in [false,true]{
+            for cut in 0..complete.ops{
+                let mut work=new_work(cut,torn);
+                let mut target=MemBlockDevice::new(source.block_count());
+                let original=target.clone();
+                assert!(publish_copy_on_disk(&mut source,&mut work,&mut target,128,policy).is_err(),
+                    "workspace cut {cut}");
+                assert_eq!(source.data(),before.data());
+                assert_eq!(target.data(),original.data());
+            }
+        }
+        // Reusing a dirty disposable workspace starts from its reset
+        // bitmap, not an interrupted candidate.
+        let mut work=new_work(complete.ops/2,true);
+        assert!(prepare_on_disk(&mut source,&mut work,128,policy).is_err());
+        let mut reused=work.durable;
+        let mut target=MemBlockDevice::new(source.block_count());
+        publish_copy_on_disk(&mut source,&mut reused,&mut target,128,policy).unwrap();
+        verify_copy(&mut source,&mut target,128).unwrap();
+        assert_eq!(source.data(),before.data());
+    }
+
+    #[test]
+    fn disk_scratch_in_place_target_cuts_recover_without_workspace(){
+        let mut backup=image();
+        let original=backup.clone();
+        let generation=preflight(&mut backup).unwrap().generation;
+        let blocks=scratch_geometry(&mut backup,128).unwrap().required_blocks();
+        let mut complete=CrashDisk{durable:backup.clone(),
+            pending:alloc::collections::BTreeMap::new(),ops:0,cut:usize::MAX,torn:false};
+        let mut work=MemBlockDevice::new(blocks);
+        stage_in_place_on_disk(&mut backup,&mut work,&mut complete,128,policy).unwrap();
+        for torn in [false,true]{
+            for cut in 0..complete.ops{
+                let mut target=CrashDisk{durable:backup.clone(),
+                    pending:alloc::collections::BTreeMap::new(),ops:0,cut,torn};
+                let mut work=MemBlockDevice::new(blocks);
+                assert!(stage_in_place_on_disk(&mut backup,&mut work,&mut target,128,policy).is_err(),
+                    "target cut {cut}");
+                drop(work);
+                let mut recovered=target.durable;
+                recover_in_place(&mut backup,&mut recovered,128).unwrap();
+                recover_in_place(&mut backup,&mut recovered,128).unwrap();
+                let mut fs=Sosofs::mount(recovered).unwrap();
+                assert_eq!(fs.generation(),generation);
+                let ino=fs.resolve("/original").unwrap();
+                assert_eq!(fs.resolve("/alias").unwrap(),ino);
+                assert_eq!(fs.read_file(ino).unwrap(),b"existing content");
+                assert_eq!(backup.data(),original.data());
+            }
+        }
+    }
+
+    #[test]
     fn cuts_during_copy_publication_never_damage_original_or_expose_v11() {
         let mut src = image();
         let before = src.data().to_vec();
