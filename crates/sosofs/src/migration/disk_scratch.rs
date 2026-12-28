@@ -5,7 +5,8 @@ use super::*;
 use zerocopy::FromBytes;
 
 const RECORD_BYTES:usize=8+ITEM_PAYLOAD;
-const RECORDS_PER_BLOCK:usize=BLOCK_SIZE/RECORD_BYTES;
+const LOG_TRAILER:usize=16;
+const RECORDS_PER_BLOCK:usize=(BLOCK_SIZE-LOG_TRAILER)/RECORD_BYTES;
 const BITS_PER_BLOCK:u64=BLOCK_SIZE as u64*8;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -65,16 +66,45 @@ impl<D:BlockDevice,W:BlockDevice> DiskScratch<'_,'_,D,W>{
         let (block,offset)=self.geometry.record_location(index)?;
         let mut bytes=[0;BLOCK_SIZE];
         uncached(self.work,block,&mut bytes)?;
+        let trailer=BLOCK_SIZE-LOG_TRAILER;
+        let expected_count=(self.geometry.records-index/RECORDS_PER_BLOCK*RECORDS_PER_BLOCK)
+            .min(RECORDS_PER_BLOCK);
+        if u64::from_le_bytes(bytes[trailer..trailer+8].try_into().unwrap())!=block
+            || u32::from_le_bytes(bytes[trailer+8..trailer+12].try_into().unwrap()) as usize!=expected_count
+            || crate::crc32c(&bytes[..BLOCK_SIZE-4])!=u32::from_le_bytes(bytes[BLOCK_SIZE-4..].try_into().unwrap())
+            || bytes[expected_count*RECORD_BYTES..trailer].iter().any(|b|*b!=0){
+            return Err(FsError::Corrupt);
+        }
         let ino=u64::from_le_bytes(bytes[offset..offset+8].try_into().unwrap());
         let mut payload=[0;ITEM_PAYLOAD];
         payload.copy_from_slice(&bytes[offset+8..offset+RECORD_BYTES]);
         Ok((Key::inode(ino),payload))
     }
-    pub(super) fn contains(&mut self,b:u64)->Result<bool,FsError>{
-        let (index,byte,mask)=self.geometry.bitmap_location(b).map_err(|_|FsError::Corrupt)?;
+    /// Visit only staged blocks, scanning presence pages rather than
+    /// reading one bitmap page for every block of a large sparse image.
+    fn visit_staged(&mut self,mut visit:impl FnMut(u64,&Block)->Result<(),FsError>)
+        ->Result<(),FsError>{
         let mut bits=[0;BLOCK_SIZE];
-        uncached(self.work,index,&mut bits)?;
-        Ok(bits[byte]&mask!=0)
+        let mut data=[0;BLOCK_SIZE];
+        let mut count=0usize;
+        for page in 0..self.geometry.bitmap_blocks{
+            uncached(self.work,page,&mut bits)?;
+            let base=page.checked_mul(BITS_PER_BLOCK).ok_or(FsError::Corrupt)?;
+            for (i,&byte) in bits.iter().enumerate(){
+                let mut live=byte;
+                while live!=0{
+                    let bit=live.trailing_zeros() as u64;
+                    live&=live-1;
+                    let block=base.checked_add(i as u64*8+bit).ok_or(FsError::Corrupt)?;
+                    if block>=self.geometry.source_blocks{return Err(FsError::Corrupt);}
+                    count=count.checked_add(1).ok_or(FsError::Corrupt)?;
+                    uncached(self.work,self.geometry.bitmap_blocks+block,&mut data)?;
+                    visit(block,&data)?;
+                }
+            }
+        }
+        if count!=self.staged{return Err(FsError::Corrupt);}
+        Ok(())
     }
 }
 impl<D:BlockDevice,W:BlockDevice> BlockDevice for DiskScratch<'_,'_,D,W>{
@@ -149,6 +179,13 @@ where F:FnMut(u64,&InodeItem)->Result<InodePermissions,FsError>{
             log[offset+8..offset+RECORD_BYTES].copy_from_slice(&payload);
             index+=1;
             if index%RECORDS_PER_BLOCK==0 || index==geometry.records{
+                let trailer=BLOCK_SIZE-LOG_TRAILER;
+                let count=index%RECORDS_PER_BLOCK;
+                let count=if count==0{RECORDS_PER_BLOCK}else{count};
+                log[trailer..trailer+8].copy_from_slice(&block.to_le_bytes());
+                log[trailer+8..trailer+12].copy_from_slice(&(count as u32).to_le_bytes());
+                let crc=crate::crc32c(&log[..BLOCK_SIZE-4]);
+                log[BLOCK_SIZE-4..].copy_from_slice(&crc.to_le_bytes());
                 work.write_block(block,&log).map_err(|_|FsError::Io)?;
                 work.invalidate_block(block);
                 let mut actual=[0;BLOCK_SIZE];
@@ -209,4 +246,76 @@ pub fn publish_copy_on_disk<S:BlockDevice,W:BlockDevice,T:BlockDevice,F>(
 where F:FnMut(u64,&InodeItem)->Result<InodePermissions,FsError>{
     let (report,scratch)=stage_disk(source,work,limit,policy)?;
     publish_staged_copy(report,scratch,destination)
+}
+
+
+/// Offline in-place protocol with an immutable full backup and independent
+/// disposable workspace. The backup/target/workspace must not alias.
+/// No changes to the target before staging, validation and frozen-block
+/// admission finish. Recovery uses the existing recover_in_place API.
+#[cfg(any(feature="std",test))]
+pub fn stage_in_place_on_disk<B:BlockDevice,W:BlockDevice,T:BlockDevice,F>(
+    backup:&mut B,work:&mut W,target:&mut T,limit:usize,policy:F,
+)->Result<PreparationReport,FsError>
+where F:FnMut(u64,&InodeItem)->Result<InodePermissions,FsError>{
+    let source=preflight(backup)?;
+    if backup.block_count()!=target.block_count(){return Err(FsError::Corrupt);}
+    let mut a=[0;BLOCK_SIZE];
+    let mut b=[0;BLOCK_SIZE];
+    // Require a byte-identical independently stored backup before
+    // touching the target or staging a conversion.
+    for block in 0..backup.block_count(){
+        uncached(backup,block,&mut a)?;
+        uncached(target,block,&mut b)?;
+        if a!=b{return Err(FsError::Corrupt);}
+    }
+    let mut headers=[[0;BLOCK_SIZE];2];
+    for slot in 0..2{uncached(backup,slot,&mut headers[slot as usize])?;}
+    let latest=latest_legacy_slot(&headers)?;
+    let old=Superblock::parse(&headers[latest]).ok_or(FsError::Corrupt)?;
+    if old.generation.get()!=source.generation{return Err(FsError::Corrupt);}
+    let original=Sosofs::mount(ReadOnly(&mut *target))?;
+    let mut frozen=Vec::new();
+    frozen.try_reserve_exact(original.frozen.len()).map_err(|_|FsError::NoSpace)?;
+    frozen.extend_from_slice(&original.frozen);
+    drop(original);
+    let (report,mut scratch)=stage_disk(backup,work,limit,policy)?;
+    uncached(&mut scratch,report.candidate_generation%2,&mut a)?;
+    let mut candidate=Superblock::parse(&a).ok_or(FsError::Corrupt)?;
+    candidate.magic=MAGIC_V12;
+    let mut published=[0;BLOCK_SIZE];
+    candidate.write_to_block(&mut published);
+    for slot in 0..2{scratch.write_block(slot,&published).map_err(|_|FsError::Io)?;}
+    scratch.flush().map_err(|_|FsError::Io)?;
+    verify_copy(target,&mut scratch,limit)?;
+    let bitmap_end=old.bitmap_start.get()+u64::from(old.bitmap_blocks.get());
+    scratch.visit_staged(|block,_|{
+        if block>=source.blocks || (block>=2 &&
+            (frozen[(block/8) as usize] & (1<<(block%8))!=0
+             || (block>=old.bitmap_start.get() && block<bitmap_end))){
+            return Err(FsError::Corrupt);
+        }
+        Ok(())
+    })?;
+    let mut fence=headers[latest];
+    fence[..8].copy_from_slice(&MAGIC_MIGRATING);
+    durable_write(target,(1-latest) as u64,&fence)?;
+    durable_write(target,latest as u64,&fence)?;
+    scratch.visit_staged(|block,data|{
+        if block>=2{target.write_block(block,data).map_err(|_|FsError::Io)?;}
+        Ok(())
+    })?;
+    target.flush().map_err(|_|FsError::Io)?;
+    scratch.visit_staged(|block,data|{
+        if block>=2{
+            uncached(target,block,&mut a)?;
+            if a!=*data{return Err(FsError::Corrupt);}
+        }
+        Ok(())
+    })?;
+    durable_write(target,latest as u64,&published)?;
+    durable_write(target,(1-latest) as u64,&published)?;
+    drop(scratch);
+    verify_copy(backup,target,limit)?;
+    Ok(report)
 }
