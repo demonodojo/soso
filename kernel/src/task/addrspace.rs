@@ -527,6 +527,29 @@ impl AddrSpace {
         Some(0)
     }
 
+    /// Exact upper-tree growth for a contiguous 4 KiB mapping range.
+    /// Count each missing table only once, including across 1 GiB and
+    /// 2 MiB boundaries. PROCS callers serialize subsequent installs.
+    pub(super) fn range_table_pages(&self,start:u64,len:u64)->Option<u64>{
+        if start%4096!=0 || len%4096!=0{return None;}
+        let end=start.checked_add(len)?;
+        if end>USER_MAX{return None;}
+        let _tables=self.inner.page_tables.lock();
+        let mut va=start;
+        let mut total=0u64;let mut l4=false;let mut last_l3=None;
+        while va<end{
+            let missing=self.missing_tables_locked(va,false)?;
+            if missing>=3 && !l4{total=total.checked_add(1)?;l4=true;}
+            let l3=va>>30;
+            if missing>=2 && last_l3!=Some(l3){
+                total=total.checked_add(1)?;last_l3=Some(l3);
+            }
+            if missing>=1{total=total.checked_add(1)?;}
+            va=((va>>21)+1)<<21;
+        }
+        Some(total)
+    }
+
     /// Suma (o resta, si `resta`) páginas al contador. Saturante hacia abajo:
     /// un desmapeo doble no debe dejar un contador negativo que parezca
     /// hueco libre.
@@ -575,11 +598,10 @@ impl AddrSpace {
         if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-        let mut mapper = self.mapper();
-        if let Some(frame) = mapper.translate_page(page).ok() {
-            return Some(frame);
-        }
-        if self.missing_tables_locked(va,false)?.checked_add(1)?>available{return None;}
+        // Do not keep a mutable mapper alive across a raw table walk.
+        if let Ok(frame)=self.mapper().translate_page(page){return Some(frame);}
+        if self.missing_tables_locked(va,false)?.checked_add(1)? > available{return None;}
+        let mut mapper=self.mapper();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         let frame = fa.allocate_frame()?;
         unsafe {
@@ -746,14 +768,14 @@ impl AddrSpace {
         }
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-        let mut mapper = self.mapper();
         if !matches!(
-            mapper.translate(VirtAddr::new(va)),
+            self.mapper().translate(VirtAddr::new(va)),
             x86_64::structures::paging::mapper::TranslateResult::NotMapped
         ) {
             return None;
         }
-        if self.missing_tables_locked(va,false)?.checked_add(1)?>available{return None;}
+        if self.missing_tables_locked(va,false)?.checked_add(1)? > available{return None;}
+        let mut mapper=self.mapper();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
@@ -774,7 +796,7 @@ impl AddrSpace {
         if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
-        if self.missing_tables_locked(va,true)?.checked_add(512)?>available{return None;}
+        if self.missing_tables_locked(va,true)?.checked_add(512)? > available{return None;}
         let frame2m = PhysFrame::<Size2MiB>::containing_address(frame.start_address());
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();

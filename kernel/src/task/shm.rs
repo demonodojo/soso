@@ -165,7 +165,14 @@ pub fn map(id: u64, space: AddrSpace, contenedor: u64, available: u64) -> Result
 
     let virt_result = space.with_mmap_mut(|book| {
         let virt = mmap::next_addr(&book.regions, 0, len).ok_or(-soso_abi::ENOMEM)?;
-        book.reserve_region(room.saturating_sub(list_pages::<PhysFrame<Size4KiB>>(frames.capacity())))?;
+        let tables=space.range_table_pages(virt,len).ok_or(-soso_abi::ENOMEM)?;
+        let room=room.checked_sub(list_pages::<PhysFrame<Size4KiB>>(frames.capacity()))
+            .and_then(|n|n.checked_sub(tables)).ok_or(-soso_abi::ENOMEM)?;
+        // A stale PTE must not be replaced or free someone else's frame.
+        if (virt..virt+len).step_by(4096).any(|va|space.is_mapped(va)){
+            return Err(-soso_abi::EINVAL);
+        }
+        book.reserve_region(room)?;
         book.regions.push(MmapRegion {
             virt_start: virt,
             len,

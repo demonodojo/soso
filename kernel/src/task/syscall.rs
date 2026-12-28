@@ -3761,7 +3761,10 @@ fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
         if aligned / 4096 > available { return Err(-abi::ENOMEM); }
         let base=space.with_mmap_mut(|book|{
             let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
-            book.reserve_region(available.saturating_sub(aligned/4096))?;
+            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
+            let room=available.checked_sub(aligned/4096)
+                .and_then(|n|n.checked_sub(tables)).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(room)?;
             Ok::<u64,i64>(base)
         })?;
         if (base..base+aligned).step_by(4096).any(|va| space.is_mapped(va)) {
@@ -6341,6 +6344,13 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
             })
         }) {
             return Err(-abi::EINVAL);
+        }
+        if new>old{
+            let tables=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old)
+                .ok_or(-abi::ENOMEM)?;
+            if (new-old)/4096>available.saturating_sub(tables) || tables>available{
+                return Err(-abi::ENOMEM);
+            }
         }
         space.grow_anon(addr, old, new).ok_or(-abi::ENOMEM)
     })
