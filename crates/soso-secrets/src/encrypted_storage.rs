@@ -1513,6 +1513,42 @@ mod tests {
     }
 
     #[test]
+    fn packed_catalog_batches_data_tree_and_bitmap_together(){
+        struct Trace{device:MemBlockDevice,batches:Vec<Vec<u64>>,single:Vec<u64>}
+        impl BlockDevice for Trace{
+            fn block_count(&self)->u64{self.device.block_count()}
+            fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.device.read_block(n,out)}
+            fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{
+                self.single.push(n);self.device.write_block(n,bytes)
+            }
+            fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),BlockError>{
+                self.batches.push(writes.iter().map(|(n,_)|*n).collect());
+                for &(n,bytes) in writes{self.device.write_block(n,bytes)?;}
+                Ok(())
+            }
+            fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
+        }
+        let (mut device,key,mut authority)=genesis_fixture(Layout::Packed);
+        let request=authority.request;
+        provision_empty_catalog(&mut device,&mut authority,&key,request,60,root_permissions()).unwrap();
+        let mut trace=Trace{device,batches:Vec::new(),single:Vec::new()};
+        let content=[41u8;5000];
+        let ino={
+            let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
+            s.create_catalog_file(&mut authority,&key,1,"file",root_permissions(),1,&content,60,0).unwrap().0
+        };
+        // One free Packed group: two data records, tree, bitmap. Its
+        // sidecar is still staged separately before root publication.
+        assert_eq!(trace.batches,alloc::vec![alloc::vec![32,33,34,35],alloc::vec![61]]);
+        assert_eq!(trace.single,alloc::vec![1]);
+        let mut s=Storage::attach_current(&mut trace,&mut authority).unwrap();
+        let graph=s.verify_current(&key,60).unwrap();
+        let mut out=[0u8;5000];
+        assert_eq!(s.read_catalog_file(&mut authority,&graph,&key,ino,0,&mut out).unwrap(),content.len());
+        assert_eq!(out,content);
+    }
+
+    #[test]
     fn packed_allocator_charges_staged_group_once_and_excludes_live_group_holes(){
         let (mut device,key,mut authority)=genesis_fixture(Layout::Packed);
         let request=authority.request;
