@@ -409,6 +409,30 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_catalog_opacity_is_canonical_and_directory_local(){
+        let mut items=fixture();
+        items.push(Item{key:opaque_key(1),value:Value::OpaqueDirectory});
+        items.sort_by_key(|i|i.key);
+        assert!(validate_namespace(&items,32,2,3).is_ok());
+        let bytes=encode_leaf(&items,32,2).unwrap();
+        assert_eq!(decode_leaf(&bytes,32,2).unwrap(),items);
+        let i=items.iter().position(|i|i.value==Value::OpaqueDirectory).unwrap();
+        for offset in [0,8,9,10,16]{
+            let mut bad=bytes;
+            bad[HEADER+i*ENTRY+DiskKey::SIZE+offset]^=1;
+            assert!(decode_leaf(&bad,32,2).is_err());
+        }
+        let mut wrong=items.clone();
+        wrong[i].key=opaque_key(2);
+        wrong.sort_by_key(|i|i.key);
+        assert!(validate_namespace(&wrong,32,2,3).is_err());
+        let mut wrong=items.clone();
+        wrong[i].key.offset-=1;
+        wrong.sort_by_key(|i|i.key);
+        assert!(encode_leaf(&wrong,32,2).is_err());
+    }
+
+    #[test]
     fn encrypted_catalog_whiteout_is_canonical_and_has_no_inode(){
         let mut items=fixture();
         items.truncate(2);
