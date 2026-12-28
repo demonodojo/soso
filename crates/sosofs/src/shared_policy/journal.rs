@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn quota_relocation_preserves_policy_and_selects_only_authorized_successor(){
-        use block_dev::MemBlockDevice;
+        use block_dev::{BlockDevice, MemBlockDevice};
         let initial=policy(1);
         let bytes=initial.encode().unwrap();
         let mut authority=AnchorOnly(PolicyAnchor{volume_id:ID,revision:1,slot:0,digest:sha256(&bytes)});
