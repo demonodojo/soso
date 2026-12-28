@@ -77,7 +77,7 @@ impl Item {
                 payload[16..16+name.len()].copy_from_slice(name);
             },
             Value::Whiteout{name}=>{
-                if self.key.kind!=KIND_DIRENT || !valid_name(name) || name==b".socker-ocultos"{
+                if self.key.kind!=KIND_DIRENT || !valid_name(name) || name.as_slice()==b".socker-ocultos"{
                     return Err(Error::Invalid);
                 }
                 // Child zero was invalid in the previous codec. The
