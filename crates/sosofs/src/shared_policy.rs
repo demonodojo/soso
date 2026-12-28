@@ -48,6 +48,8 @@ impl SharedVolumePolicy {
         }
         Ok(Self{volume_id,revision,entries})
     }
+    pub fn volume_id(&self)->[u8;16]{self.volume_id}
+    pub fn revision(&self)->u64{self.revision}
     pub fn entries(&self)->&[SharedVolumePolicyEntry] { &self.entries }
     pub fn encode(&self)->Result<Vec<u8>,FsError> {
         let len=encoded_len(self.entries.len())?;

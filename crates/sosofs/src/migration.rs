@@ -937,8 +937,8 @@ impl<D: BlockDevice> RestrictedV12<D> {
         next:&crate::shared_policy::SharedVolumePolicy,
         publish:impl FnOnce(&crate::shared_policy::SharedVolumePolicy)->Result<(),FsError>)
         ->Result<Self,FsError>{
-        if current.volume_id!=next.volume_id ||
-            current.revision.checked_add(1)!=Some(next.revision){
+        if current.volume_id()!=next.volume_id() ||
+            current.revision().checked_add(1)!=Some(next.revision()){
             return Err(FsError::Corrupt);
         }
         for entry in current.entries(){

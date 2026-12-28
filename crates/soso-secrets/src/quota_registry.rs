@@ -200,6 +200,35 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> QuotaRegistry<'a,N,S,V>{
         }
     }
 
+    /// Open a restricted filesystem only after recovering the exact
+    /// signed policy from its independently selected physical region.
+    /// Setup must authenticate the volume device and keep all competing
+    /// writers fenced. The data device and arena lease must be disjoint.
+    pub fn open_filesystem<D:BlockDevice,A:BlockDevice>(&mut self,dev:D,limit:usize,
+        lease:&mut ArenaLease<'_,A>)->Result<sosofs::migration::RestrictedV12<D>,sosofs::FsError>{
+        let (selected,policy)=self.recover_auto(lease).map_err(|_|sosofs::FsError::Corrupt)?;
+        let anchor=selected.anchor().map_err(|_|sosofs::FsError::Corrupt)?;
+        let bytes=policy.encode()?;
+        sosofs::migration::RestrictedV12::open_streaming_with_shared_policy(
+            dev,limit,&bytes,anchor.volume_id,anchor.revision)
+    }
+
+    /// Validate actual committed inode ownership, links and quota usage
+    /// before the NV commit. No restricted writable handle escapes on
+    /// failure, even if the NV update was durable but its reply was lost.
+    pub fn update_filesystem_offline<D:BlockDevice,A:BlockDevice>(&mut self,dev:D,limit:usize,
+        lease:&mut ArenaLease<'_,A>,expected:&Selection,signed:SignedAnchor,
+        next:&SharedVolumePolicy)->Result<sosofs::migration::RestrictedV12<D>,sosofs::FsError>{
+        let (old,current)=self.recover_auto(lease).map_err(|_|sosofs::FsError::Corrupt)?;
+        if &old!=expected{return Err(sosofs::FsError::Corrupt);}
+        sosofs::migration::RestrictedV12::update_authenticated_shared_policy_offline(
+            dev,limit,current,next,|candidate|{
+                self.publish_auto(&old,lease,signed,candidate,|_|Ok(()))
+                    .map_err(|_|sosofs::FsError::Io)?;
+                Ok(())
+            })
+    }
+
     /// Regular update, inactive slot only. The validation callback must
     /// check the actual locked filesystem (usage, owner, aliases, identity).
     pub fn publish(&mut self,expected:&Selection,store:&mut dyn RegistrySlots,
