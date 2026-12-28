@@ -1,6 +1,6 @@
 //! Immutable ordered union of independently verified catalog scopes.
 //! Higher names shadow lower names; directories merge only across
-//! consecutive directory entries. No whiteouts, copy-up or writes.
+//! consecutive directory entries. Authenticated whiteouts cut lower layers.
 //! Only a genuine missing entry permits searching a lower layer.
 use super::*;
 
@@ -67,6 +67,7 @@ impl<'a> Layers<'a>{
             for index in active{
                 match self.layers[index].stat(&prefix){
                     Err(ViewError::NotFound)=>continue,
+                    Err(ViewError::Whiteout)=>break,
                     Err(e)=>return Err(e),
                     Ok(found)=>{
                         if first.is_none(){
@@ -115,18 +116,23 @@ impl Catalog for Layers<'_>{
         self.finish(result)
     }
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
+        let entries=self.directory_entries(path,limit)?;
+        Ok(entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect())
+    }
+    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{
         let result=(||{
             if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
             let (stat,active)=self.resolve(path)?;
             if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
-            let mut names=BTreeSet::new();
+            let mut names=BTreeMap::new();
             for i in active{
-                for name in self.layers[i].list(path,limit)?{
+                for (name,hidden) in self.layers[i].directory_entries(path,MAX_DIR_ENTRIES)?{
                     if name==RESERVED{return Err(ViewError::InvalidPath);}
-                    names.insert(name);
-                    if names.len()>limit{return Err(ViewError::Limit);}
+                    names.entry(name).or_insert(hidden);
+                    if names.len()>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
                 }
             }
+            if names.values().filter(|&&hidden|!hidden).count()>limit{return Err(ViewError::Limit);}
             Ok(names.into_iter().collect())
         })();
         self.finish(result)
