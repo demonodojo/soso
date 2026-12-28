@@ -239,8 +239,11 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     /// Return names only, bounded by the caller's limit and a fixed
     /// ceiling. Never return partial listing after an authentication error.
     pub fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{
-        let entries=self.directory_entries(path,limit)?;
-        Ok(entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect())
+        if limit>MAX_DIR_ENTRIES{return Err(ViewError::Limit);}
+        let entries=self.directory_entries(path,MAX_DIR_ENTRIES)?;
+        let visible:Vec<_>=entries.into_iter().filter_map(|(name,hidden)|(!hidden).then_some(name)).collect();
+        if visible.len()>limit{return Err(ViewError::Limit);}
+        Ok(visible)
     }
 
     // Negative entries are not visible names. Only the private layer
