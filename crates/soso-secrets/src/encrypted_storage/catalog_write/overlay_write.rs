@@ -269,20 +269,24 @@ impl<D:BlockDevice> Storage<'_,D>{
                 if dirent_index(&items,dst_parent,dst_name).is_some(){return Err(Error::InvalidContext);}
                 no_lower_destination(lower,target)?;
             }
+            // Allocate final capacity before reading any plaintext.
+            // Reallocating a populated Vec could leave an unwiped copy
+            // in the old allocation even with a Zeroizing owner.
+            let source_len=stat.size as usize;
+            let patch_end=if let Some((offset,patch_bytes))=patch{
+                let end=offset.checked_add(patch_bytes.len() as u64).ok_or(Error::InvalidContext)?;
+                if end>MAX_READ_BYTES as u64{return Err(Error::InvalidContext);}
+                end as usize
+            }else{0};
+            let len=source_len.max(patch_end);
             let mut bytes=Zeroizing::new(Vec::new());
-            bytes.try_reserve_exact(stat.size as usize).map_err(|_|Error::InvalidContext)?;
-            bytes.resize(stat.size as usize,0);
-            if lower.read(source,0,&mut bytes[..]).map_err(map_view)?!=bytes.len(){
+            bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+            bytes.resize(len,0);
+            if lower.read(source,0,&mut bytes[..source_len]).map_err(map_view)?!=source_len{
                 return Err(Error::Authentication);
             }
             if let Some((offset,patch_bytes))=patch{
-                let end=offset.checked_add(patch_bytes.len() as u64).ok_or(Error::InvalidContext)?;
-                if end>MAX_READ_BYTES as u64{return Err(Error::InvalidContext);}
-                let len=bytes.len().max(end as usize);
-                let extra=len-bytes.len();
-                bytes.try_reserve_exact(extra).map_err(|_|Error::InvalidContext)?;
-                bytes.resize(len,0);
-                bytes[offset as usize..end as usize].copy_from_slice(patch_bytes);
+                bytes[offset as usize..patch_end].copy_from_slice(patch_bytes);
             }
             let data=replacement.unwrap_or(&bytes[..]);
             let ino=next;
@@ -412,6 +416,71 @@ impl<D:BlockDevice> Storage<'_,D>{
                 }else{None};
                 updates.push(DataUpdate{key:k,input:DataInput::Patch{old,within,bytes:&content[done..done+n]}});
                 done+=n;
+            }
+            let next=graph.next_inode().ok_or(Error::Authentication)?;
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
+                max_slots,min_remaining_physical,&BTreeSet::new())?;
+            lower.check_overlay_source(identity,pin).map_err(map_view)?;
+            Ok(pin)
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
+
+    /// Resize an upper regular file, retaining untouched extents.
+    /// Shrinking releases whole extents and zeros the new EOF tail.
+    /// Extending allocates no data blocks; old truncated bytes cannot
+    /// reappear even when extending within a previously occupied block.
+    pub fn overlay_truncate_upper<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        path:&str,new_size:u64,mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<RootPin,Error>
+    {
+        let result=(||{
+            lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+            let graph=self.write_base(authority,key,max_slots)?;
+            let mut items=self.collect_catalog_items(&graph,key)?;
+            let (parent,name,_)=parent(&items,upper_scope,path,identity)?;
+            let entry=dirent_index(&items,parent,name).ok_or(Error::InvalidContext)?;
+            let Value::Dirent{child,..}=&items[entry].value else{return Err(Error::InvalidContext);};
+            let child=*child;
+            let (kind,p)=metadata(&items,child)?;
+            if kind!=layout::FT_FILE || p.mode & !0o777!=0 ||
+                !permissions::permits(identity,p,Access::WRITE){return Err(Error::Authentication);}
+            let index=inode_index(&items,child)?;
+            let Value::Inode{size,mtime:time,..}=&mut items[index].value else{
+                return Err(Error::InvalidEnvelope);
+            };
+            let old_size=*size;
+            if old_size==new_size{
+                lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
+                return Ok(self.active_pin);
+            }
+            *size=new_size;
+            *time=mtime;
+            let zeros=[0u8;BLOCK_SIZE];
+            let mut updates=Vec::new();
+            if new_size<old_size{
+                items.retain(|i|i.key.inode!=child ||
+                    !matches!(&i.value,Value::Extent(_)) || i.key.offset<new_size);
+                let within=(new_size%BLOCK_SIZE as u64) as usize;
+                if within!=0{
+                    let start=new_size-within as u64;
+                    let k=Key{inode:child,kind:layout::KIND_EXTENT,offset:start};
+                    if let Ok(i)=items.binary_search_by_key(&k,|i|i.key){
+                        let Value::Extent(extent)=items.remove(i).value else{return Err(Error::InvalidEnvelope);};
+                        let reference=Child{kind:block::Kind::Data,owner:child,
+                            record:RecordRef{physical:extent.slot,logical:start/BLOCK_SIZE as u64,
+                                generation:extent.generation,digest:extent.digest}};
+                        if graph.references().get(&extent.slot)!=Some(&reference){
+                            return Err(Error::Authentication);
+                        }
+                        updates.push(DataUpdate{key:k,input:DataInput::Patch{
+                            old:Some(reference),within,bytes:&zeros[..BLOCK_SIZE-within]}});
+                    }
+                }
             }
             let next=graph.next_inode().ok_or(Error::Authentication)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
