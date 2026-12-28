@@ -1315,6 +1315,57 @@ mod tests {
     }
 
     #[test]
+    fn catalog_restore_advances_root_and_remaps_deleted_inode(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut device,key,mut authority)=large_stream_fixture(51,layout);
+            let request=authority.request;
+            let limit=Geometry::with_layout(request.physical_blocks,layout).unwrap().slots();
+            let old_ino={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_file(&mut authority,&key,1,"original",root_permissions(),1,b"old",limit,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.link_catalog_file(&mut authority,&key,old_ino,1,"alias",2,limit,0).unwrap();
+            }
+            let historical=authority.current().unwrap();
+            let mut retained=device.clone();
+            let mut source_authority=FreshAuthority{request,current:Some(historical),authorized:false,fail:0};
+            for name in ["original","alias"]{
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.unlink_catalog_entry(&mut authority,&key,1,name,3,limit,0).unwrap();
+            }
+            let newer={
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.create_catalog_file(&mut authority,&key,1,"newer",root_permissions(),4,b"new",limit,0).unwrap().0
+            };
+            let expected=authority.current().unwrap();
+            let saved=retained.clone();
+            let restored={
+                let mut src=Storage::attach_current(&mut retained,&mut source_authority).unwrap();
+                let mut dst=Storage::attach_current(&mut device,&mut authority).unwrap();
+                dst.restore_catalog_from(&mut authority,&key,&mut src,&mut source_authority,
+                    historical,expected,limit,0).unwrap()
+            };
+            assert_eq!(restored.generation,expected.generation+1);
+            assert_eq!(source_authority.current().unwrap(),historical);
+            assert_eq!(retained.data(),saved.data());
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let g=s.verify_current(&key,limit).unwrap();
+            assert_eq!(g.root().previous,expected.digest);
+            assert_eq!(g.next_inode(),Some(newer+2));
+            assert!(!g.inodes().contains(&old_ino));
+            assert!(!g.inodes().contains(&newer));
+            let ino=newer+1;
+            let item=s.lookup_catalog_item(&mut authority,&g,&key,Key::inode(ino)).unwrap().unwrap();
+            assert!(matches!(item.value,Value::Inode{nlink:2,..}));
+            let mut out=[0;3];
+            assert_eq!(s.read_catalog_file(&mut authority,&g,&key,ino,0,&mut out).unwrap(),3);
+            assert_eq!(&out,b"old");
+        }
+    }
+
+    #[test]
     fn catalog_namespace_rejects_nonempty_directory_cycle_and_destination_overwrite_before_io(){
         let mut device=MemBlockDevice::new(98);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
