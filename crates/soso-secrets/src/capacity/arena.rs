@@ -114,8 +114,10 @@ impl<'d,D:BlockDevice> ArenaLease<'d,D>{
         if overlap(source.start,source.end(),target.start,target.end()) || target.blocks<=source.blocks{
             return Err(Error::InvalidContext);
         }
-        let make=|location|ArenaStore{device:&self.device,location,device_blocks:self.arena.pool.device_blocks};
-        Ok((make(source),make(target)))
+        let device=&self.device;
+        let device_blocks=self.arena.pool.device_blocks;
+        Ok((ArenaStore{device,location:source,device_blocks},
+            ArenaStore{device,location:target,device_blocks}))
     }
 }
 
