@@ -5238,6 +5238,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         peer.take(0);
         peer.reserve_free(1).map_err(|_|"fd reuse within page budget")?;
         pipe::budget_diagnostic()?;
+        addrspace::mmap_budget_diagnostic()?;
         crate::net::buffer_budget_diagnostic()?;
         crate::println!("V12_NET_BUFFER_MEMORY_OK");
         crate::println!("V12_PIPE_MEMORY_OK");

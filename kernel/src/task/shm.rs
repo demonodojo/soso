@@ -70,6 +70,9 @@ pub fn create(len: u64, creador_as: u64, contenedor: u64, available: u64) -> Res
     }
     let id = NEXT_ID.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| -soso_abi::ENOMEM)?;
     let mut fa = mm::FRAME_ALLOC.get().ok_or(-soso_abi::ENOMEM)?.lock();
+    // Other cores may have allocated since the earlier cheap check.
+    // Pre-admit immediate rollback capacity under this exact lock.
+    if pages>fa.free_frames() || !fa.reserve_batch_rollback(pages){return Err(-soso_abi::ENOMEM);}
     for _ in 0..pages {
         let Some(f) = FrameAllocator::<Size4KiB>::allocate_frame(&mut *fa) else {
             for frame in frames.drain(..) {

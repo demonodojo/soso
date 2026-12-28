@@ -133,6 +133,30 @@ impl MmapBook{
     }
 }
 
+#[cfg(feature="v12-test-root")]
+pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
+    let mut book=MmapBook{regions:Vec::new(),next:soso_abi::MMAP_BASE,revision:0};
+    if book.reserve_region(0)!=Err(-soso_abi::ENOMEM) || book.storage_pages()!=0{
+        return Err("mmap zero budget");
+    }
+    book.reserve_region(1).map_err(|_|"mmap initial budget")?;
+    let capacity=book.regions.capacity();
+    if capacity==0 || book.storage_pages()!=1{return Err("mmap capacity charge");}
+    for n in 0..capacity{
+        book.regions.push(MmapRegion{virt_start:soso_abi::MMAP_BASE+n as u64*4096,len:4096,
+            inode:0,file_offset:0,file_len:0,writable:true,exec:false,sin_acceso:false,
+            shm_id:0,v12_snapshot:false});
+    }
+    if book.reserve_region(0)!=Err(-soso_abi::ENOMEM) || book.regions.len()!=capacity{
+        return Err("mmap denied growth preserves entries");
+    }
+    book.reserve_region(1).map_err(|_|"mmap admitted growth")?;
+    if book.regions.len()!=capacity || book.regions.capacity()<=capacity{
+        return Err("mmap admitted growth preserves entries");
+    }
+    Ok(())
+}
+
 struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,

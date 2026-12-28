@@ -82,6 +82,13 @@ impl BootInfoFrameAllocator {
         self.free.try_reserve(count).is_ok()
     }
 
+    /// A caller holding this same allocator lock may take up to count
+    /// individual frames and roll them all back without allocating a
+    /// larger return list. This does not reserve unrelated future frees.
+    pub(crate) fn reserve_batch_rollback(&mut self,count:usize)->bool{
+        self.free.try_reserve_exact(count.saturating_sub(self.free.len())).is_ok()
+    }
+
     pub fn total_usable_frames(&self) -> usize {
         self.total_usable
     }
