@@ -5189,6 +5189,21 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
             shared.first_free(0)!=Ok(0) || shared.slots().len()!=0{
             return Err("bulk vacancy");
         }
+        // A capped table can use only its actual remaining page
+        // budget. The shared handle observes the same backing storage.
+        let mut budget=TablaFds::nueva(Vec::new());
+        budget.set_memory_room(0);
+        if budget.reserve_free(1)!=Err(-soso_abi::ENOMEM){return Err("fd memory zero budget");}
+        budget.set_memory_room(1);
+        let n=4096/sparse_fds::SparseSlots::<Option<Fd>>::slot_size();
+        budget.reserve_free(n).map_err(|_|"fd page budget")?;
+        for fd in 0..n{budget.replace_reserved(fd,Some(Fd::Tty));}
+        let mut peer=budget.compartir();
+        if peer.storage_pages()!=1 || peer.reserve_free(1)!=Err(-soso_abi::ENOMEM){
+            return Err("fd shared memory budget");
+        }
+        peer.take(0);
+        peer.reserve_free(1).map_err(|_|"fd reuse within page budget")?;
         crate::println!("V12_SPARSE_FDS_OK");
         crate::println!("V12_DYNAMIC_FDS_OK");
     }

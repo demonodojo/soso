@@ -299,6 +299,49 @@ mod tests{
     }
 
     #[test]
+    fn rotating_pool_real_nv_selectors_publish_quota_on_one_device(){
+        use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
+            commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};
+        let mut disk=MemBlockDevice::new(180);
+        let mut map=Nv::new(Domain::PoolMap,MAP);
+        let mut selector=Nv::new(Domain::PoolLog,[9;32]);
+        let mut quota=Nv::new(Domain::Quota,QUOTA);
+        let layout=IncrementalGeometry::new(180,[(0,8),(8,8)],(16,128)).unwrap();
+        let binding=[10;32];
+        let mut lease=DeviceLease::new(&mut disk,180).unwrap();
+        assert!(lease.split_incremental(layout,&[(7,2)]).is_err());
+        let (mut banks,data,extra)=lease.split_incremental(layout,&[(144,2),(146,2),(148,2)]).unwrap();
+        let mut extra=extra.into_iter();
+        let mut ms=extra.next().unwrap();let mut bs=extra.next().unwrap();let mut qs=extra.next().unwrap();
+        let mut ms=BlockSlots::new(&mut ms).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut map,&mut ms,Domain::PoolMap,MAP).unwrap();
+        let mut ma=Authority::new(j,POOL).unwrap();
+        let a=Allocator::new(16,128).unwrap();
+        let pin=commit::authenticated::initial_pin(&ma,POOL,&a,4096).unwrap();
+        ma.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+        log::seed(&mut banks[0],&mut ma,&a,4096).unwrap();
+        let mut bs=BlockSlots::new(&mut bs).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut selector,&mut bs,Domain::PoolLog,[9;32]).unwrap();
+        let mut ba=crate::nv_log::Authority::new(j,binding,POOL).unwrap();
+        let first=BankPin{binding,revision:1,bank:0,base:pin};
+        ba.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+        let mut pool=Rotating::open(banks,data,ma,ba,binding,POOL,16,128,4096).unwrap();
+        let mut qs=BlockSlots::new(&mut qs).unwrap();
+        let j=nv_checkpoint::Journal::new(&mut quota,&mut qs,Domain::Quota,QUOTA).unwrap();
+        let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+        let p=policy(1,101);let sig=signed(&p);
+        let auth=ledger.prepare_initial(&sig,&p).unwrap();
+        ledger.initialize(&mut pool,INITIAL,auth,&sig,&p).unwrap();
+        for revision in 2..=5{
+            let p=policy(revision,102);
+            ledger.publish(&mut pool,revision-1,&signed(&p),&p,|_|Ok(())).unwrap();
+            ledger.reclaim(&mut pool).unwrap();
+        }
+        assert!(pool.bank().unwrap().revision>1);
+        assert_eq!(ledger.recover(&mut pool).unwrap(),(5,policy(5,102)));
+    }
+
+    #[test]
     fn pooled_encrypted_catalog_uses_independent_root_nv_and_map_floor(){
         use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
             block::DataKey};

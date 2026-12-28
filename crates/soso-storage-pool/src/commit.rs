@@ -1325,6 +1325,71 @@ mod tests {
     }
 
     #[test]
+    fn rotating_incremental_banks_recover_selector_and_reuse_inactive_region(){
+        use authenticated::delta::log::{self,data::rotation::{BankAuthority,BankPin,Rotating}};
+        use block_dev::{BlockDevice,MemBlockDevice};
+        #[derive(Clone,Copy)]
+        struct Selector{pin:BankPin,cut:u8}
+        impl BankAuthority for Selector{
+            fn current(&mut self)->Result<BankPin,CommitError>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:BankPin,next:BankPin)->Result<(),CommitError>{
+                if old!=self.pin || old.revision.checked_add(1)!=Some(next.revision){return Err(CommitError::Conflict);}
+                if self.cut==1{return Err(CommitError::Io);}
+                self.pin=next;
+                if self.cut==2{return Err(CommitError::Io);}Ok(())
+            }
+        }
+        let binding=[0x71;32];
+        let cap=image::MAX_IMAGE_BYTES;
+        for cut in [0,1,2]{
+            let mut a=Allocator::new(8,100).unwrap();
+            a.create_volume(1,100).unwrap();
+            let mut nv=MapNv{pin:None,cut:0};
+            let pin=authenticated::initial_pin(&nv,MAP_BINDING,&a,cap).unwrap();
+            nv.pin=Some(pin);
+            let mut banks=[MemBlockDevice::new(4),MemBlockDevice::new(4)];
+            log::seed(&mut banks[0],&mut nv,&a,cap).unwrap();
+            let selector=Selector{pin:BankPin{binding,revision:1,bank:0,base:pin},cut:0};
+            let mut s=Rotating::open(banks,MemBlockDevice::new(100),nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            a.allocate(1,0,1,1).unwrap();
+            let first=s.publish(pin,a,&[NewBlock{volume:1,logical:0,data:&[0x41;DATA_BLOCK_BYTES]}]).unwrap();
+            let (banks,data,nv,mut selector)=s.into_parts();selector.cut=cut;
+            let source=banks[0].data().to_vec();
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+            a.allocate(1,1,1,1).unwrap();
+            let result=s.publish(first,a,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]);
+            assert_eq!(result.is_ok(),cut==0);
+            if cut!=0{assert_eq!(s.pin(),Err(CommitError::Poisoned));}
+            let (banks,data,nv,mut selector)=s.into_parts();selector.cut=0;
+            assert_eq!(banks[0].data(),source.as_slice());
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            assert_eq!(s.bank().unwrap().bank,if cut==1{0}else{1});
+            assert_eq!(s.pin().unwrap().generation,if cut==0{3}else{2});
+            let mut out=[0;DATA_BLOCK_BYTES];s.read(1,0,&mut out).unwrap();assert_eq!(out,[0x41;DATA_BLOCK_BYTES]);
+            if cut!=0{
+                let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+                a.allocate(1,1,1,1).unwrap();
+                s.publish(first,a,&[NewBlock{volume:1,logical:1,data:&[0x42;DATA_BLOCK_BYTES]}]).unwrap();
+            }
+            s.read(1,1,&mut out).unwrap();assert_eq!(out,[0x42;DATA_BLOCK_BYTES]);
+            // Repeated rotations must preserve classified identities and
+            // reject reading an encrypted allocation via the ordinary API.
+            let r=s.stage_registry([9;32],b"record").unwrap();
+            assert_eq!(s.read_registry(r,6).unwrap(),b"record");
+            let e=s.create_encrypted([8;32],16,8,0).unwrap();
+            {let mut d=s.borrow_encrypted(e).unwrap();d.write_block(0,&[0x55;DATA_BLOCK_BYTES]).unwrap();}
+            assert!(s.read(e.volume,0,&mut out).is_err());
+            assert_eq!(s.read_registry(r,6).unwrap(),b"record");
+            assert_eq!(s.reclaim_registries([9;32],None).unwrap(),1);
+            let (banks,data,nv,selector)=s.into_parts();
+            let mut s=Rotating::open(banks,data,nv,selector,binding,MAP_BINDING,8,100,cap).unwrap();
+            let mut d=s.borrow_encrypted(e).unwrap();d.read_block(0,&mut out).unwrap();
+            assert_eq!(out,[0x55;DATA_BLOCK_BYTES]);
+        }
+    }
+
+    #[test]
     fn incremental_data_log_shadow_compaction_keeps_exact_nv_and_data(){
         use authenticated::delta::log::{self,data::DataLog};
         use block_dev::MemBlockDevice;
