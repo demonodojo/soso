@@ -147,13 +147,32 @@ fn probe() -> Result<(), &'static str> {
         // Exercise the real kernel/NVMe transport, not a RAM mock of either
         // device. Keep the existing pool generation and reservations intact.
         use sosofs::convert::{begin_trial, convert_on_disk, roll_back, state, State};
-        use sosofs::migration::{check_v12_on_disk, geometry_work_limit,
+        use sosofs::migration::{check_v12, check_v12_on_disk, geometry_work_limit,
             integrity_workspace_blocks, scratch_geometry};
         let before = s.snapshot().map_err(|_| "pre-workspace snapshot")?;
         let mut source = ConversionSource { per_page, writable: true };
         let limit = geometry_work_limit(&source);
         let logical = scratch_geometry(&mut source, limit)
             .map_err(|_| "scratch geometry")?.required_blocks();
+        // A short logical workspace must fail before fencing either
+        // source header or retiring the pool's previous generation.
+        {
+            let mut work = s.workspace(logical.checked_sub(1).ok_or("scratch size")?, 0)
+                .map_err(|_| "short workspace")?;
+            if !matches!(convert_on_disk(&mut source, &mut work, limit,
+                &sosofs::policy::ProductionPolicy::default()), Err(sosofs::FsError::NoSpace))
+                || work.allocated_blocks() != 0 {
+                return Err("short workspace did not fail before writes");
+            }
+            work.finish().map_err(|_| "short workspace finish")?;
+        }
+        // No simultaneous view of the same source, even for this fixture.
+        drop(source);
+        if verify_legacy_source(per_page)? != legacy_generation
+            || s.snapshot().map_err(|_| "short workspace snapshot")? != before {
+            return Err("short workspace modified source or pool");
+        }
+        let mut source = ConversionSource { per_page, writable: true };
         let report = {
             let mut work = s.workspace(logical, 0).map_err(|_| "conversion workspace")?;
             let report = convert_on_disk(&mut source, &mut work, limit,
@@ -174,8 +193,11 @@ fn probe() -> Result<(), &'static str> {
             let source = ConversionSource { per_page, writable: false };
             let checked = check_v12_on_disk(source, &mut work, limit)
                 .map_err(|_| "integrity check")?;
-            if checked.generation != report.candidate_generation
-                || checked.unreferenced_blocks != 0 {
+            // Compare against the independent RAM verifier on this
+            // deliberately tiny fixture, including unreferenced blocks.
+            let expected = check_v12(ConversionSource { per_page, writable: false }, limit)
+                .map_err(|_| "reference integrity check")?;
+            if checked.generation != report.candidate_generation || checked != expected {
                 return Err("integrity report mismatch");
             }
             work.finish().map_err(|_| "integrity workspace finish")?;
