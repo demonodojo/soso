@@ -1820,6 +1820,181 @@ mod tests {
     }
 
     #[test]
+    fn catalog_overlay_copy_up_whiteouts_and_rename_are_durable_and_lower_is_immutable(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,bk,mut ba)=namespace_fixture(10,Layout::Pairs);
+        let (mut upper,uk,mut ua)=namespace_fixture(11,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(12,Layout::Packed);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let file=layout::InodePermissions{mode:0o640,..p};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut ba).unwrap();
+            s.create_catalog_directory(&mut ba,&bk,1,"overlay",p,1,128,0).unwrap();
+        }
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        for (name,content) in [("copy",b"old".as_slice()),("delete",b"lower".as_slice()),
+            ("rename",b"rename".as_slice()),("visible",b"visible".as_slice())]{
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,name,file,1,content,256,0).unwrap();
+        }
+        let lower_original=lower.clone();
+        let lower_pin=la.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/copy",None,Some(b"new"),2,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_replace_upper(&mut ua,&uk,&mut lv,id,scope,"/copy",b"updated",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_rename_upper(&mut ua,&uk,&mut lv,id,scope,"/copy","/moved",4,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/delete",5,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/rename",Some("/renamed"),None,6,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/moved",7,128,0).unwrap();
+            }
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+            let mut layers=Layers::new(uv).unwrap();
+            layers.add_lower(lv).unwrap();
+            let mut bs=Storage::attach_current(&mut base,&mut ba).unwrap();
+            let bv=ReadView::open(&mut bs,&mut ba,&bk,id,1,128).unwrap();
+            let mut ns=Namespace::new(bv).unwrap();
+            ns.mount_layers("/overlay",layers).unwrap();
+            ns.seal().unwrap();
+            let mut out=[9;16];
+            for name in ["copy","delete","rename","moved"]{
+                let path=alloc::format!("/overlay/{name}");
+                assert_eq!(ns.read(&path,0,&mut out),Err(ViewError::NotFound));
+                assert_eq!(out,[0;16]);
+            }
+            assert_eq!(ns.read("/overlay/renamed",0,&mut out).unwrap(),6);
+            assert_eq!(&out[..6],b"rename");
+            assert_eq!(ns.list("/overlay",2).unwrap(),alloc::vec![
+                alloc::string::String::from("renamed"),alloc::string::String::from("visible")]);
+        }
+        assert_eq!(lower.data(),lower_original.data());
+        assert_eq!(la.current().unwrap(),lower_pin);
+        // Recreate an explicitly hidden name in one transaction.
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_file(&mut ua,&uk,scope,"copy",file,8,b"restored",128,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+        let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
+        let mut out=[0;8];
+        assert_eq!(uv.read("/copy",0,&mut out).unwrap(),8);
+        assert_eq!(&out,b"restored");
+    }
+
+    #[test]
+    fn catalog_overlay_lower_rename_cut_and_ambiguous_cas_never_publish_half_operation(){
+        use super::read_view::{ReadView,ViewError};
+        use sosofs::permissions::Identity;
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut upper,uk,mut ua)=namespace_fixture(13,layout);
+            let (mut lower,lk,mut la)=namespace_fixture(14,Layout::Pairs);
+            let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+            let scope={
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,256,0).unwrap().0
+            };
+            {
+                let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+                s.create_catalog_file(&mut la,&lk,1,"old",p,1,b"data",256,0).unwrap();
+            }
+            let pin=ua.current().unwrap();
+            let id=Identity{uid:1000,gid:100,groups:&[]};
+            for (cut_at,fail) in [(1,0),(2,0),(0,1),(0,2)]{
+                let mut cut=CutDevice{device:upper.clone(),fail_at:cut_at,writes:0};
+                let mut auth=Authority{pin,fail};
+                {
+                    let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+                    let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+                    let mut s=Storage::attach_current(&mut cut,&mut auth).unwrap();
+                    assert!(s.overlay_copy_up(&mut auth,&uk,&mut lv,id,scope,"/old",Some("/new"),
+                        None,2,256,0).is_err());
+                }
+                let committed=fail==2;
+                assert_eq!(auth.pin.generation,pin.generation+if committed{1}else{0});
+                let mut s=Storage::attach_current(&mut cut,&mut auth).unwrap();
+                let mut v=ReadView::open(&mut s,&mut auth,&uk,id,scope,256).unwrap();
+                assert_eq!(v.stat("/old"),Err(if committed{ViewError::Whiteout}else{ViewError::NotFound}));
+                let mut out=[0;4];
+                if committed{
+                    assert_eq!(v.read("/new",0,&mut out).unwrap(),4);
+                    assert_eq!(&out,b"data");
+                }else{assert_eq!(v.read("/new",0,&mut out),Err(ViewError::NotFound));}
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_overlay_denied_copy_up_and_hidden_source_do_not_write(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let (mut upper,uk,mut ua)=namespace_fixture(15,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(16,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,256,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,1,"denied",
+                layout::InodePermissions{uid:2000,gid:200,mode:0o600},1,b"private",256,0).unwrap();
+        }
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        let original=upper.clone();
+        let old=ua.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/denied",None,
+                None,2,256,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.overlay_unlink(&mut ua,&uk,&mut lv,id,scope,"/denied",3,256,0).unwrap();
+        }
+        let original=upper.clone();
+        let old=ua.current().unwrap();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,256).unwrap();
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/denied",None,
+                None,4,256,0).is_err());
+        }
+        assert_eq!(upper.data(),original.data());
+        assert_eq!(ua.current().unwrap(),old);
+    }
+
+    #[test]
     fn catalog_incremental_reuses_unchanged_leaf_after_same_size_replace(){
         let mut device=MemBlockDevice::new(158);
         let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
