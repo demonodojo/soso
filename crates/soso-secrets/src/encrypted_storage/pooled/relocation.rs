@@ -40,8 +40,15 @@ impl Config{
             pin.generation==0 || pin.digest==[0;32]{return Err(Error::Authentication);}
         Ok(())
     }
+    // A staged migration must not be visible to the ordinary fresh
+    // pooled attach API while NV still selects the frozen raw source.
+    fn relocation_owner(self)->Result<[u8;32],Error>{
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();h.update(b"soso relocating catalog owner v1\0");
+        h.update(self.binding()?);Ok(h.finalize().into())
+    }
     fn check_allocation(self,a:EncryptedAllocation)->Result<(),Error>{
-        if a.pool!=self.pool || a.owner!=owner(self.pool,self.request) || a.birth==0 ||
+        if a.pool!=self.pool || a.owner!=self.relocation_owner()? || a.birth==0 ||
             a.volume==0 || a.blocks!=self.request.physical_blocks ||
             a.guarantee!=self.guarantee || a.floor!=self.floor{return Err(Error::Authentication);}
         Ok(())
@@ -151,7 +158,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
                 storage.verify_current(key,geometry.slots())?;
             }
             if authority.current()?!=pin{return Err(Error::Authentication);}
-            let id=owner(config.pool,r);
+            let id=config.relocation_owner()?;
             let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
             let allocation=if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==id)){
                 pool.encrypted_allocation(id).map_err(|_|Error::Authentication)?
@@ -199,6 +206,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             pool.encrypted_allocation(a.owner).map_err(|_|Error::Authentication)?!=a{
             return Err(Error::Authentication);
         }
-        super::attach(pool,authority,self.config.request)
+        self.config.check_allocation(a)?;
+        super::attach_allocation(pool,authority,self.config.request,a,pin)
     }
 }
