@@ -135,7 +135,7 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
             pin.generation!=root.generation || pin.digest!=digest(&root.encode()?){
             return Err(Error::Authentication);
         }
-        let geometry=Geometry::with_layout(r.blocks,r.layout)?;
+        let geometry=crate::encrypted_storage::Geometry::with_layout(r.blocks,r.layout)?;
         if floor>geometry.capacity(graph)?.allocatable_physical_blocks{return Err(Error::InvalidContext);}
         let (old,mut registry)=self.current(pool)?;
         if old.revision!=grant.revision{return Err(Error::Authentication);}

@@ -38,8 +38,8 @@ impl LoopPair {
         let mut c2s=Vec::new();let mut s2c=Vec::new();
         c2s.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
         s2c.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
-        let client_buffer=super::memory::Charge::new(client,c2s.capacity()).map_err(|_|-soso_abi::ENOMEM)?;
-        let server_buffer=super::memory::Charge::new(server,s2c.capacity()).map_err(|_|-soso_abi::ENOMEM)?;
+        let client_buffer=super::memory::Charge::new(client,c2s.capacity()).map_err(|e|e.code())?;
+        let server_buffer=super::memory::Charge::new(server,s2c.capacity()).map_err(|e|e.code())?;
         Ok(Self {
             c2s,
             c2s_read: 0,
