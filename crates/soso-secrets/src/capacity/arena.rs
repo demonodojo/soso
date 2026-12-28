@@ -9,12 +9,13 @@ use block_dev::BLOCK_SIZE;
 use core::cell::RefCell;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct RegistryArena{pool:Pool,start:u64,blocks:u64,checkpoint_start:u64,binding:[u8;32]}
+pub struct RegistryArena{pool:Pool,start:u64,blocks:u64,checkpoint_start:u64,binding:[u8;32],quota:Option<[u8;16]>}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct RegistryLocation{pool:Pool,arena:[u8;32],binding:[u8;32],start:u64,blocks:u64}
+pub struct RegistryLocation{pool:Pool,arena:[u8;32],binding:[u8;32],start:u64,blocks:u64,quota:Option<[u8;16]>}
 impl RegistryLocation{
     pub fn pool(self)->Pool{self.pool}
+    pub fn quota_volume(self)->Option<[u8;16]>{self.quota}
     pub fn arena_binding(self)->[u8;32]{self.arena}
     pub fn binding(self)->[u8;32]{self.binding}
     pub fn start(self)->u64{self.start}
@@ -46,10 +47,23 @@ impl RegistryArena{
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
         h.update(b"soso capacity registry arena v1\0");h.update(bytes);
-        Ok(Self{pool,start,blocks,checkpoint_start,binding:h.finalize().into()})
+        Ok(Self{pool,start,blocks,checkpoint_start,binding:h.finalize().into(),quota:None})
+    }
+    /// Separate domain and volume identity for a quota arena. Trusted
+    /// setup must reserve it disjointly from capacity and other arenas.
+    pub fn new_quota(pool:Pool,start:u64,blocks:u64,checkpoint_start:u64,
+        volume:[u8;16])->Result<Self,Error>{
+        if volume==[0;16]{return Err(Error::InvalidContext);}
+        let mut arena=Self::new(pool,start,blocks,checkpoint_start)?;
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"soso quota registry arena v1\0");h.update(arena.binding);h.update(volume);
+        arena.binding=h.finalize().into();arena.quota=Some(volume);
+        Ok(arena)
     }
     pub fn binding(self)->[u8;32]{self.binding}
-    pub(super) fn region(self,start:u64,blocks:u64)->Result<RegistryLocation,Error>{
+    pub fn quota_volume(self)->Option<[u8;16]>{self.quota}
+    pub(crate) fn region(self,start:u64,blocks:u64)->Result<RegistryLocation,Error>{
         if blocks<2 || blocks%2!=0 || start<self.start ||
             start.checked_add(blocks).ok_or(Error::InvalidContext)?>self.start+self.blocks{
             return Err(Error::InvalidContext);
@@ -58,7 +72,7 @@ impl RegistryArena{
         let mut h=Sha256::new();
         h.update(b"soso capacity registry physical region v1\0");
         h.update(self.binding);h.update(start.to_le_bytes());h.update(blocks.to_le_bytes());
-        Ok(RegistryLocation{pool:self.pool,arena:self.binding,binding:h.finalize().into(),start,blocks})
+        Ok(RegistryLocation{pool:self.pool,arena:self.binding,binding:h.finalize().into(),start,blocks,quota:self.quota})
     }
     fn check(self,loc:RegistryLocation)->Result<(),Error>{
         if self.region(loc.start,loc.blocks)?!=loc{return Err(Error::Authentication);}
@@ -67,13 +81,24 @@ impl RegistryArena{
     /// For explicit genesis or an authorized migration from inline;
     /// not an alternate recovery path for an existing located registry.
     pub fn initial_region(self,entries:usize)->Result<RegistryLocation,Error>{
-        self.region(self.start,registry_blocks_for_entries(entries)?)
+        if self.quota.is_some(){return Err(Error::InvalidContext);}
+        self.initial_blocks(registry_blocks_for_entries(entries)?)
+    }
+    pub(crate) fn initial_blocks(self,blocks:u64)->Result<RegistryLocation,Error>{
+        self.region(self.start,blocks)
+    }
+    pub(crate) fn growth_target(self,source:RegistryLocation,required:u64)
+        ->Result<RegistryLocation,Error>{
+        self.check(source)?;
+        if required<=source.blocks{return Err(Error::InvalidContext);}
+        if required<=source.start-self.start{self.region(self.start,required)}
+        else{self.region(source.end(),required)}
     }
     /// Locate the one current registry using authenticated NV state.
     /// No scans of disk or guesses based on pool generations.
     pub fn current<N:NvDigest,S:Slots>(self,journal:&mut nv_checkpoint::Journal<'_,N,S>)
         ->Result<(u64,RegistryLocation),Error>{
-        if journal.domain()!=Domain::Capacity{return Err(Error::InvalidContext);}
+        if journal.domain()!=Domain::Capacity || self.quota.is_some(){return Err(Error::InvalidContext);}
         let checkpoint=journal.current()?;
         Ok((checkpoint.revision,external::located_region(self,&checkpoint)?))
     }
@@ -85,12 +110,7 @@ impl RegistryArena{
         ->Result<(u64,RegistryLocation,RegistryLocation),Error>{
         let (revision,source)=self.current(journal)?;
         let required=registry_blocks_for_entries(entries)?;
-        if required<=source.blocks{return Err(Error::InvalidContext);}
-        let target=if required<=source.start-self.start{
-            self.region(self.start,required)?
-        }else{
-            self.region(source.end(),required)?
-        };
+        let target=self.growth_target(source,required)?;
         Ok((revision,source,target))
     }
 }
@@ -124,7 +144,7 @@ impl<'d,D:BlockDevice> ArenaLease<'d,D>{
 pub struct ArenaStore<'a,'d,D>{device:&'a RefCell<&'d mut D>,location:RegistryLocation,device_blocks:u64}
 impl<D:BlockDevice> ArenaStore<'_,'_,D>{
     fn range(&self,slot:u8,len:usize)->Result<u64,Error>{
-        if slot>1 || len<HEADER || len.div_ceil(BLOCK_SIZE) as u64>self.location.blocks/2{
+        if slot>1 || len==0 || len.div_ceil(BLOCK_SIZE) as u64>self.location.blocks/2{
             return Err(Error::InvalidContext);
         }
         Ok(self.location.start+u64::from(slot)*(self.location.blocks/2))

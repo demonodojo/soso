@@ -11,6 +11,7 @@ pub mod encrypted_storage;
 pub mod encrypted_graph;
 pub mod nv_checkpoint;
 pub mod capacity;
+pub mod quota_registry;
 pub mod nv_root;
 pub mod independent_custody;
 pub mod tpm_authority;

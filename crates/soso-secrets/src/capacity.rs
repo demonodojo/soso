@@ -181,7 +181,7 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         pool.end()?;
         if journal.domain()!=Domain::Capacity || storage.binding()==[0;32]
             || storage.binding()==journal.binding() || storage.binding()==pool.identity
-            || storage.location().is_some_and(|l|l.pool()!=pool){
+            || storage.location().is_some_and(|l|l.pool()!=pool || l.quota_volume().is_some()){
             return Err(Error::InvalidContext);
         }
         external::capacity_bytes(storage)?;
@@ -262,7 +262,7 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         target:&'a mut dyn RegistrySlots)->Result<Self,Error>{
         if old.revision!=expected_revision || target.binding()==[0;32]
             || target.binding()==self.journal.binding() || target.binding()==self.pool.identity
-            || target.location().is_some_and(|l|l.pool()!=self.pool){
+            || target.location().is_some_and(|l|l.pool()!=self.pool || l.quota_volume().is_some()){
             return Err(Error::Authentication);
         }
         let bytes=registry.encode()?;
