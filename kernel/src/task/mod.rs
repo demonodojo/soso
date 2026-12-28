@@ -1757,7 +1757,8 @@ fn container_task_room(procs: &[Process], cont: u64) -> bool {
 // SHM frames are conservatively charged in addition to mapped user pages.
 fn memoria_disponible(procs: &[Process], cont: u64, limit: u64, excluir: Option<u64>) -> u64 {
     if limit == 0 { return u64::MAX; }
-    let mut used = shm::reserved_pages(cont).saturating_add(pipe::reserved_pages(cont));
+    let mut used = shm::reserved_pages(cont).saturating_add(pipe::reserved_pages(cont))
+        .saturating_add(crate::net::reserved_buffer_pages(cont));
     for (i, p) in procs.iter().enumerate() {
         if p.contenedor != cont { continue; }
         if !procs[..i].iter().any(|q|q.contenedor==cont && q.fds.id()==p.fds.id()){
@@ -5205,6 +5206,8 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         peer.take(0);
         peer.reserve_free(1).map_err(|_|"fd reuse within page budget")?;
         pipe::budget_diagnostic()?;
+        crate::net::buffer_budget_diagnostic()?;
+        crate::println!("V12_NET_BUFFER_MEMORY_OK");
         crate::println!("V12_PIPE_MEMORY_OK");
         crate::println!("V12_SPARSE_FDS_OK");
         crate::println!("V12_DYNAMIC_FDS_OK");

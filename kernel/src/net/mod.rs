@@ -8,6 +8,10 @@ mod loopback;
 mod ping;
 pub mod ssh;
 mod tcp_user;
+mod memory;
+pub(crate) use memory::reserved_pages as reserved_buffer_pages;
+#[cfg(feature="v12-test-root")]
+pub(crate) use memory::diagnostic as buffer_budget_diagnostic;
 mod udp_user;
 #[cfg(feature = "lxdde")]
 pub mod wifi_wpa;
@@ -1567,29 +1571,31 @@ fn tcp_connect_a(
         return Err(-soso_abi::EMFILE);
     }
     let pair_id = loopback::alloc_pair();
-    let client_slot = {
+    let client_slot = match {
         let NetStack { sockets, user_tcp, .. } = &mut *n;
-        user_tcp
-            .alloc_loopback(
-                sockets,
-                tcp_user::TcpRole::Connected,
-                pair_id,
-                loopback::LoopSide::Client,
-                cont_origen,
-            )
-            .map_err(|_| -soso_abi::EMFILE)?
+        user_tcp.alloc_loopback(sockets,tcp_user::TcpRole::Connected,pair_id,
+            loopback::LoopSide::Client,cont_origen)
+    }{
+        Ok(slot)=>slot,
+        Err(())=>{
+            loopback::close_side(pair_id,loopback::LoopSide::Client);
+            loopback::close_side(pair_id,loopback::LoopSide::Server);
+            return Err(-soso_abi::ENOMEM);
+        }
     };
-    let server_slot = {
+    let server_slot = match {
         let NetStack { sockets, user_tcp, .. } = &mut *n;
-        user_tcp
-            .alloc_loopback(
-                sockets,
-                tcp_user::TcpRole::Connected,
-                pair_id,
-                loopback::LoopSide::Server,
-                cont_destino,
-            )
-            .map_err(|_| -soso_abi::EMFILE)?
+        user_tcp.alloc_loopback(sockets,tcp_user::TcpRole::Connected,pair_id,
+            loopback::LoopSide::Server,cont_destino)
+    }{
+        Ok(slot)=>slot,
+        Err(())=>{
+            tcp_user::REFERENCIAS[client_slot].store(0,core::sync::atomic::Ordering::Release);
+            let NetStack { sockets, user_tcp, .. } = &mut *n;
+            user_tcp.free(sockets,client_slot);
+            loopback::close_side(pair_id,loopback::LoopSide::Server);
+            return Err(-soso_abi::ENOMEM);
+        }
     };
     let efimero = tcp_user::puerto_efimero();
     let cli_ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(remote.addr)), remote.port);

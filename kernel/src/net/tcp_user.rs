@@ -112,6 +112,7 @@ pub struct UserTcp {
     pub backlog: usize,
     /// Large buffers are reserved for outbound streams.
     large_buffers: bool,
+    buffer_charge: super::memory::Charge,
     /// External handshakes not yet eligible for accept (slot, deadline).
     half_open: Vec<(usize, u64)>,
 }
@@ -127,7 +128,7 @@ impl UserTcp {
 pub struct TcpTable {
     pub entries: Vec<Option<UserTcp>>,
     /// Sockets cerrados que **todavía tienen datos por enviar**. Ver `free`.
-    cerrando: Vec<(SocketHandle, u64, u64, bool)>,
+    cerrando: Vec<(SocketHandle, u64, u64, bool, super::memory::Charge)>,
 }
 
 /// Cuánto se espera a que un socket cerrado termine de vaciarse antes de
@@ -149,13 +150,13 @@ impl TcpTable {
         if used.saturating_add(count) > MAX_USER_TCP { return false; }
         if contenedor == 0 { return true; }
         let owned = self.entries.iter().flatten().filter(|e| e.contenedor == contenedor).count()
-            + self.cerrando.iter().filter(|&&(_, _, owner, _)| owner == contenedor).count();
+            + self.cerrando.iter().filter(|e| e.2 == contenedor).count();
         owned.saturating_add(count) <= MAX_CONTAINER_TCP
     }
 
     fn can_allocate_large(&self) -> bool {
         self.entries.iter().flatten().filter(|e| e.large_buffers).count()
-            + self.cerrando.iter().filter(|&&(_, _, _, large)| large).count() < MAX_OUTGOING_TCP
+            + self.cerrando.iter().filter(|e| e.3).count() < MAX_OUTGOING_TCP
     }
 
     pub fn alloc(
@@ -182,7 +183,8 @@ impl TcpTable {
         if !self.can_allocate(contenedor, 1) || (large && !self.can_allocate_large()) { return Err(()); }
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
         crate::mm::heap::punto("tcp-buf");
-        let handle = sockets.add(nuevo_socket(large)?);
+        let (socket,buffer_charge)=nuevo_socket(large,contenedor)?;
+        let handle = sockets.add(socket);
         primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
@@ -204,6 +206,7 @@ impl TcpTable {
             pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
             large_buffers: large,
+            buffer_charge,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -220,10 +223,8 @@ impl TcpTable {
     ) -> Result<usize, ()> {
         if !self.can_allocate(contenedor, 1) { return Err(()); }
         let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
-        let handle = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUF_LOOPBACK]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUF_LOOPBACK]),
-        ));
+        let (socket,buffer_charge)=socket_with_buffers(TCP_BUF_LOOPBACK,TCP_BUF_LOOPBACK,contenedor)?;
+        let handle = sockets.add(socket);
         primera_referencia(slot);
         self.entries[slot] = Some(UserTcp {
             handle,
@@ -245,6 +246,7 @@ impl TcpTable {
             pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
             large_buffers: false,
+            buffer_charge,
             half_open: Vec::new(),
         });
         Ok(slot)
@@ -285,7 +287,7 @@ impl TcpTable {
                 sockets.remove(entry.handle);
             } else {
                 let plazo = pit::uptime_ms().saturating_add(DRENAJE_MAX_MS);
-                self.cerrando.push((entry.handle, plazo, entry.contenedor, entry.large_buffers));
+                self.cerrando.push((entry.handle, plazo, entry.contenedor, entry.large_buffers,entry.buffer_charge));
             }
         }
     }
@@ -394,20 +396,18 @@ impl TcpTable {
     /// Quita los sockets ya drenados. Se llama desde `net::poll`.
     pub fn purgar_cerrados(&mut self, sockets: &mut smoltcp::iface::SocketSet<'static>) {
         let ahora = pit::uptime_ms();
-        let mut fuera: Vec<SocketHandle> = Vec::new();
-        self.cerrando.retain(|&(handle, plazo, _, _)| {
+        self.cerrando.retain(|entry| {
+            let (handle,plazo)=(entry.0,entry.1);
             let s = sockets.get::<tcp::Socket>(handle);
             // `Closed`/`TimeWait` = el otro extremo ya asintió lo que había.
             let terminado = matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait);
             if terminado || ahora >= plazo {
-                fuera.push(handle);
+                // Retain the charge until the real socket is removed.
+                sockets.remove(handle);
                 return false;
             }
             true
         });
-        for handle in fuera {
-            sockets.remove(handle);
-        }
     }
 
     /// Slot en escucha sobre `port` **dentro del contenedor dado**, si
@@ -512,7 +512,9 @@ pub fn ceder_establecida(
 
     // Trasladar el socket conserva tanto el handshake como los buffers.
     // El relevo se arma sólo cuando el backlog tiene sitio.
-    let relevo = sockets.add(nuevo_socket(false).map_err(|_| -soso_abi::ENOMEM)?);
+    let (replacement,charge)=nuevo_socket(false,contenedor).map_err(|_| -soso_abi::ENOMEM)?;
+    let relevo = sockets.add(replacement);
+    let buffer_charge=core::mem::replace(&mut table.entries[listener_slot].as_mut().unwrap().buffer_charge,charge);
 
     primera_referencia(nuevo);
     table.entries[nuevo] = Some(UserTcp {
@@ -536,6 +538,7 @@ pub fn ceder_establecida(
         pending: VecDeque::new(),
             backlog: DEFAULT_BACKLOG,
             large_buffers: false,
+        buffer_charge,
         half_open: Vec::new(),
     });
 
@@ -711,15 +714,22 @@ pub fn try_write(
 }
 
 /// Socket TCP para una conexión hacia fuera (o su listener).
-fn nuevo_socket(large: bool) -> Result<tcp::Socket<'static>, ()> {
+fn socket_with_buffers(rx:usize,tx:usize,owner:u64)
+    ->Result<(tcp::Socket<'static>,super::memory::Charge),()>{
     fn buffer(size: usize) -> Result<Vec<u8>, ()> {
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|_| ())?;
         data.resize(size, 0);
         Ok(data)
     }
-    let (rx, tx) = if large { (TCP_BUF_RX, TCP_BUF_TX) } else { (TCP_SERVER_RX, TCP_SERVER_TX) };
-    Ok(tcp::Socket::new(tcp::SocketBuffer::new(buffer(rx)?), tcp::SocketBuffer::new(buffer(tx)?)))
+    let rx=buffer(rx)?;let tx=buffer(tx)?;
+    let bytes=rx.capacity().checked_add(tx.capacity()).ok_or(())?;
+    let charge=super::memory::Charge::new(owner,bytes)?;
+    Ok((tcp::Socket::new(tcp::SocketBuffer::new(rx),tcp::SocketBuffer::new(tx)),charge))
+}
+fn nuevo_socket(large:bool,owner:u64)->Result<(tcp::Socket<'static>,super::memory::Charge),()>{
+    let (rx,tx)=if large{(TCP_BUF_RX,TCP_BUF_TX)}else{(TCP_SERVER_RX,TCP_SERVER_TX)};
+    socket_with_buffers(rx,tx,owner)
 }
 
 pub fn poll_entry(
