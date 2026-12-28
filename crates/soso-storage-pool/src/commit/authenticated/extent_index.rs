@@ -302,6 +302,71 @@ pub fn verify(store:&mut impl PageStore,root:Option<PageRef>,mut visit:impl FnMu
     if count!=root.count{return Err(CommitError::Corrupt);}Ok(count)
 }
 
+// No temporary snapshot or extent array of the complete allocator.
+fn allocator_entries(a:&Allocator)->impl Iterator<Item=Entry>+'_{
+    a.volumes.iter().flat_map(|(&volume,v)|v.extents.values().map(move |e|
+        Entry{key:Key{volume,logical:e.logical},physical:e.physical,blocks:e.blocks}))
+}
+
+/// Bootstrap a densely packed immutable index from an already verified
+/// allocator. The total page reservation is derived from actual entries
+/// and fanout, not a configurable or fixed maximum tree size. The
+/// staging allocator must account for its own new metadata pages outside
+/// this snapshot; this function alone is NOT a complete pool publication.
+pub fn build_from_allocator(store:&mut impl PageStore,a:&Allocator)->Result<Option<PageRef>,CommitError>{
+    let count=a.volumes.values().try_fold(0usize,|sum,v|
+        sum.checked_add(v.extents.len()).ok_or(CommitError::Geometry))?;
+    if count==0{return Ok(None);}
+    let leaves=count.div_ceil(LEAF_MAX);
+    let mut width=leaves;
+    let mut pages=u64::try_from(width).map_err(|_|CommitError::Geometry)?;
+    while width>1{
+        width=width.div_ceil(BRANCH_MAX);
+        pages=pages.checked_add(u64::try_from(width).map_err(|_|CommitError::Geometry)?)
+            .ok_or(CommitError::Geometry)?;
+    }
+    let mut refs=Vec::new();refs.try_reserve_exact(leaves).map_err(|_|ImageError::TooLarge)?;
+    store.reserve_new(pages)?;
+    let mut entries=allocator_entries(a);
+    for _ in 0..leaves{
+        let mut leaf=Vec::new();leaf.try_reserve_exact(LEAF_MAX).map_err(|_|ImageError::TooLarge)?;
+        leaf.extend(entries.by_ref().take(LEAF_MAX));
+        refs.push(stage(store,Node::Leaf(leaf))?);
+    }
+    if entries.next().is_some(){return Err(CommitError::Corrupt);}
+    let mut level=0u32;
+    while refs.len()>1{
+        level=level.checked_add(1).ok_or(CommitError::Geometry)?;
+        let mut parents=Vec::new();
+        parents.try_reserve_exact(refs.len().div_ceil(BRANCH_MAX)).map_err(|_|ImageError::TooLarge)?;
+        for chunk in refs.chunks(BRANCH_MAX){
+            let mut children=Vec::new();
+            children.try_reserve_exact(chunk.len()).map_err(|_|ImageError::TooLarge)?;
+            children.extend_from_slice(chunk);
+            parents.push(stage(store,Node::Branch{level,children})?);
+        }
+        refs=parents;
+    }
+    let root=refs.pop().ok_or(CommitError::Corrupt)?;
+    verify_against_allocator(store,Some(root),a)?;
+    Ok(Some(root))
+}
+
+/// The index is not authoritative independently of its pinned root and
+/// canonical allocator. This exact comparison rejects omitted, added or
+/// substituted extents even if the new tree has internally valid hashes.
+/// Volume policies and classifications remain in the canonical map.
+pub fn verify_against_allocator(store:&mut impl PageStore,root:Option<PageRef>,a:&Allocator)
+    ->Result<(),CommitError>{
+    let mut expected=allocator_entries(a);
+    verify(store,root,|entry|{
+        if expected.next()!=Some(entry){return Err(CommitError::Corrupt);}
+        Ok(())
+    })?;
+    if expected.next().is_some(){return Err(CommitError::Corrupt);}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -334,6 +399,31 @@ mod tests{
         }
     }
     fn entry(n:u64)->Entry{Entry{key:Key{volume:1,logical:n*2},physical:n+10,blocks:1}}
+    #[test]
+    fn extent_index_bulk_build_is_dense_and_matches_canonical_allocator(){
+        let mut a=Allocator::new(0,1024).unwrap();
+        a.create_volume(1,1024).unwrap();
+        a.create_volume(3,1024).unwrap();
+        for n in 0..300u64{
+            a.allocate(if n%2==0{1}else{3},n*2,1,1).unwrap();
+        }
+        let mut disk=Memory{pages:Vec::new(),limit:4096,reserved:0,fail_at:None};
+        let root=build_from_allocator(&mut disk,&a).unwrap().unwrap();
+        assert_eq!(disk.reserved,0);
+        assert_eq!(root.count,300);
+        assert_eq!(disk.pages.len(),300usize.div_ceil(LEAF_MAX)+1);
+        verify_against_allocator(&mut disk,Some(root),&a).unwrap();
+        let k=Key{volume:3,logical:2};
+        let original=lookup(&mut disk,Some(root),k).unwrap().unwrap();
+        let changed=Entry{physical:1000,..original};
+        let edited=edit(&mut disk,Some(root),k,Some(changed)).unwrap().0;
+        assert!(verify_against_allocator(&mut disk,edited,&a).is_err());
+        verify_against_allocator(&mut disk,Some(root),&a).unwrap();
+        let mut too_small=Memory{pages:Vec::new(),limit:1,reserved:0,fail_at:None};
+        assert!(build_from_allocator(&mut too_small,&a).is_err());
+        assert!(too_small.pages.is_empty());
+    }
+
     #[test]
     fn extent_index_cow_split_preserves_old_root_and_rejects_torn_page(){
         let mut disk=Memory{pages:Vec::new(),limit:4096,reserved:0,fail_at:None};
