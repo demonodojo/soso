@@ -97,6 +97,18 @@ fn read_pinned<D:DataIo>(io:&mut D,authority:&impl MapAuthority,pin:MapPin,
     Ok(Recovered{generation,slot,allocator})
 }
 
+/// Immutable registry allocation identity. Logical volume IDs may be
+/// recycled, but the birth generation of a committed map never is.
+/// The independent registry checkpoint must authenticate this locator.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RegistryAllocation{
+    pub pool:[u8;32],
+    pub owner:[u8;32],
+    pub birth:u64,
+    pub volume:VolumeId,
+    pub blocks:u64,
+}
+
 /// Sole authenticated I/O session. Never export the underlying legacy
 /// session, raw device or mutable active map. Caller must hold the
 /// exclusive lease over device, NV authority and all consumers.
@@ -130,13 +142,165 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
         self.check()?;self.session.snapshot()
     }
     pub fn read(&mut self,id:VolumeId,logical:u64,out:&mut DataBlock)->Result<(),CommitError>{
-        out.fill(0);self.check()?;self.session.read(id,logical,out)
+        out.fill(0);self.check()?;
+        if self.session.active.allocator.volumes.get(&id).is_some_and(|v|v.registry.is_some()){
+            return Err(CommitError::InvalidDataWrite);
+        }
+        self.session.read(id,logical,out)
     }
+
+    fn candidate(&self)->Result<Allocator,CommitError>{
+        self.check()?;
+        let old=&self.session.active.allocator;
+        Allocator::restore(old.start,old.total,&old.snapshot()).map_err(CommitError::Allocation)
+    }
+    fn check_registry(&self,loc:RegistryAllocation)->Result<(),CommitError>{
+        self.check()?;
+        if loc.pool!=self.pin.binding || loc.birth>self.pin.generation{
+            return Err(CommitError::Conflict);
+        }
+        let v=self.session.active.allocator.volumes.get(&loc.volume).ok_or(CommitError::Corrupt)?;
+        if v.registry!=Some(crate::RegistryTag{owner:loc.owner,birth:loc.birth}) ||
+            v.capacity!=loc.blocks || v.used!=loc.blocks{
+            return Err(CommitError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Allocate a new immutable blob from the general free extent map.
+    /// No fixed reserve or physical contiguity requirement. Preserve all
+    /// persistent guarantees; do not free any predecessor here. Each
+    /// allocation has a fresh monotonic birth even if its ID was reused.
+    /// The caller must commit its own independently authenticated locator
+    /// after verifying this blob, and fence all consumers on ambiguity.
+    pub fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])
+        ->Result<RegistryAllocation,CommitError>{
+        if owner==[0;32] || bytes.is_empty(){return Err(CommitError::InvalidDataWrite);}
+        let expected=self.pin()?;
+        let birth=expected.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
+        let blocks=u64::try_from(bytes.len().div_ceil(DATA_BLOCK_BYTES))
+            .map_err(|_|CommitError::InvalidDataWrite)?;
+        let mut a=self.candidate()?;
+        if blocks>a.shared_free_blocks(){return Err(CommitError::Allocation(crate::Error::ReservedSpace));}
+        let mut id=1u64;
+        for &used in a.volumes.keys(){
+            if used>id{break;}
+            if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}
+        }
+        a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
+        let mut logical=0;
+        while logical<blocks{
+            let run=*a.free.values().next().ok_or(CommitError::Allocation(crate::Error::NoSpace))?;
+            let n=run.min(blocks-logical);
+            a.allocate(id,logical,n,1).map_err(CommitError::Allocation)?;
+            logical+=n;
+        }
+        a.mark_registry(id,crate::RegistryTag{owner,birth}).map_err(CommitError::Allocation)?;
+        let mut pages=Vec::new();
+        pages.try_reserve_exact(bytes.len().div_ceil(DATA_BLOCK_BYTES))
+            .map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for chunk in bytes.chunks(DATA_BLOCK_BYTES){
+            let mut page=[0;DATA_BLOCK_BYTES];page[..chunk.len()].copy_from_slice(chunk);pages.push(page);
+        }
+        let mut writes=Vec::new();
+        writes.try_reserve_exact(pages.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for (i,page) in pages.iter().enumerate(){
+            writes.push(NewBlock{volume:id,logical:i as u64,data:page});
+        }
+        self.apply_inner(expected,a,&writes)?;
+        let loc=RegistryAllocation{pool:expected.binding,owner,birth,volume:id,blocks};
+        self.check_registry(loc)?;
+        if self.read_registry(loc,bytes.len())?!=bytes{
+            self.fenced=true;return Err(CommitError::Corrupt);
+        }
+        Ok(loc)
+    }
+
+    /// Read only the exact allocated registry incarnation. The caller
+    /// must verify its content against the independent registry pin.
+    pub fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+        self.check_registry(loc)?;
+        if len==0 || u64::try_from(len.div_ceil(DATA_BLOCK_BYTES)).ok()!=Some(loc.blocks){
+            return Err(CommitError::Corrupt);
+        }
+        let mut out=Vec::new();
+        out.try_reserve_exact(len).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        let mut page=[0;DATA_BLOCK_BYTES];
+        for i in 0..loc.blocks{
+            self.session.read(loc.volume,i,&mut page)?;
+            let used=(len-out.len()).min(DATA_BLOCK_BYTES);
+            out.extend_from_slice(&page[..used]);
+            if page[used..].iter().any(|b|*b!=0){return Err(CommitError::Corrupt);}
+        }
+        Ok(out)
+    }
+
+    /// Trusted offline reclamation. The owner is the independently
+    /// provisioned registry NV binding. The caller MUST authenticate the
+    /// current registry selection and its contents while holding both
+    /// exclusive leases, or prove explicit unused genesis when keep=None.
+    /// Do not call on an ambiguous or unavailable registry authority.
+    /// No other owner, normal volume or selected incarnation is freed.
+    pub fn reclaim_registries(&mut self,owner:[u8;32],keep:Option<RegistryAllocation>)
+        ->Result<u64,CommitError>{
+        if owner==[0;32]{return Err(CommitError::Corrupt);}
+        if let Some(loc)=keep{
+            if loc.owner!=owner{return Err(CommitError::Corrupt);}
+            self.check_registry(loc)?;
+        }
+        let expected=self.pin()?;
+        let mut a=self.candidate()?;
+        let mut dead=Vec::new();
+        for (&id,v) in &a.volumes{
+            if v.registry.is_some_and(|t|t.owner==owner) &&
+                !keep.is_some_and(|k|k.volume==id){
+                dead.try_reserve(1).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+                dead.push(id);
+            }
+        }
+        if dead.is_empty(){return Ok(0);}
+        let mut blocks=0;
+        for id in dead{
+            blocks+=a.used_blocks(id).map_err(CommitError::Allocation)?;
+            a.remove_registry(id).map_err(CommitError::Allocation)?;
+        }
+        self.apply_inner(expected,a,&[])?;
+        Ok(blocks)
+    }
+
     /// Publish data and the candidate map durably, authenticate the
     /// readback, then commit the exact mapping to the independent NV
     /// authority. The old map and its data survive until CAS resolves.
     /// No fallible publication error allows this session to continue.
     pub fn apply(&mut self,expected:MapPin,candidate:Allocator,writes:&[NewBlock<'_>])
+        ->Result<MapPin,CommitError>{
+        self.check()?;
+        if expected!=self.pin{return Err(CommitError::StaleGeneration);}
+        // Ordinary volume operations cannot create, remove, relabel or
+        // change registry allocations. Only the dedicated methods above
+        // can mutate them after the corresponding authority checks.
+        let old=&self.session.active.allocator;
+        for (&id,v) in &old.volumes{
+            if v.registry.is_some(){
+                let next=candidate.volumes.get(&id).ok_or(CommitError::RetainedExtent)?;
+                if next.registry!=v.registry || next.capacity!=v.capacity ||
+                    next.policy!=v.policy || next.extents!=v.extents{
+                    return Err(CommitError::RetainedExtent);
+                }
+            }
+        }
+        for (&id,v) in &candidate.volumes{
+            if v.registry.is_some() && old.volumes.get(&id).and_then(|v|v.registry)!=v.registry{
+                return Err(CommitError::InvalidDataWrite);
+            }
+        }
+        if writes.iter().any(|w|candidate.volumes.get(&w.volume).is_some_and(|v|v.registry.is_some())){
+            return Err(CommitError::InvalidDataWrite);
+        }
+        self.apply_inner(expected,candidate,writes)
+    }
+
+    fn apply_inner(&mut self,expected:MapPin,candidate:Allocator,writes:&[NewBlock<'_>])
         ->Result<MapPin,CommitError>{
         self.check()?;
         if expected!=self.pin{return Err(CommitError::StaleGeneration);}

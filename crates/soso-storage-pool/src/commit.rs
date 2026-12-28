@@ -214,6 +214,10 @@ pub fn prepare<'a, S: SlotIo>(
     io: &'a mut S, start: u64, blocks: u64, expected: u64, candidate: &Allocator,
 ) -> Result<Prepared<'a, S>, CommitError> {
     let active = recover(io, start, blocks)?;
+    if active.allocator.volumes.values().any(|v|v.registry.is_some()) ||
+        candidate.volumes.values().any(|v|v.registry.is_some()){
+        return Err(CommitError::RetainedExtent);
+    }
     if active.generation != expected {
         return Err(CommitError::StaleGeneration);
     }
@@ -301,6 +305,9 @@ pub struct DataSession<D: DataIo> {
 impl<D: DataIo> DataSession<D> {
     pub fn open(mut io: D, start: u64, blocks: u64) -> Result<Self, CommitError> {
         let active = recover(&mut io, start, blocks)?;
+        if active.allocator.volumes.values().any(|v|v.registry.is_some()){
+            return Err(CommitError::RetainedExtent);
+        }
         let quarantined = match read_slot(&mut io, 1 - active.slot, start, blocks)? {
             Some(old) => {
                 if old.generation.checked_add(1) != Some(active.generation) {
