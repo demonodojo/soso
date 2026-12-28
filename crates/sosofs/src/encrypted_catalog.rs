@@ -31,11 +31,19 @@ pub enum Value {
     Dirent{child:u64,name:Vec<u8>},
     /// Authenticated negative directory entry; has no inode or extent.
     Whiteout{name:Vec<u8>},
+    /// A directory-local authenticated barrier to every lower layer.
+    OpaqueDirectory,
     Extent(DataRef),
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Item {pub key:Key,pub value:Value}
+
+/// Reserved catalog-only key. A pre-existing ordinary entry at this
+/// offset is a conflict, never overwritten by opacity admission.
+pub fn opaque_key(ino:u64)->Key{
+    Key{inode:ino,kind:KIND_DIRENT,offset:u64::MAX}
+}
 
 fn valid_name(name:&[u8])->bool{
     !name.is_empty() && name.len()<=NAME_MAX
@@ -76,6 +84,12 @@ impl Item {
                 payload[8]=name.len() as u8;
                 payload[16..16+name.len()].copy_from_slice(name);
             },
+            Value::OpaqueDirectory=>{
+                if self.key!=opaque_key(self.key.inode){return Err(Error::Invalid);}
+                // A zero child and a distinct tag are rejected by old
+                // readers; do not encode opacity as ignored inode bits.
+                payload[9]=2;
+            },
             Value::Whiteout{name}=>{
                 if self.key.kind!=KIND_DIRENT || !valid_name(name) || name.as_slice()==b".socker-ocultos"{
                     return Err(Error::Invalid);
@@ -111,6 +125,7 @@ impl Item {
                 size:u64::from_le_bytes(p[8..16].try_into().unwrap()),
                 mtime:u64::from_le_bytes(p[16..24].try_into().unwrap()),
                 permissions:InodePermissions::decode(p).ok_or(Error::Invalid)?},
+            KIND_DIRENT if p[..8]==[0;8] && p[9]==2=>Value::OpaqueDirectory,
             KIND_DIRENT if p[..8]==[0;8] && p[9]==1=>Value::Whiteout{
                 name:p[16..16+p[8] as usize].to_vec()},
             KIND_DIRENT=>Value::Dirent{child:u64::from_le_bytes(p[..8].try_into().unwrap()),
@@ -332,6 +347,9 @@ pub fn validate_namespace(items:&[Item],geometry:u64,generation:u64,
                 children.entry(item.key.inode).or_default().push(*child);
                 let n=incoming.entry(*child).or_default();
                 *n=n.checked_add(1).ok_or(Error::Invalid)?;
+            },
+            Value::OpaqueDirectory=>{
+                if kind!=FT_DIR{return Err(Error::Invalid);}
             },
             Value::Whiteout{name}=>{
                 if kind!=FT_DIR || !names.insert((item.key.inode,name.as_slice())){
