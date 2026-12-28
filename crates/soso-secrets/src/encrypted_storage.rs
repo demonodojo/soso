@@ -2071,6 +2071,7 @@ mod tests {
         device:MemBlockDevice,
         revoked:&'a core::cell::Cell<bool>,
         writes:usize,
+        revoke_at:usize,
     }
     impl BlockDevice for StreamRevoker<'_>{
         fn block_count(&self)->u64{self.device.block_count()}
@@ -2078,7 +2079,7 @@ mod tests {
         fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
             self.device.write_block(b,buf)?;
             self.writes+=1;
-            if self.writes==6{self.revoked.set(true);}
+            if self.writes==self.revoke_at{self.revoked.set(true);}
             Ok(())
         }
         fn flush(&mut self)->Result<(),BlockError>{self.device.flush()}
@@ -2088,6 +2089,7 @@ mod tests {
     fn catalog_overlay_stream_revocation_after_staging_never_publishes_partial_file(){
         use super::read_view::{ReadView,ViewError};
         use sosofs::permissions::Identity;
+        for revoke_at in [6,140]{
         let (upper,uk,mut ua)=large_stream_fixture(30,Layout::Pairs);
         let (mut lower,lk,mut la)=large_stream_fixture(31,Layout::Packed);
         let id=Identity{uid:0,gid:0,groups:&[]};
@@ -2101,7 +2103,7 @@ mod tests {
         let lower_pin=la.current().unwrap();
         let revoked=core::cell::Cell::new(false);
         let mut la=Revocable{inner:la,revoked:&revoked};
-        let mut upper=StreamRevoker{device:upper,revoked:&revoked,writes:0};
+        let mut upper=StreamRevoker{device:upper,revoked:&revoked,writes:0,revoke_at};
         {
             let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
             let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,512).unwrap();
@@ -2110,7 +2112,9 @@ mod tests {
                 None,2,512,0).is_err());
         }
         assert!(revoked.get());
-        assert_eq!(upper.writes,6);
+        assert!(upper.writes>=revoke_at);
+        if revoke_at==6{assert_eq!(upper.writes,6);}
+        else{assert!(upper.writes>revoke_at);}
         assert_eq!(ua.current().unwrap(),old);
         assert_eq!(lower.data(),lower_before.data());
         revoked.set(false);
@@ -2120,6 +2124,7 @@ mod tests {
         assert_eq!(view.stat("/new"),Err(ViewError::NotFound));
         assert_eq!(view.stat("/large"),Err(ViewError::NotFound));
         assert!(view.list("/",0).unwrap().is_empty());
+        }
     }
 
     #[test]
