@@ -329,6 +329,17 @@ mod tests{
         fn domain(&self)->Domain{Domain::Quota}
         fn binding(&self)->[u8;32]{BINDING}
     }
+    // The block-dev trait has no blanket implementation for &mut D.
+    struct Borrowed<'a>(&'a mut MemBlockDevice);
+    impl BlockDevice for Borrowed<'_>{
+        fn block_count(&self)->u64{self.0.block_count()}
+        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.0.read_block(b,out)}
+        fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{self.0.write_block(b,data)}
+        fn flush(&mut self)->Result<(),BlockError>{self.0.flush()}
+        fn invalidate_block(&mut self,b:u64){self.0.invalidate_block(b)}
+        fn invalidate_all(&mut self){self.0.invalidate_all()}
+        fn last_read_cached(&self)->bool{self.0.last_read_cached()}
+    }
     struct Medium{disk:MemBlockDevice,cut:Cut}
     impl BlockDevice for Medium{
         fn block_count(&self)->u64{self.disk.block_count()}
@@ -468,17 +479,17 @@ mod tests{
             }
             let id=Identity{uid:1000,gid:1000,groups:&[]};
             {
-                let mut mounted=quota.open_filesystem(&mut dst,1024,&mut lease).unwrap();
+                let mut mounted=quota.open_filesystem(Borrowed(&mut dst),1024,&mut lease).unwrap();
                 assert_eq!(mounted.authorized(id,0o022).replace("/quota/two",b"y",0),
                     Err(AuthorizationError::Filesystem(FsError::NoSpace)));
             }
             let old=quota.current().unwrap();
             let lower=p(2,0);
-            assert!(matches!(quota.update_filesystem_offline(&mut dst,1024,&mut lease,&old,
+            assert!(matches!(quota.update_filesystem_offline(Borrowed(&mut dst),1024,&mut lease,&old,
                 signed(&lower,2),&lower),Err(FsError::NoSpace)));
             assert_eq!(quota.current().unwrap(),old);
             let higher=p(2,2);
-            let mut mounted=quota.update_filesystem_offline(&mut dst,1024,&mut lease,&old,
+            let mut mounted=quota.update_filesystem_offline(Borrowed(&mut dst),1024,&mut lease,&old,
                 signed(&higher,2),&higher).unwrap();
             mounted.authorized(id,0o022).replace("/quota/two",b"y",0).unwrap();
         }
@@ -489,7 +500,7 @@ mod tests{
             let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
             let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
             assert_eq!(quota.recover_auto(&mut lease).unwrap().1,p(2,2));
-            let mut mounted=quota.open_filesystem(&mut dst,1024,&mut lease).unwrap();
+            let mut mounted=quota.open_filesystem(Borrowed(&mut dst),1024,&mut lease).unwrap();
             let id=Identity{uid:1000,gid:1000,groups:&[]};
             assert_eq!(mounted.authorized(id,0o022).create("/quota/three",b"z",0,0o600,false),
                 Err(AuthorizationError::Filesystem(FsError::NoSpace)));
