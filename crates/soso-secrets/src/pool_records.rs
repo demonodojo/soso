@@ -295,7 +295,7 @@ mod tests{
                     a,POOL,g.data_start(),g.data_blocks()).unwrap();
                 let mut c=BlockSlots::new(&mut cap_slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
-                let mut ledger=PoolLedger::new(j,POOL,reservations()).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations(),g).unwrap();
                 let r=Registry::new(reservations(),(1..=45).map(entry).collect()).unwrap();
                 let auth=ledger.prepare_initial(&r).unwrap();
                 ledger.initialize(&mut pool,INITIAL,auth,&r).unwrap();
@@ -365,7 +365,7 @@ mod tests{
                 // record after unrelated allocation/reclamation commits.
                 let mut c=BlockSlots::new(&mut cap_slots).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
-                let mut ledger=PoolLedger::new(j,POOL,reservations()).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations(),g).unwrap();
                 assert_eq!(ledger.grant(&mut pool,[46;16]).unwrap().revision(),2);
             }
             assert!(disk.data()[128*BLOCK_SIZE..].iter().all(|b|*b==0xa5));

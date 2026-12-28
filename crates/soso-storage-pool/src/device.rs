@@ -67,6 +67,8 @@ impl Geometry {
         Self::with_payload_blocks(first/per_page,sectors/per_page,device_sectors/per_page,payload_blocks)
     }
 
+    /// Full provisioned region, including markers and metadata payloads.
+    pub fn region(self)->core::ops::Range<u64>{self.base..self.end}
     pub fn payload_capacity(self)->usize{self.payload_blocks as usize*BLOCK_SIZE}
     pub fn metadata_blocks(self)->u64{2*(1+self.payload_blocks)}
     pub fn data_start(self)->u64{self.base+self.metadata_blocks()}

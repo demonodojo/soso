@@ -6,21 +6,29 @@
 //! of the same physical extents.
 use super::*;
 use crate::pool_records::{Records,Selected};
-use soso_storage_pool::commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority}};
+use soso_storage_pool::{device::Geometry,commit::{DataIo,authenticated::{AuthenticatedSession,MapAuthority}}};
 
-pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool}
+pub struct PoolLedger<'a,N,S>{records:Records<'a,N,S>,reservations:Pool,geometry:Geometry}
 impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
-    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,pool_binding:[u8;32],reservations:Pool)
-        ->Result<Self,Error>{
-        reservations.end()?;
-        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations})
+    /// Same independently authenticated physical coordinate space for
+    /// both pools. Geometry must be the full provisioned geometry of the
+    /// authenticated DataIo, including its metadata and marker regions.
+    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,pool_binding:[u8;32],reservations:Pool,
+        geometry:Geometry)->Result<Self,Error>{
+        let end=reservations.end()?;
+        let region=geometry.region();
+        if region.end>reservations.device_blocks ||
+            (region.start<end && reservations.start<region.end){
+            return Err(Error::InvalidContext);
+        }
+        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry})
     }
     fn check_geometry<D:DataIo,A:MapAuthority>(&self,pool:&AuthenticatedSession<D,A>)->Result<(),Error>{
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
-        let end=map.start.checked_add(map.blocks).ok_or(Error::InvalidContext)?;
-        // Defense in depth: caller also excludes pool metadata, NV
-        // checkpoint ranges and authenticates actual backing device(s).
-        if map.start<self.reservations.end()? && self.reservations.start<end{
+        // Compare the independently provisioned data geometry on
+        // every access. Setup also excludes NV checkpoint regions and
+        // authenticates the real backing device and full geometry.
+        if map.start!=self.geometry.data_start() || map.blocks!=self.geometry.data_blocks(){
             return Err(Error::InvalidContext);
         }
         Ok(())
