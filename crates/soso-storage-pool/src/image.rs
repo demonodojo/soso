@@ -263,6 +263,24 @@ mod tests {
     }
 
     #[test]
+    fn provisioned_codec_exceeds_old_extent_and_byte_limits(){
+        let count=45_000u64;
+        let mut a=Allocator::new(8,count+1).unwrap();
+        a.create_volume(1,count*2).unwrap();
+        // Nonadjacent logical offsets keep separate extents.
+        for n in 0..count{a.allocate(1,n*2,1,1).unwrap();}
+        assert!(encode(&a,1).is_err());
+        let capacity=2*MAX_IMAGE_BYTES;
+        let bytes=encode_with_capacity(&a,1,capacity).unwrap();
+        assert!(bytes.len()>MAX_IMAGE_BYTES);
+        let (generation,restored)=decode_with_capacity(&bytes,8,count+1,capacity).unwrap();
+        assert_eq!(generation,1);
+        assert_eq!(restored.snapshot(),a.snapshot());
+        assert_eq!(restored.translate(1,2*(count-1)).unwrap(),Some(8+count-1));
+        assert!(matches!(decode_with_capacity(&bytes,8,count+1,bytes.len()-1),Err(ImageError::TooLarge)));
+    }
+
+    #[test]
     fn corrupt_truncated_oversize_and_wrong_geometry() {
         let image = encode(&sample(), 1).unwrap();
         for n in 0..image.len() {
