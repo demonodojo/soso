@@ -300,7 +300,7 @@ mod tests{
 
     #[test]
     fn encrypted_raw_relocation_preserves_root_and_recovers_location_nv_cut(){
-        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation,SelectedMount,retention::Retention}},
+        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,pooled::relocation::{Config,Relocation,SelectedMount,retention::{Retention,RestoreOutcome}}},
             block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
         use sosofs::layout::InodePermissions;
         struct RawRoot{request:GenesisRequest,pin:Option<RootPin>,fail:u8}
@@ -477,12 +477,19 @@ mod tests{
             let mut slots=BlockSlots::new(&mut ls).unwrap();
             let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
             let mut reloc=Relocation::new(j,config).unwrap();
+            let mut receipt_nv=Nv::new(Domain::OtaRestore,[18;32]);
+            let mut receipt_disk=MemBlockDevice::new(2);
+            let kernel=[19;32];
+            let authorized=retained.recorded_restore_commitment(config,advanced,kernel,[18;32]).unwrap();
             root.fail=cut;
             {
                 let mut slots=BlockSlots::new(&mut rs).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
                 let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
-                assert_eq!(retention.restore(&mut reloc,&mut pool,&mut root,&key,advanced,authorized).is_ok(),cut==0);
+                let mut receipt_slots=BlockSlots::new(&mut receipt_disk).unwrap();
+                let mut receipt=nv_checkpoint::Journal::new(&mut receipt_nv,&mut receipt_slots,Domain::OtaRestore,[18;32]).unwrap();
+                assert_eq!(retention.restore_recorded(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,advanced,kernel,authorized).is_ok(),cut==0);
             }
             root.fail=0;
             let current=root.current().unwrap();
@@ -506,6 +513,37 @@ mod tests{
                 let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
                 let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
                 assert_eq!(retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap(),retained);
+                let mut receipt_slots=BlockSlots::new(&mut receipt_disk).unwrap();
+                let mut receipt=nv_checkpoint::Journal::new(&mut receipt_nv,&mut receipt_slots,Domain::OtaRestore,[18;32]).unwrap();
+                let result=retention.recover_recorded(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,advanced,kernel,authorized).unwrap();
+                match result{
+                    RestoreOutcome::NotPublished(r)=>{
+                        assert_eq!(cut,1);assert_eq!(r.predecessor,current);
+                        assert_eq!(r.successor.generation,current.generation+1);
+                    },
+                    RestoreOutcome::Published(r)=>{
+                        assert_ne!(cut,1);assert_eq!(r.successor,current);
+                    },
+                }
+                // A receipt cannot authorize a different retained kernel
+                // or a repeated restore (even if root CAS did not occur).
+                assert!(retention.recover_recorded(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,advanced,[20;32],authorized).is_err());
+            }
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                let mut receipt_slots=BlockSlots::new(&mut receipt_disk).unwrap();
+                let mut receipt=nv_checkpoint::Journal::new(&mut receipt_nv,&mut receipt_slots,Domain::OtaRestore,[18;32]).unwrap();
+                assert!(retention.restore_recorded(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,advanced,kernel,authorized).is_err());
+                assert_eq!(root.current().unwrap(),current);
             }
             assert_eq!(source.data(),source_bytes.as_slice());
         }
