@@ -5,6 +5,8 @@
 use super::*;
 const MAGIC:&[u8;8]=b"SOSOOR01";
 const BYTES:usize=248;
+mod receipt;
+pub use receipt::{RestoreReceipt,RestoreOutcome};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct RetainedRoot{
@@ -280,7 +282,9 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             Ok(record)
         })();if result.is_err(){self.fenced=true;}result
     }
-    /// Experimental offline rootfs restore. Does not select a kernel,
+    /// Legacy experimental offline rootfs restore without a durable
+    /// receipt. For an OTA coordinator use restore_recorded instead.
+    /// Does not select a kernel,
     /// write EFI, reclaim retention or authorize production OTA. The
     /// caller must quiesce all consumers and hold all independent leases.
     pub fn restore<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
