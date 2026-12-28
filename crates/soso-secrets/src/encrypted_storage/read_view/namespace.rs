@@ -18,6 +18,7 @@ trait Catalog {
     fn searchable_directory(&mut self,path:&str)->Result<()>;
     fn stat(&mut self,path:&str)->Result<Stat>;
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>;
+    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>;
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>;
 }
 impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
@@ -27,6 +28,7 @@ impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn searchable_directory(&mut self,path:&str)->Result<()>{ReadView::searchable_directory(self,path)}
     fn stat(&mut self,path:&str)->Result<Stat>{ReadView::stat(self,path)}
     fn list(&mut self,path:&str,limit:usize)->Result<Vec<String>>{ReadView::list(self,path,limit)}
+    fn directory_entries(&mut self,path:&str,limit:usize)->Result<Vec<(String,bool)>>{ReadView::directory_entries(self,path,limit)}
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>{
         ReadView::read(self,path,offset,out)
     }
@@ -104,7 +106,7 @@ impl<'a> Namespace<'a>{
             return result;
         }
         self.check()?;
-        result
+        result.map_err(|e|if e==ViewError::Whiteout{ViewError::NotFound}else{e})
     }
 
     /// Admit a distinct independently verified volume at an existing
