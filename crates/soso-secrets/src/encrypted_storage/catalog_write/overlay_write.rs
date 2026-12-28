@@ -143,6 +143,30 @@ impl<D:BlockDevice> Storage<'_,D>{
         source:&str,destination:Option<&str>,replacement:Option<&[u8]>,mtime:u64,
         max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
     {
+        self.overlay_copy_up_edit(authority,key,lower,identity,upper_scope,source,destination,
+            replacement,None,mtime,max_slots,min_remaining_physical)
+    }
+
+    /// Copy a lower file and patch a byte range in the same upper CAS.
+    /// This initial path is deliberately bounded to 256 KiB for both
+    /// source and result; existing upper files use sparse block writes.
+    pub fn overlay_copy_up_at<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        source:&str,offset:u64,content:&[u8],mtime:u64,max_slots:u64,min_remaining_physical:u64)
+        ->Result<(u64,RootPin),Error>
+    {
+        if content.is_empty(){return Err(Error::InvalidContext);}
+        self.overlay_copy_up_edit(authority,key,lower,identity,upper_scope,source,None,
+            None,Some((offset,content)),mtime,max_slots,min_remaining_physical)
+    }
+
+    fn overlay_copy_up_edit<LD:BlockDevice,LA:RootAuthority>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        lower:&mut ReadView<'_,'_,'_,LD,LA>,identity:Identity<'_>,upper_scope:u64,
+        source:&str,destination:Option<&str>,replacement:Option<&[u8]>,patch:Option<(u64,&[u8])>,mtime:u64,
+        max_slots:u64,min_remaining_physical:u64)->Result<(u64,RootPin),Error>
+    {
         let result=(||{
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let graph=self.write_base(authority,key,max_slots)?;
@@ -158,7 +182,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 || stat.size>MAX_READ_BYTES as u64
                 || replacement.is_some_and(|b|b.len()>MAX_READ_BYTES)
             {return Err(Error::Authentication);}
-            if replacement.is_some() && !permissions::permits(identity,stat.permissions,Access::WRITE){
+            if (replacement.is_some() || patch.is_some()) && !permissions::permits(identity,stat.permissions,Access::WRITE){
                 return Err(Error::Authentication);
             }
             let target=destination.unwrap_or(source);
@@ -176,6 +200,15 @@ impl<D:BlockDevice> Storage<'_,D>{
             bytes.resize(stat.size as usize,0);
             if lower.read(source,0,&mut bytes[..]).map_err(map_view)?!=bytes.len(){
                 return Err(Error::Authentication);
+            }
+            if let Some((offset,patch_bytes))=patch{
+                let end=offset.checked_add(patch_bytes.len() as u64).ok_or(Error::InvalidContext)?;
+                if end>MAX_READ_BYTES as u64{return Err(Error::InvalidContext);}
+                let len=bytes.len().max(end as usize);
+                let extra=len-bytes.len();
+                bytes.try_reserve_exact(extra).map_err(|_|Error::InvalidContext)?;
+                bytes.resize(len,0);
+                bytes[offset as usize..end as usize].copy_from_slice(patch_bytes);
             }
             let data=replacement.unwrap_or(&bytes[..]);
             let ino=next;
