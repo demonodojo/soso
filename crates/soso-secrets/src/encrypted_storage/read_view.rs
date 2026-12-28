@@ -147,6 +147,20 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         Ok(())
     }
 
+    // Only the offline overlay writer may consume an independent
+    // lower view. No nested mounts, changed identity or same-volume
+    // aliases. The caller must retain both exclusive volume leases.
+    pub(super) fn check_overlay_source(&mut self,id:Identity<'_>,upper:RootPin)->Result<()>{
+        self.check()?;
+        let pin=self.storage.active_pin;
+        if !self.mounts.is_empty() || pin.device==upper.device || pin.binding==upper.binding
+            || self.identity.uid!=id.uid || self.identity.gid!=id.gid
+            || !self.identity.groups.iter().all(|g|id.groups.contains(g))
+            || !id.groups.iter().all(|g|self.identity.groups.contains(g))
+        {return Err(ViewError::Denied);}
+        Ok(())
+    }
+
     fn check(&mut self)->Result<()>{
         if let Err(e)=self.storage.check_catalog(self.authority,&self.graph,self.key){
             self.storage.fenced=true;
