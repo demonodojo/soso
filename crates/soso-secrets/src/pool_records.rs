@@ -171,3 +171,204 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         result
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{capacity::{Pool,PoolLedger,Registry,Reservation},
+        quota_registry::PoolQuota,nv_checkpoint::BlockSlots,nv_pool::Authority,block::Layout};
+    use block_dev::{Block,BlockDevice,BlockError,MemBlockDevice};
+    use sosofs::{FsError,permissions::SharedVolumeLimits,
+        shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry,
+            journal::{PolicyAnchor,authority::{SignedAnchor,HYBRID_SIGNATURE_BYTES,
+                nv_extend::NvDigest as WireNv}}}};
+    use soso_storage_pool::{Allocator,Policy,commit::{self,NewBlock},
+        device::{Geometry,Adapter}};
+    const MAP:[u8;32]=[1;32];
+    const POOL:[u8;32]=[2;32];
+    const CAP:[u8;32]=[3;32];
+    const QUOTA:[u8;32]=[4;32];
+    const INITIAL:[u8;32]=[5;32];
+    const ID:[u8;16]=[6;16];
+    struct Nv{domain:Domain,binding:[u8;32],value:[u8;32],fail:u8}
+    impl Nv{
+        fn new(domain:Domain,binding:[u8;32])->Self{Self{domain,binding,value:INITIAL,fail:0}}
+    }
+    impl WireNv for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],FsError>{
+            if old!=self.value || self.fail==1{return Err(FsError::Io);}
+            let mut input=[0;64];
+            input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);
+            self.value=digest(&input);
+            if self.fail==2{return Err(FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
+    }
+    struct Borrowed<'a>(&'a mut MemBlockDevice);
+    impl BlockDevice for Borrowed<'_>{
+        fn block_count(&self)->u64{self.0.block_count()}
+        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.0.read_block(b,out)}
+        fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{self.0.write_block(b,data)}
+        fn flush(&mut self)->Result<(),BlockError>{self.0.flush()}
+        fn invalidate_block(&mut self,b:u64){self.0.invalidate_block(b)}
+        fn invalidate_all(&mut self){self.0.invalidate_all()}
+        fn last_read_cached(&self)->bool{self.0.last_read_cached()}
+    }
+    fn geometry()->Geometry{Geometry::with_payload_blocks(0,128,512,1).unwrap()}
+    fn reservations()->Pool{Pool{identity:[7;32],device_blocks:512,start:128,blocks:384}}
+    fn entry(id:u8)->Reservation{
+        Reservation{device:[id;16],binding:[id;32],key_epoch:1,layout:Layout::Pairs,
+            start:128+u64::from(id-1)*6,blocks:6,floor:0}
+    }
+    fn policy(rev:u64,n:usize)->SharedVolumePolicy{
+        SharedVolumePolicy::new(ID,rev,(2..2+n as u64).map(|ino|
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:rev,data_blocks:1,metadata_items:8}}).collect()).unwrap()
+    }
+    // A mock signature oracle tests transitions, not cryptographic security.
+    fn verify(record:&[u8],sig:&[u8])->bool{
+        sig.len()==HYBRID_SIGNATURE_BYTES && sig[..32]==digest(record) &&
+            sig[32..].iter().all(|&b|b==0)
+    }
+    fn signed(p:&SharedVolumePolicy)->SignedAnchor{
+        let record=PolicyAnchor{volume_id:ID,revision:p.revision(),
+            slot:((p.revision()-1)&1) as u8,digest:digest(&p.encode().unwrap())}.encode().unwrap();
+        let mut signature=alloc::vec![0;HYBRID_SIGNATURE_BYTES];
+        signature[..32].copy_from_slice(&digest(&record));
+        SignedAnchor::new(record,signature).unwrap()
+    }
+    fn initialize_pool(disk:&mut MemBlockDevice,nv:&mut Nv,slots:&mut MemBlockDevice){
+        let g=geometry();
+        let mut adapter=Adapter::new(Borrowed(disk),g).unwrap();
+        let mut a=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
+        a.create_volume(1,100).unwrap();
+        a.set_policy(1,Policy{limit:100,guarantee:16}).unwrap();
+        adapter.initialize_empty(&a).unwrap();
+        let mut slots=BlockSlots::new(slots).unwrap();
+        let journal=nv_checkpoint::Journal::new(nv,&mut slots,Domain::PoolMap,MAP).unwrap();
+        let mut authority=Authority::new(journal,POOL).unwrap();
+        let pin=commit::authenticated::initial_pin(&authority,POOL,&a,g.payload_capacity()).unwrap();
+        authority.initialize(INITIAL,digest(&pin.encode().unwrap()),pin).unwrap();
+        let mut session=AuthenticatedSession::open(adapter,authority,POOL,g.data_start(),g.data_blocks()).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        session.apply(pin,a,&[NewBlock{volume:1,logical:0,data:&[0xa6;BLOCK_SIZE]}]).unwrap();
+    }
+    fn owner_count(snapshot:&soso_storage_pool::Snapshot,owner:[u8;32])->usize{
+        snapshot.volumes.iter().filter(|v|v.registry.is_some_and(|t|t.owner==owner)).count()
+    }
+    fn locator(snapshot:&soso_storage_pool::Snapshot,owner:[u8;32])->RegistryAllocation{
+        let v=snapshot.volumes.iter().find(|v|v.registry.is_some_and(|t|t.owner==owner)).unwrap();
+        RegistryAllocation{pool:POOL,owner,birth:v.registry.unwrap().birth,volume:v.id,blocks:v.capacity}
+    }
+
+    #[test]
+    fn pooled_registries_recover_across_both_nv_domains_and_reclaim_only_owner(){
+        // cut 1/2: pool map extend before/after; cut 3/4: quota extend
+        // before/after; 0: both succeed. No reclaim before recovery.
+        for cut in 0..=4{
+            let mut disk=MemBlockDevice::new(512);
+            disk.data_mut().fill(0xa5);
+            // Adapter initialization requires the exact marker pair blank.
+            disk.data_mut()[..4*BLOCK_SIZE].fill(0);
+            let mut map=Nv::new(Domain::PoolMap,MAP);
+            let mut cap=Nv::new(Domain::Capacity,CAP);
+            let mut quota=Nv::new(Domain::Quota,QUOTA);
+            let mut map_slots=MemBlockDevice::new(2);
+            let mut cap_slots=MemBlockDevice::new(2);
+            let mut quota_slots=MemBlockDevice::new(2);
+            initialize_pool(&mut disk,&mut map,&mut map_slots);
+            let old_quota;
+            let old_cap;
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut c=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations()).unwrap();
+                let r=Registry::new(reservations(),(1..=45).map(entry).collect()).unwrap();
+                let auth=ledger.prepare_initial(&r).unwrap();
+                ledger.initialize(&mut pool,INITIAL,auth,&r).unwrap();
+                // 45 -> 46 entries crosses one physical page.
+                assert_eq!(ledger.register(&mut pool,1,entry(46)).unwrap().revision(),2);
+                assert_eq!(ledger.reclaim(&mut pool).unwrap(),1);
+                old_cap=locator(&pool.snapshot().unwrap(),CAP);
+                assert_eq!(old_cap.blocks,2);
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let p=policy(1,101);let sig=signed(&p);
+                let auth=ledger.prepare_initial(&sig,&p).unwrap();
+                ledger.initialize(&mut pool,INITIAL,auth,&sig,&p).unwrap();
+                old_quota=locator(&pool.snapshot().unwrap(),QUOTA);
+                assert_eq!(old_quota.blocks,1);
+            }
+            if cut<=2{map.fail=cut;}else{quota.fail=cut-2;}
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let p=policy(2,102);
+                let result=ledger.publish(&mut pool,1,&signed(&p),&p,|_|Ok(()));
+                assert_eq!(result.is_ok(),cut==0,"cut={cut}");
+                if cut!=0{assert!(ledger.reclaim(&mut pool).is_err());}
+            }
+            map.fail=0;quota.fail=0;
+            {
+                let mut m=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut m,Domain::PoolMap,MAP).unwrap();
+                let a=Authority::new(j,POOL).unwrap();
+                let g=geometry();
+                let mut pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
+                    a,POOL,g.data_start(),g.data_blocks()).unwrap();
+                let mut q=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota,&mut q,Domain::Quota,QUOTA).unwrap();
+                let mut ledger=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let committed=matches!(cut,0|4);
+                assert_eq!(ledger.recover(&mut pool).unwrap(),
+                    if committed{(2,policy(2,102))}else{(1,policy(1,101))});
+                let snapshot=pool.snapshot().unwrap();
+                assert_eq!(owner_count(&snapshot,QUOTA),if cut==1{1}else{2});
+                assert_eq!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).unwrap(),
+                    policy(1,101).encode().unwrap());
+                let reclaimed=ledger.reclaim(&mut pool).unwrap();
+                assert_eq!(reclaimed,if cut==1{0}else if committed{1}else{2});
+                let snapshot=pool.snapshot().unwrap();
+                assert_eq!(owner_count(&snapshot,QUOTA),1);
+                assert_eq!(locator(&snapshot,CAP),old_cap);
+                assert_eq!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).is_err(),committed);
+                let mut out=[0;BLOCK_SIZE];
+                pool.read(1,0,&mut out).unwrap();assert_eq!(out,[0xa6;BLOCK_SIZE]);
+                let p=policy(if committed{3}else{2},103);
+                ledger.publish(&mut pool,p.revision()-1,&signed(&p),&p,|_|Ok(())).unwrap();
+                ledger.reclaim(&mut pool).unwrap();
+                let live=locator(&pool.snapshot().unwrap(),QUOTA);
+                assert_ne!(live.birth,old_quota.birth);
+                assert!(pool.read_registry(old_quota,policy(1,101).encode().unwrap().len()).is_err());
+                // Both domains still independently recover their selected
+                // record after unrelated allocation/reclamation commits.
+                let mut c=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut c,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new(j,POOL,reservations()).unwrap();
+                assert_eq!(ledger.grant(&mut pool,[46;16]).unwrap().revision(),2);
+            }
+            assert!(disk.data()[128*BLOCK_SIZE..].iter().all(|b|*b==0xa5));
+        }
+    }
+}
