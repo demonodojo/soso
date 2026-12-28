@@ -3,6 +3,7 @@
 //! to the NV receipt, and gates recovery on an exact authenticated root.
 //! No EFI writes, firmware selection, live mount or production caller.
 use super::*;
+pub mod coordinator;
 use soso_update_core::{txn::{TxnId,TxnState,bootrec::{BoundBootRecord,Decision},
     journal::{Journal as A2Journal,Contenido,Medidor},kernel_pair::{self,Phase}},sha256};
 
