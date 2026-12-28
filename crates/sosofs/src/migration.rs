@@ -833,6 +833,13 @@ impl<D: BlockDevice> RestrictedV12<D> {
         Ok(Self(fs, crate::permissions::DescriptorTable::new()))
     }
 
+    /// Trusted mount administrator: optional budgets for the live
+    /// descriptor and namespace registries. Lowering a budget does
+    /// not revoke live leases; new admission waits for room.
+    pub fn set_registry_limits(&mut self,limits:crate::permissions::RegistryLimits){
+        self.1.set_limits(limits);
+    }
+
     /// Experimental policy-aware mount. The trusted caller must load an
     /// authenticated external registry and independently verify the real
     /// device identity and policy revision. No writable view is returned
@@ -3398,8 +3405,9 @@ mod tests {
         fs.descriptor(owner, fd, user).unwrap().append(b"persist", 124).unwrap();
         assert_eq!(fs.descriptor(owner, fd, user).unwrap().read_at(0, &mut [0; 7]), Err(AuthorizationError::Denied));
         fs.close_descriptor(owner, fd, user).unwrap();
+        fs.set_registry_limits(crate::permissions::RegistryLimits{descriptors:Some(320),namespaces:None});
         let mut ids = alloc::vec::Vec::new();
-        for _ in 0..256 {
+        for _ in 0..320 {
             ids.push(fs.open_descriptor(owner, user, "/created", FileAccess::Read).unwrap());
         }
         assert_eq!(fs.create_exclusive_descriptor(owner, user, "/no-slot", 0o666, 0o077, 0),
@@ -6663,7 +6671,8 @@ mod tests {
         assert!(matches!(fs.descriptor(owner, read, identity), Err(AuthorizationError::Denied)));
         let live = fs.open_descriptor(reused, identity, "/alias", FileAccess::Read).unwrap();
         assert!(live > fresh);
-        for _ in 1..256 {
+        fs.set_registry_limits(crate::permissions::RegistryLimits{descriptors:Some(600),namespaces:None});
+        for _ in 1..600 {
             fs.duplicate_descriptor(reused, live, identity, FileAccess::Read).unwrap();
         }
         assert_eq!(fs.duplicate_descriptor(reused, live, identity, FileAccess::Read),
