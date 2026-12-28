@@ -421,6 +421,33 @@ mod tests {
     }
 
     #[test]
+    fn quota_relocation_preserves_policy_and_selects_only_authorized_successor(){
+        use block_dev::MemBlockDevice;
+        let initial=policy(1);
+        let bytes=initial.encode().unwrap();
+        let mut authority=AnchorOnly(PolicyAnchor{volume_id:ID,revision:1,slot:0,digest:sha256(&bytes)});
+        let mut source=MemBlockDevice::new(JOURNAL_BLOCKS);
+        source.data_mut()[..bytes.len()].copy_from_slice(&bytes);
+        let original=source.clone();
+        let mut larger=MemBlockDevice::new(journal_blocks_for_entries(600).unwrap());
+        {
+            let mut store=BlockPolicyJournal::new(&mut source,&mut authority).unwrap();
+            let planned=store.prepare_relocation(ID,1,larger.block_count()).unwrap();
+            let before=larger.clone();
+            let mut wrong=planned;wrong.digest[0]^=1;
+            assert_eq!(store.relocate(&mut larger,ID,1,wrong),Err(FsError::Corrupt));
+            assert_eq!(larger.data(),before.data());
+            assert_eq!(store.relocate(&mut larger,ID,1,planned).unwrap(),planned);
+            assert!(recover(&mut store,ID).is_err());
+        }
+        assert_eq!(source.data(),original.data());
+        let mut store=BlockPolicyJournal::new(&mut larger,&mut authority).unwrap();
+        let (anchor,actual)=recover(&mut store,ID).unwrap();
+        assert_eq!(anchor.revision,2);
+        assert_eq!(actual.entries(),initial.entries());
+    }
+
+    #[test]
     fn journal_cut_recovers_only_the_authorized_revision() {
         for cut in [Cut::TornWrite,Cut::BeforeFlush,Cut::AfterFlush,Cut::BeforeAnchor,
                     Cut::AfterAnchor,Cut::BadReadback] {
