@@ -381,18 +381,11 @@ impl<D:BlockDevice> Storage<'_,D>{
         let packed=self.geometry.layout()==Layout::Packed;
         let mut pending=Vec::new();let mut pending_group=None;
         if packed{
-            pending.try_reserve_exact(data_count.min(RECORDS_PER_GROUP as usize))
+            pending.try_reserve_exact(plan.slots.len().min(RECORDS_PER_GROUP as usize))
                 .map_err(|_|Error::InvalidContext)?;
         }
         for (index,update) in updates.iter().enumerate(){
             let slot=plan.slots[index];
-            if packed{
-                let group=self.geometry.group(slot)?;
-                if pending_group!=Some(group){
-                    self.flush_packed_payloads(&mut pending)?;
-                    pending_group=Some(group);
-                }
-            }
             let plain=match &update.input{
                 DataInput::Bytes(chunk)=>{
                     let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
@@ -418,22 +411,21 @@ impl<D:BlockDevice> Storage<'_,D>{
             let logical=update.key.offset/BLOCK_SIZE as u64;
             let context=BlockContext{device:old.device,key_epoch:old.key_epoch,
                 generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data};
-            let record=if packed{
-                self.stage_inner(authority,graph,key,context,&plain,Some(&mut pending))?
-            }else{self.stage(authority,graph,key,context,&plain)?};
+            let record=self.stage_streamed(authority,graph,key,context,&plain,
+                &mut pending,&mut pending_group)?;
             let index=items.binary_search_by_key(&update.key,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
             items[index].value=Value::Extent(encrypted_catalog::DataRef{
                 slot:record.physical,generation:record.generation,digest:record.digest});
         }
-        if packed{self.flush_packed_payloads(&mut pending)?;}
         let mut slots=tree_slots.iter().copied();
         let (tree,actual_retained)=self.build_catalog_tree(graph,key,&items,next_inode,
-            |storage,logical,plain|storage.stage(authority,graph,key,BlockContext{
+            |storage,logical,plain|storage.stage_streamed(authority,graph,key,BlockContext{
                 device:old.device,key_epoch:old.key_epoch,generation,
                 physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,
-                kind:block::Kind::Tree},plain),&forbidden_groups)?;
+                kind:block::Kind::Tree},plain,&mut pending,&mut pending_group),&forbidden_groups)?;
         if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
-        let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan)?;
+        let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan,&mut pending,&mut pending_group)?;
+        if packed{self.flush_packed_payloads(&mut pending)?;}
         {
             let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
             source(None,&mut scratch)?;

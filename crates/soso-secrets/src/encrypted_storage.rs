@@ -440,6 +440,22 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         })();if result.is_err(){self.fenced=true;}result
     }
 
+    // One bounded ciphertext group is shared by data, tree and bitmap
+    // emission. Immutable retained nodes never enter this queue.
+    fn stage_streamed(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,context:BlockContext,plain:&[u8;block::PLAINTEXT_BYTES],
+        pending:&mut Vec<(u64,Block)>,pending_group:&mut Option<u64>)->Result<RecordRef,Error>{
+        if self.geometry.layout()!=Layout::Packed{
+            return self.stage(authority,graph,key,context,plain);
+        }
+        let group=self.geometry.group(context.physical)?;
+        if *pending_group!=Some(group){
+            self.flush_packed_payloads(pending)?;
+            *pending_group=Some(group);
+        }
+        self.stage_inner(authority,graph,key,context,plain,Some(pending))
+    }
+
     /// Reconstruct authenticated ownership before using this adapter as
     /// an allocator. This first format has no retained snapshots; only
     /// the independently current root owns records.
