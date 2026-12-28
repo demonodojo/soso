@@ -11,14 +11,9 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-pub const SECTOR: usize = 512;
+mod nuevo;
 
-/// Last cluster that made `sanear` fail with `CadenaRota`. Diagnostic only.
-pub static SANEAR_LAST_CLUSTER: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-pub static SANEAR_LAST_DIR: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-pub static mut SANEAR_LAST_NAME: [u8; 11] = [0; 11];
+pub const SECTOR: usize = 512;
 const ENTRADA: usize = 32;
 /// Marca de entrada de directorio borrada.
 const BORRADA: u8 = 0xE5;
@@ -169,7 +164,6 @@ impl Params {
 
     pub fn cluster_to_lba(&self, cluster: u32) -> Result<u64, FatError> {
         if cluster < 2 {
-            SANEAR_LAST_CLUSTER.store(cluster, core::sync::atomic::Ordering::Relaxed);
             return Err(FatError::CadenaRota);
         }
         Ok(self.data_start() + (cluster - 2) as u64 * self.sectors_per_cluster as u64)
@@ -682,10 +676,7 @@ impl<S: Sectores> Volumen<S> {
                     (self.p.reserved_sectors as u64 + self.p.num_fats as u64 * self.p.sectors_per_fat as u64,
                         (self.p.root_entry_count as u64 * ENTRADA as u64).div_ceil(SECTOR as u64))
                 } else {
-                    match self.p.cluster_to_lba(cluster) {
-                        Ok(l) => (l, self.p.sectors_per_cluster as u64),
-                        Err(_) => break 'dir,
-                    }
+                    (self.p.cluster_to_lba(cluster)?, self.p.sectors_per_cluster as u64)
                 };
                 for s in 0..sectores {
                     let mut sec = [0u8; SECTOR];
@@ -697,15 +688,6 @@ impl<S: Sectores> Volumen<S> {
                             | u16::from_le_bytes([ent[26], ent[27]]) as u32;
                         let es_dir = ent[11] & 0x10 != 0;
                         if c == 0 && !es_dir { continue; }
-                        // Ignore directory entries that point outside the data
-                        // region: a classic ESP may carry stale or corrupt
-                        // entries. They do not own any cluster.
-                        if c < 2 || c > self.p.ultimo_cluster() {
-                            continue;
-                        }
-                        SANEAR_LAST_CLUSTER.store(c, core::sync::atomic::Ordering::Relaxed);
-                        SANEAR_LAST_DIR.store(cluster, core::sync::atomic::Ordering::Relaxed);
-                        unsafe { SANEAR_LAST_NAME.copy_from_slice(&ent[0..11]); }
                         self.marcar_usados(c, mapa)?;
                         if es_dir {
                             *dirs.get_mut(nd).ok_or(FatError::NoSoportado)? = c;
@@ -717,7 +699,6 @@ impl<S: Sectores> Volumen<S> {
                 // `marcar_usados` ya recorrió la cadena: acaba bien.
                 let sig = self.leer_fat(cluster)?;
                 if self.p.fin_de_cadena(sig) { break; }
-                if sig < 2 || sig > self.p.ultimo_cluster() { break; }
                 cluster = sig;
             }
             i += 1;
@@ -757,13 +738,11 @@ impl<S: Sectores> Volumen<S> {
     }
 
     fn marcar_usados(&mut self, inicio: u32, mapa: &mut [u8]) -> Result<(), FatError> {
-        if inicio < 2 || inicio > self.p.ultimo_cluster() { return Ok(()); }
         let mut cache = FatCache::vacia();
         let mut c = inicio;
         loop {
             // Fuera de rango, o ya de otro (o de un ciclo).
             if c < 2 || c > self.p.ultimo_cluster() || mapa[c as usize / 8] & (1 << (c % 8)) != 0 {
-                SANEAR_LAST_CLUSTER.store(c, core::sync::atomic::Ordering::Relaxed);
                 return Err(FatError::CadenaRota);
             }
             mapa[c as usize / 8] |= 1 << (c % 8);

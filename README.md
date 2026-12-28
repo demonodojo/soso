@@ -49,7 +49,7 @@ See [the roadmap](docs/PLAN-SOSOFS-V12-ROG.md) and
 | **Voice** | **soso-voz** / **voz** — Whisper ASR via Intel HDA or a WAV; push-to-talk (F4) |
 | **Desktop** | **soso-wm** + **soso-comp** — native Sal window manager, tiled/floating windows, tabbed terminals, file manager, themes and optional GPU composition |
 | **Web** | **soso-web** — HTTPS fetch, HTML→text or framebuffer GUI (no JavaScript) |
-| **Install** | **soso-install** — clone the live USB to NVMe from soso |
+| **Install** | **soso-install** — install a SosoFS v12 system on NVMe from the live USB, keeping models and WiFi |
 | **Disk** | **soso-resize** — grow sosofs by taking free space from the end of the models partition |
 | **Updates** | **soso-update** — GitHub Releases: kernel with verifiable rollback; rootfs file-by-file, retryable, no automatic rollback of old binaries |
 | **Network** | DHCP, SSH-2 (4 sessions), virtio-net / e1000e / Realtek r8169, Intel AX211/AX200 driver |
@@ -185,7 +185,7 @@ e1000e under QEMU slirp — not for WiFi and not for rtl8169. Port forwards:
 - [x] **soso-voz** — Whisper ASR daemon (`vozd` on `127.0.0.1:7421`); transcription is inserted into the line and never run by itself
 - [x] **soso-web** — HTTPS client, HTML reflow or framebuffer GUI (fontdue + DejaVu)
 - [x] **soso-hf** — download and atomically import GGUF models from Hugging Face inside soso
-- [x] **soso-install** / **soso-resize** — live→NVMe installer (GPT relayout, UEFI boot entry via the shim); grow the root filesystem on a GPT disk
+- [x] **soso-install** / **soso-resize** — live→NVMe installer (v12 root written file by file, keeps models and WiFi, UEFI boot entry via the shim); grow the root filesystem on a GPT disk
 - [x] **soso-update** — kernel slot with `SOSOKRN.MET` recovery; rootfs pack applied per file with progress in `/etc/actualiza.estado`
 - [x] **SIMD** — userspace AVX2+FMA; the kernel saves x87/XMM/YMM with `xsave64`
 
@@ -353,7 +353,7 @@ Details: [`docs/L6-native-autonomy.md`](docs/L6-native-autonomy.md),
 | `cargo xtask check` | Pre-commit: host tests, builds, iwl/GSP/ath11k hostchecks, hw-matrix parser |
 | `cargo xtask hw-matrix show` | Hardware validation matrix |
 | `cargo xtask sosolog [--drv]` | Read `SOSOLOG.TXT` / `SOSODRV.TXT` from the live ESP |
-| `cargo xtask install-disk /dev/nvmeXn1 --yes` | Dual-boot: write the live image and a GRUB entry |
+| `cargo xtask install-disk /dev/nvmeXn1 --yes` | Classic (v11) profiles only: write the live image and a GRUB entry. Normal installs use `soso-install` from the live |
 | `cargo xtask lx-build [port\|all]` | Build `liblxdde.a` (spike, testdrv, e1000e, nouveau, iwlwifi, ath11k) |
 | `cargo xtask bench-llm` | Decode tok/s under configurable SMP |
 | `cargo xtask test-distributed-llm` | Two-QEMU distributed LLM smoke test |

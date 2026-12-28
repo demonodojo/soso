@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod glob;
 pub mod linea;
+pub mod permisos;
 pub mod senal;
 pub mod sys;
 pub mod thread;

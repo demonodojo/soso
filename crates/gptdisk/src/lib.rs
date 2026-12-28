@@ -497,6 +497,64 @@ pub fn relayout(hdr: &mut Header, entries: &mut [u8], disk_sectors: u64) -> Resu
     })
 }
 
+/// Bytes del array de entradas de una tabla nueva: 128 entradas de 128 bytes.
+pub const NEW_ENTRIES_BYTES: usize = 128 * 128;
+
+/// Una partición de una tabla nueva.
+pub struct NewPart<'a> {
+    pub kind: Guid,
+    pub unique: Guid,
+    pub first: u64,
+    pub last: u64,
+    pub name: &'a str,
+}
+
+/// GPT desde cero para un disco de `disk_sectors`. `entries` se vacía antes de
+/// rellenarlo; una partición `None` deja su índice libre.
+pub fn new_table(
+    disk_sectors: u64,
+    disk_guid: Guid,
+    parts: &[Option<NewPart>],
+    entries: &mut [u8],
+) -> Result<(Header, Plan), Error> {
+    if entries.len() < NEW_ENTRIES_BYTES || parts.len() > 128 {
+        return Err(Error::ShortEntries);
+    }
+    let mut hdr = Header {
+        revision: 0x0001_0000,
+        header_size: MIN_HEADER_SIZE,
+        my_lba: 1,
+        alternate_lba: 0,
+        first_usable: 0,
+        last_usable: 0,
+        disk_guid,
+        entries_lba: 2,
+        num_entries: 128,
+        entry_size: 128,
+    };
+    entries.fill(0);
+    for (e, part) in entries.chunks_exact_mut(128).zip(parts) {
+        let Some(p) = part else { continue };
+        e[..16].copy_from_slice(&p.kind.0);
+        e[16..32].copy_from_slice(&p.unique.0);
+        wr64(e, 32, p.first);
+        wr64(e, 40, p.last);
+        for (i, c) in p.name.encode_utf16().take(36).enumerate() {
+            e[56 + i * 2..58 + i * 2].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+    // `relayout` coloca las tablas, pero estira la última partición: aquí cada
+    // una mide lo que se ha pedido.
+    let last = last_used(entries, &hdr).and_then(|i| entry(entries, &hdr, i).map(|e| (i, entry_last_lba(e))));
+    let plan = relayout(&mut hdr, entries, disk_sectors)?;
+    if let Some((i, lba)) = last
+        && let Some(e) = entry_mut(entries, &hdr, i)
+    {
+        set_entry_last_lba(e, lba);
+    }
+    Ok((hdr, plan))
+}
+
 /// Sector de la cabecera primaria.
 pub fn render_primary(hdr: &Header, entries: &[u8], plan: &Plan) -> [u8; SECTOR] {
     let mut h = *hdr;
@@ -545,8 +603,8 @@ pub fn protective_mbr_fix(mbr: &mut [u8; SECTOR], disk_sectors: u64) {
 
 // ---------------------------------------------------------------- Tipos
 
-const T_ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const T_LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+pub const T_ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+pub const T_LINUX: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 const T_SWAP: &str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F";
 const T_LVM: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
 const T_RAID: &str = "A19D880F-05FC-4D3B-A006-743F0F84911E";

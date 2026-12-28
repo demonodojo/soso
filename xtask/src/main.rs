@@ -358,6 +358,12 @@ fn main() {
         "test-install" => {
             test_install::run(false);
         }
+        "test-installer" => {
+            if let Err(e) = test_install::conversion::installer::run() {
+                eprintln!("test-installer: {e}");
+                exit(1);
+            }
+        }
         "test-conversion" => {
             // For iterating on the last installed disk; test-install runs it too.
             // `servicios`: only microphone, models and power, a quarter of the time.
@@ -530,7 +536,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-conversion | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-installer | test-conversion | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }
@@ -1154,6 +1160,7 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     for (bin, var) in [("soso-update", "SOSO_CAPA_SOSO_UPDATE_SHA256"),
         ("soso-llm", "SOSO_CAPA_SOSO_LLM_SHA256"), ("soso-comp", "SOSO_CAPA_SOSO_COMP_SHA256"),
         ("soso-voz", "SOSO_CAPA_SOSO_VOZ_SHA256"), ("soso-hf", "SOSO_CAPA_SOSO_HF_SHA256"),
+        ("soso-install", "SOSO_CAPA_SOSO_INSTALL_SHA256"), ("sosh", "SOSO_CAPA_SOSH_SHA256"),
         ("halt", "SOSO_CAPA_HALT_SHA256"), ("reboot", "SOSO_CAPA_REBOOT_SHA256")] {
         match std::fs::read(root.join("rootfs/bin").join(bin)) {
             Ok(bytes) => { cmd.env(var, soso_update_core::hex_sha256(&bytes)); }
@@ -1707,6 +1714,70 @@ pub(crate) fn mkfs_rootfs(force: bool) -> PathBuf {
     mkfs_rootfs_with_profile(force, &drivers::profile_from_env_or_args(), RootfsImgMode::Workspace)
 }
 
+/// Deja `rootfs/` como va a la imagen: firmware del perfil y fixtures.
+pub(crate) fn preparar_arbol_rootfs(root: &Path, profile: &drivers::DriverProfile) {
+    if profile.kernel_features.iter().any(|f| f == "drv-gpu-nvidia" || f == "drv-all") {
+        pack_nvidia_firmware(root);
+    }
+    if profile.lxdde_ports.iter().any(|p| p == "ath11k") {
+        pack_ath11k_firmware(root);
+    }
+    drivers::filter_rootfs_firmware(&root.join("rootfs"), profile);
+    sembrar_fixtures_cli(root);
+}
+
+/// Raíz SosoFS v12 de un live, para una partición de `bytes`.
+///
+/// Un volumen v12 no crece al montarse, así que nace con el tamaño de su
+/// partición. El fichero se corta en el último bloque ocupado: lo de detrás
+/// está libre y grabarlo sólo sería tiempo.
+pub(crate) fn mkfs_live_root_v12(profile: &drivers::DriverProfile, bytes: u64) -> PathBuf {
+    let root = project_root();
+    let _as_user = as_user::as_invoking_user_for_build(&root);
+    preparar_arbol_rootfs(&root, profile);
+    let capa = capa_paquetes_prueba(&root);
+    let catalogo = pkg_pack::capa_catalogo(&root);
+    let path = root.join("target/soso-live-root.img");
+    // `mkfs-soso --v12` no pisa nada que exista.
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("mkfs: no pude sustituir {}: {e}", path.display());
+            exit(1);
+        }
+        _ => {}
+    }
+    let mut cmd = Command::new("cargo");
+    as_user::apply_invoking_user(&mut cmd);
+    let status = cmd
+        .current_dir(&root)
+        .args(["run", "-q", "--release", "-p", "mkfs-soso", "--", "--v12"])
+        .args(catalogo.is_dir().then(|| format!("--capa=share/paquetes={}", catalogo.display())))
+        .args(capa.is_dir().then(|| format!("--capa=share/paquetes-prueba={}", capa.display())))
+        .arg(root.join("rootfs"))
+        .arg(&path)
+        .arg((bytes / (1024 * 1024)).to_string())
+        .arg(client_pubkey())
+        .status()
+        .expect("no se pudo ejecutar mkfs-soso");
+    if !status.success() {
+        exit(status.code().unwrap_or(1));
+    }
+    let cortar = || -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).map_err(|e| e.to_string())?;
+        let usados = sosofs::uso::bloques_en_uso(|b, buf| {
+            f.read_exact_at(buf, b * block_dev::BLOCK_SIZE as u64).is_ok()
+        })
+        .ok_or("superbloques ilegibles")?;
+        f.set_len(usados * block_dev::BLOCK_SIZE as u64).map_err(|e| e.to_string())
+    };
+    if let Err(e) = cortar() {
+        eprintln!("mkfs: {}: {e}", path.display());
+        exit(1);
+    }
+    path
+}
+
 pub(crate) fn mkfs_rootfs_with_profile(
     force: bool,
     profile: &drivers::DriverProfile,
@@ -1714,16 +1785,7 @@ pub(crate) fn mkfs_rootfs_with_profile(
 ) -> PathBuf {
     let root = project_root();
     let _as_user = as_user::as_invoking_user_for_build(&root);
-    if profile.kernel_features.iter().any(|f| f == "drv-gpu-nvidia")
-        || profile.kernel_features.iter().any(|f| f == "drv-all")
-    {
-        pack_nvidia_firmware(&root);
-    }
-    if profile.lxdde_ports.iter().any(|p| p == "ath11k") {
-        pack_ath11k_firmware(&root);
-    }
-    drivers::filter_rootfs_firmware(&root.join("rootfs"), profile);
-    sembrar_fixtures_cli(&root);
+    preparar_arbol_rootfs(&root, profile);
     let path = root.join("target/soso-data.img");
     let capa = capa_paquetes_prueba(&root);
     let catalogo = pkg_pack::capa_catalogo(&root);

@@ -257,7 +257,7 @@ fn write_full(usb: &Path) {
     install_disk::release_removable(usb);
 }
 
-fn prepare_incremental(_usb: &Path, parts: &[FlashPart]) {
+fn prepare_incremental(usb: &Path, parts: &[FlashPart]) {
     // La GPT de /dev/sdX no se lee aquí: sin root `sgdisk -v` falla y parece
     // un stick vacío. La comprobación va en write_incremental, ya elevado.
     let profile = package_live::live_driver_profile();
@@ -272,8 +272,36 @@ fn prepare_incremental(_usb: &Path, parts: &[FlashPart]) {
     if want_rootfs {
         println!("flash-usb-live: empaquetando rootfs…");
         super::build_user();
-        let _ = super::mkfs_rootfs_with_profile(true, &profile, super::RootfsImgMode::PackOnly);
+        if package_live::live_root_is_v12(&profile) {
+            // Un volumen v12 nace con el tamaño de su partición, y ése sí se
+            // puede leer sin root.
+            let Some(bytes) = sysfs_partition_bytes(usb, 2) else {
+                eprintln!("flash-usb-live: no pude leer el tamaño de la partición 2 de {}", usb.display());
+                exit(1);
+            };
+            let hace_falta = super::rootfs_pack_mib(&super::project_root()) * 1024 * 1024;
+            if bytes < hace_falta {
+                eprintln!(
+                    "flash-usb-live: el rootfs necesita {} MiB y la partición 2 tiene {} — haz un flash completo",
+                    hace_falta >> 20, bytes >> 20
+                );
+                exit(1);
+            }
+            let _ = super::mkfs_live_root_v12(&profile, bytes);
+        } else {
+            let _ = super::mkfs_rootfs_with_profile(true, &profile, super::RootfsImgMode::PackOnly);
+        }
     }
+}
+
+/// Tamaño de la partición `n` de `dev` según el kernel de Linux.
+fn sysfs_partition_bytes(dev: &Path, n: u32) -> Option<u64> {
+    let dev = dev.canonicalize().ok()?;
+    let name = dev.file_name()?.to_str()?;
+    let sep = if name.ends_with(|c: char| c.is_ascii_digit()) { "p" } else { "" };
+    let sectors: u64 = std::fs::read_to_string(format!("/sys/class/block/{name}{sep}{n}/size"))
+        .ok()?.trim().parse().ok()?;
+    sectors.checked_mul(512)
 }
 
 fn write_incremental(usb: &Path, parts: &[FlashPart]) {
@@ -284,7 +312,11 @@ fn write_incremental(usb: &Path, parts: &[FlashPart]) {
 
     let root = super::project_root();
     let uefi = root.join("target/soso-uefi.img");
-    let data = root.join("target/soso-data.img");
+    let data = if package_live::live_root_is_v12(&package_live::live_driver_profile()) {
+        root.join("target/soso-live-root.img")
+    } else {
+        root.join("target/soso-data.img")
+    };
     if let Err(e) = write_incremental_parts(usb, &uefi, &data, parts) {
         eprintln!("flash-usb-live: {e}");
         exit(1);
@@ -444,9 +476,9 @@ fn print_flash_summary(usb: &Path, out_dir: &Path) {
             soso-install nvme1 --yes\n\
             reinicia con el USB puesto → quita el USB → «soso» en el menú UEFI\n\
          \n\
-         Plan B (desde Linux, USB conectado):\n\
+         Si prefieres GRUB, tras instalar (desde Linux, USB conectado):\n\
             lsblk\n\
-            sudo {}/install-soso.sh /dev/nvme1n1 --yes\n\
+            sudo {}/install-soso.sh --grub-only /dev/nvme1n1\n\
          \n\
          Artefactos también en {}",
         out_dir.display(),

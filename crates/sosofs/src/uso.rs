@@ -5,7 +5,7 @@
 //! libre. Lo que haya en esos bloques da igual, porque sosofs no lee un bloque
 //! libre sin haberlo escrito antes.
 
-use crate::layout::Superblock;
+use crate::layout::{MAGIC, MAGIC_V12, Superblock};
 use block_dev::{BLOCK_SIZE, Block};
 
 /// Número de bloques desde el principio que hay que copiar para no perder
@@ -21,6 +21,10 @@ pub fn bloques_en_uso(mut leer: impl FnMut(u64, &mut Block) -> bool) -> Option<u
     for slot in 0..2u64 {
         if !leer(slot, &mut buf) {
             return None;
+        }
+        // Los dos formatos comparten superbloque y bitmap.
+        if buf.starts_with(&MAGIC_V12) {
+            buf[..8].copy_from_slice(&MAGIC);
         }
         let Some(sb) = Superblock::parse(&buf) else {
             continue;

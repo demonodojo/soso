@@ -21,6 +21,8 @@ pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 /// Recover or admit the early A2 boot transition before userspace starts.
 /// A step of an update that ends in a new decision restarts the machine.
 pub fn recuperar() -> bool {
+    // A live medium is written whole: it has no update to finish or undo.
+    if crate::task::v12_io::live_root() { return true; }
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-ota")]
         if crate::task::v12_io::installed_root() {

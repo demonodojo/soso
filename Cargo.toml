@@ -45,6 +45,7 @@ members = [
     "crates/soso-notify-core",
     "crates/soso-wm-proto",
     "crates/espfat-core",
+    "crates/soso-install-core",
     "crates/acpi-aml",
     "crates/soso-bateria",
     "crates/usbfat",

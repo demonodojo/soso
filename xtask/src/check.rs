@@ -220,6 +220,11 @@ pub(crate) fn host_test_batches() -> &'static [HostTestBatch] {
             std: true,
         },
         HostTestBatch {
+            label: "soso-install-core",
+            pkgs: &["soso-install-core"],
+            std: true,
+        },
+        HostTestBatch {
             label: "soso-ssh-core",
             pkgs: &["soso-ssh-core"],
             std: false,

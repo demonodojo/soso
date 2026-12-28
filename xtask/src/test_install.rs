@@ -2,8 +2,9 @@
 //!
 //! Reproduce lo que hace el usuario en la placa, sin tocar nada del host:
 //!
-//! 1. **Arranque 1** — UEFI (OVMF) desde el pendrive live, con un NVMe vacío
-//!    como destino. Por SSH: `soso-install list` y `soso-install <id> --yes`.
+//! 1. Un NVMe v11 como los que dejaban los instaladores hasta la 0.5.2,
+//!    fabricado desde el PC. El instalador de ahora escribe v12 y tiene su
+//!    propia suite, `cargo xtask test-installer`.
 //! 2. **Comprobaciones de host** sobre la imagen del NVMe: GPT válida según
 //!    `sgdisk -v`, la última partición llena el disco, los GUID ya no son los
 //!    del USB y la partición 2 empieza por el magic de sosofs.
@@ -117,6 +118,25 @@ pub(super) fn terminal_rehearsal_kernel_elf(root: &Path, dir: &Path) -> Result<V
     Ok(bytes)
 }
 
+/// Live recién empaquetado, con un modelo pequeño.
+fn preparar_live(root: &Path) -> PathBuf {
+    // El live tiene que existir y llevar SOSOBOOT.TXT: siempre se reempaqueta.
+    // Imagen mínima (256M modelos): tiny + whisper caben; qwen3.8-27b no.
+    let _tiny = crate::live_models::ensure_tiny(root);
+    unsafe {
+        std::env::set_var("SOSO_QEMU_LIVE", "1");
+        std::env::set_var("SOSO_QEMU_LIVE_USB", "1");
+        if std::env::var_os("SOSO_MODELS_DIR").is_none() {
+            std::env::set_var("SOSO_MODELS_DIR", root.join("target/tiny-model"));
+        }
+        if std::env::var_os("SOSO_MODELS_SIZE").is_none() {
+            std::env::set_var("SOSO_MODELS_SIZE", "256M");
+        }
+    }
+    crate::package_live::run();
+    crate::package_live::live_image_path()
+}
+
 pub fn run(test_v12: bool) {
     let root = crate::project_root();
     let dir = root.join("target/test-install");
@@ -139,21 +159,9 @@ pub fn run(test_v12: bool) {
         }
     }
 
-    // El live tiene que existir y llevar SOSOBOOT.TXT: siempre se reempaqueta.
-    // Imagen mínima (256M modelos): tiny + whisper caben; qwen3.8-27b no.
-    let _tiny = crate::live_models::ensure_tiny(&root);
-    unsafe {
-        std::env::set_var("SOSO_QEMU_LIVE", "1");
-        std::env::set_var("SOSO_QEMU_LIVE_USB", "1");
-        if std::env::var_os("SOSO_MODELS_DIR").is_none() {
-            std::env::set_var("SOSO_MODELS_DIR", root.join("target/tiny-model"));
-        }
-        if std::env::var_os("SOSO_MODELS_SIZE").is_none() {
-            std::env::set_var("SOSO_MODELS_SIZE", "256M");
-        }
-    }
-    crate::package_live::run();
-    let live = crate::package_live::live_image_path();
+    let live = preparar_live(&root);
+    // El live lleva una raíz v12; el disco de partida es de los antiguos.
+    let live_v11 = crate::package_live::classic_live_copy(&dir);
     let live_p1 = gpt_part_lba(&live, 1).expect("ESP del live");
 
     let Some((ovmf_code, ovmf_vars_src)) = crate::ovmf_paths() else {
@@ -182,17 +190,14 @@ pub fn run(test_v12: bool) {
     let key = root.join("target/soso_test_key");
     let mut fallos = 0u32;
 
-    // --- 1. instalar -------------------------------------------------------
-    let serial1 = dir.join("boot1.log");
+    // --- 1. un disco como los de los instaladores hasta la 0.5.2 -----------
     let guids_antes = guids(&live);
-    match fase_instalar(&ovmf_code, &vars, &live, &target, &ajeno, &serial1, &key) {
-        Ok(salida) => {
-            marca("arranque 1: soso-install", true);
-            println!("{}", sangrar(&salida));
-        }
+    let hecho = clonar_como_antes(&live_v11, &target, target_bytes)
+        .and_then(|()| pedir_al_shim(&live, live_p1, "INSTALL", &target));
+    match hecho {
+        Ok(()) => marca("instalación v11 fabricada desde el PC", true),
         Err(e) => {
-            marca(&format!("arranque 1: soso-install — {e}"), false);
-            eprintln!("      ver log serie: {}", serial1.display());
+            marca(&format!("instalación v11 fabricada desde el PC — {e}"), false);
             fallos += 1;
         }
     }
@@ -274,9 +279,9 @@ pub fn run(test_v12: bool) {
     }
 
     // Mixed v11/migration marker in the SECOND root superblock must
-    // prevent both ordinary installation and --force.
+    // survive ordinary installation and --force without its name.
     let protected = dir.join("nvme-protected-migration.img");
-    crear_disco_ajeno(&protected, 2 * 1024 * 1024 * 1024);
+    crear_disco_ajeno(&protected, 16 * 1024 * 1024 * 1024);
     let p2 = gpt_part_lba(&protected, 2).expect("p2 protegida");
     {
         use std::io::{Seek, SeekFrom, Write};
@@ -293,17 +298,10 @@ pub fn run(test_v12: bool) {
     match fase_protegida(&ovmf_code, &vars, &live, &target, &protected, &serial5, &key) {
         Ok(()) if leer_en(&protected, 0, 34 * 512).ok().as_ref() == Some(&before_gpt)
             && leer_en(&protected, p2 * 512, 8192).ok().as_ref() == Some(&before_root) =>
-            marca("migración interrumpida: --yes y --force rechazan disco protegido", true),
+            marca("migración interrumpida: ni --yes ni --force bastan para borrar el disco", true),
         result => {
             marca(&format!("protección de migración: {result:?}"), false);
             fallos += 1;
-        }
-    }
-
-    if fallos == 0 && test_v12 {
-        match fase_preparar_v12(&ovmf_code,&vars,&live,&dir,target_bytes,&key,live_p1) {
-            Ok(()) => marca("instalador: preparación v12 explícita sin publicar arranque",true),
-            Err(e) => {marca(&format!("instalador: preparación v12 — {e}"),false);fallos+=1;}
         }
     }
 
@@ -363,12 +361,7 @@ fn fase_transicion(
     // La petición va en la ESP del **live**: la atiende su shim, que es el que
     // trae el código nuevo. En la máquina de verdad la escribe
     // `soso-update transicion --disco N`.
-    let guid = guid_particion(&antigua, 1).ok_or("sin GUID de la ESP del destino")?;
-    let peticion = format!("SOSOBOOT v1\nPROVISION {guid}\ndisco destino\n");
-    let mut datos = vec![b'\n'; 4096];
-    datos[..peticion.len()].copy_from_slice(peticion.as_bytes());
-    crate::fat32_write::overwrite_in_dir(live, live_p1, &[], b"SOSOBOOTTXT", &datos)
-        .map_err(|e| format!("no pude dejar la petición en el live: {e}"))?;
+    pedir_al_shim(live, live_p1, "PROVISION", &antigua)?;
 
     let _ = std::fs::remove_file(serial);
     let qemu = lanzar(
@@ -476,94 +469,76 @@ fn guid_particion(img: &Path, part: u32) -> Option<String> {
     None
 }
 
-fn fase_instalar(
-    code: &Path,
-    vars: &Path,
-    live: &Path,
-    target: &Path,
-    ajeno: &Path,
-    serial: &Path,
-    key: &Path,
-) -> Result<String, String> {
-    let _ = std::fs::remove_file(serial);
-    let qemu = lanzar(
-        code,
-        vars,
-        serial,
-        Discos::LiveYDestino {
-            live,
-            target,
-            ajeno: Some(ajeno),
-        },
-    )?;
-    let _guard = Matar(qemu);
-    esperar_en_fichero(serial, "sosh —", Duration::from_secs(240))?;
+/// Una instalación v11 tal como la dejaba el instalador que clonaba el live:
+/// el rootfs crece a un cuarto del disco y lo de detrás se corre lo mismo. Las
+/// máquinas ya instaladas son así, y de ahí parte la conversión.
+fn clonar_como_antes(live: &Path, target: &Path, bytes: u64) -> Result<(), String> {
+    use gptdisk::{Header, Rng};
+    use std::os::unix::fs::FileExt;
+    const ROOT: usize = 1;
+    let e = |e: std::io::Error| e.to_string();
+    let src = std::fs::File::open(live).map_err(e)?;
+    let largo = src.metadata().map_err(e)?.len();
+    let mut sec = [0u8; 512];
+    src.read_exact_at(&mut sec, 512).map_err(e)?;
+    let mut hdr = Header::parse(&sec).map_err(|e| format!("GPT del live: {e:?}"))?;
+    let mut entries = vec![0u8; hdr.entries_sectors() as usize * 512];
+    src.read_exact_at(&mut entries, hdr.entries_lba * 512).map_err(e)?;
+    let sectores = bytes / 512;
+    let crecer = gptdisk::plan_grow_root(&hdr, &entries, ROOT, sectores, largo / 512);
 
-    // Ids de `raw_disk::RawId`: 0 = USB de arranque, 2 = Nvme0 (destino),
-    // 3 = Nvme1 (el disco con pinta de Linux, que debe rechazar).
-    let salida = ssh_guion(
-        key,
-        SSH_PORT,
-        "soso-install list\nsoso-install 3\nsoso-install 2 --yes\nsoso-install status\nexit\n",
-        // El clon son ~3 GiB por un USB emulado: con la máquina cargada, 600 s
-        // se quedaban cortos y el fallo aparecía como «no se declara
-        // instalación» tres fases después, que no se parece en nada a la causa.
-        Duration::from_secs(1200),
-    )?;
-    if !salida.contains("particiones de otro sistema") || !salida.contains("swap") {
-        return Err(format!(
-            "no rechazó el disco con otro sistema; stdout: {salida:?}"
-        ));
+    let dst = std::fs::OpenOptions::new().read(true).write(true).open(target).map_err(e)?;
+    let corte = if crecer.delta == 0 { largo } else { crecer.head_sectors * 512 };
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0;
+    while at < largo {
+        let n = (if at < corte { corte - at } else { largo - at }).min(buf.len() as u64) as usize;
+        src.read_exact_at(&mut buf[..n], at).map_err(e)?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            let a = if at < corte { at } else { at + crecer.delta * 512 };
+            dst.write_all_at(&buf[..n], a).map_err(e)?;
+        }
+        at += n as u64;
     }
-    if !salida.contains("copia terminada") {
-        return Err(format!("el instalador no terminó la copia; stdout: {salida:?}"));
+
+    gptdisk::apply_grow_root(&hdr, &mut entries, ROOT, crecer.delta, sectores);
+    let plan = gptdisk::relayout(&mut hdr, &mut entries, sectores).map_err(|e| format!("GPT del destino: {e:?}"))?;
+    gptdisk::reseed_guids(&mut hdr, &mut entries, &mut Rng::new(sectores));
+    dst.read_exact_at(&mut sec, 0).map_err(e)?;
+    gptdisk::protective_mbr_fix(&mut sec, sectores);
+    dst.write_all_at(&sec, 0).map_err(e)?;
+    for (lba, datos) in [
+        (plan.backup_entries_lba, &entries[..]),
+        (plan.backup_header_lba, &gptdisk::render_backup(&hdr, &entries, &plan)[..]),
+        (plan.primary_entries_lba, &entries[..]),
+        (plan.primary_header_lba, &gptdisk::render_primary(&hdr, &entries, &plan)[..]),
+    ] {
+        dst.write_all_at(datos, lba * 512).map_err(e)?;
     }
-    if !salida.contains("GPT ajustada al disco") {
-        return Err(format!("no reparó la GPT; stdout: {salida:?}"));
-    }
-    if !salida.contains("INSTALL ") {
-        return Err(format!("`status` no ve la petición de arranque; stdout: {salida:?}"));
-    }
-    Ok(salida)
+    drop(dst);
+
+    let esp = gpt_part_lba(target, 1).ok_or("sin partición 1 en el destino")?;
+    let guid = guid_particion(target, 1).ok_or("sin GUID de la ESP del destino")?;
+    let registro = soso_update_core::ModeRecord::nuevo(soso_update_core::BootMode::Installed, "", &guid.to_lowercase(), 1);
+    let texto = registro.format().map_err(|e| format!("SOSOMODE.TXT: {e:?}"))?;
+    let mut modo = vec![b'\n'; soso_update_core::UPD_MODE_SIZE];
+    let ranura = registro.ranura() * soso_update_core::SLOT_SIZE;
+    modo[ranura..ranura + texto.len()].copy_from_slice(&texto);
+    crate::fat32_write::overwrite_in_dir(target, esp, &[], b"SOSOMODETXT", &modo)?;
+    crate::fat32_write::delete_root_file(target, esp, b"SOSOLOG TXT")?;
+    crate::fat32_write::delete_root_file(target, esp, b"SOSOBOOTTXT")
 }
 
-/// Exercise the opt-in staging path on a fresh disposable NVMe, separately
-/// from the v11 install, migration and recovery acceptance fixtures.
-fn fase_preparar_v12(code:&Path,vars:&Path,live:&Path,dir:&Path,target_bytes:u64,
-    key:&Path,live_p1:u64)->Result<(),String> {
-    let candidate=dir.join("nvme-v12-staging.img");
-    crear_vacia(&candidate,target_bytes);
-    let serial=dir.join("boot-v12-staging.log");
-    let _=std::fs::remove_file(&serial);
-    let guest=Matar(lanzar(code,vars,&serial,Discos::LiveYDestino{
-        live,target:&candidate,ajeno:None,
-    })?);
-    esperar_en_fichero(&serial,"sosh —",Duration::from_secs(240))?;
-    let request=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
-        .map_err(|e|format!("read staging request: {e}"))?;
-    let output=ssh_guion(key,SSH_PORT,
-        "soso-install --prepare-v12 --yes\nsoso-install 2 --prepare-v12 --force\nsoso-install 2 --prepare-v12 --yes\nexit\n",
-        Duration::from_secs(1200))?;
-    drop(guest);
-    if output.matches("--prepare-v12 requiere destino explícito y no admite --force").count()!=2
-        || !output.contains("V12_INSTALL_STAGED_V11") || output.matches("copia terminada").count()!=1 {
-        return Err(format!("unexpected staging result: {output}"));
-    }
-    let after=crate::fat32_write::read_root_file(live,live_p1,b"SOSOBOOTTXT")
-        .map_err(|e|format!("read final request: {e}"))?;
-    if request!=after{return Err("staging published a boot request".into());}
-    sgdisk_verify(&candidate)?;
-    let (first,last)=crate::package_live::partition_range(&candidate,2).ok_or("missing staged root")?;
-    if first%8!=0 || (last-first+1)%8!=0
-        || leer_en(&candidate,first*512,8)?!=b"SOSOFS11"
-        || leer_en(&candidate,first*512+4096,8)?!=b"SOSOFS11" {
-        return Err("staged root is not aligned v11".into());
-    }
-    for (name,result) in comprobar_esp_instalada(&candidate) {
-        result.map_err(|e|format!("{name}: {e}"))?;
-    }
-    std::fs::remove_file(candidate).map_err(|e|e.to_string())?;
-    Ok(())
+/// Deja en la ESP del live una petición sobre la de `disco`; la atiende su shim
+/// en el arranque siguiente.
+fn pedir_al_shim(live: &Path, live_p1: u64, orden: &str, disco: &Path) -> Result<(), String> {
+    let guid = guid_particion(disco, 1).ok_or("sin GUID de la ESP del destino")?;
+    let peticion = format!("SOSOBOOT v1\n{orden} {guid}\ndisco destino\n");
+    let mut datos = vec![b'\n'; 4096];
+    datos[..peticion.len()].copy_from_slice(peticion.as_bytes());
+    crate::fat32_write::overwrite_in_dir(live, live_p1, &[], b"SOSOBOOTTXT", &datos)
+        .map(|_| ())
+        .map_err(|e| format!("no pude dejar la petición en el live: {e}"))
 }
 
 fn fase_protegida(
@@ -577,10 +552,11 @@ fn fase_protegida(
     let _guard = Matar(qemu);
     esperar_en_fichero(serial, "sosh —", Duration::from_secs(240))?;
     let output = ssh_guion(key, SSH_PORT,
-        "soso-install list\nsoso-install 3 --yes\nsoso-install 3 --force\nexit\n",
+        "soso-install list\nsoso-install 3 --yes\nsoso-install 3 --force --yes\ny\nexit\n",
         Duration::from_secs(120))?;
-    if output.matches("destino protegido de solo lectura").count() != 2
-        || output.contains("copia terminada") {
+    if output.matches("particiones de otro sistema").count() != 2
+        || !output.contains("cancelado: no he tocado")
+        || output.contains("instalación terminada") {
         return Err(format!("disco protegido no rechazado: {output:?}"));
     }
     Ok(())
@@ -1384,7 +1360,10 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     let serial=dir.join("boot-v12-installed.log");
     let guest=launch(&serial,"OVMF_VARS-v12-installed.fd")?;
     esperar_en_fichero(&serial,layout_mark,Duration::from_secs(240))?;
-    esperar_en_fichero(&serial,"V12_OTA_ESP_CERTIFIED",Duration::from_secs(240))?;
+    // Without A1 the ESP keeps the classic layout: its decision must be settled,
+    // and nothing in it is certified for writing.
+    let admitted=if a1 {"V12_OTA_ESP_CERTIFIED"} else {"V12_OTA_V12_CLASSIC_ESP_ADMITTED"};
+    esperar_en_fichero(&serial,admitted,Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_ROOT_TEST_INIT_STARTED",Duration::from_secs(240))?;
     esperar_en_fichero(&serial,"V12_CANDIDATE_SHELL_READY",Duration::from_secs(240))?;

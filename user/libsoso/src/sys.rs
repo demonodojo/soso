@@ -710,6 +710,16 @@ pub fn disk_write(id: u32, lba: u64, buf: &[u8]) -> i64 {
     )
 }
 
+pub fn disk_flush(id: u32) -> i64 {
+    syscall4(abi::SYS_DISK_FLUSH, id as u64, 0, 0, 0)
+}
+
+/// Ver `SYS_DISK_RETIRE`: después, el sistema de ese disco ya no arranca.
+pub fn disk_retire(id: u32, disk_guid: &[u8; 16], nota: &[u8]) -> i64 {
+    let (p, n) = (nota.as_ptr() as u64, nota.len() as u64);
+    syscall4(abi::SYS_DISK_RETIRE, id as u64, disk_guid.as_ptr() as u64, p, n)
+}
+
 /// Deja la petición de entrada de arranque en `SOSOBOOT.TXT` de la ESP live,
 /// para que el shim UEFI la registre en el siguiente arranque.
 pub fn bootreq_write(buf: &[u8]) -> i64 {
