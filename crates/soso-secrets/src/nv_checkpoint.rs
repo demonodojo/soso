@@ -15,7 +15,7 @@ pub const MAX_PAYLOAD:usize=BLOCK_SIZE-HEADER;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
-pub enum Domain{Root=1,Capacity=2,Custody=3,Quota=4,PoolMap=5,PoolLog=6,VolumeLocation=7}
+pub enum Domain{Root=1,Capacity=2,Custody=3,Quota=4,PoolMap=5,PoolLog=6,VolumeLocation=7,DynamicPool=8}
 
 /// Authenticated NV transport plus the independently provisioned domain
 /// and exact definition binding. Journals reject accidental index reuse.

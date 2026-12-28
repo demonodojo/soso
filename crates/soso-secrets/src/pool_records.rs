@@ -388,6 +388,84 @@ mod tests{
     }
 
     #[test]
+    fn dynamic_pool_location_nv_grows_reuses_and_recovers_exact_bank(){
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        let device=[10;32];let owner=[11;32];
+        for cut in 0..=2{
+            let mut disk=MemBlockDevice::new(514);
+            let mut nv=Nv::new(Domain::DynamicPool,owner);
+            // The raw pool is isolated from the two independent NV slots.
+            let mut slots=MemBlockDevice::new(2);
+            let mut base=Allocator::new(16,514).unwrap();
+            base.create_volume(1,514).unwrap();
+            let first;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                auth.check_unused(INITIAL).unwrap();
+                first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+                dynamic::seed(&mut disk,&auth,first,&base).unwrap();
+                auth.initialize(INITIAL,digest(&first.encode().unwrap()),first).unwrap();
+            }
+            let old;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                assert_eq!(pool.pin().unwrap(),first);
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                a.allocate(1,0,1,1).unwrap();
+                old=pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[0x41;BLOCK_SIZE]}]).unwrap();
+                assert_ne!(old.bank_start,first.bank_start);
+            }
+            let from=(old.bank_start-16) as usize*BLOCK_SIZE;
+            let to=from+old.bank_blocks as usize*BLOCK_SIZE;
+            let source=disk.data()[from..to].to_vec();
+            nv.fail=cut;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                // More than one page of canonical extent records.
+                for i in 1..=180{a.allocate(1,i*2,1,1).unwrap();}
+                a.release_range(1,0,1).unwrap();
+                let result=pool.publish(old,a,&[NewBlock{volume:1,logical:2,data:&[0x42;BLOCK_SIZE]}]);
+                assert_eq!(result.is_ok(),cut==0);
+                if cut!=0{assert!(pool.pin().is_err());}
+            }
+            assert_eq!(&disk.data()[from..to],source.as_slice());
+            nv.fail=0;
+            {
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,16,514).unwrap();
+                let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,16,514).unwrap();
+                let pin=pool.pin().unwrap();let mut out=[0;BLOCK_SIZE];
+                assert_eq!(pin.map.generation,old.map.generation+u64::from(cut!=1));
+                assert_eq!(pin.bank_blocks,if cut==1{1}else{2});
+                pool.read(1,0,&mut out).unwrap();assert_eq!(out,[if cut==1{0x41}else{0};BLOCK_SIZE]);
+                pool.read(1,2,&mut out).unwrap();assert_eq!(out,[if cut==1{0}else{0x42};BLOCK_SIZE]);
+                assert!(pool.read(pin.bank_volume,0,&mut out).is_err());
+                let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                a.release_range(pin.bank_volume,0,1).unwrap();
+                assert!(pool.publish(pin,a,&[]).is_err());
+                assert_eq!(pool.pin().unwrap(),pin);
+                // Old bank is reusable after the exact location commits.
+                if cut!=1{
+                    let mut a=Allocator::restore(16,514,&pool.snapshot().unwrap()).unwrap();
+                    a.release_range(1,0,514).unwrap();
+                    let small=pool.publish(pin,a,&[]).unwrap();
+                    assert_eq!(small.bank_blocks,1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rotating_pool_real_nv_selectors_publish_quota_on_one_device(){
         use soso_storage_pool::{device::lease::{DeviceLease,IncrementalGeometry},
             commit::authenticated::delta::log::{self,data::rotation::{BankPin,Rotating}}};

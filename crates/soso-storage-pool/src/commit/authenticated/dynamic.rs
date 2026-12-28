@@ -105,6 +105,7 @@ fn check_bank(a:&Allocator,pin:LocationPin)->Result<(),CommitError>{
     let v=a.volumes.get(&pin.bank_volume).ok_or(CommitError::Corrupt)?;
     if v.registry!=Some(crate::RegistryTag{owner:pin.device,birth:pin.map.generation}) ||
         v.encrypted.is_some() || v.capacity!=pin.bank_blocks || v.used!=pin.bank_blocks ||
+        v.policy!=(crate::Policy{limit:pin.bank_blocks,guarantee:0}) ||
         v.extents.len()!=1 || v.extents.get(&0)!=Some(&crate::Extent{logical:0,
             physical:pin.bank_start,blocks:pin.bank_blocks}) ||
         a.volumes.iter().any(|(&id,v)|id!=pin.bank_volume && (v.registry.is_some() || v.encrypted.is_some())){
