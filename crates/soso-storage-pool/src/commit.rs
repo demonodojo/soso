@@ -350,6 +350,30 @@ impl<D: DataIo> DataSession<D> {
         Ok(())
     }
 
+    /// Disposable workspace, not a persistent volume. A trusted caller
+    /// holds this exclusive session and the independent source device.
+    /// No authoritative mapping is changed: allocation is sparse and
+    /// uses only free blocks after honoring all persistent guarantees.
+    /// The inactive generation is retired before the first physical
+    /// write; after interruption the workspace is simply lost.
+    pub fn workspace(&mut self,capacity:u64,guarantee:u64)
+        ->Result<Workspace<'_,D>,CommitError>
+    {
+        self.check()?;
+        let old=&self.active.allocator;
+        let mut candidate=Allocator::restore(old.start,old.total,&old.snapshot())
+            .map_err(CommitError::Allocation)?;
+        let mut id=1u64;
+        for &used in old.volumes.keys(){
+            if used>id{break;}
+            if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}
+        }
+        candidate.create_volume(id,capacity).map_err(CommitError::Allocation)?;
+        candidate.set_policy(id,crate::Policy{limit:capacity,guarantee})
+            .map_err(CommitError::Allocation)?;
+        Ok(Workspace{session:self,candidate,id,capacity,started:false,dirty:false})
+    }
+
     /// Borrow a single volume as a synchronous experimental BlockDevice.
     /// No other volume can be accessed through this borrowed view.
     pub fn volume(&mut self, id: VolumeId) -> Result<VolumeDevice<'_, D>, CommitError> {
@@ -531,6 +555,100 @@ impl<D: DataIo> DataSession<D> {
         self.poisoned = false;
         Ok(next)
     }
+}
+
+/// Ephemeral sparse BlockDevice backed by the pool's free physical
+/// extents. Writes never publish mappings. A successful flush drains
+/// device I/O; Drop without that flush poisons the parent session.
+/// No promise of secure erase: workspace may contain plaintext and
+/// must be used only in a trusted, exclusively owned offline pool.
+pub struct Workspace<'a,D:DataIo>{
+    session:&'a mut DataSession<D>,
+    candidate:Allocator,
+    id:VolumeId,
+    capacity:u64,
+    started:bool,
+    dirty:bool,
+}
+impl<D:DataIo> Workspace<'_,D>{
+    pub fn allocated_blocks(&self)->u64{
+        self.candidate.used_blocks(self.id).expect("workspace volume")
+    }
+    fn start(&mut self)->Result<(),CommitError>{
+        if self.started{return Ok(());}
+        // An older committed map may still reference some logically
+        // free blocks. Retire that marker durably before any scratch
+        // write, without touching the currently selected generation.
+        self.session.poisoned=true;
+        self.session.io.write_marker(1-self.session.active.slot,&[0;MARKER_BYTES])?;
+        self.session.io.flush()?;
+        self.session.quarantined=0;
+        self.session.poisoned=false;
+        self.started=true;
+        Ok(())
+    }
+    fn stage(&mut self,logical:u64,data:&DataBlock)->Result<(),CommitError>{
+        self.session.check()?;
+        let physical=match self.candidate.translate(self.id,logical).map_err(CommitError::Allocation)?{
+            Some(p)=>p,
+            None=>{
+                let e=self.candidate.allocate(self.id,logical,1,1).map_err(CommitError::Allocation)?;
+                // Merge consecutive newly allocated mappings. They are
+                // private to this workspace and never present in old.
+                let v=self.candidate.volumes.get_mut(&self.id).expect("workspace");
+                if let Some((_,&prev))=v.extents.range(..logical).next_back(){
+                    if prev.logical+prev.blocks==logical && prev.physical+prev.blocks==e.physical{
+                        v.extents.remove(&logical);
+                        v.extents.get_mut(&prev.logical).expect("previous").blocks+=1;
+                    }
+                }
+                e.physical
+            },
+        };
+        self.start()?;
+        self.dirty=true;
+        self.session.poisoned=true;
+        self.session.io.write_data(physical,data)?;
+        self.session.poisoned=false;
+        Ok(())
+    }
+    fn drain(&mut self)->Result<(),CommitError>{
+        self.session.check()?;
+        if self.dirty{
+            self.session.poisoned=true;
+            self.session.io.flush()?;
+            self.session.poisoned=false;
+            self.dirty=false;
+        }
+        Ok(())
+    }
+    /// Explicitly drain pending writes, then release the whole temporary
+    /// allocation. This publishes neither workspace nor allocator state.
+    pub fn finish(mut self)->Result<(),CommitError>{self.drain()}
+}
+impl<D:DataIo> Drop for Workspace<'_,D>{
+    fn drop(&mut self){
+        if self.dirty{self.session.poisoned=true;}
+    }
+}
+impl<D:DataIo> block_dev::BlockDevice for Workspace<'_,D>{
+    fn block_count(&self)->u64{self.capacity}
+    fn read_block(&mut self,logical:u64,out:&mut block_dev::Block)
+        ->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        self.session.check().map_err(block_error)?;
+        let physical=self.candidate.translate(self.id,logical)
+            .map_err(|e|block_error(CommitError::Allocation(e)))?;
+        if let Some(p)=physical{
+            if let Err(e)=self.session.io.read_data(p,out){
+                out.fill(0);self.session.poisoned=true;return Err(block_error(e));
+            }
+        }
+        Ok(())
+    }
+    fn write_block(&mut self,logical:u64,data:&block_dev::Block)
+        ->Result<(),block_dev::BlockError>{self.stage(logical,data).map_err(block_error)}
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{self.drain().map_err(block_error)}
 }
 
 /// A deliberately unbatched, exclusive host-only volume view. Each write
