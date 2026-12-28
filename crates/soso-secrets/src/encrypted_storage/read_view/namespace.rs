@@ -22,9 +22,19 @@ trait Catalog {
     fn listable_directory(&mut self,path:&str)->Result<()>;
     fn next_entry(&mut self,path:&str,after:Option<&str>)->Result<Option<(String,bool)>>;
     fn read(&mut self,path:&str,offset:u64,out:&mut [u8])->Result<usize>;
+    fn direct_anchor(&mut self,_path:&str,_dir:bool)->Result<Option<u64>>{Ok(None)}
+    fn direct_relative(&mut self,_ino:u64,_path:&str,_dir:bool)->Result<u64>{Err(ViewError::Denied)}
+    fn direct_stat(&mut self,_ino:u64)->Result<Stat>{Err(ViewError::Denied)}
+    fn direct_read(&mut self,_ino:u64,_offset:u64,out:&mut [u8])->Result<usize>{out.fill(0);Err(ViewError::Denied)}
+    fn direct_next(&mut self,_ino:u64,_after:Option<&str>)->Result<Option<(String,bool)>>{Err(ViewError::Denied)}
 }
 impl<D:BlockDevice,A:RootAuthority> Catalog for ReadView<'_,'_,'_,D,A>{
     fn check(&mut self)->Result<()>{ReadView::check(self)}
+    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<u64>>{ReadView::direct_anchor(self,path,dir)}
+    fn direct_relative(&mut self,ino:u64,path:&str,dir:bool)->Result<u64>{ReadView::direct_relative(self,ino,path,dir)}
+    fn direct_stat(&mut self,ino:u64)->Result<Stat>{ReadView::direct_stat(self,ino)}
+    fn direct_read(&mut self,ino:u64,offset:u64,out:&mut [u8])->Result<usize>{ReadView::direct_read(self,ino,offset,out)}
+    fn direct_next(&mut self,ino:u64,after:Option<&str>)->Result<Option<(String,bool)>>{ReadView::direct_next(self,ino,after)}
     fn identity(&self)->Identity<'_>{self.identity}
     fn pins(&self,out:&mut Vec<RootPin>){out.push(self.storage.active_pin);}
     fn searchable_directory(&mut self,path:&str)->Result<()>{ReadView::searchable_directory(self,path)}
@@ -185,6 +195,33 @@ impl<'a> Namespace<'a>{
             self.mounts[i].catalog.searchable_directory(suffix)
         })();
         self.finish(result)
+    }
+
+    // Only the descriptor table may hold these inode anchors; mount
+    // transitions and merged directories need a richer anchor first.
+    fn direct_anchor(&mut self,path:&str,dir:bool)->Result<Option<u64>>{
+        self.ready()?;
+        if self.mounts.len()!=1{return Ok(None);}
+        let result=self.mounts[0].catalog.direct_anchor(path,dir);
+        self.finish(result)
+    }
+    fn with_direct<T>(&mut self,f:impl FnOnce(&mut dyn Catalog)->Result<T>)->Result<T>{
+        self.ready()?;
+        if self.mounts.len()!=1{return Err(ViewError::Denied);}
+        let result=f(self.mounts[0].catalog.as_mut());
+        self.finish(result)
+    }
+    fn direct_next_name(&mut self,ino:u64,after:Option<&str>)->Result<Option<String>>{
+        self.with_direct(|catalog|{
+            let mut hidden:Option<String>=None;
+            loop{
+                match catalog.direct_next(ino,hidden.as_deref().or(after))?{
+                    Some((name,true))=>hidden=Some(name),
+                    Some((name,false))=>return Ok(Some(name)),
+                    None=>return Ok(None),
+                }
+            }
+        })
     }
 
     pub fn stat(&mut self,path:&str)->Result<Stat>{
