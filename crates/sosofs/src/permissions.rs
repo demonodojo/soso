@@ -298,7 +298,6 @@ impl OverlayMountTable {
             return Err(AuthorizationError::Denied);
         }
         if self.has_storage_limits() && topology.shared_volume && !topology.upper.read_only {return Err(AuthorizationError::Denied);}
-        if self.mounts.len()>=64 {return Err(FsError::NoSpace.into());}
         self.mounts.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         self.mounts.push((String::from(path),topology));
         Ok(())
@@ -360,7 +359,7 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     if fs.stat_inode(root)?.file_type!=FT_DIR { return Err(AuthorizationError::Denied); }
     if ino==root { return Ok(()); }
     let st=fs.stat_inode(ino)?;
-    let mut budget=1usize<<20;
+    let mut budget=catalog_ancestry_budget(fs);
     fn parents<D:BlockDevice>(fs:&mut Sosofs<D>,child:u64,budget:&mut usize) -> Result<Vec<u64>> {
         let mut result=Vec::new();
         let mut invalid=false;
@@ -370,7 +369,7 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
             if key.kind!=KIND_DIRENT {return false;}
             let Ok((entry,_))=DirentItem::read_from_prefix(payload) else {invalid=true;return true;};
             if entry.child.get()==child {
-                if result.len()>=4096 || result.try_reserve(1).is_err() {invalid=true;return true;}
+                if result.try_reserve(1).is_err() {invalid=true;return true;}
                 result.push(key.inode);
             }
             false
@@ -386,7 +385,7 @@ fn check_scope_inode<D: BlockDevice>(fs: &mut Sosofs<D>, root: u64, ino: u64) ->
     for mut parent in references {
         let mut chain=alloc::collections::BTreeSet::new();
         while !verified.contains(&parent) {
-            if parent==ROOT_INODE || chain.len()>=256 || !chain.insert(parent)
+            if parent==ROOT_INODE || !chain.insert(parent)
                 || fs.stat_inode(parent)?.file_type!=FT_DIR {return Err(AuthorizationError::Denied);}
             let next=parents(fs,parent,&mut budget)?;
             if next.len()!=1 {return Err(AuthorizationError::Denied);}
@@ -406,7 +405,7 @@ fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
     use zerocopy::FromBytes;
     let mut chain = Vec::new();
     loop {
-        if chain.len() >= 256 || chain.contains(&ino)
+        if chain.contains(&ino)
             || fs.stat_inode(ino)?.file_type != FT_DIR {
             return Err(FsError::Corrupt.into());
         }
@@ -440,7 +439,7 @@ fn directory_ancestors<D: BlockDevice>(fs: &mut Sosofs<D>, mut ino: u64,
 /// their RO flag, quota or spelling. Disjoint sibling trees are allowed.
 pub(crate) fn roots_overlap<D: BlockDevice>(fs: &mut Sosofs<D>, a: NamespaceRoot,
     b: NamespaceRoot) -> Result<bool> {
-    let mut budget = 1usize << 20;
+    let mut budget=catalog_ancestry_budget(fs);
     let aa = directory_ancestors(fs, a.ino, &mut budget)?;
     if aa.contains(&b.ino) { return Ok(true); }
     let bb = directory_ancestors(fs, b.ino, &mut budget)?;
@@ -470,7 +469,6 @@ pub(crate) fn prepare_overlay_roots<D:BlockDevice>(fs:&mut Sosofs<D>, setup:Iden
 
 pub(crate) fn prepare_mount_roots<D:BlockDevice>(fs:&mut Sosofs<D>,setup:Identity<'_>,
     upper:&str,lowers:&[&str],quota:u64)->Result<OverlayRoots> {
-    if lowers.len()>OVERLAY_MAX_LOWERS {return Err(AuthorizationError::InvalidPath);}
     let (root,canonical_upper)=AuthorizedV12::namespace_root(fs,setup,upper,false)?;
     let upper=root.with_quota(quota);
     let mut lower_roots=Vec::new();
@@ -550,8 +548,8 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
     let mut frozen=Vec::new();
     let mut ancestors=Vec::new();
     let mut seen=alloc::collections::BTreeSet::new();
-    let mut budget=1usize<<16;
-    let mut ancestry_budget=1usize<<20;
+    let mut budget=catalog_item_budget(fs);
+    let mut ancestry_budget=catalog_ancestry_budget(fs);
     for reservation in reservations {
         let root=reservation.root;
         // Pin exclusive upper roots as well, but do not freeze their
@@ -562,7 +560,6 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
         if !reservation.shared_lower {continue;}
         if !root.read_only || root.quota_bytes!=0 {return Err(AuthorizationError::Denied);}
         if roots.contains(&root.ino) {continue;}
-        if roots.len()>=256 {return Err(FsError::NoSpace.into());}
         roots.try_reserve(1).map_err(|_|FsError::NoSpace)?;
         roots.push(root.ino);
         let mut pending=alloc::vec![root.ino];
@@ -611,8 +608,6 @@ pub(crate) fn install_image_guards<D:BlockDevice>(fs:&mut Sosofs<D>,
     Ok(())
 }
 
-const OVERLAY_MAX_LOWERS: usize = 8;
-const OVERLAY_MAX_NAMES: usize = 4096;
 const OVERLAY_WHITEOUT_DIR: &str = ".socker-ocultos";
 /// Reserved in all authorized v12 paths, including symlink expansion.
 /// Kept distinct from the legacy user-visible whiteout convention.
@@ -663,15 +658,15 @@ fn whiteout_present<D: BlockDevice>(fs:&mut Sosofs<D>, scope:NamespaceRoot,
 fn overlay_resolve<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>,
     upper: NamespaceRoot, lowers: &[NamespaceRoot], path: &str)
     -> Result<Vec<(NamespaceRoot, u64, u8)>> {
-    if (upper.read_only && !lowers.is_empty()) || lowers.len() > OVERLAY_MAX_LOWERS
+    if (upper.read_only && !lowers.is_empty())
         || !path.starts_with('/') || path.len() > 4096 {
         return Err(AuthorizationError::InvalidPath);
     }
     let mut active = Vec::new();
-    active.try_reserve_exact(lowers.len()+1).map_err(|_| FsError::NoSpace)?;
+    active.try_reserve_exact(lowers.len().checked_add(1).ok_or(FsError::NoSpace)?).map_err(|_| FsError::NoSpace)?;
     for scope in core::iter::once(upper).chain(lowers.iter().rev().copied()) {
         if scope != upper && !scope.read_only { return Err(AuthorizationError::Denied); }
-        let mut budget = 1usize << 20;
+        let mut budget=catalog_ancestry_budget(fs);
         directory_ancestors(fs, scope.ino, &mut budget)?;
         for &(other, _, _) in &active {
             if roots_overlap(fs, scope, other)? { return Err(AuthorizationError::Denied); }
@@ -789,13 +784,10 @@ fn virtual_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let mut pending:VecDeque<String>=path.split('/').filter(|s|!s.is_empty()).map(String::from).collect();
     if path.len()>1 && path.ends_with('/') {pending.push_back(String::from("."));}
     let mut names:Vec<String>=Vec::new();
-    let mut steps=0usize;
     let mut links=0usize;
     // Validate roots even for the virtual root and an empty pending list.
     lookup(fs,id,"/")?;
     while let Some(name)=pending.pop_front() {
-        steps+=1;
-        if steps>256 || names.len()>64 {return Err(AuthorizationError::InvalidPath);}
         let parent=alloc::format!("/{}",names.join("/"));
         let parents=lookup(fs,id,&parent)?;
         for (_,ino,kind) in parents {
@@ -833,7 +825,7 @@ fn virtual_canonical<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
             for part in target.split('/').rev().filter(|s|!s.is_empty()) {
                 pending.push_front(String::from(part));
             }
-            if pending.len()>256 || pending.iter().map(|p|p.len()+1).sum::<usize>()>4096 {
+            if pending.iter().map(|p|p.len()+1).sum::<usize>()>4096 {
                 return Err(AuthorizationError::InvalidPath);
             }
         } else {
@@ -918,7 +910,7 @@ pub(crate) fn overlay_directory_identity<D:BlockDevice>(fs:&mut Sosofs<D>,id:Ide
 }
 pub(crate) fn overlay_directory_path_for_inode<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     topology:&OverlayRoots,ino:u64,hint:&str)->Result<String> {
-    let mut budget=1usize<<20;
+    let mut budget=catalog_ancestry_budget(fs);
     let ancestors=directory_ancestors(fs,ino,&mut budget)?;
     let mut matching=core::iter::once(topology.upper()).chain(topology.lowers().iter().copied())
         .filter(|root|ancestors.contains(&root.ino));
@@ -960,7 +952,7 @@ pub(crate) fn overlay_names<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'_>
     let active=overlay_resolve(fs,id,upper,lowers,&path)?;
     let mut names=alloc::collections::BTreeMap::new();
     let mut hidden=alloc::collections::BTreeSet::new();
-    let mut budget=OVERLAY_MAX_NAMES;
+    let mut budget=catalog_item_budget(fs);
     for (scope,dir,kind) in active {
         if kind != FT_DIR {return Err(FsError::NotADir.into());}
         check_scope_inode(fs,scope.ino,dir)?;
@@ -1028,7 +1020,7 @@ pub(crate) fn copy_up_visible<D: BlockDevice>(fs: &mut Sosofs<D>, id: Identity<'
     if winner == upper {return Ok(());}
     if path == "/" {return Err(AuthorizationError::InvalidPath);}
     let (parent,entries,extra,_) = plan_upper_path(fs,id,upper,lowers,path)?;
-    check_quota_admission(fs,Some(upper),extra,entries.len(),MAX_QUOTA_ENTRIES)?;
+    check_quota_geometry(fs,Some(upper),extra,entries.len())?;
     fs.copy_up_chain_owned(parent,&entries)?;
     Ok(())
 }
@@ -1108,8 +1100,8 @@ pub(crate) fn overlay_create<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     let mut perms=creation_permissions(id,parent_perms,mode,umask,target.is_none())
         .ok_or(AuthorizationError::Denied)?;
     if target.is_some(){perms.mode=0o777;}
-    check_quota_admission(fs,Some(upper),target.map_or(0,|t|t.len() as u64),
-        parents.len()+1,MAX_QUOTA_ENTRIES)?;
+    check_quota_geometry(fs,Some(upper),target.map_or(0,|t|t.len() as u64),
+        parents.len()+1)?;
     fs.overlay_create_owned(anchor,&parents,name,target,perms,mtime)?;
     Ok(())
 }
@@ -1189,7 +1181,7 @@ pub(crate) fn overlay_update<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     };
     let (aliases,cost)=if kind==FT_FILE {plan_overlay_aliases(fs,id,upper,lowers,&canonical,ino,entries.len())?}
         else{(Vec::new(),entries.len())};
-    check_quota_admission(fs,Some(upper),extra,cost,MAX_QUOTA_ENTRIES)?;
+    check_quota_geometry(fs,Some(upper),extra,cost)?;
     fs.overlay_update_owned(anchor,&entries,ino,perms,mtime,size,now,&aliases)?;
     Ok(())
 }
@@ -1235,8 +1227,8 @@ pub(crate) fn overlay_link<D:BlockDevice>(fs:&mut Sosofs<D>,id:Identity<'_>,
     let cost=ops.len()+nps.len()+1+usize::from(!source_upper);
     let (aliases,cost)=if source_upper {(Vec::new(),cost)}
         else{plan_overlay_aliases(fs,id,upper,lowers,&old,source,cost)?};
-    check_quota_admission(fs,Some(upper),if source_upper{0}else{st.size.get()},
-        cost,MAX_QUOTA_ENTRIES)?;
+    check_quota_geometry(fs,Some(upper),if source_upper{0}else{st.size.get()},
+        cost)?;
     fs.overlay_link_owned(oa,&ops,old_name,na,&nps,new_name,source,source_upper,perms,&aliases)?;
     Ok(())
 }
@@ -1311,7 +1303,7 @@ fn overlay_remove<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     // Metadata costs entries but no logical data. Allow cleanup even if
     // the configured byte quota was lowered below current use.
     if upper.quota_bytes!=0 && net_entries!=0 {
-        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,net_entries,MAX_QUOTA_ENTRIES)?;
+        check_quota_geometry(fs,Some(upper.with_quota(u64::MAX)),0,net_entries)?;
     }
     fs.whiteout_owned(anchor,&parents,name,remove_upper,directory,shadows_lower,mtime)?;
     Ok(())
@@ -1552,9 +1544,9 @@ pub(crate) fn overlay_rename<D:BlockDevice>(fs:&mut Sosofs<D>, id:Identity<'_>,
     let growth_entries=new_entries.saturating_sub(usize::from(victim_upper.is_some()));
     let growth_bytes=copied.saturating_sub(freed);
     if growth_bytes!=0 {
-        check_quota_admission(fs,Some(upper),growth_bytes,growth_entries,MAX_QUOTA_ENTRIES)?;
+        check_quota_geometry(fs,Some(upper),growth_bytes,growth_entries)?;
     } else if upper.quota_bytes!=0 && growth_entries!=0 {
-        check_quota_admission(fs,Some(upper.with_quota(u64::MAX)),0,growth_entries,MAX_QUOTA_ENTRIES)?;
+        check_quota_geometry(fs,Some(upper.with_quota(u64::MAX)),0,growth_entries)?;
     }
     source_perms.mode &= if directory {0o1777}else{0o777};
     fs.overlay_rename_owned(old_anchor,&old_parents,old_name,new_anchor,&new_parents,new_name,
@@ -1628,15 +1620,35 @@ pub(crate) fn copy_up_entry<D: BlockDevice>(fs: &mut Sosofs<D>, identity: Identi
 /// Hardlinks are charged once; external links do not grant any authority.
 /// Bound both traversal and memory; an incomplete count never permits
 /// growth. This is not a reservation of physical CoW/metadata blocks.
-const MAX_QUOTA_ENTRIES: usize = 1 << 16;
+/// Physical geometry bounds the maximum number of metadata items and
+/// tree blocks, including the staged tree. This is a conservative work
+/// bound, not a file, dirent or quota count imposed on the user.
+fn catalog_item_budget<D:BlockDevice>(fs:&Sosofs<D>)->usize{
+    usize::try_from(fs.block_count()).unwrap_or(usize::MAX)
+        .saturating_mul(crate::layout::LEAF_CAP.saturating_add(1))
+}
+
+/// Reverse-reference verification may scan the complete tree once per
+/// ancestor. Bound even that slow path by geometry; cycle checks and
+/// exact reference accounting remain mandatory.
+fn catalog_ancestry_budget<D:BlockDevice>(fs:&Sosofs<D>)->usize{
+    let n=catalog_item_budget(fs);
+    n.saturating_mul(n).saturating_add(n).saturating_mul(2)
+}
+
+fn check_quota_geometry<D:BlockDevice>(fs:&mut Sosofs<D>,scope:Option<NamespaceRoot>,
+    extra:u64,new_entries:usize)->Result<()>{
+    let budget=catalog_item_budget(fs);
+    check_quota_admission(fs,scope,extra,new_entries,budget)
+}
 
 fn check_quota_growth<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
     if extra == 0 { return Ok(()); }
-    check_quota_admission(fs, scope, extra, 0, MAX_QUOTA_ENTRIES)
+    check_quota_geometry(fs, scope, extra, 0)
 }
 
 fn check_quota_new_entry<D: BlockDevice>(fs: &mut Sosofs<D>, scope: Option<NamespaceRoot>, extra: u64) -> Result<()> {
-    check_quota_admission(fs, scope, extra, 1, MAX_QUOTA_ENTRIES)
+    check_quota_geometry(fs, scope, extra, 1)
 }
 
 // Entry accounting bounds the live traversal even for empty files,
@@ -1800,7 +1812,7 @@ impl OverlayMountTable {
         self.staged_storage_usage(fs,limit)
     }
     fn staged_storage_usage<D:BlockDevice>(&self,fs:&mut Sosofs<D>,limit:usize)->Result<RootStorageUsage> {
-        if limit==0 || limit>MAX_QUOTA_ENTRIES {return Err(FsError::NoSpace.into());}
+        if limit==0 {return Err(FsError::NoSpace.into());}
         let mut budget=limit;
         let mut usage=RootStorageUsage::default();
         let mut roots=alloc::collections::BTreeSet::new();
@@ -1827,7 +1839,7 @@ impl OverlayMountTable {
         use crate::layout::*;
         use zerocopy::FromBytes;
         if fs.dirty || fs.write_fenced {return Err(FsError::Io.into());}
-        if limit==0 || limit>MAX_QUOTA_ENTRIES {return Err(FsError::NoSpace.into());}
+        if limit==0 {return Err(FsError::NoSpace.into());}
         let mut budget=limit;
         let mut inodes=alloc::collections::BTreeSet::new();
         let mut pending=Vec::new();
@@ -1910,7 +1922,7 @@ pub(crate) fn with_transaction_limit<D:BlockDevice,T>(fs:&mut Sosofs<D>,limit:Op
 
 fn shared_usage_within<D:BlockDevice>(fs:&mut Sosofs<D>,root:NamespaceRoot,limits:SharedVolumeLimits,
     reference_budget:&mut usize)->Result<()> {
-    let mut budget=MAX_QUOTA_ENTRIES;
+    let mut budget=catalog_item_budget(fs);
     let usage=root_storage_usage_inner(fs,root,&mut budget,Some(reference_budget))?;
     let items=usage.inode_items.checked_add(usage.dirent_items)
         .and_then(|n|n.checked_add(usage.extent_items)).ok_or(FsError::NoSpace)?;
@@ -1933,7 +1945,7 @@ fn check_shared_volume_limits<D:BlockDevice>(fs:&mut Sosofs<D>,tables:&[OverlayM
         entries.extend_from_slice(policy.entries());
     }
     let mut ancestry_budget=1usize<<20;
-    let mut reference_budget=1usize<<20;
+    let mut reference_budget=catalog_ancestry_budget(fs);
     for entry in &entries {
         let ino=entry.root_inode;
         if fs.stat_inode(ino)?.file_type!=FT_DIR ||
@@ -1985,7 +1997,8 @@ pub(crate) fn check_physical_limits<D:BlockDevice>(fs:&mut Sosofs<D>)->core::res
         let as_fs=|e|match e {AuthorizationError::Filesystem(e)=>e,_=>FsError::Corrupt};
         for table in &limits {
             if table.has_storage_limits() {
-                let usage=table.staged_storage_usage(fs,MAX_QUOTA_ENTRIES).map_err(as_fs)?;
+                let budget=catalog_item_budget(fs);
+                let usage=table.staged_storage_usage(fs,budget).map_err(as_fs)?;
                 table.check_usage(usage).map_err(as_fs)?;
             }
         }
@@ -2214,12 +2227,12 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         if let Ok((current, _, _)) = self.resolve_canonical(hint) {
             if current == ino { return self.directory_path(hint); }
         }
-        let mut budget = 1usize << 20;
+        let mut budget=catalog_ancestry_budget(self.fs);
         let mut child = ino;
         let mut parts = Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
         while child != self.root {
-            if !seen.insert(child) || parts.len() >= 256 { return Err(FsError::Corrupt.into()); }
+            if !seen.insert(child) { return Err(FsError::Corrupt.into()); }
             let mut parent = None;
             let mut invalid = false;
             self.fs.find_first_keyed(Key::MIN, Key::MAX, &mut |key, payload| {
@@ -2277,7 +2290,7 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         };
         self.check_scope(ino)?;
         if self.fs.stat_inode(ino)?.file_type != FT_DIR { return Ok(false); }
-        let mut budget = 1usize << 20;
+        let mut budget=catalog_ancestry_budget(self.fs);
         for root in protected {
             if directory_ancestors(self.fs, root.ino, &mut budget)?.contains(&ino) {
                 return Ok(true);
@@ -3344,7 +3357,8 @@ impl DescriptorTable {
         guards.extend(candidate);
         let mut limits=self.physical_limits(&[])?;
         if table.has_storage_limits() {
-            table.check_usage(table.storage_usage(fs,MAX_QUOTA_ENTRIES)?)?;
+            let budget=catalog_item_budget(fs);
+            table.check_usage(table.storage_usage(fs,budget)?)?;
         }
         if table.has_enforced_limits() {
             limits.try_reserve(1).map_err(|_|FsError::NoSpace)?;
@@ -3700,10 +3714,10 @@ impl DescriptorTable {
             None=>creation_permissions(id,parent_perms,requested,umask,false).ok_or(AuthorizationError::Denied)?,
         };
         if !permits(id,perms,mode.required()) {return Err(AuthorizationError::Denied);}
-        check_quota_admission(fs,Some(upper),extra,parents.len()+1,MAX_QUOTA_ENTRIES)?;
+        check_quota_geometry(fs,Some(upper),extra,parents.len()+1)?;
         let aliases=if let Some(source)=source {
             let (aliases,cost)=plan_overlay_aliases(fs,id,upper,lowers,&path,source,parents.len()+1)?;
-            check_quota_admission(fs,Some(upper),extra,cost,MAX_QUOTA_ENTRIES)?;
+            check_quota_geometry(fs,Some(upper),extra,cost)?;
             aliases
         }else{Vec::new()};
         let ino=fs.overlay_open_owned(anchor,&parents,name,source,truncate,perms,mtime,&aliases)?;
