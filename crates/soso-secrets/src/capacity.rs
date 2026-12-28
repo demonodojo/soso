@@ -12,7 +12,15 @@ use block_dev::{Block,BlockDevice,BlockError};
 const MAGIC:&[u8;8]=b"SOSOCR01";
 const HEADER:usize=72;
 const ENTRY:usize=88;
-pub const MAX_VOLUMES:usize=(nv_checkpoint::MAX_PAYLOAD-HEADER)/ENTRY;
+/// Compatibility limit of the original inline checkpoint, not a pool limit.
+pub const INLINE_MAX_VOLUMES:usize=(nv_checkpoint::MAX_PAYLOAD-HEADER)/ENTRY;
+mod external;
+pub use external::{RegistrySlots,BlockRegistry,registry_blocks_for_entries};
+
+fn encoded_len(count:usize)->Result<usize,Error>{
+    u32::try_from(count).map_err(|_|Error::InvalidContext)?;
+    count.checked_mul(ENTRY).and_then(|n|n.checked_add(HEADER)).ok_or(Error::InvalidContext)
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Pool{
@@ -74,10 +82,11 @@ pub struct Registry{pool:Pool,entries:Vec<Reservation>}
 impl Registry{
     pub fn new(pool:Pool,entries:Vec<Reservation>)->Result<Self,Error>{
         pool.end()?;
-        if entries.len()>MAX_VOLUMES{return Err(Error::InvalidContext);}
+        encoded_len(entries.len())?;
         let mut previous=None;
         let mut bindings=BTreeSet::new();
         let mut ranges=Vec::new();
+        ranges.try_reserve_exact(entries.len()).map_err(|_|Error::InvalidContext)?;
         for &e in &entries{
             e.validate(pool)?;
             if previous.is_some_and(|p|p>=e.device) || !bindings.insert(e.binding){
@@ -97,8 +106,10 @@ impl Registry{
     pub fn entries(&self)->&[Reservation]{&self.entries}
     pub fn free_unassigned(&self)->u64{self.pool.blocks-self.entries.iter().map(|e|e.blocks).sum::<u64>()}
     pub fn encode(&self)->Result<Vec<u8>,Error>{
-        Self::new(self.pool,self.entries.clone())?;
-        let mut bytes=alloc::vec![0;HEADER+self.entries.len()*ENTRY];
+        let len=encoded_len(self.entries.len())?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+        bytes.resize(len,0);
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..40].copy_from_slice(&self.pool.identity);
         bytes[40..48].copy_from_slice(&self.pool.device_blocks.to_le_bytes());
@@ -118,9 +129,9 @@ impl Registry{
         Ok(bytes)
     }
     pub fn decode(pool:Pool,bytes:&[u8])->Result<Self,Error>{
-        if bytes.len()<HEADER || bytes.len()>nv_checkpoint::MAX_PAYLOAD{return Err(Error::InvalidEnvelope);}
+        if bytes.len()<HEADER{return Err(Error::InvalidEnvelope);}
         let count=u32::from_le_bytes(bytes[64..68].try_into().unwrap()) as usize;
-        if count>MAX_VOLUMES || bytes.len()!=HEADER+count*ENTRY{return Err(Error::InvalidEnvelope);}
+        if bytes.len()!=encoded_len(count).map_err(|_|Error::InvalidEnvelope)?{return Err(Error::InvalidEnvelope);}
         let mut entries=Vec::new();
         entries.try_reserve_exact(count).map_err(|_|Error::InvalidContext)?;
         for b in bytes[HEADER..].chunks_exact(ENTRY){
@@ -149,16 +160,37 @@ impl Grant{
     pub fn revision(self)->u64{self.revision}
 }
 
-pub struct Ledger<'a,N,S>{journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool}
+pub struct Ledger<'a,N,S>{
+    journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool,
+    external:Option<&'a mut dyn RegistrySlots>,
+}
 impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
     pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool)->Result<Self,Error>{
         pool.end()?;
         if journal.domain()!=Domain::Capacity{return Err(Error::InvalidContext);}
-        Ok(Self{journal,pool})
+        Ok(Self{journal,pool,external:None})
     }
+    /// New scalable registry profile. The independently provisioned
+    /// external region must not overlap any pool volume or checkpoint
+    /// slots; setup retains a lease over all of them. Existing inline
+    /// ledgers are not implicitly converted by this constructor.
+    pub fn new_external(journal:nv_checkpoint::Journal<'a,N,S>,pool:Pool,
+        storage:&'a mut dyn RegistrySlots)->Result<Self,Error>{
+        pool.end()?;
+        if journal.domain()!=Domain::Capacity || storage.binding()==[0;32]
+            || storage.binding()==journal.binding() || storage.binding()==pool.identity{
+            return Err(Error::InvalidContext);
+        }
+        external::capacity_bytes(storage)?;
+        Ok(Self{journal,pool,external:Some(storage)})
+    }
+
     fn current(&mut self)->Result<(Checkpoint,Registry),Error>{
         let c=self.journal.current()?;
-        let r=Registry::decode(self.pool,&c.payload)?;
+        let r=if let Some(store)=self.external.as_deref_mut(){
+            let bytes=external::recover(store,&c)?;
+            Registry::decode(self.pool,&bytes)?
+        }else{Registry::decode(self.pool,&c.payload)?};
         Ok((c,r))
     }
     /// Explicit initialization with independently authorized exact registry.
@@ -169,8 +201,33 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         if registry.pool!=self.pool || digest(&payload)!=authorized_digest{
             return Err(Error::Authentication);
         }
-        self.journal.initialize(initial,&Checkpoint{revision:1,payload})
+        // Never stage an external genesis over an active registry.
+        self.journal.check_unused(initial)?;
+        let payload=if let Some(store)=self.external.as_deref_mut(){
+            external::stage(store,1,&payload)?
+        }else{payload};
+        self.journal.initialize(initial,&Checkpoint{revision:1,payload})?;
+        let (confirmed,actual)=self.current()?;
+        if confirmed.revision!=1 || actual!=*registry{return Err(Error::Authentication);}
+        Ok(())
     }
+    fn publish_registry(&mut self,old:&Checkpoint,registry:&Registry)->Result<(),Error>{
+        let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+        let bytes=registry.encode()?;
+        // Reconfirm the selected checkpoint before touching the other
+        // external slot. No active slot can be overwritten by a stale
+        // plan under the required exclusive lease.
+        if self.journal.current()?!=*old{return Err(Error::Authentication);}
+        let payload=if let Some(store)=self.external.as_deref_mut(){
+            external::stage(store,revision,&bytes)?
+        }else{bytes};
+        let next=Checkpoint{revision,payload};
+        self.journal.compare_exchange(old,&next)?;
+        let (confirmed,actual)=self.current()?;
+        if confirmed!=next || actual!=*registry{return Err(Error::Authentication);}
+        Ok(())
+    }
+
     pub fn grant(&mut self,device:[u8;16])->Result<Grant,Error>{
         let (c,r)=self.current()?;
         let reservation=*r.entries.iter().find(|e|e.device==device).ok_or(Error::Authentication)?;
@@ -185,12 +242,11 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
     pub fn register(&mut self,expected_revision:u64,entry:Reservation)->Result<(),Error>{
         let (old,mut registry)=self.current()?;
         if old.revision!=expected_revision{return Err(Error::Authentication);}
+        registry.entries.try_reserve(1).map_err(|_|Error::InvalidContext)?;
         registry.entries.push(entry);
         registry.entries.sort_by_key(|e|e.device);
         let registry=Registry::new(self.pool,registry.entries)?;
-        let next=Checkpoint{revision:old.revision.checked_add(1).ok_or(Error::InvalidContext)?,
-            payload:registry.encode()?};
-        self.journal.compare_exchange(&old,&next)
+        self.publish_registry(&old,&registry)
     }
     /// Only the trusted administrative owner may change a floor.
     /// Read the independent current root and verify actual available
@@ -211,9 +267,8 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         if old.revision!=grant.revision{return Err(Error::Authentication);}
         let entry=registry.entries.iter_mut().find(|e|e.device==r.device).ok_or(Error::Authentication)?;
         entry.floor=floor;
-        let next=Checkpoint{revision:old.revision.checked_add(1).ok_or(Error::InvalidContext)?,
-            payload:registry.encode()?};
-        self.journal.compare_exchange(&old,&next)
+        let registry=Registry::new(self.pool,registry.entries)?;
+        self.publish_registry(&old,&registry)
     }
 }
 
