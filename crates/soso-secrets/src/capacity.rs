@@ -228,6 +228,38 @@ impl<'a,N:NvDigest,S:Slots> Ledger<'a,N,S>{
         Ok(())
     }
 
+    /// Grow or migrate the registry by allocating an independent larger
+    /// region under the trusted pool administrator's exclusive lease.
+    /// Neither the source slot nor the pool geometry is modified. The
+    /// NV CAS authenticates the new region identity, size and digest.
+    /// The caller must retain BOTH regions until it recovers the NV
+    /// checkpoint after any error; a failed CAS can be ambiguous.
+    /// No implicit fallback, freeing, or reuse of the old region.
+    pub fn relocate_external(mut self,expected_revision:u64,
+        target:&'a mut dyn RegistrySlots)->Result<Self,Error>{
+        let (old,registry)=self.current()?;
+        if old.revision!=expected_revision || target.binding()==[0;32]
+            || target.binding()==self.journal.binding() || target.binding()==self.pool.identity{
+            return Err(Error::Authentication);
+        }
+        let bytes=registry.encode()?;
+        let capacity=external::capacity_bytes(target)?;
+        if capacity<bytes.len(){return Err(Error::InvalidContext);}
+        if let Some(source)=self.external.as_deref(){
+            if source.binding()==target.binding() ||
+                capacity<=external::capacity_bytes(source)?{return Err(Error::InvalidContext);}
+        }
+        let revision=old.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+        if self.journal.current()?!=old{return Err(Error::Authentication);}
+        let payload=external::stage(target,revision,&bytes)?;
+        let next=Checkpoint{revision,payload};
+        self.journal.compare_exchange(&old,&next)?;
+        self.external=Some(target);
+        let (confirmed,actual)=self.current()?;
+        if confirmed!=next || actual!=registry{return Err(Error::Authentication);}
+        Ok(self)
+    }
+
     pub fn grant(&mut self,device:[u8;16])->Result<Grant,Error>{
         let (c,r)=self.current()?;
         let reservation=*r.entries.iter().find(|e|e.device==device).ok_or(Error::Authentication)?;
