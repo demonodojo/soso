@@ -2616,11 +2616,7 @@ fn open_routed_path(routed: &RoutedPath, flags: u64, requested: u16) -> Result<u
 
 fn sys_close(fd: u64) -> Result<u64, i64> {
     let cerrado = super::with_current(|p| {
-        let cerrado = p
-            .fds
-            .get_mut(fd as usize)
-            .and_then(|s| s.take())
-            .ok_or(-abi::EBADF)?;
+        let cerrado = p.fds.take(fd as usize).ok_or(-abi::EBADF)?;
         // El cerrojo de `flock` se va con el último descriptor del proceso
         // sobre ese fichero (en Linux, con el de la descripción abierta; sin
         // `fork`, aquí son lo mismo salvo `dup`, que también lo comparte).

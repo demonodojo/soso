@@ -295,7 +295,13 @@ pub struct TablaFds(alloc::sync::Arc<TablaFdsDentro>);
 pub struct TablaFdsDentro(
     core::cell::UnsafeCell<sparse_fds::SparseSlots<Option<Fd>>>,
     core::cell::Cell<(usize,usize)>,
+    // Legacy mutable Option access may leave an empty slot. Track only
+    // potentially vacant slots; clean tables need no linear pruning.
+    core::cell::Cell<FdVacancies>,
 );
+
+#[derive(Clone,Copy)]
+enum FdVacancies { Clean, One(usize), Many }
 
 // SAFETY: sólo se accede con `PROCS` cogido (ver `TablaFds`).
 unsafe impl Send for TablaFdsDentro {}
@@ -315,7 +321,8 @@ impl TablaFds {
         assert!(fds.is_empty());
         Self(alloc::sync::Arc::new(TablaFdsDentro(
             core::cell::UnsafeCell::new(sparse_fds::SparseSlots::new()),
-            core::cell::Cell::new(Self::default_limits()))))
+            core::cell::Cell::new(Self::default_limits()),
+            core::cell::Cell::new(FdVacancies::Clean))))
     }
     fn slots(&self)->&sparse_fds::SparseSlots<Option<Fd>>{
         // SAFETY: PROCS serializes all access to a shared table.
@@ -325,13 +332,39 @@ impl TablaFds {
         unsafe{&mut *self.0.0.get()}
     }
     pub fn get(&self,fd:usize)->Option<&Option<Fd>>{self.slots().get(fd)}
-    pub fn get_mut(&mut self,fd:usize)->Option<&mut Option<Fd>>{self.slots_mut().get_mut(fd)}
+    pub fn get_mut(&mut self,fd:usize)->Option<&mut Option<Fd>>{
+        if self.slots().get(fd).is_none(){return None;}
+        self.0.2.set(match self.0.2.get(){
+            FdVacancies::Clean=>FdVacancies::One(fd),
+            FdVacancies::One(old) if old==fd=>FdVacancies::One(fd),
+            _=>FdVacancies::Many,
+        });
+        self.slots_mut().get_mut(fd)
+    }
     pub fn iter(&self)->impl Iterator<Item=&Option<Fd>>{self.slots().values()}
-    pub fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<Fd>>{self.slots_mut().values_mut()}
+    pub fn iter_mut(&mut self)->impl Iterator<Item=&mut Option<Fd>>{
+        self.0.2.set(FdVacancies::Many);
+        self.slots_mut().values_mut()
+    }
+    /// Detach one slot without creating a tombstone. CLOEXEC is removed
+    /// along with its value; the caller retains close/lock responsibilities.
+    pub(super) fn take(&mut self,fd:usize)->Option<Fd>{
+        let value=self.slots_mut().remove(fd).flatten();
+        if matches!(self.0.2.get(),FdVacancies::One(n) if n==fd){
+            self.0.2.set(FdVacancies::Clean);
+        }
+        value
+    }
     fn indexed(&self)->impl Iterator<Item=(usize,&Option<Fd>)>{
         self.slots().iter().map(|(fd,value,_)|(fd,value))
     }
-    pub fn len(&self)->usize{self.iter().filter(|v|v.is_some()).count()}
+    pub fn len(&self)->usize{
+        match self.0.2.get(){
+            FdVacancies::Clean=>self.slots().len(),
+            FdVacancies::One(fd)=>self.slots().len()-usize::from(self.get(fd).is_some_and(|s|s.is_none())),
+            FdVacancies::Many=>self.iter().filter(|v|v.is_some()).count(),
+        }
+    }
     pub(super) fn limits(&self)->(usize,usize){self.0.1.get()}
     pub(super) fn limit(&self)->usize{self.limits().0}
     pub(super) fn set_limits(&self,soft:usize,hard:usize)->Result<(),i64>{
@@ -341,9 +374,23 @@ impl TablaFds {
     }
     pub(super) fn available(&self)->usize{
         let limit=self.limit();
-        limit.saturating_sub(self.indexed().filter(|(fd,v)|*fd<limit && v.is_some()).count())
+        let occupied=match self.0.2.get(){
+            FdVacancies::Clean=>self.slots().count_below(limit),
+            FdVacancies::One(fd)=>self.slots().count_below(limit)-
+                usize::from(fd<limit && self.get(fd).is_some_and(|s|s.is_none())),
+            FdVacancies::Many=>self.indexed().filter(|(fd,v)|*fd<limit && v.is_some()).count(),
+        };
+        limit.saturating_sub(occupied)
     }
-    fn prune(&mut self){self.slots_mut().retain(|v|v.is_some());}
+    fn prune(&mut self){
+        match self.0.2.replace(FdVacancies::Clean){
+            FdVacancies::Clean=>{},
+            FdVacancies::One(fd)=>{
+                if self.get(fd).is_some_and(|v|v.is_none()){self.slots_mut().remove(fd);}
+            },
+            FdVacancies::Many=>self.slots_mut().retain(|v|v.is_some()),
+        }
+    }
     pub(super) fn first_free(&mut self,min:usize)->Result<usize,i64>{
         let limit=self.limit();
         self.prune();
@@ -369,7 +416,7 @@ impl TablaFds {
     /// Only call after reserving under PROCS or replacing an existing
     /// entry. No allocation can take place here; reset slot CLOEXEC.
     fn replace_reserved(&mut self,fd:usize,value:Option<Fd>)->Option<Fd>{
-        if value.is_none(){return self.slots_mut().remove(fd).flatten();}
+        if value.is_none(){return self.take(fd);}
         match self.slots_mut().install_reserved(fd,FD_NUMBER_BOUND,value,false){
             Ok(previous)=>previous.flatten(),
             Err(_)=>panic!("descriptor installed without reservation"),
@@ -386,7 +433,7 @@ impl TablaFds {
     }
     pub(super) fn set_legacy_cloexec(&mut self,index:usize,value:bool){
         if self.get(index).is_some_and(|s|s.is_none()){
-            self.slots_mut().remove(index);
+            self.take(index);
             debug_assert!(!value);
         }else if self.slots_mut().set_cloexec(index,value).is_err(){
             debug_assert!(!value);

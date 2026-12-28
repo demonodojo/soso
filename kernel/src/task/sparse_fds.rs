@@ -11,6 +11,7 @@ impl<T> SparseSlots<T>{
     pub(super) fn new()->Self{Self{slots:Vec::new()}}
     fn index(&self,fd:usize)->Result<usize,usize>{self.slots.binary_search_by_key(&fd,|s|s.fd)}
     pub(super) fn len(&self)->usize{self.slots.len()}
+    pub(super) fn count_below(&self,limit:usize)->usize{self.slots.partition_point(|s|s.fd<limit)}
     pub(super) const fn slot_size()->usize{core::mem::size_of::<Slot<T>>()}
     pub(super) fn get_mut(&mut self,fd:usize)->Option<&mut T>{
         let i=self.index(fd).ok()?;Some(&mut self.slots[i].value)
