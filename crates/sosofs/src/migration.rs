@@ -3439,11 +3439,20 @@ mod tests {
                 expected[offset..end].copy_from_slice(payload);
                 assert_eq!(file.write_at(offset, payload, 1).unwrap(), payload.len());
             }
+            let payload=alloc::vec![0x4bu8;300*1024+3];
+            let offset=boundary-7;
+            assert_eq!(file.write_at(offset,&payload,1).unwrap(),payload.len());
+            expected[offset..offset+payload.len()].copy_from_slice(&payload);
             assert_eq!(file.write_at(expected.len() + 1, b"x", 1), Err(AuthorizationError::InvalidPath));
             let new_size = expected.len() + 5003;
             file.truncate(new_size as u64, 2).unwrap();
             expected.resize(new_size, 0);
-            assert_eq!(file.truncate(new_size as u64 + 1024 * 1024 + 1, 3), Err(AuthorizationError::InvalidPath));
+            let extended=new_size+1024*1024+1;
+            file.truncate(extended as u64,3).unwrap();
+            expected.resize(extended,0);
+            let mut last=[9u8;8];
+            assert_eq!(file.read_at(extended-8,&mut last).unwrap(),8);
+            assert_eq!(last,[0;8]);
             let shorter = boundary + 123;
             file.truncate(shorter as u64, 4).unwrap();
             expected.truncate(shorter);
@@ -3630,8 +3639,9 @@ mod tests {
             }
             assert!(got == model, "{step}");
         }
-        assert_eq!(fs.descriptor(owner, fd, user).unwrap()
-            .read_at(0, &mut alloc::vec![0; DESCRIPTOR_IO_MAX + 1]), Err(AuthorizationError::InvalidPath));
+        let mut larger=alloc::vec![0;DESCRIPTOR_IO_MAX+1];
+        let n=fs.descriptor(owner,fd,user).unwrap().read_at(0,&mut larger).unwrap();
+        assert_eq!(&larger[..n],&model[..n]);
         fs.verify_integrity(1024).unwrap();
     }
 
@@ -3665,7 +3675,9 @@ mod tests {
             let mut file = fs.descriptor(owner, fd, user).unwrap();
             assert_eq!(file.write_at(17, b"x", 99), Err(AuthorizationError::InvalidPath));
             assert_eq!(file.write_at(usize::MAX, b"x", 99), Err(AuthorizationError::InvalidPath));
-            assert_eq!(file.write_at(0, &alloc::vec![0; crate::permissions::DESCRIPTOR_IO_MAX + 1], 99), Err(AuthorizationError::InvalidPath));
+            // A write larger than the actual device must roll back, not
+            // fail merely because it exceeds a fixed request size.
+            assert!(file.write_at(0,&alloc::vec![0;128*BLOCK_SIZE+1],99).is_err());
             assert_eq!(file.write_at(0, &[], 99).unwrap(), 0);
             assert_eq!(file.metadata().unwrap().1.mtime.get(), 17);
             assert_eq!(file.write_at(9, b"DATA", 101).unwrap(), 4);
