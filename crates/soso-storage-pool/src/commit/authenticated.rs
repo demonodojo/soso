@@ -123,6 +123,8 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
         if self.fenced{return Err(CommitError::Poisoned);}
         self.session.check()
     }
+    #[cfg(test)]
+    pub(super) fn into_parts(self)->(D,A){(self.session.io,self.authority)}
     pub fn pin(&self)->Result<MapPin,CommitError>{self.check()?;Ok(self.pin)}
     pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{
         self.check()?;self.session.snapshot()

@@ -1166,6 +1166,152 @@ mod tests {
         s
     }
 
+    // Test-only authority. The mock hash detects deliberate corruption in
+    // these protocol tests; it is NOT SHA-256 or usable in production.
+    #[derive(Clone,Copy)]
+    struct MapNv{pin:Option<authenticated::MapPin>,cut:u8}
+    impl authenticated::MapAuthority for MapNv{
+        fn current(&mut self)->Result<authenticated::MapPin,CommitError>{
+            self.pin.ok_or(CommitError::Corrupt)
+        }
+        fn compare_exchange(&mut self,old:authenticated::MapPin,new:authenticated::MapPin)
+            ->Result<(),CommitError>{
+            if self.pin!=Some(old) || old.binding!=new.binding ||
+                old.generation.checked_add(1)!=Some(new.generation) || old.slot==new.slot{
+                return Err(CommitError::Conflict);
+            }
+            if self.cut==1{return Err(CommitError::Io);}
+            self.pin=Some(new);
+            if self.cut==2{return Err(CommitError::Io);}
+            Ok(())
+        }
+        fn sha256(&self,bytes:&[u8])->[u8;32]{
+            let mut out=[0u8;32];
+            for (i,b) in bytes.iter().enumerate(){
+                out[i%32]=out[i%32].wrapping_mul(31).wrapping_add(*b);
+            }
+            out
+        }
+    }
+
+    const MAP_BINDING:[u8;32]=[0x38;32];
+    fn authenticated_initial()->authenticated::AuthenticatedSession<MemSlots,MapNv>{
+        let mut io=MemSlots::default();
+        let mut a=Allocator::new(8,100).unwrap();
+        a.create_volume(1,100).unwrap();
+        a.create_volume(2,100).unwrap();
+        let mut nv=MapNv{pin:None,cut:0};
+        nv.pin=Some(authenticated::initial_pin(&nv,MAP_BINDING,&a,io.payload_capacity()).unwrap());
+        initialize(&mut io,&a).unwrap();
+        let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        a.allocate(1,0,1,1).unwrap();
+        let old=s.pin().unwrap();
+        s.apply(old,a,&[NewBlock{volume:1,logical:0,data:&[0x73;DATA_BLOCK_BYTES]}]).unwrap();
+        s
+    }
+    fn authenticated_replacement(s:&authenticated::AuthenticatedSession<MemSlots,MapNv>)->Allocator{
+        let mut a=Allocator::restore(8,100,&s.snapshot().unwrap()).unwrap();
+        // Allocate first from a genuinely free run, and then discard
+        // the prior mapping. The old physical block remains immutable.
+        a.allocate(1,1,1,1).unwrap();
+        a.release_range(1,0,1).unwrap();
+        a
+    }
+
+    #[test]
+    fn authenticated_pool_keeps_old_map_until_independent_cas(){
+        for cut in [0,1,2]{
+            let s=authenticated_initial();
+            let old=s.pin().unwrap();
+            let (io,mut nv)=s.into_parts();
+            nv.cut=cut;
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            let candidate=authenticated_replacement(&s);
+            let result=s.apply(old,candidate,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]);
+            assert_eq!(result.is_ok(),cut==0);
+            if cut!=0{
+                assert_eq!(s.pin(),Err(CommitError::Poisoned));
+                assert_eq!(s.snapshot(),Err(CommitError::Poisoned));
+                let mut out=[0xff;DATA_BLOCK_BYTES];
+                assert_eq!(s.read(1,0,&mut out),Err(CommitError::Poisoned));
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+            let (mut io,mut nv)=s.into_parts();
+            io.crash();nv.cut=0;
+            // The newer disk map is valid even when the NV CAS never
+            // committed. Recovery must select the exact authenticated map.
+            assert_eq!(recover(&mut io,8,100).unwrap().generation,old.generation+1);
+            let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+            assert_eq!(s.pin().unwrap().generation,old.generation+u64::from(cut!=1));
+            let mut out=[0;DATA_BLOCK_BYTES];
+            s.read(1,0,&mut out).unwrap();
+            assert_eq!(out,if cut==1{[0x73;DATA_BLOCK_BYTES]}else{[0;DATA_BLOCK_BYTES]});
+            s.read(1,1,&mut out).unwrap();
+            assert_eq!(out,if cut==1{[0;DATA_BLOCK_BYTES]}else{[0x49;DATA_BLOCK_BYTES]});
+            // Retry only from the recovered authoritative map; the old
+            // abandoned successor slot is retired before reusing data.
+            if cut==1{
+                let candidate=authenticated_replacement(&s);
+                s.apply(old,candidate,&[NewBlock{volume:1,logical:1,data:&[0x52;DATA_BLOCK_BYTES]}]).unwrap();
+                s.read(1,1,&mut out).unwrap();
+                assert_eq!(out,[0x52;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_pool_preserves_pinned_data_at_every_disk_cut(){
+        for step in 1..=8{
+            for persist in [false,true]{
+                let s=authenticated_initial();
+                let old=s.pin().unwrap();
+                let (mut io,nv)=s.into_parts();
+                io.step=0;io.cut=Some(step);io.persist_on_error=persist;
+                let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+                let a=authenticated_replacement(&s);
+                assert!(s.apply(old,a,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]).is_err(),
+                    "step={step} persist={persist}");
+                let (mut io,nv)=s.into_parts();
+                io.crash();
+                let mut s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+                assert_eq!(s.pin().unwrap(),old);
+                let mut out=[0;DATA_BLOCK_BYTES];
+                s.read(1,0,&mut out).unwrap();
+                assert_eq!(out,[0x73;DATA_BLOCK_BYTES]);
+                s.read(1,1,&mut out).unwrap();
+                assert_eq!(out,[0;DATA_BLOCK_BYTES]);
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_pool_rejects_replayed_or_forged_map_even_with_valid_crc(){
+        let mut s=authenticated_initial();
+        let old=s.pin().unwrap();
+        let (io,nv)=s.into_parts();
+        let old_disk=io.clone();
+        s=authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).unwrap();
+        let a=authenticated_replacement(&s);
+        let pin=s.apply(old,a,&[NewBlock{volume:1,logical:1,data:&[0x49;DATA_BLOCK_BYTES]}]).unwrap();
+        let (mut io,nv)=s.into_parts();
+        assert!(authenticated::AuthenticatedSession::open(old_disk,nv,MAP_BINDING,8,100).is_err());
+        assert!(authenticated::AuthenticatedSession::open(io.clone(),nv,[9;32],8,100).is_err());
+        assert!(authenticated::AuthenticatedSession::open(io.clone(),nv,MAP_BINDING,9,99).is_err());
+        let mut forged=Allocator::new(8,100).unwrap();
+        forged.create_volume(2,100).unwrap();
+        forged.allocate(2,0,1,1).unwrap();
+        let payload=image::encode(&forged,pin.generation).unwrap();
+        let slot=usize::from(pin.slot);
+        io.working[slot].marker=make_marker(slot,pin.generation,&payload);
+        io.working[slot].payload=payload;
+        assert!(recover(&mut io,8,100).is_err() || read_slot(&mut io,slot,8,100).unwrap().is_some());
+        assert!(authenticated::AuthenticatedSession::open(io,nv,MAP_BINDING,8,100).is_err());
+        let mut record=pin.encode().unwrap();
+        assert_eq!(authenticated::MapPin::decode(&record).unwrap(),pin);
+        record[49]=1;
+        assert!(authenticated::MapPin::decode(&record).is_err());
+    }
+
     #[test]
     fn data_holes_zero_and_retained_blocks_are_not_writable() {
         let mut s = data_initial();
