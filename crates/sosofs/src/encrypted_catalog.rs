@@ -29,6 +29,8 @@ pub struct DataRef {
 pub enum Value {
     Inode{file_type:u8,size:u64,mtime:u64,nlink:u32,permissions:InodePermissions},
     Dirent{child:u64,name:Vec<u8>},
+    /// Authenticated negative directory entry; has no inode or extent.
+    Whiteout{name:Vec<u8>},
     Extent(DataRef),
 }
 
@@ -74,6 +76,17 @@ impl Item {
                 payload[8]=name.len() as u8;
                 payload[16..16+name.len()].copy_from_slice(name);
             },
+            Value::Whiteout{name}=>{
+                if self.key.kind!=KIND_DIRENT || !valid_name(name) || name==b".socker-ocultos"{
+                    return Err(Error::Invalid);
+                }
+                // Child zero was invalid in the previous codec. The
+                // explicit marker also prevents reinterpretation of a
+                // malformed ordinary entry as a negative entry.
+                payload[8]=name.len() as u8;
+                payload[9]=1;
+                payload[16..16+name.len()].copy_from_slice(name);
+            },
             Value::Extent(r)=>{
                 if self.key.kind!=KIND_EXTENT || self.key.offset%BLOCK_SIZE as u64!=0
                     || self.key.offset.checked_add(BLOCK_SIZE as u64).is_none()
@@ -98,6 +111,8 @@ impl Item {
                 size:u64::from_le_bytes(p[8..16].try_into().unwrap()),
                 mtime:u64::from_le_bytes(p[16..24].try_into().unwrap()),
                 permissions:InodePermissions::decode(p).ok_or(Error::Invalid)?},
+            KIND_DIRENT if p[..8]==[0;8] && p[9]==1=>Value::Whiteout{
+                name:p[16..16+p[8] as usize].to_vec()},
             KIND_DIRENT=>Value::Dirent{child:u64::from_le_bytes(p[..8].try_into().unwrap()),
                 name:p[16..16+p[8] as usize].to_vec()},
             KIND_EXTENT=>Value::Extent(DataRef{slot:u64::from_le_bytes(p[..8].try_into().unwrap()),
@@ -318,6 +333,11 @@ pub fn validate_namespace(items:&[Item],geometry:u64,generation:u64,
                 let n=incoming.entry(*child).or_default();
                 *n=n.checked_add(1).ok_or(Error::Invalid)?;
             },
+            Value::Whiteout{name}=>{
+                if kind!=FT_DIR || !names.insert((item.key.inode,name.as_slice())){
+                    return Err(Error::Invalid);
+                }
+            },
             Value::Extent(r)=>{
                 if !matches!(kind,FT_FILE|FT_SYMLINK) || item.key.offset>=size
                     || !slots.insert(r.slot) || !extents.insert((item.key.inode,item.key.offset))
@@ -368,6 +388,22 @@ mod tests {
             Item{key:Key{inode:2,kind:KIND_EXTENT,offset:0},
                 value:Value::Extent(DataRef{slot:4,generation:1,digest:[8;32]})},
         ]
+    }
+
+    #[test]
+    fn encrypted_catalog_whiteout_is_canonical_and_has_no_inode(){
+        let mut items=fixture();
+        items.truncate(2);
+        items[1].value=Value::Whiteout{name:b"file".to_vec()};
+        assert!(validate_namespace(&items,32,2,3).is_ok());
+        let bytes=encode_leaf(&items,32,2).unwrap();
+        assert_eq!(decode_leaf(&bytes,32,2).unwrap(),items);
+        let mut bad=bytes;
+        bad[HEADER+ENTRY+DiskKey::SIZE+9]=0;
+        assert!(decode_leaf(&bad,32,2).is_err());
+        let mut duplicate=items[1].clone();duplicate.key.offset+=1;
+        items.push(duplicate);
+        assert!(validate_namespace(&items,32,2,3).is_err());
     }
 
     #[test]
