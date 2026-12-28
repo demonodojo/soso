@@ -131,19 +131,34 @@ impl Layout {
             if start.checked_add(len)?<=slot.start{break;}
             start=slot.start.checked_add(len)?;index+=1;
         }
-        if start.checked_add(len)?>END{return None;}
+        let end=start.checked_add(len)?;
+        if end>END{return None;}
+        if (start..end).step_by(4096).any(|va|space.is_mapped(va)){return None;}
+        let cost=(len/4096).checked_add(space.range_table_pages(start,len)?)?;
         let mut room=available;
         if self.slots.len()==self.slots.capacity(){
             // The old slot array remains live while admitting its replacement.
             let capacity=self.slots.len().checked_add(1)?;
-            room=room.checked_sub(Self::slot_pages(capacity))?;
+            if room.checked_sub(Self::slot_pages(capacity))?<cost{return None;}
             let mut next=Vec::new();next.try_reserve_exact(capacity).ok()?;
             room=available.checked_sub(Self::slot_pages(next.capacity()))?;
+            if room<cost{return None;}
             next.extend_from_slice(&self.slots);self.slots=next;
         }
-        let tp=self.allocate_at(space,start,room)?;
-        self.slots.insert(index,ThreadSlot{start,state:SlotState::Live(tid)});
-        Some(tp)
+        if room<cost{return None;}
+        match self.allocate_at(space,start,room){
+            Some(tp)=>{
+                self.slots.insert(index,ThreadSlot{start,state:SlotState::Live(tid)});
+                Some(tp)
+            },
+            None=>{
+                // The range helper may have rolled back partially
+                // installed leaves. Quarantine the VA even on error.
+                self.slots.insert(index,ThreadSlot{start,
+                    state:SlotState::Retiring(crate::arch::apic::request_tlb_retirement())});
+                None
+            }
+        }
     }
 
     pub fn allocate_budgeted(&mut self,space:&AddrSpace,available:u64)->Option<u64>{
@@ -180,4 +195,48 @@ impl Layout {
         if result.is_none() {space.unmap_range(start,len);return None}
         result
     }
+}
+
+
+#[cfg(feature="v12-test-root")]
+pub(in crate::task) fn retirement_diagnostic()->Result<(),&'static str>{
+    let space=AddrSpace::new().ok_or("TLS diagnostic address space")?;
+    let mut layout=Layout::new();
+    // Deterministic main TCB in a private, never activated test tree.
+    layout.allocate_at(&space,BASE,4).ok_or("TLS main fixture")?;
+    layout.first=Some(BASE);layout.next=BASE+4096;
+    if layout.allocate_thread(&space,1,1).is_some() || !layout.slots.is_empty(){
+        return Err("TLS budget must include slot index");
+    }
+    let a=layout.allocate_thread(&space,1,2).ok_or("TLS thread fixture")?;
+    let b=layout.allocate_thread(&space,2,2).ok_or("TLS second thread fixture")?;
+    if a==b || layout.allocate_thread(&space,2,8).is_some(){
+        return Err("TLS duplicate owner");
+    }
+    layout.release_thread(&space,99);
+    if !space.is_mapped(a) || !space.is_mapped(b){return Err("TLS foreign owner");}
+    crate::mm::reclaim::pin_range(&space,a,4096).ok_or("TLS pin fixture")?;
+    layout.release_thread(&space,1);
+    let pinned=space.is_mapped(a) && layout.slots.iter().any(|s|
+        s.start==a && matches!(s.state,SlotState::Dead));
+    crate::mm::reclaim::unpin_range(&space,a,4096);
+    if !pinned{return Err("TLS pinned retirement");}
+    layout.reap(&space);
+    if space.is_mapped(a) || !space.is_mapped(b) || !space.is_mapped(BASE){
+        return Err("TLS detach only owned range");
+    }
+    // Never block on remote acknowledgements in the diagnostic either.
+    let reusable=layout.slots.iter().find(|s|s.start==a).is_some_and(|s|
+        matches!(s.state,SlotState::Retiring(Some(ticket)) if ticket.complete()));
+    layout.reap(&space);
+    if reusable && layout.slots.iter().any(|s|s.start==a){return Err("TLS acknowledged slot not released");}
+    let quarantined=layout.slots.iter().any(|s|s.start==a);
+    let c=layout.allocate_thread(&space,3,8).ok_or("TLS next thread fixture")?;
+    if quarantined && c==a && layout.slots.iter().any(|s|s.start==a &&
+        !matches!(s.state,SlotState::Live(3))){
+        return Err("TLS unacknowledged VA reused");
+    }
+    let mut canary=[0;8];space.read(c+0x28,&mut canary).ok_or("TLS canary read")?;
+    if u64::from_le_bytes(canary)!=0x00c0_ffee_5050_1200{return Err("TLS canary not initialized");}
+    Ok(())
 }
