@@ -5265,6 +5265,40 @@ mod tests {
     }
 
     #[test]
+    fn v12_namespace_registry_scales_beyond_256_and_preserves_retired_leases(){
+        use crate::permissions::{Identity,OverlayMountTable,DescriptorOwner,RegistryLimits};
+        let mut src=image_with_blocks(128);
+        let mut dst=MemBlockDevice::new(src.block_count());
+        publish_copy(&mut src,&mut dst,128,policy).unwrap();
+        let mut editor=OfflineV12::open(dst,128).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        {
+            let mut view=editor.authorized(id,0o022);
+            view.create("/shared",b"",0,0o755,true).unwrap();
+            view.create("/shared/file",b"data",0,0o600,false).unwrap();
+        }
+        let mut fs=RestrictedV12::open(editor.into_device(),128).unwrap();
+        let topology=OverlayMountTable::new(fs.prepare_shared_volume(id,"/shared",true).unwrap());
+        fs.set_registry_limits(RegistryLimits{descriptors:None,namespaces:Some(270)});
+        for ns in 1..=270{
+            fs.admit_overlay_mounts(ns,id,topology.clone(),&[]).unwrap();
+        }
+        assert!(fs.admit_overlay_mounts(271,id,topology.clone(),&[]).is_err());
+        let owner=DescriptorOwner{process:7,epoch:1,namespace:270};
+        let fd=fs.open_mounted_read_descriptor(owner,id,"/file",true).unwrap();
+        fs.retire_overlay_namespace(270).unwrap();
+        assert!(fs.admit_overlay_mounts(271,id,topology.clone(),&[]).is_err());
+        let mut out=[0;4];
+        assert_eq!(fs.descriptor(owner,fd,id).unwrap().read_at(0,&mut out).unwrap(),4);
+        assert_eq!(&out,b"data");
+        fs.close_descriptor(owner,fd,id).unwrap();
+        fs.admit_overlay_mounts(271,id,topology.clone(),&[]).unwrap();
+        assert!(fs.admit_overlay_mounts(270,id,topology,&[]).is_err());
+        for ns in 1..270{fs.retire_overlay_namespace(ns).unwrap();}
+        fs.retire_overlay_namespace(271).unwrap();
+    }
+
+    #[test]
     fn v12_shared_policy_rejects_cross_root_links_and_nested_roots() {
         use crate::permissions::{Identity,SharedVolumeLimits,AuthorizationError};
         use crate::shared_policy::{SharedVolumePolicy,SharedVolumePolicyEntry};
