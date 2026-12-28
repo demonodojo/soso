@@ -172,7 +172,9 @@ fn file(vol: &mut Volumen<Part>, dir: u32, name: &[u8; 11], long: Option<&str>, 
     let slot = vol.crear(dir, name, long, data.len() as u32).unwrap();
     let mut padded = data.to_vec();
     padded.resize(data.len().next_multiple_of(SECTOR), 0);
-    vol.dispositivo().escribir(slot.data_lba, &padded).unwrap();
+    for (i, part) in padded.chunks(CHUNK).enumerate() {
+        vol.dispositivo().escribir(slot.data_lba + (i * CHUNK / SECTOR) as u64, part).unwrap();
+    }
 }
 
 fn pattern(len: usize, seed: u32) -> Vec<u8> {
@@ -344,11 +346,13 @@ fn check(disk: &mut Mem, run: &Run, files: &Files, networks: &str) {
             fs.read_file(ino).unwrap()
         };
         assert_eq!(read("/lib/soso/big"), files.big);
-        assert_eq!(read("/bin/enlace"), b"\x7fELF init");
+        assert_eq!(read("/bin/init"), b"\x7fELF init");
         assert_eq!(read("/bin/empty"), b"");
         assert_eq!(read("/etc/ssh_host_key"), [0xA1; 32]);
         assert_eq!(read("/etc/ssh_host_mldsa"), [0xB2; 32]);
         assert_eq!(read("/etc/authorized_key"), [5; 32]);
+        let link = fs.resolve("/bin/enlace").unwrap();
+        assert_eq!(fs.readlink(link).unwrap(), "init");
         for gone in ["/etc/soso-live.bytes", "/etc/wifi.conf", "/etc/ssh_id", "/var/log/kernel.log", "/var/lib/soso-update"] {
             assert!(fs.resolve(gone).is_err(), "{gone}");
         }
@@ -406,7 +410,7 @@ fn an_empty_disk_gets_v12_with_the_models_of_the_live() {
     };
     Part(&mut live, esp).escribir(at, &[b'\n'; 4096]).unwrap();
     let again = run(&mut live, &mut disk);
-    assert!(again.layout.keep_models && again.layout == r.layout);
+    assert_eq!(again.layout, Layout { keep_models: true, ..r.layout });
     check(&mut disk, &again, &files, "ssid=live\npsk=clave-del-live\n");
 }
 

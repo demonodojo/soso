@@ -172,6 +172,17 @@ fn expect(image: &Path, wanted: State, when: &str) -> Result<(), String> {
     }
 }
 
+/// The kernel of a release: without debug symbols nor the padding that fills the
+/// slot of a live. Otherwise it does not fit its own.
+fn as_published(kernel: &[u8]) -> Result<Vec<u8>, String> {
+    let path = crate::project_root().join("target/test-install/kernel-publicado");
+    std::fs::write(&path, kernel).map_err(|e| e.to_string())?;
+    crate::release::strip_kernel(&path);
+    let kernel = std::fs::read(&path).map_err(|e| e.to_string())?;
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    Ok(kernel)
+}
+
 /// A release that changes one file and the kernel, left inside the guest.
 fn install_release(image: &Path, dir: &Path, newer: Option<&Path>) -> Result<(), String> {
     use soso_update_core::{hash::hex_sha256, manifest::Manifest, pack::pack_rootfs_con, semver};
@@ -181,12 +192,7 @@ fn install_release(image: &Path, dir: &Path, newer: Option<&Path>) -> Result<(),
         Some(path) => std::fs::read(path).map_err(|e| e.to_string())?,
         None => crate::fat32_write::read_root_file(image, esp, &name).map_err(|e| e.to_string())?,
     };
-    // Without debug symbols, as published: otherwise it does not fit its slot.
-    let stripped = dir.join("conversion-kernel");
-    std::fs::write(&stripped, kernel).map_err(|e| e.to_string())?;
-    crate::release::strip_kernel(&stripped);
-    let mut kernel = std::fs::read(&stripped).map_err(|e| e.to_string())?;
-    std::fs::remove_file(&stripped).map_err(|e| e.to_string())?;
+    let mut kernel = as_published(&kernel)?;
     // Same code, another identity: the loader ignores what follows the ELF.
     kernel.extend_from_slice(b"soso-conversion!");
     let tree = dir.join("conversion-release");
@@ -300,7 +306,7 @@ fn native_release(image: &Path, name: &str, version: &str, changes: &[(&str, &[u
     let kernel = crate::fat32_write::read_root_file(image, esp, &active).map_err(|e| e.to_string())?;
     // Same code, another identity: the loader ignores what follows the ELF.
     let v = semver::parse(version).ok_or("versión")?;
-    let kernel = crate::firma::test_signer()?.sign(&kernel, "kernel", 0, (v.major, v.minor, v.patch))?;
+    let kernel = crate::firma::test_signer()?.sign(&as_published(&kernel)?, "kernel", 0, (v.major, v.minor, v.patch))?;
     let (mut pack, mut files) = pack_rootfs_con(&rootfs, |p| p != "bin/soso-update").map_err(|e| e.to_string())?;
     let mut metadata = std::collections::BTreeMap::new();
     for f in files.iter().filter(|f| soso_update_core::es_administrada(&f.path)) {
