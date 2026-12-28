@@ -5,7 +5,7 @@ use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use alloc::vec::Vec;
 
-mod disk_scratch;
+pub(crate) mod disk_scratch;
 pub use disk_scratch::{ScratchGeometry,scratch_geometry,prepare_on_disk,publish_copy_on_disk};
 #[cfg(any(feature="std",test))]
 pub use disk_scratch::stage_in_place_on_disk;
@@ -554,7 +554,7 @@ pub struct VerificationReport {
 /// v12 slots, identical keys and legacy payloads, valid permission metadata,
 /// identical extent bytes and matching extent CRCs. Not a general fsck.
 // Successor in the canonical (inode, kind, offset) key order.
-fn next_catalog_key(key:Key)->Option<Key>{
+pub(crate) fn next_catalog_key(key:Key)->Option<Key>{
     if let Some(offset)=key.offset.checked_add(1){return Some(Key{offset,..key});}
     if let Some(kind)=key.kind.checked_add(1){return Some(Key{kind,offset:0,..key});}
     key.inode.checked_add(1).map(|inode|Key{inode,kind:0,offset:0})
