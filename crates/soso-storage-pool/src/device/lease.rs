@@ -53,12 +53,17 @@ impl IncrementalGeometry{
     /// lengths of the two banks and data view.
     pub(crate) fn check_regions<D:BlockDevice>(self,banks:&[Region<'_,'_,D>;2],
         data:&Region<'_,'_,D>)->Result<(),CommitError>{
-        for (r,(start,blocks)) in [&banks[0],&banks[1],data].into_iter().zip(self.ranges()){
-            if r.absolute || r.start!=start || r.end!=start+blocks ||
-                r.lease.blocks!=self.device_blocks || r.lease.failed.get() ||
-                !core::ptr::eq(r.lease,data.lease){
-                return Err(CommitError::Geometry);
-            }
+        // Compare erased lease addresses only; the two input borrow
+        // lifetimes need not be equal, and no pointer is dereferenced.
+        let lease_address=core::ptr::from_ref(data.lease).cast::<()>();
+        let check=|r:&Region<'_,'_,D>,(start,blocks):(u64,u64)|{
+            !r.absolute && r.start==start && r.end==start+blocks &&
+                r.lease.blocks==self.device_blocks && !r.lease.failed.get() &&
+                core::ptr::from_ref(r.lease).cast::<()>()==lease_address
+        };
+        let ranges=self.ranges();
+        if !check(&banks[0],ranges[0]) || !check(&banks[1],ranges[1]) || !check(data,ranges[2]){
+            return Err(CommitError::Geometry);
         }
         Ok(())
     }

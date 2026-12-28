@@ -3385,14 +3385,21 @@ fn user_read_u64(addr: u64) -> Result<u64, i64> {
 }
 
 fn sys_pipe() -> Result<u64, i64> {
-    super::with_current(|p| {
+    super::with_current_memoria(|p, available| {
+        let before=p.fds.storage_pages();
         p.fds.reserve_free(2)?;
-        let id = pipe::alloc_pipe(p.contenedor)?;
+        let growth=p.fds.storage_pages().saturating_sub(before);
+        let remaining=if available==u64::MAX{u64::MAX}else{available.saturating_sub(growth)};
+        // Resolve both numbers before allocating the object. No fallible
+        // FD operation remains after allocation and no partial pipe leaks.
+        let read_fd=p.fds.first_free(0)?;
+        let write_fd=p.fds.first_free(read_fd.checked_add(1).ok_or(-abi::EMFILE)?)?;
+        let id = pipe::alloc_pipe(p.contenedor,remaining)?;
         pipe::add_reader(id);
         pipe::add_writer(id);
-        let read_fd = alloc_fd(p, Fd::PipeRead(id))?;
-        let write_fd = alloc_fd(p, Fd::PipeWrite(id))?;
-        Ok((write_fd << 32) | read_fd)
+        p.fds.replace_reserved(read_fd,Some(Fd::PipeRead(id)));
+        p.fds.replace_reserved(write_fd,Some(Fd::PipeWrite(id)));
+        Ok(((write_fd as u64) << 32) | read_fd as u64)
     })
 }
 

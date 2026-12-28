@@ -6,13 +6,14 @@ use spin::Mutex;
 pub type PipeId = usize;
 
 const PIPE_CAP: usize = 4096;
-// Bound kernel-resident pipe buffers independently of user-page accounting.
+// Legacy count ceilings remain defense-in-depth until the full object
+// budget is integrated. Live payload storage is also charged to its owner.
 const CONTAINER_PIPE_MAX: usize = 64;
 const GLOBAL_PIPE_MAX: usize = 1024;
 
 pub struct Pipe {
     owner: u64,
-    buf: [u8; PIPE_CAP],
+    buf: Vec<u8>,
     head: usize,
     len: usize,
     pub readers: u32,
@@ -23,16 +24,24 @@ pub struct Pipe {
 static PIPES: Mutex<Vec<Option<Pipe>>> = Mutex::new(Vec::new());
 
 impl Pipe {
-    fn new(owner: u64) -> Self {
-        Self {
+    fn new(owner: u64, available_pages:u64) -> Result<Self,i64> {
+        use soso_abi as abi;
+        if available_pages < PIPE_CAP.div_ceil(4096) as u64{return Err(-abi::ENOMEM);}
+        // Allocate the payload separately from the global slot table:
+        // closing the final reference actually releases these bytes.
+        let mut buf=Vec::new();
+        buf.try_reserve_exact(PIPE_CAP).map_err(|_|-abi::ENOMEM)?;
+        if buf.capacity().div_ceil(4096) as u64>available_pages{return Err(-abi::ENOMEM);}
+        buf.resize(PIPE_CAP,0);
+        Ok(Self {
             owner,
-            buf: [0; PIPE_CAP],
+            buf,
             head: 0,
             len: 0,
             readers: 0,
             writers: 0,
             write_closed: false,
-        }
+        })
     }
 
     fn readable(&self) -> usize {
@@ -64,22 +73,51 @@ impl Pipe {
     }
 }
 
-pub fn alloc_pipe(owner: u64) -> Result<PipeId, i64> {
+/// Called with PROCS held, in the same critical section as FD
+/// admission. Owner is fixed for the lifetime of the pipe, independent
+/// of dup/fork or transfer of either endpoint.
+pub fn alloc_pipe(owner: u64, available_pages:u64) -> Result<PipeId, i64> {
     use soso_abi as abi;
     let mut pipes = PIPES.lock();
     if owner != 0 && pipes.iter().flatten().filter(|p| p.owner == owner).count() >= CONTAINER_PIPE_MAX {
         return Err(-abi::ENOSPC);
     }
     if let Some(i) = pipes.iter().position(|p| p.is_none()) {
-        pipes[i] = Some(Pipe::new(owner));
+        pipes[i] = Some(Pipe::new(owner,available_pages)?);
         Ok(i)
     } else {
         if pipes.len() >= GLOBAL_PIPE_MAX { return Err(-abi::ENOSPC); }
-        pipes.try_reserve_exact(1).map_err(|_| -abi::ENOMEM)?;
+        let pipe=Pipe::new(owner,available_pages)?;
+        pipes.try_reserve(1).map_err(|_| -abi::ENOMEM)?;
         let id = pipes.len();
-        pipes.push(Some(Pipe::new(owner)));
+        pipes.push(Some(pipe));
         Ok(id)
     }
+}
+
+/// Charge payload allocations once by stable owner, including pipes
+/// whose endpoints are held by different tasks. Lock order: PROCS then
+/// PIPES; pipe I/O receives AddrSpace and never acquires PROCS.
+pub(super) fn reserved_pages(owner:u64)->u64{
+    PIPES.lock().iter().flatten().filter(|p|p.owner==owner)
+        .fold(0u64,|sum,p|sum.saturating_add(p.buf.capacity().div_ceil(4096) as u64))
+}
+
+#[cfg(feature="v12-test-root")]
+pub(super) fn budget_diagnostic()->Result<(),&'static str>{
+    let owner=u64::MAX;
+    let before=reserved_pages(owner);
+    if alloc_pipe(owner,0)!=Err(-soso_abi::ENOMEM){return Err("pipe zero budget");}
+    let id=alloc_pipe(owner,1).map_err(|_|"pipe page admission")?;
+    add_reader(id);add_writer(id);add_reader(id);
+    let charged=reserved_pages(owner);
+    close_reader(id);close_writer(id);
+    let retained=reserved_pages(owner);
+    close_reader(id);
+    if charged!=before+1 || retained!=charged || reserved_pages(owner)!=before{
+        return Err("pipe shared lifetime budget");
+    }
+    Ok(())
 }
 
 pub fn add_reader(id: PipeId) {
