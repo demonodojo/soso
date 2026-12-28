@@ -7,6 +7,7 @@
 use super::*;
 use crate::{Volume,VolumeSnapshot,Snapshot};
 pub mod log;
+pub(super) mod extent_delta;
 
 const MAGIC:&[u8;8]=b"SOSPDEL1";
 const HEADER:usize=8+2*PIN_BYTES+16;
@@ -105,6 +106,9 @@ pub fn replay(authority:&impl MapAuthority,base_pin:MapPin,base:&Allocator,expec
 // Still authenticate the complete successor and validate ownership.
 pub(super) fn replay_verified_base(authority:&impl MapAuthority,base_pin:MapPin,base:&Allocator,expected:MapPin,
     bytes:&[u8],map_capacity:usize,record_capacity:usize)->Result<Allocator,CommitError>{
+    if bytes.starts_with(extent_delta::MAGIC){
+        return extent_delta::replay(authority,base_pin,base,expected,bytes,map_capacity,record_capacity);
+    }
     if bytes.len()<HEADER || bytes.len()>record_capacity || &bytes[..8]!=MAGIC{
         return Err(CommitError::Corrupt);
     }

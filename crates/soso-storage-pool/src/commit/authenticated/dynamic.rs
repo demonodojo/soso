@@ -234,15 +234,19 @@ fn build_delta<A:LocationAuthority>(authority:&A,old_pin:LocationPin,old:&Alloca
             .map_err(|_|ImageError::TooLarge)?;
         all.extend(previous.extents.values().copied());all.extend(runs);
         reserve(&mut candidate,id,old_pin.device,METADATA_BIRTH,&all,total)?;
-        let (map,delta)=super::delta::encode_verified_base(&HashOnly(authority),old_pin.map,old,&candidate,
-            usize::MAX,usize::MAX)?;
-        let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(delta.len())).ok_or(CommitError::Geometry)?;
+        // Compute the exact sparse patch size before hashing the
+        // successor. Reservation fixed-point retries do not serialize
+        // the complete canonical map.
+        let patch=super::delta::extent_delta::plan(old,&candidate)?;
+        let len=8usize.checked_add(PIN_SIZE).and_then(|n|n.checked_add(patch.record_len().ok()?))
+            .ok_or(CommitError::Geometry)?;
         let required=u64::try_from(len.div_ceil(PAGE_PAYLOAD)).map_err(|_|CommitError::Geometry)?;
         if required!=pages{
             if required<pages{return Err(CommitError::Corrupt);}
             candidate.remove_registry(id).map_err(CommitError::Allocation)?;
             pages=required;continue;
         }
+        let (map,delta)=patch.finish(&HashOnly(authority),old_pin.map,old,&candidate,usize::MAX,usize::MAX)?;
         let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
         bytes.extend_from_slice(DELTA_MAGIC);bytes.extend_from_slice(&old_pin.encode()?);
         bytes.extend_from_slice(&delta);
