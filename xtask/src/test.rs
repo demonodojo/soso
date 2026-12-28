@@ -7708,8 +7708,8 @@ fn run_usb_scenario(
         return Err(format!("{e}\n{cpus}"));
     }
     let serie = std::fs::read_to_string(serial).map_err(|e| e.to_string())?;
-    if !serie.contains("sync_cache=true") {
-        return Err("USB sin SYNCHRONIZE CACHE(10) (falta sync_cache=true)".into());
+    if !serie.contains("sync_cache=Verified") {
+        return Err("USB sin SYNCHRONIZE CACHE(10) (falta sync_cache=Verified)".into());
     }
 
     if let Some(patron) = esc.extra_serial {

@@ -389,6 +389,17 @@ fn an_empty_disk_gets_v12_with_the_models_of_the_live() {
     let from = source(&mut live).unwrap().models.unwrap();
     let to = Range { first: r.layout.models.unwrap().first, last: r.layout.models.unwrap().first + from.sectors() - 1 };
     assert_eq!(disk.bytes(to), live.bytes(from));
+
+    // Again from a live without networks: they come from the boot partition.
+    let esp = source(&mut live).unwrap().esp;
+    let at = {
+        let mut vol = Volumen::abrir(Part(&mut live, esp)).unwrap();
+        vol.localizar(b"SOSOWIFI", b"TXT", 4096).unwrap().data_lba
+    };
+    Part(&mut live, esp).escribir(at, &[b'\n'; 4096]).unwrap();
+    let again = run(&mut live, &mut disk);
+    assert!(again.layout.keep_models && again.layout == r.layout);
+    check(&mut disk, &again, &files, "ssid=live\npsk=clave-del-live\n");
 }
 
 #[test]

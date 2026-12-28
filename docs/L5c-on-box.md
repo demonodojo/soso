@@ -305,7 +305,7 @@ Ver `target/usb-package/FLASH.txt`.
 | 7c | Offload: dice la verdad | Línea de arranque `pool VRAM=sí/no`; con `no`, `ask` dice `GPU presente sin pool de VRAM (fase=…)` y **nunca** `subida de pesos` |
 | 8 | Reboot sin USB | Linux host intacto |
 | 9 | `soso-install` / `list` | Lista discos y uso; Linux sale como `Linux (…)` ocupado, vacío como `vacío` |
-| 10 | `soso-install <id> --yes` | `copia terminada` + `GPT ajustada al disco` |
+| 10 | `soso-install <id> --yes` | `instalación terminada: … raíz v12, verificada` |
 | 11 | Reboot con USB puesto | `soso-shim: DONE Boot#### soso` (y en `SOSOBOOT.TXT`) |
 | 12 | Reboot sin USB | «soso» en el menú de la placa; `fs: sosofs live` desde el NVMe |
 

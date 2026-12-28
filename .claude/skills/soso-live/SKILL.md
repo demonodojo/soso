@@ -199,27 +199,33 @@ Userspace: `user/coreutils/src/bin/soso-install.rs`.
 1. `list` (o sin argumentos) — `SYS_DISK_LIST`; clasifica uso (live, soso,
    Linux, Windows, vacío) y particiones. Sin destino, pide al usuario cuál.
 2. Destino **solo NVMe**, nunca el disco de arranque; `--force` si hay otro SO.
-3. Clona el live (prefijo usado hasta el fin de los modelos empaquetados;
-   salta la cola libre de p2 tras el último bloque ocupado de sosofs, `sosofs::uso`;
-   omite cola vacía de p3); `gptdisk::relayout` (respaldo GPT al final, p3
-   estirada, **GUID nuevos** — si no, el firmware no distingue USB y destino).
-   Transferencias USB: READ(10) hasta 512 KiB con TRBs encadenados; progreso
-   MiB/s en consola.
+3. `crates/soso-install-core` hace la instalación, en este orden: marca de
+   «instalación sin terminar» (`SOSOFS10` en los dos superbloques) → GPT nueva
+   (respaldo antes) → ESP formateada (`espfat_core::nuevo`) → raíz v12 archivo a
+   archivo (`sosofs::image::ImageWriter`) → modelos → relectura de todo → los
+   dos superbloques v12 en **una sola** escritura de 8 KiB. Un corte antes de la
+   última deja un disco reinstalable. p3 con modelos no se mueve ni se escribe.
+   Se conservan modelos y WiFi (de `SOSOWIFI.TXT`, o de `/etc/wifi.conf` si la
+   ESP está rota); mientras tanto las redes viajan dentro de la marca.
+   Un disco con raíz v12 está protegido por el kernel: `SYS_DISK_RETIRE` (144)
+   lo da de baja, sólo desde un live USB y con el GUID del disco.
 4. `SYS_BOOTREQ_WRITE` → `INSTALL <guid>` en `SOSOBOOT.TXT`.
 5. Reiniciar **con el USB**: el shim registra `Boot####`. Quitar USB.
 
 Tras el primer hwscan en live, el kernel escribe `/etc/soso-hw` (PCI+ncpu); el
-clon lo lleva al NVMe. Arranques nativos omiten hwscan/`SOSODRV` si coincide;
+instalador lo copia al NVMe. Arranques nativos omiten hwscan/`SOSODRV` si coincide;
 `echo force > /etc/soso-hw` fuerza reescaneo.
 
 Syscalls: `disk_list=37`, `disk_read=38`, `disk_write=39` (512 B/LBA;
 `raw_disk` solo deja escribir NVMe y **nunca** el disco de arranque),
-`bootreq_write=41` / `bootreq_read=42` (solo el fichero pre-creado).
+`bootreq_write=41` / `bootreq_read=42` (solo el fichero pre-creado),
+`disk_flush=143`, `disk_retire=144`.
 
 Host alternativo: `cargo xtask install-disk /dev/nvmeXn1 --yes` (GRUB).
 
-E2E: `cargo xtask test-install` (3 arranques OVMF; NVMe falso con swap/ESP
-que el instalador debe rechazar). `SOSO_MODELS_SIZE=256M` para que sea rápido.
+E2E: `cargo xtask test-installer` (disco vacío, arranque solo, actualización y
+reinstalación sobre un v12 con la ESP dañada). `cargo xtask test-install` parte de
+un disco v11 fabricado desde el PC y prueba transición y conversión a v12.
 
 ## OTA (`soso-update`) — resumen; el detalle está en la skill `soso-update`
 
@@ -236,7 +242,7 @@ desde el live. Lo que toca a este medio:
 - **El flasheo incremental NO rehace la ESP.** `--skip-models` / `--only kernel`
   actualizan `kernel-x86_64` **in situ** y nada más: ni los huecos ni
   `bootx64.efi`. Un stick flasheado así conserva la ESP del último flasheo
-  completo — y `soso-install` la clona tal cual al destino. Si a una instalación
+  completo. Si a una instalación
   le faltan huecos, el siguiente arranque del kernel nuevo los repone; ya no
   hace falta el live para eso (2026-09-19 era el origen, 2026-10-12 el arreglo).
 - `cargo xtask test-install` comprueba ahora que **cada hueco sigue siendo

@@ -16,6 +16,8 @@ use std::time::Instant;
 
 #[path = "test_rehearsal.rs"]
 mod rehearsal;
+#[path = "test_installer.rs"]
+pub(crate) mod installer;
 
 const VERSION: &str = "9.8.7";
 const RELEASE: &str = "/var/actualiza-conversion";

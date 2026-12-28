@@ -26,7 +26,7 @@ el [`README.md`](README.md) (en inglés). Guía operativa de desarrollo:
 | Modelos | **soso-hf**, **ask-modelo** | Descargar GGUF desde Hugging Face; elegir modelo por defecto |
 | Voz | **voz**, **soso-voz** | Dictado por micrófono o fichero WAV (Whisper) |
 | Web | **soso-web** | Leer páginas HTTPS o HTML local (consola o pantalla gráfica) |
-| Instalación | **soso-install** | Copiar el live a un disco NVMe desde soso, sin Linux |
+| Instalación | **soso-install** | Instalar soso en un disco NVMe desde el live, sin Linux |
 | Actualización | **soso-update** | Bajar e instalar releases nuevas (programas + kernel) |
 | Paquetes | **soso-pkg** | Instalar, actualizar y borrar aplicaciones en `/var/paquetes` (aparte del OTA) |
 | Contenedores | **socker** | Lanzar programas con su propio árbol de ficheros como `/`, al estilo de Docker |
@@ -1494,20 +1494,27 @@ soso-install               # lista discos, su uso, y pide en cuál instalar
 soso-install list          # lo mismo, sin preguntar
 soso-install nvme1 --yes   # instalar en ese disco (id o nombre)
 soso-install status        # estado de la entrada de arranque UEFI
+soso-install nvme1 --borrar-modelos   # reinstalar sin conservar los modelos
 ```
 
 Solo tiene sentido arrancando desde el pendrive live. Ver
 [Instalar soso en un disco](#instalar-soso-en-un-disco-dual-boot-uefi).
 
-Al terminar, el instalador **finaliza el destino**: lo marca como instalación
-—no como una copia del live—, con lo que sus logs pasan a `/var/log` y se retira
-el `SOSOLOG.TXT` de su ESP. El pendrive conserva el suyo intacto.
+El disco instalado usa **SosoFS v12**: permisos por programa y actualizaciones
+que se deshacen solas si no arrancan. El pendrive sigue en v11 por dentro; no
+hace falta convertir nada después.
 
-Dos cosas que puede rechazar, y por qué:
+**Reinstalar** conserva los modelos y las redes WiFi. Todo lo demás se borra:
+programas, ajustes, `/home` y claves SSH. Sirve también para recuperar un disco
+cuya partición de arranque está dañada o que se quedó a medio convertir.
 
-- **Una actualización a medias en el origen.** Clonarla dejaría al disco nuevo
-  intentando aplicar o revertir un kernel cuyo respaldo se quedó en el USB.
-  Reinicia para terminarla, o deshazla con `soso-update revertir`.
+Tres cosas que puede rechazar, y por qué:
+
+- **Una actualización a medias en el live.** Su kernel y sus archivos podrían no
+  ser de la misma versión. Reinicia para terminarla, o deshazla con
+  `soso-update revertir`.
+- **Falta de sitio delante de los modelos.** Si los que hay no dejan espacio para
+  el sistema, lo dice y ofrece `--borrar-modelos`.
 - **Un destino que no sea NVMe**, o el propio disco de arranque. Con otro
   sistema operativo dentro hace falta `--force`.
 
@@ -3309,20 +3316,20 @@ soso-install nvme1 --yes
 
 Qué hace `soso-install`:
 
-1. **Comprueba el destino.** Rechaza el disco de arranque, cualquier disco que
+1. **Comprueba el destino y enseña el plan.** Rechaza el disco de arranque, cualquier disco que
    no sea NVMe y todo disco con particiones de otro sistema (swap, LVM,
    Windows, raíces Linux con GUID propio); las lista y dice para qué se usa
    cada uno antes de negarse. Para sobrescribirlo de todos modos hace falta
-   `--force` **y** teclear el nombre del disco.
-2. **Clona** el live sobre el destino (ESP, rootfs, SOSOINSTALL y los modelos
-   empaquetados). Omite la cola vacía de la partición de modelos y la GPT de
-   respaldo de la imagen; al arrancar, `relayout` estira p3 y sosomfs crece el
-   superbloque. Mientras copia enseña progreso en MiB/s (lecturas USB de hasta
-   512 KiB por transferencia).
-3. **Repara la GPT** del destino: el clon describe el pendrive, así que se
-   recoloca la cabecera de respaldo al final del disco, la partición de modelos
-   se estira hasta llenarlo y se reparten GUID nuevos (si no, el disco sería
-   indistinguible del USB para el firmware).
+   `--force` **y** teclear el nombre del disco. Antes de tocar nada enseña qué se
+   borra, qué se conserva y cómo quedan las particiones. En un disco que ya
+   tiene soso v12 siempre pide teclear su nombre, también con `--yes`.
+2. **Reparte el disco**: arranque (512 MiB), sistema (un cuarto del disco, hasta
+   64 GiB) y modelos. Si ya había modelos, su partición se queda donde está.
+3. **Instala el sistema** archivo a archivo en SosoFS v12, copia los modelos del
+   live si el disco no tenía, y vuelve a leerlo todo para comprobarlo. Lo último
+   que escribe es lo que hace válido el sistema: si se corta la luz antes, el
+   disco no arranca, pero basta con repetir la instalación. Los modelos no se
+   tocan en ningún momento.
 4. **Anota la petición de arranque** en `SOSOBOOT.TXT` de la ESP del pendrive.
    El kernel no puede tocar la NVRAM (ya no hay Runtime Services UEFI cuando
    corre soso), así que lo hace el shim en el siguiente arranque del USB.

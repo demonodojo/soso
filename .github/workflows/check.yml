@@ -195,6 +195,7 @@ jobs:
           - test-usb hub
           - test-usb hotplug
           - test-install
+          - test-installer
           - test-update
     steps:
       - uses: actions/checkout@v4
@@ -210,10 +211,11 @@ jobs:
           sudo apt-get clean
           df -h /
       - name: Escritorio (Sal)
-        # `test-install` convierte a v12 y comprueba allí el escritorio.
-        if: matrix.suite == 'test-install'
+        # `test-install` convierte a v12 y comprueba allí el escritorio;
+        # `test-installer` instala un sistema completo.
+        if: startsWith(matrix.suite, 'test-install')
         run: |
-          sudo apt-get install -y clang zstd binutils
+          sudo apt-get install -y clang zstd binutils mtools dosfstools
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
           test -s rootfs/bin/soso-comp

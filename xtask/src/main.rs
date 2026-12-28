@@ -358,6 +358,12 @@ fn main() {
         "test-install" => {
             test_install::run(false);
         }
+        "test-installer" => {
+            if let Err(e) = test_install::conversion::installer::run() {
+                eprintln!("test-installer: {e}");
+                exit(1);
+            }
+        }
         "test-conversion" => {
             // For iterating on the last installed disk; test-install runs it too.
             // `servicios`: only microphone, models and power, a quarter of the time.
@@ -530,7 +536,7 @@ fn main() {
         other => {
             eprintln!(
                 "comando desconocido: {other} \
-                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-conversion | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
+                 (usa build | run | gdb | mkfs | test | test-usb | test-install | test-installer | test-conversion | test-install-v12 | test-install-v12-a1 | test-v12-boot | test-v12-namespace | test-v12-large | test-v12-crash | prepare-v12-hardware | test-update | test-resize | check | memcheck | release | placa-kernel | forja-out | sync-src | rust-bootstrap | rust-build-std | sosomfs-check | test-distributed-llm | test-distributed-llm-3 | convert-gguf | fetch-hf | fetch-whisper | package-usb | package-usb-live | install-disk | flash-usb-live | sosolog | lx-build | fit-drivers | driver-add | bench-llm | g1-check | g3-check | hw-matrix)"
             );
             exit(2);
         }

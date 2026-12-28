@@ -179,7 +179,7 @@ desaloja y descuenta rodaja, así que jiffies/alarmas siguen a 100 Hz.
 | `/bin/soso-llm` | Inferencia LLM sobre modelos en `/models/`; subcomando `ask` (texto crudo, silencioso, REPL) |
 | `/bin/soso-hf` | Descarga GGUF desde Hugging Face Hub → import atómico a `/models/` (`pull`/`search`/`list`) |
 | `/bin/ask-modelo` | Fija el modelo de `ask` en `/etc/llm.conf` |
-| `/bin/soso-install` | Instalador nativo desde el live: lista discos y uso, elige destino, guardas por tipo de partición, clon, `gptdisk::relayout` + GUID nuevos, y petición de entrada UEFI |
+| `/bin/soso-install` | Instalador nativo desde el live: lista discos y uso, elige destino, guardas por tipo de partición, raíz v12 archivo a archivo con `crates/soso-install-core` (conserva modelos y WiFi), y petición de entrada UEFI |
 | `/bin/soso-resize` | Amplía sosofs robando margen libre al final de modelos (`SYS_FS_RESIZE`; live/instalado GPT) |
 | `/bin/soso-update` | Releases GitHub: rootfs por fichero (sin rollback de binarios; progreso en `/etc/actualiza.estado`); kernel vía `SOSOUPD.TXT` + `SOSOKRN.BIN` + meta `SOSOKRN.MET` (recovery verificable) |
 | `/bin/soso-pkg` | Paquetes de aplicación en `/var/paquetes/` (fuera de `bin/`/`lib/`/`etc/` administrados por OTA); manifiesto `SOSOPKG v1`; índices HTTPS de varios orígenes (`url=` de soso + `origen=`, p. ej. el repositorio de Sal, que publica el paquete `sal` con `scripts/paquete-soso.sh` → `cargo xtask sal-paquete`) o `--origen` repetible; no reescribe un destino de sistema al día (reescribir el ELF en marcha le quita sus páginas); sosh resuelve comandos vía `/var/paquetes/comandos` — plan **`docs/PLAN-PAQUETES.md`** |
@@ -478,7 +478,7 @@ Lo cubre `cargo xtask test-update saliente` (2026-09-19).
 
 Detalle (particiones, ESP 8.3, shim, TRB 17 bits, buzón `SOSOUPD`, meta
 `SOSOKRN.MET`): skill **`soso-live`**. Límites publicados: [`docs/ESTADO.md`](../../docs/ESTADO.md).
-Resumen: `soso-install` clona + `gptdisk::relayout` + GUID nuevos; NVRAM la toca
+Resumen: `soso-install` escribe tabla, ESP y raíz v12 nuevas; NVRAM la toca
 el shim. Kernel OTA: backup en `SOSOKRN.BIN`, fases durable en `SOSOKRN.MET`
 (staged/backup/applying/probando); init confirma `OK` tras rootfs + `/tmp/sosh-ready`
 con `pid=<pid>` de esa instancia de sosh (prefault + write/close ok).
