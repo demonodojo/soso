@@ -5032,6 +5032,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
     // Exercise the same allocation primitive without mutating live counters.
     // Exercise the real table/flag implementation beyond the former
     // fixed 256-entry ceiling. No real file or socket is acquired.
+    #[cfg(feature="v12-test-root")]
     {
         let mut table=TablaFds::nueva(Vec::new());
         let hard=table.limits().1;
@@ -5061,6 +5062,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         if !child.legacy_cloexec(319){return Err("high fd fork flag lost");}
         child.set_legacy_cloexec(319,false);
         if !table.legacy_cloexec(319){return Err("fork shared flags");}
+        crate::println!("V12_DYNAMIC_FDS_OK");
     }
     let probe = AtomicU64::new(u64::MAX - 1);
     if allocate_identity(&probe) != Some(u64::MAX - 1)
