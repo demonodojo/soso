@@ -174,6 +174,14 @@ fn writable_upper_fixture(){
         s.create_catalog_file(&mut la,&lk,1,"original",file,1,b"lower",128,0)
             .expect("lower file");
     }
+    let tree={
+        let mut s=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        s.create_catalog_directory(&mut la,&lk,1,"tree",dir,1,128,0).expect("tree").0
+    };
+    {
+        let mut s=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
+        s.create_catalog_file(&mut la,&lk,tree,"file",file,1,b"child",128,0).expect("child");
+    }
     let lower_pin=la.current().expect("lower pin");
     {
         let mut ls=Storage::attach_current(&mut lower,&mut la).expect("lower attach");
@@ -206,6 +214,16 @@ fn writable_upper_fixture(){
             s.overlay_truncate_upper(&mut ua,&uk,&mut lv,id,1,"/renamed",8192,5,128,0)
                 .expect("extend sparse");
         }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,1,"/tree","/moved",6,128,0)
+                .expect("rename lower tree");
+        }
+        {
+            let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper attach");
+            s.overlay_mkdir(&mut ua,&uk,&mut lv,id,1,"/tree",0o750,0,7,128,0)
+                .expect("opaque recreation");
+        }
         let mut s=Storage::attach_current(&mut upper,&mut ua).expect("upper reattach");
         let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,1,128).expect("upper view");
         let mut out=[0u8;5];
@@ -216,6 +234,12 @@ fn writable_upper_fixture(){
         assert_eq!(uv.stat("/original"),Err(ViewError::Whiteout));
         assert_eq!(lv.read("/original",0,&mut out).expect("lower read"),5);
         assert_eq!(&out,b"lower");
+        assert_eq!(uv.read("/moved/file",0,&mut out).expect("renamed tree child"),5);
+        assert_eq!(&out,b"child");
+        assert!(uv.list("/tree",0).expect("empty recreated tree").is_empty());
+        assert_eq!(uv.stat("/tree/file"),Err(ViewError::NotFound));
+        assert_eq!(lv.read("/tree/file",0,&mut out).expect("unchanged lower child"),5);
+        assert_eq!(&out,b"child");
     }
     assert_eq!(la.current().expect("lower pin"),lower_pin);
 }
@@ -230,5 +254,6 @@ pub fn run()->!{
     writable_upper_fixture();
     crate::println!("V12_ENCRYPTED_RAM_COPY_UP_OK");
     crate::println!("V12_ENCRYPTED_RAM_SPARSE_WRITE_OK");
+    crate::println!("V12_ENCRYPTED_RAM_OPAQUE_RENAME_OK");
     qemu::exit(ExitCode::Success)
 }
