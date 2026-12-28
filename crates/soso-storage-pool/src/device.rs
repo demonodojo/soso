@@ -361,6 +361,36 @@ mod tests {
     use block_dev::{BlockError, MemBlockDevice};
     use crate::commit::NewBlock;
 
+    #[test]
+    fn provisioned_metadata_geometry_admits_more_than_1024_volumes(){
+        let pages=2*(16+1)+4;
+        let mut disk=MemBlockDevice::new(pages);
+        let g=Geometry::with_payload_blocks(0,pages,pages,16).unwrap();
+        assert_eq!(g.payload_capacity(),16*BLOCK_SIZE);
+        assert_eq!(g.data_start(),34);
+        let mut a=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
+        for id in 1..=1100{a.create_volume(id,1).unwrap();}
+        let expected=a.snapshot();
+        {
+            let mut adapter=Adapter::new(Borrowed(&mut disk),g).unwrap();
+            adapter.initialize_empty(&a).unwrap();
+            let session=adapter.open_session().unwrap();
+            assert_eq!(session.snapshot().unwrap(),expected);
+        }
+        let session=Adapter::new(Borrowed(&mut disk),g).unwrap().open_session().unwrap();
+        assert_eq!(session.snapshot().unwrap(),expected);
+
+        let mut small=MemBlockDevice::new(8);
+        let small_g=Geometry::with_payload_blocks(0,8,8,1).unwrap();
+        let mut too_many=Allocator::new(small_g.data_start(),small_g.data_blocks()).unwrap();
+        for id in 1..=1100{too_many.create_volume(id,1).unwrap();}
+        let before=small.clone();
+        let mut adapter=Adapter::new(Borrowed(&mut small),small_g).unwrap();
+        assert!(matches!(adapter.initialize_empty(&too_many),Err(CommitError::Image(crate::image::ImageError::TooLarge))));
+        drop(adapter);
+        assert_eq!(small.data(),before.data());
+    }
+
     // Exclusive borrowed view lets the tests drop a session and reopen
     // the same bytes without exposing a raw device from DataSession.
     struct Borrowed<'a>(&'a mut MemBlockDevice);
