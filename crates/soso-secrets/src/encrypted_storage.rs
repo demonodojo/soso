@@ -2196,12 +2196,17 @@ mod tests {
                 let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
                 s.overlay_rmdir(&mut ua,&uk,&mut lv,id,scope,"/dir",4,128,0).unwrap();
             }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/dir",
+                    0o777,0o027,5,128,0).unwrap();
+            }
             let old=ua.current().unwrap();
             let before=upper.clone();
             {
                 let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
-                assert!(s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/dir",
-                    0o777,0o027,5,128,0).is_err());
+                assert!(s.overlay_copy_up(&mut ua,&uk,&mut lv,id,scope,"/dir/child",
+                    None,None,5,128,0).is_err());
             }
             assert_eq!(ua.current().unwrap(),old);
             assert_eq!(upper.data(),before.data());
@@ -2213,11 +2218,12 @@ mod tests {
             {
                 let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
                 let mut uv=ReadView::open(&mut s,&mut ua,&uk,id,scope,128).unwrap();
-                assert_eq!(uv.stat("/dir"),Err(ViewError::Whiteout));
-                assert_eq!(uv.stat("/dir/child"),Err(ViewError::Whiteout));
+                assert_eq!(uv.stat("/dir").unwrap().file_type,layout::FT_DIR);
+                assert_eq!(uv.stat("/dir/child"),Err(ViewError::NotFound));
+                assert!(uv.list("/dir",0).unwrap().is_empty());
                 assert_eq!(uv.stat("/new").unwrap().permissions,
                     layout::InodePermissions{uid:1000,gid:100,mode:0o750});
-                assert_eq!(uv.list("/",1).unwrap(),alloc::vec![alloc::string::String::from("new")]);
+                assert_eq!(uv.list("/",2).unwrap(),alloc::vec![alloc::string::String::from("dir"),alloc::string::String::from("new")]);
             }
             {
                 let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
@@ -2225,6 +2231,96 @@ mod tests {
             }
             assert_eq!(lv.stat("/dir/child").unwrap().size,5);
         }
+        assert_eq!(la.current().unwrap(),lower_pin);
+    }
+
+    #[test]
+    fn catalog_overlay_opaque_rename_tree_and_recreation_never_expose_lower_children(){
+        use super::read_view::{ReadView,ViewError,namespace::{Namespace,Layers}};
+        use sosofs::permissions::Identity;
+        let (mut base,bk,mut ba)=namespace_fixture(25,Layout::Pairs);
+        let (mut upper,uk,mut ua)=namespace_fixture(26,Layout::Pairs);
+        let (mut lower,lk,mut la)=namespace_fixture(27,Layout::Pairs);
+        let p=layout::InodePermissions{uid:1000,gid:100,mode:0o755};
+        let id=Identity{uid:1000,gid:100,groups:&[]};
+        {
+            let mut s=Storage::attach_current(&mut base,&mut ba).unwrap();
+            s.create_catalog_directory(&mut ba,&bk,1,"overlay",p,1,128,0).unwrap();
+        }
+        let scope={
+            let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            s.create_catalog_directory(&mut ua,&uk,1,"upper",p,1,128,0).unwrap().0
+        };
+        let dir={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,1,"old",p,1,128,0).unwrap().0
+        };
+        let sub={
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_directory(&mut la,&lk,dir,"nested",p,1,128,0).unwrap().0
+        };
+        {
+            let mut s=Storage::attach_current(&mut lower,&mut la).unwrap();
+            s.create_catalog_file(&mut la,&lk,sub,"file",p,1,b"tree",128,0).unwrap();
+        }
+        let old=ua.current().unwrap();
+        let lower_pin=la.current().unwrap();
+        let lower_before=lower.clone();
+        {
+            let mut ls=Storage::attach_current(&mut lower,&mut la).unwrap();
+            let mut lv=ReadView::open(&mut ls,&mut la,&lk,id,1,128).unwrap();
+            let before=upper.clone();
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/old/nested/moved",2,128,0).is_err());
+            }
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                assert!(s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/moved",2,128,96).is_err());
+            }
+            assert_eq!(ua.current().unwrap(),old);
+            assert_eq!(upper.data(),before.data());
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let pin=s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/old","/moved",2,128,0).unwrap();
+                assert_eq!(pin.generation,old.generation+1);
+            }
+            let original_ref;
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                original_ref=g.references().values().find(|c|c.kind==block::Kind::Data).unwrap().record;
+                s.overlay_rename_directory(&mut ua,&uk,&mut lv,id,scope,
+                    "/moved","/final",3,128,0).unwrap();
+            }
+            {
+                let mut s=Storage::attach_current(&mut upper,&mut ua).unwrap();
+                let g=s.verify_current(&uk,128).unwrap();
+                assert_eq!(g.references().get(&original_ref.physical).unwrap().record,original_ref);
+                s.overlay_mkdir(&mut ua,&uk,&mut lv,id,scope,"/old",0o755,0,4,128,0).unwrap();
+            }
+            let mut us=Storage::attach_current(&mut upper,&mut ua).unwrap();
+            let uv=ReadView::open(&mut us,&mut ua,&uk,id,scope,128).unwrap();
+            let mut layers=Layers::new(uv).unwrap();
+            layers.add_lower(lv).unwrap();
+            let mut bs=Storage::attach_current(&mut base,&mut ba).unwrap();
+            let bv=ReadView::open(&mut bs,&mut ba,&bk,id,1,128).unwrap();
+            let mut ns=Namespace::new(bv).unwrap();
+            ns.mount_layers("/overlay",layers).unwrap();
+            ns.seal().unwrap();
+            let mut out=[0;4];
+            assert_eq!(ns.read("/overlay/final/nested/file",0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"tree");
+            assert!(ns.list("/overlay/old",0).unwrap().is_empty());
+            assert_eq!(ns.read("/overlay/old/nested/file",0,&mut out),Err(ViewError::NotFound));
+            assert_eq!(out,[0;4]);
+            assert_eq!(ns.stat("/overlay/moved"),Err(ViewError::NotFound));
+        }
+        assert_eq!(lower.data(),lower_before.data());
         assert_eq!(la.current().unwrap(),lower_pin);
     }
 
