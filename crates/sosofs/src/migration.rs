@@ -5,9 +5,9 @@ use crate::{FsError, Sosofs};
 use block_dev::{Block, BlockDevice, BlockError, BLOCK_SIZE};
 use alloc::vec::Vec;
 
-/// Bound for volumes opened by the kernel: inode walk at mount time.
+/// Legacy small-mount budget retained for explicit constrained callers.
 pub const KERNEL_LIMIT: usize = 16_384;
-/// Work budget for streaming kernel validation, not a retained inode table.
+/// Legacy streaming budget; full kernel mounts use actual geometry.
 pub const KERNEL_STREAM_LIMIT: usize = 1 << 20;
 /// Bound for offline host tools: inodes walked and blocks staged in memory
 /// (each staged block costs 4 KiB of RAM, so at most 4 GiB). An installed
@@ -189,6 +189,7 @@ pub(crate) fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
         }
         let mut last = None::<Key>;
         let mut children = alloc::vec::Vec::new();
+        if level!=0{children.try_reserve_exact(n).map_err(|_|FsError::NoSpace)?;}
         for i in 0..n {
             let off = NODE_HEADER_SIZE + i * entry;
             let (dk, _) = DiskKey::read_from_prefix(&node[off..]).map_err(|_| FsError::Corrupt)?;
@@ -217,6 +218,7 @@ pub(crate) fn walk_tree<D: BlockDevice>(fs: &mut Sosofs<D>, limit: usize,
         if visited.saturating_add(pending.len()).saturating_add(children.len()) > limit {
             return Err(FsError::Corrupt);
         }
+        pending.try_reserve(children.len()).map_err(|_|FsError::NoSpace)?;
         pending.extend(children.into_iter().rev());
     }
     if inodes == 0 { return Err(FsError::Corrupt); }
@@ -806,14 +808,23 @@ impl PreparedOverlay {
 
 impl<D: BlockDevice> RestrictedV12<D> {
     pub fn open(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > KERNEL_LIMIT { return Err(FsError::NoSpace); }
         Self::open_streaming(dev, limit)
+    }
+
+    /// Full streaming validation bounded by real device geometry.
+    /// No fixed maximum inode or node count is imposed on the mount.
+    /// Each leaf occupies a block and can encode at most LEAF_CAP
+    /// inodes. The walker still checks levels, keys and allocation.
+    pub fn open_full(dev:D)->Result<Self,FsError>{
+        let limit=usize::try_from(dev.block_count()).unwrap_or(usize::MAX)
+            .saturating_mul(LEAF_CAP.max(1));
+        Self::open_streaming(dev,limit)
     }
 
     /// Larger experimental volumes: validate every inode without retaining
     /// its payload or a visited-node table. Keep an explicit work budget.
     pub fn open_streaming(dev: D, limit: usize) -> Result<Self, FsError> {
-        if limit == 0 || limit > KERNEL_STREAM_LIMIT { return Err(FsError::NoSpace); }
+        if limit == 0 { return Err(FsError::NoSpace); }
         let mut fs = Sosofs::mount_format(dev, MAGIC_V12)?;
         walk_inode_payloads(&mut fs, limit, |_, payload| {
             InodePermissions::decode(payload).ok_or(FsError::Corrupt)?;
@@ -1509,6 +1520,9 @@ impl<'a, D: BlockDevice> InspectionV12<'a, D> {
     pub fn open(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open(ReadOnly(dev), limit)?))
     }
+    pub fn open_full(dev:&'a mut D)->Result<Self,FsError>{
+        Ok(Self(RestrictedV12::open_full(ReadOnly(dev))?))
+    }
     pub fn open_streaming(dev: &'a mut D, limit: usize) -> Result<Self, FsError> {
         Ok(Self(RestrictedV12::open_streaming(ReadOnly(dev), limit)?))
     }
@@ -1674,7 +1688,8 @@ mod tests {
         publish_copy(&mut dev, &mut dst, OFFLINE_LIMIT, policy).unwrap();
         let v = verify_copy(&mut dev, &mut dst, OFFLINE_LIMIT).unwrap();
         assert!(v.inodes > 6_000);
-        assert!(matches!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT), Err(FsError::NoSpace)));
+        assert!(RestrictedV12::open(dst.clone(), OFFLINE_LIMIT).is_ok());
+        assert!(RestrictedV12::open_full(dst.clone()).is_ok());
         assert!(RestrictedV12::open_streaming(dst.clone(), KERNEL_STREAM_LIMIT).is_ok());
         assert!(OfflineV12::open(dst, OFFLINE_LIMIT).is_ok());
     }
@@ -1704,7 +1719,7 @@ mod tests {
         assert!(RestrictedV12::open(dst.clone(), KERNEL_LIMIT).is_err());
         let report = check_v12(dst.clone(), OFFLINE_LIMIT).unwrap();
         assert_eq!(report.inodes, 18_021);
-        let mut restricted = RestrictedV12::open_streaming(dst, KERNEL_STREAM_LIMIT).unwrap();
+        let mut restricted = RestrictedV12::open_full(dst).unwrap();
         let root = crate::permissions::Identity { uid: 0, gid: 0, groups: &[] };
         let mut view = restricted.authorized(root, 0o077);
         assert!(view.read("/d19/f899").unwrap().is_empty());
