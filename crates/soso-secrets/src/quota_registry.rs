@@ -220,3 +220,196 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> QuotaRegistry<'a,N,S,V>{
         result
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{capacity::{ArenaLease,Pool},nv_checkpoint::BlockSlots};
+    use block_dev::{Block,BlockDevice,BlockError,MemBlockDevice};
+    use sosofs::{FsError,permissions::SharedVolumeLimits,
+        shared_policy::SharedVolumePolicyEntry,
+        shared_policy::journal::authority::nv_extend::NvDigest as WireNv};
+    const ID:[u8;16]=[7;16];
+    const BINDING:[u8;32]=[6;32];
+    const INITIAL:[u8;32]=[5;32];
+    fn pool()->Pool{Pool{identity:[8;32],device_blocks:128,start:2,blocks:80}}
+    fn arena()->RegistryArena{RegistryArena::new_quota(pool(),82,46,0,ID).unwrap()}
+    fn policy(rev:u64,n:usize)->SharedVolumePolicy{
+        SharedVolumePolicy::new(ID,rev,(2..2+n as u64).map(|ino|
+            SharedVolumePolicyEntry{root_inode:ino,owner_uid:1000,limits:SharedVolumeLimits{
+                logical_bytes:rev,data_blocks:1,metadata_items:8}}).collect()).unwrap()
+    }
+    // Test-only signature oracle; real callers supply the independent
+    // hybrid quota-keyring verifier. Digest alone is NOT authorization.
+    fn verify(record:&[u8],sig:&[u8])->bool{
+        sig.len()==HYBRID_SIGNATURE_BYTES && sig[..32]==digest(record) &&
+            sig[32..].iter().all(|&b|b==0)
+    }
+    fn signed(p:&SharedVolumePolicy,revision:u64)->SignedAnchor{
+        let record=PolicyAnchor{volume_id:ID,revision,slot:((revision-1)&1) as u8,
+            digest:digest(&p.encode().unwrap())}.encode().unwrap();
+        let mut signature=alloc::vec![0;HYBRID_SIGNATURE_BYTES];
+        signature[..32].copy_from_slice(&digest(&record));
+        SignedAnchor::new(record,signature).unwrap()
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum Cut{None,TornWrite,Flush,BeforeNv,AfterNv}
+    struct Nv{value:[u8;32],cut:Cut,writes:usize}
+    impl WireNv for Nv{
+        fn read_authenticated(&mut self)->Result<[u8;32],FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],FsError>{
+            if old!=self.value || self.cut==Cut::BeforeNv{return Err(FsError::Io);}
+            let mut input=[0;64];
+            input[..32].copy_from_slice(&old);
+            input[32..].copy_from_slice(&commitment);
+            self.value=digest(&input);self.writes+=1;
+            if self.cut==Cut::AfterNv{return Err(FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for Nv{
+        fn domain(&self)->Domain{Domain::Quota}
+        fn binding(&self)->[u8;32]{BINDING}
+    }
+    struct Medium{disk:MemBlockDevice,cut:Cut}
+    impl BlockDevice for Medium{
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn read_block(&mut self,b:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(b,out)}
+        fn write_block(&mut self,b:u64,data:&Block)->Result<(),BlockError>{
+            if self.cut==Cut::TornWrite{
+                let mut torn=[0;BLOCK_SIZE];
+                self.disk.read_block(b,&mut torn)?;
+                torn[..BLOCK_SIZE/2].copy_from_slice(&data[..BLOCK_SIZE/2]);
+                self.disk.write_block(b,&torn)?;
+                return Err(BlockError::Io);
+            }
+            self.disk.write_block(b,data)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{
+            if self.cut==Cut::Flush{return Err(BlockError::Io);}
+            self.disk.flush()
+        }
+    }
+    fn initialize(nv:&mut Nv,checkpoint:&mut MemBlockDevice,disk:&mut Medium)->RegistryLocation{
+        let mut slots=BlockSlots::new(checkpoint).unwrap();
+        let journal=nv_checkpoint::Journal::new(nv,&mut slots,Domain::Quota,BINDING).unwrap();
+        let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+        let p=policy(1,101);
+        let location=quota.initial_region(p.entries().len()).unwrap();
+        assert_eq!(location.blocks(),2);
+        let auth=quota.prepare_initial(location,signed(&p,1),&p).unwrap();
+        let mut lease=ArenaLease::new(arena(),disk).unwrap();
+        let mut store=lease.open(location).unwrap();
+        quota.initialize(INITIAL,auth,location,signed(&p,1),&p,&mut store).unwrap();
+        location
+    }
+    #[test]
+    fn located_quota_growth_cut_recovery_selects_only_authenticated_region(){
+        for cut in [Cut::None,Cut::TornWrite,Cut::Flush,Cut::BeforeNv,Cut::AfterNv]{
+            let mut nv=Nv{value:INITIAL,cut:Cut::None,writes:0};
+            let mut checkpoint=MemBlockDevice::new(2);
+            let mut disk=Medium{disk:MemBlockDevice::new(128),cut:Cut::None};
+            disk.disk.data_mut().fill(0xa5);
+            let source=initialize(&mut nv,&mut checkpoint,&mut disk);
+            let old_disk=disk.disk.clone();let old_checkpoint=checkpoint.clone();
+            nv.cut=cut;disk.cut=cut;
+            let target;
+            {
+                let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+                let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+                assert!(quota.plan_growth(101).is_err());
+                assert!(quota.plan_growth(1_000_000).is_err());
+                let (old,next)=quota.plan_growth(102).unwrap();
+                target=next;
+                assert_eq!(old.location(),source);assert_eq!(target.blocks(),4);
+                let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+                let (mut from,mut to)=lease.relocation(source,target).unwrap();
+                let p=policy(2,102);
+                let result=quota.publish_grown(&old,&mut from,&mut to,signed(&p,2),&p,|_|Ok(()));
+                assert_eq!(result.is_ok(),cut==Cut::None,"{cut:?}");
+                if cut!=Cut::None{assert!(quota.current().is_err());}
+            }
+            nv.cut=Cut::None;disk.cut=Cut::None;
+            let committed=matches!(cut,Cut::None|Cut::AfterNv);
+            assert_eq!(nv.writes,if committed{2}else{1});
+            assert_eq!(&disk.disk.data()[..84*BLOCK_SIZE],&old_disk.data()[..84*BLOCK_SIZE]);
+            assert_eq!(&disk.disk.data()[88*BLOCK_SIZE..],&old_disk.data()[88*BLOCK_SIZE..]);
+            {
+                let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+                let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+                let selected=quota.current().unwrap();
+                assert_eq!(selected.location(),if committed{target}else{source});
+                let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+                let mut store=lease.open(selected.location()).unwrap();
+                assert_eq!(quota.recover(&mut store).unwrap().1,
+                    if committed{policy(2,102)}else{policy(1,101)});
+            }
+            if committed{
+                let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+                let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+                let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+                let mut store=lease.open(source).unwrap();
+                assert!(quota.recover(&mut store).is_err());
+                drop(quota);
+                let mut replay=old_checkpoint;
+                let mut slots=BlockSlots::new(&mut replay).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+                let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+                assert!(quota.current().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn located_quota_refuses_wrong_domain_arena_signature_and_validation_before_write(){
+        let mut nv=Nv{value:INITIAL,cut:Cut::None,writes:0};
+        let mut checkpoint=MemBlockDevice::new(2);
+        let mut disk=Medium{disk:MemBlockDevice::new(128),cut:Cut::None};
+        let location=initialize(&mut nv,&mut checkpoint,&mut disk);
+        let before=disk.disk.clone();
+        let other=RegistryArena::new_quota(pool(),82,46,0,[9;16]).unwrap();
+        assert_ne!(other.binding(),arena().binding());
+        assert_ne!(RegistryArena::new(pool(),82,46,0).unwrap().binding(),arena().binding());
+        for mode in 0..4{
+            let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+            let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+            if mode==0{
+                assert!(QuotaRegistry::new(journal,RegistryArena::new(pool(),82,46,0).unwrap(),verify).is_err());
+                continue;
+            }
+            if mode==1{
+                let mut quota=QuotaRegistry::new(journal,other,verify).unwrap();
+                assert!(quota.current().is_err());continue;
+            }
+            let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+            let old=quota.current().unwrap();
+            let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+            let mut store=lease.open(location).unwrap();
+            let next=policy(2,101);
+            let sig=signed(&next,2);
+            if mode==2{
+                let mut bad=sig.signature().to_vec();bad[0]^=1;
+                let bad=SignedAnchor::new(*sig.record(),bad).unwrap();
+                assert!(quota.publish(&old,&mut store,bad,&next,|_|panic!("invalid signature")).is_err());
+            }else{
+                assert!(quota.publish(&old,&mut store,sig,&next,|_|Err(Error::Authentication)).is_err());
+            }
+        }
+        assert_eq!(nv.writes,1);
+        assert_eq!(disk.disk.data(),before.data());
+        let mut slots=BlockSlots::new(&mut checkpoint).unwrap();
+        let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Quota,BINDING).unwrap();
+        let mut quota=QuotaRegistry::new(journal,arena(),verify).unwrap();
+        let old=quota.current().unwrap();
+        let mut lease=ArenaLease::new(arena(),&mut disk).unwrap();
+        let mut store=lease.open(location).unwrap();
+        let next=policy(2,101);
+        let selected=quota.publish(&old,&mut store,signed(&next,2),&next,|_|Ok(())).unwrap();
+        assert_eq!(selected.location(),location);
+        assert_eq!(quota.recover(&mut store).unwrap().1,next);
+    }
+}
