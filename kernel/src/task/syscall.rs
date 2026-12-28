@@ -3620,15 +3620,18 @@ fn mover_brk(destino: impl FnOnce(u64) -> Option<u64>) -> Result<u64, i64> {
             let nuevo = destino(old)
                 .filter(|&b| b >= minimo && b <= BRK_MAX.min(0x4800_0000))
                 .ok_or(-abi::ENOMEM)?;
-            if nuevo > old {
-                // Tope C1: las páginas nuevas del brk cuentan de golpe.
-                let (desde, hasta) = (old.next_multiple_of(4096), nuevo.next_multiple_of(4096));
-                if (hasta - desde) / 4096 > available {
-                    return Err(-abi::ENOMEM);
-                }
-                for va in (desde..hasta).step_by(4096) {
-                    space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
-                }
+            let old_end=old.checked_next_multiple_of(4096).ok_or(-abi::ENOMEM)?;
+            let new_end=nuevo.checked_next_multiple_of(4096).ok_or(-abi::ENOMEM)?;
+            if new_end>old_end{
+                space.map_fresh_range_budgeted(old_end,new_end-old_end,
+                    super::addrspace::UserProt::Rw,available).ok_or(-abi::ENOMEM)?;
+            }else if new_end<old_end{
+                // BRK owns this range; retain the partial last page. Do
+                // not retire pinned frames or leave stale reclaim entries.
+                let len=old_end-new_end;
+                let _guard=crate::mm::reclaim::guard_unpinned_range(space,new_end,len).ok_or(-abi::EBUSY)?;
+                crate::mm::reclaim::forget_range(space,new_end,len);
+                space.unmap_range(new_end,len);
             }
             Ok(nuevo)
         })

@@ -438,10 +438,14 @@ impl AddrSpace {
     }
 
     pub fn new_thread_tls(&self, inherited: u64) -> Option<u64> {
-        let mut state = self.inner.elf_tls.lock();
-        match state.as_mut() {
-            Some(layout) => layout.allocate(self),
-            None => Some(inherited),
+        self.new_thread_tls_budgeted(inherited,u64::MAX)
+    }
+
+    pub(super) fn new_thread_tls_budgeted(&self,inherited:u64,available:u64)->Option<u64>{
+        let mut state=self.inner.elf_tls.lock();
+        match state.as_mut(){
+            Some(layout)=>layout.allocate_budgeted(self,available),
+            None=>Some(inherited),
         }
     }
 
@@ -650,6 +654,35 @@ impl AddrSpace {
         }
         self.paginas_suma(1, false);
         Some(frame)
+    }
+
+    /// Admit and materialize an entirely fresh contiguous range. Caller
+    /// serializes address-space mutations (PROCS or a private unpublished
+    /// space). No existing leaf can be adopted or retired by this helper.
+    /// On failure detach only the prefix installed here; intermediate
+    /// tables remain charged until the address space is destroyed.
+    pub(super) fn map_fresh_range_budgeted(&self,start:u64,len:u64,prot:UserProt,available:u64)->Option<()>{
+        if start==0 || start%4096!=0 || len%4096!=0{return None;}
+        let end=start.checked_add(len)?;
+        if end>USER_MAX{return None;}
+        if len==0{return Some(());}
+        let tables=self.range_table_pages(start,len)?;
+        let cost=(len/4096).checked_add(tables)?;
+        if cost>available || cost>mm::FRAME_ALLOC.get()?.lock().free_frames() as u64{return None;}
+        if (start..end).step_by(4096).any(|va|self.is_mapped(va)){return None;}
+        let mut room=available;
+        let mut va=start;
+        while va<end{
+            let before=self.inner.table_pages.load(Ordering::Acquire);
+            if self.ensure_mapped_budgeted(va,prot,room).is_none(){
+                self.unmap_range(start,va-start);
+                return None;
+            }
+            let growth=self.inner.table_pages.load(Ordering::Acquire).saturating_sub(before);
+            room=room.saturating_sub(1+growth);
+            va+=4096;
+        }
+        Some(())
     }
 
     /// Lee `out.len()` bytes desde `va` del espacio.

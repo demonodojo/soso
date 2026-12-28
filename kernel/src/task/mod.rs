@@ -3397,11 +3397,10 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     {
         let mut procs = PROCS.lock();
         if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
-        // Native TLS layout has a bounded maximum (1 MiB plus TCB page).
-        if space.has_elf_tls() && memoria_disponible(&procs, contenedor, mem_tope, None) < 257 {
-            return Err(-abi::ENOMEM);
-        }
-        let tls_base = space.new_thread_tls(tls_base).ok_or(-abi::ENOMEM)?;
+        // Charge the actual TLS payload and missing tables instead of
+        // requiring the former worst-case 257 pages for every thread.
+        let available=memoria_disponible(&procs,contenedor,mem_tope,None);
+        let tls_base=space.new_thread_tls_budgeted(tls_base,available).ok_or(-abi::ENOMEM)?;
         recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
         let presupuesto = procs.iter().find(|p| p.pid == parent)
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);

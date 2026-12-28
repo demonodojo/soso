@@ -52,6 +52,10 @@ impl Layout {
     pub fn present(&self) -> bool { self.modules.iter().any(Option::is_some) }
 
     pub fn allocate(&mut self, space: &AddrSpace) -> Option<u64> {
+        self.allocate_budgeted(space,u64::MAX)
+    }
+
+    pub fn allocate_budgeted(&mut self,space:&AddrSpace,available:u64)->Option<u64>{
         let span=self.span.next_multiple_of(4096);
         let len=span.checked_add(TCB)?.next_multiple_of(4096);
         let start=if self.first.is_none() {
@@ -60,15 +64,7 @@ impl Layout {
         let end=start.checked_add(len)?;
         if end>END {return None}
         let tp=start+span;
-        for va in (start..end).step_by(4096) {
-            if space.is_mapped(va) {return None}
-        }
-        for va in (start..end).step_by(4096) {
-            if space.ensure_mapped(va).is_none() {
-                space.unmap_range(start,va-start);
-                return None;
-            }
-        }
+        space.map_fresh_range_budgeted(start,len,super::super::addrspace::UserProt::Rw,available)?;
         let result=(|| {
             for m in self.modules.iter().flatten() {
                 space.write(tp.checked_add_signed(m.offset)?,&m.image)?;
