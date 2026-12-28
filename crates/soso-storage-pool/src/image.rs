@@ -183,7 +183,7 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             return Err(ImageError::Invalid);
         }
         prev_id = id;
-        let capacity = r.u64()?;
+        let volume_capacity = r.u64()?;
         let limit = r.u64()?;
         let guarantee = r.u64()?;
         let n = r.u32()? as usize;
@@ -214,7 +214,7 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             extents.push(Extent { logical, physical, blocks });
         }
         volumes.push(VolumeSnapshot {
-            id, capacity, policy: Policy { limit, guarantee }, extents,
+            id, capacity: volume_capacity, policy: Policy { limit, guarantee }, extents,
         });
     }
     if r.remaining() != 0 {
