@@ -16,6 +16,7 @@ const PAGES: u64 = SOURCE_START + SOURCE_BLOCKS + 1;
 const SOURCE_GUARD: &[u8] = b"SOSO-POOL-QEMU-SOURCE-v1";
 const SOURCE_FILE: &[u8] = b"pool workspace conversion fixture";
 const SEED: &[u8] = b"SOSO-POOL-QEMU-SEED-v1";
+const RECOVER: &[u8] = b"SOSO-POOL-QEMU-RECOVER-v1";
 const VERIFY: &[u8] = b"SOSO-POOL-QEMU-VERIFY-v1";
 const END: &[u8] = b"SOSO-POOL-QEMU-END-v1";
 
@@ -116,8 +117,9 @@ fn probe() -> Result<(), &'static str> {
     super::nvme::read_lba_slot(0, POOL_END * per_page, &mut last)?;
     if !tagged(&last, SOURCE_GUARD) { return Err("missing source guard"); }
     let seed = tagged(&first, SEED);
-    if !seed && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
-    let legacy_generation = verify_legacy_source(per_page)?;
+    let recover = tagged(&first, RECOVER);
+    if !seed && !recover && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
+    let legacy_generation = if recover { None } else { Some(verify_legacy_source(per_page)?) };
     let g = Geometry::from_native_sectors(per_page, (POOL_END - 1) * per_page,
         evidence.namespace_lbas, bytes).map_err(|_| "pool geometry")?;
     if g.data_start() != 1 + METADATA_BLOCKS { return Err("unexpected pool layout"); }
@@ -146,7 +148,7 @@ fn probe() -> Result<(), &'static str> {
         }
         // Exercise the real kernel/NVMe transport, not a RAM mock of either
         // device. Keep the existing pool generation and reservations intact.
-        use sosofs::convert::{begin_trial, convert_on_disk, roll_back, state, State};
+        use sosofs::convert::{begin_trial, convert_on_disk, state, State};
         use sosofs::migration::{check_v12, check_v12_on_disk, geometry_work_limit,
             integrity_workspace_blocks, scratch_geometry};
         let before = s.snapshot().map_err(|_| "pre-workspace snapshot")?;
@@ -168,7 +170,7 @@ fn probe() -> Result<(), &'static str> {
         }
         // No simultaneous view of the same source, even for this fixture.
         drop(source);
-        if verify_legacy_source(per_page)? != legacy_generation
+        if Some(verify_legacy_source(per_page)?) != legacy_generation
             || s.snapshot().map_err(|_| "short workspace snapshot")? != before {
             return Err("short workspace modified source or pool");
         }
@@ -210,12 +212,21 @@ fn probe() -> Result<(), &'static str> {
         if state(&mut source).map_err(|_| "trial state")? != State::Trying {
             return Err("conversion not trying");
         }
-        roll_back(&mut source).map_err(|_| "conversion rollback")?;
+        // Leave the durable Trying record. The next guest boot must
+        // recover without any of the previous process's scratch mappings.
+        crate::println!("POOL_NVME_WORKSPACE_CONVERSION_OK sector={bytes}");
+    } else if recover {
+        use sosofs::convert::{roll_back, state, State};
+        let mut source = ConversionSource { per_page, writable: true };
+        if state(&mut source).map_err(|_| "reopen trial state")? != State::Trying {
+            return Err("trial state not durable");
+        }
+        let restored = roll_back(&mut source).map_err(|_| "conversion rollback")?;
         drop(source);
-        if verify_legacy_source(per_page)? != legacy_generation {
+        if verify_legacy_source(per_page)? != restored {
             return Err("rollback changed source generation");
         }
-        crate::println!("POOL_NVME_WORKSPACE_CONVERSION_OK sector={bytes}");
+        crate::println!("POOL_NVME_WORKSPACE_ROLLBACK_OK sector={bytes}");
     }
     if s.generation().map_err(|_| "generation")? != 5 { return Err("unexpected generation"); }
     let mut buf = [0xff; BLOCK_SIZE];
@@ -227,7 +238,8 @@ fn probe() -> Result<(), &'static str> {
     if snapshot.volumes[1].extents[0].physical != g.data_start() {
         return Err("discarded block not reused");
     }
-    crate::println!("POOL_NVME_{}_OK sector={bytes}", if seed { "SEED" } else { "VERIFY" });
+    crate::println!("POOL_NVME_{}_OK sector={bytes}",
+        if seed { "SEED" } else if recover { "RECOVER" } else { "VERIFY" });
     Ok(())
 }
 

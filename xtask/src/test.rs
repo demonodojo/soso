@@ -7355,12 +7355,25 @@ pub fn run_storage_pool_nvme() {
             &raw[POOL_END * PAGE..SOURCE_START * PAGE]);
         assert_eq!(&committed[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
         assert_ne!(committed, raw);
-        // Only the host changes the phase guard; the second guest must not
-        // change even a single byte in the committed pool region.
-        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        // A separate guest must roll the trial back without the previous
+        // scratch mappings. It may only change the independent source.
+        committed[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-RECOVER-v1"));
         std::fs::write(&image, &committed).unwrap();
+        launch("recover", "soso-pool-test-only", 33, &format!("POOL_NVME_RECOVER_OK sector={bytes}"));
+        let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-recover.log"))).unwrap();
+        assert!(serial.contains(&format!("POOL_NVME_WORKSPACE_ROLLBACK_OK sector={bytes}")),
+            "missing physical workspace rollback marker");
+        let mut recovered = std::fs::read(&image).unwrap();
+        assert_eq!(&recovered[..SOURCE_START * PAGE], &committed[..SOURCE_START * PAGE]);
+        assert_eq!(&recovered[(PAGES - 1) * PAGE..], &raw[(PAGES - 1) * PAGE..]);
+        assert_eq!(&recovered[SOURCE_START * PAGE..(SOURCE_START + 2) * PAGE],
+            &raw[SOURCE_START * PAGE..(SOURCE_START + 2) * PAGE]);
+        // Only the host changes the phase guard. The third guest must
+        // verify the recovered state without changing a single byte.
+        recovered[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-VERIFY-v1"));
+        std::fs::write(&image, &recovered).unwrap();
         launch("verify", "soso-pool-test-only", 33, &format!("POOL_NVME_VERIFY_OK sector={bytes}"));
-        assert_eq!(std::fs::read(&image).unwrap(), committed);
+        assert_eq!(std::fs::read(&image).unwrap(), recovered);
     }
     println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
 }
