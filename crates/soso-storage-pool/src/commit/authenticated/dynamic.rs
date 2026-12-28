@@ -89,7 +89,23 @@ pub trait LocationAuthority{
 }
 
 fn clone_map(a:&Allocator)->Result<Allocator,CommitError>{
-    Allocator::restore(a.start,a.total,&a.snapshot()).map_err(CommitError::Allocation)
+    // Rebuild derived free-space counters and ownership directly from
+    // the authenticated indexes. Avoid a full intermediate Snapshot
+    // with an additional Vec of every volume's extents.
+    let mut next=Allocator::new(a.start,a.total).map_err(CommitError::Allocation)?;
+    for (&id,v) in &a.volumes{
+        next.create_volume(id,v.capacity).map_err(CommitError::Allocation)?;
+        for &extent in v.extents.values(){
+            next.restore_extent(id,extent).map_err(CommitError::Allocation)?;
+        }
+    }
+    // Guarantees are applied only after all mapped payload is charged.
+    for (&id,v) in &a.volumes{
+        next.set_policy(id,v.policy).map_err(CommitError::Allocation)?;
+        if let Some(tag)=v.registry{next.mark_registry(id,tag).map_err(CommitError::Allocation)?;}
+        if let Some(tag)=v.encrypted{next.mark_encrypted(id,tag).map_err(CommitError::Allocation)?;}
+    }
+    Ok(next)
 }
 fn free_id(a:&Allocator)->Result<VolumeId,CommitError>{
     let mut id=1u64;
@@ -1006,6 +1022,25 @@ mod headroom_tests {
             assert_eq!(record.starts_with(DELTA_MAGIC),volumes>1);
             assert_eq!(next.map.digest,hash.sha256(&image::encode_with_capacity(&map,2,usize::MAX).unwrap()));
         }
+    }
+    #[test]
+    fn dynamic_clone_rebuilds_free_space_and_classified_ownership(){
+        let mut a=Allocator::new(8,128).unwrap();
+        a.create_volume(1,16).unwrap();
+        a.allocate(1,2,4,1).unwrap();
+        a.set_policy(1,crate::Policy{limit:12,guarantee:8}).unwrap();
+        a.create_volume(2,2).unwrap();
+        a.allocate(2,0,2,1).unwrap();
+        a.mark_registry(2,crate::RegistryTag{owner:[6;32],birth:2}).unwrap();
+        a.create_volume(3,32).unwrap();
+        a.set_policy(3,crate::Policy{limit:32,guarantee:12}).unwrap();
+        a.allocate(3,9,3,1).unwrap();
+        a.mark_encrypted(3,crate::EncryptedTag{owner:[7;32],birth:3,floor:2}).unwrap();
+        let copy=clone_map(&a).unwrap();
+        assert_eq!(copy.snapshot(),a.snapshot());
+        assert_eq!(copy.free,a.free);
+        assert_eq!(copy.free_blocks(),a.free_blocks());
+        assert_eq!(copy.reserved_free_blocks(),a.reserved_free_blocks());
     }
     #[test]
     fn dynamic_metadata_headroom_accounts_for_data_and_own_loan() {
