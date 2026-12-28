@@ -1,6 +1,6 @@
-//! Leaf-lock accounting of network buffer ownership. Neither charge
-//! nor Drop enters NET or PROCS; scheduler memory queries need not take
-//! NET (which may be held by the thread asking for task information).
+//! Leaf-lock accounting of network buffer ownership. Drop never enters
+//! NET or PROCS; admission uses PROCS.try_lock. Scheduler queries need
+//! not take NET (which may be held by the caller).
 //! For container owners, acquire PROCS only with try_lock and charge
 //! while it remains held. Contention is backpressure, never a blocking
 //! NET -> PROCS edge. Keep existing caps until all growth paths audited.
@@ -12,9 +12,24 @@ pub(super) struct Charge{owner:u64,pages:u64}
 impl Charge{
     pub(super) fn new(owner:u64,bytes:usize)->Result<Self,()>{
         let pages=u64::try_from(bytes.div_ceil(4096)).map_err(|_|())?;
+        Self::new_pages(owner,pages)
+    }
+    fn new_pages(owner:u64,pages:u64)->Result<Self,()>{
         if pages==0{return Ok(Self{owner,pages});}
         if owner==0{return Self::record(owner,pages);}
         crate::task::try_network_memory_admission(owner,pages,||Self::record(owner,pages))
+    }
+    /// Reserve the requested bytes before allocating the backing buffer.
+    /// If the allocator returned a larger capacity, admit the difference
+    /// before the buffer is published. A failure leaves the original
+    /// reservation live until the caller drops the unpublished buffer.
+    pub(super) fn cover(&mut self,bytes:usize)->Result<(),()>{
+        let needed=u64::try_from(bytes.div_ceil(4096)).map_err(|_|())?;
+        if needed<=self.pages{return Ok(());}
+        let mut extra=Self::new_pages(self.owner,needed-self.pages)?;
+        self.pages=needed;
+        extra.pages=0; // transfer responsibility for the admitted pages
+        Ok(())
     }
     // Private ledger mutation. Non-kernel callers enter only through
     // the PROCS-locked admission above, never while CHARGES is held.
@@ -54,7 +69,9 @@ pub(crate) fn diagnostic()->Result<(),&'static str>{
         let _held=crate::task::PROCS.lock();
         if Charge::new(owner,4096).is_ok(){return Err("network admission under PROCS");}
     }
-    let a=Charge::record(owner,2).map_err(|_|"network charge")?;
+    let mut a=Charge::record(owner,2).map_err(|_|"network charge")?;
+    a.cover(8192).map_err(|_|"network capacity reconciliation")?;
+    if a.cover(8193).is_ok() || a.pages!=2{return Err("unadmitted network capacity");}
     let b=Charge::record(owner,1).map_err(|_|"network charge")?;
     if reserved_pages(owner)!=before+3{return Err("network memory aggregate");}
     drop(a);

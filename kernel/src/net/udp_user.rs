@@ -64,10 +64,11 @@ impl UserUdp {
         if self.cola.len() >= PAQUETES { return; }
         let used: usize = self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
         if datos.len()>LOCAL_QUEUE_BYTES.saturating_sub(used){return;}
+        let Ok(mut charge)=super::memory::Charge::new(self.contenedor,datos.len()) else{return;};
         let mut copy=Vec::new();
         if copy.try_reserve_exact(datos.len()).is_err() ||
-            copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used){return;}
-        let Ok(charge)=super::memory::Charge::new(self.contenedor,copy.capacity()) else{return;};
+            copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used) ||
+            charge.cover(copy.capacity()).is_err(){return;}
         copy.extend_from_slice(datos);
         self.cola.push_back((origen,copy,charge));
     }
@@ -82,6 +83,11 @@ pub(super) fn socket_with_buffers(owner:u64)
         v.try_reserve_exact(count).map_err(|_|-soso_abi::ENOMEM)?;
         v.resize(count,value);Ok(v)
     }
+    let requested=PAQUETES.checked_mul(2)
+        .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
+        .and_then(|n|n.checked_add(RX_BYTES))
+        .and_then(|n|n.checked_add(TX_BYTES)).ok_or(-soso_abi::ENOMEM)?;
+    let mut charge=super::memory::Charge::new(owner,requested).map_err(|_|-soso_abi::ENOMEM)?;
     let rx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let tx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let rx=alloc(RX_BYTES,0u8)?;let tx=alloc(TX_BYTES,0u8)?;
@@ -89,7 +95,7 @@ pub(super) fn socket_with_buffers(owner:u64)
         .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
         .and_then(|n|n.checked_add(rx.capacity()))
         .and_then(|n|n.checked_add(tx.capacity())).ok_or(-soso_abi::ENOMEM)?;
-    let charge=super::memory::Charge::new(owner,bytes).map_err(|_|-soso_abi::ENOMEM)?;
+    charge.cover(bytes).map_err(|_|-soso_abi::ENOMEM)?;
     Ok((udp::Socket::new(udp::PacketBuffer::new(rx_meta,rx),
         udp::PacketBuffer::new(tx_meta,tx)),charge))
 }
@@ -174,11 +180,13 @@ impl UdpTable {
         } else {
             puerto
         };
+        let slot_size=core::mem::size_of::<(soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>();
+        let mut queue_slots=super::memory::Charge::new(contenedor,
+            PAQUETES.checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?).map_err(|_|-soso_abi::ENOMEM)?;
         let mut cola=VecDeque::new();
         cola.try_reserve_exact(PAQUETES).map_err(|_|-soso_abi::ENOMEM)?;
-        let slot_bytes=cola.capacity().checked_mul(core::mem::size_of::<(
-            soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>()).ok_or(-soso_abi::ENOMEM)?;
-        let queue_slots=super::memory::Charge::new(contenedor,slot_bytes).map_err(|_|-soso_abi::ENOMEM)?;
+        let slot_bytes=cola.capacity().checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?;
+        queue_slots.cover(slot_bytes).map_err(|_|-soso_abi::ENOMEM)?;
         let (handle,handle_charge) = if ip[0] == 127 || solo_local {
             (None,None)
         } else {
