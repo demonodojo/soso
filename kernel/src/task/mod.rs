@@ -5124,6 +5124,37 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         if actual.len()!=1 || actual.slots().len()!=1 || actual.first_free(0)!=Ok(0){
             return Err("real table is not sparse");
         }
+        // Legacy mutable Option access can leave tombstones. Exercise
+        // both one-slot and many-slot paths through a shared table.
+        let mut table=TablaFds::nueva(Vec::new());
+        for fd in [0,2,4,6]{
+            table.reserve_slot(fd).map_err(|_|"vacancy reserve")?;
+            table.replace_reserved(fd,Some(Fd::Tty));
+        }
+        let mut shared=table.compartir();
+        table.get_mut(2).ok_or("vacancy one")?.take();
+        if shared.len()!=3 || shared.available()!=shared.limit()-3 ||
+            shared.first_free(2)!=Ok(2) || shared.slots().len()!=3{
+            return Err("single vacancy");
+        }
+        shared.get_mut(4).ok_or("vacancy many first")?.take();
+        shared.get_mut(6).ok_or("vacancy many second")?.take();
+        if table.len()!=1 || table.available()!=table.limit()-1 ||
+            table.first_free(0)!=Ok(1) || table.slots().len()!=1{
+            return Err("multiple vacancies");
+        }
+        table.reserve_slot(3).map_err(|_|"vacancy reinstall")?;
+        table.replace_reserved(3,Some(Fd::Tty));
+        table.set_legacy_cloexec(3,true);
+        if shared.take(3).is_none() || table.legacy_cloexec(3) ||
+            table.first_free(3)!=Ok(3){
+            return Err("direct detach vacancy");
+        }
+        for slot in table.iter_mut(){slot.take();}
+        if shared.len()!=0 || shared.available()!=shared.limit() ||
+            shared.first_free(0)!=Ok(0) || shared.slots().len()!=0{
+            return Err("bulk vacancy");
+        }
         crate::println!("V12_SPARSE_FDS_OK");
         crate::println!("V12_DYNAMIC_FDS_OK");
     }
