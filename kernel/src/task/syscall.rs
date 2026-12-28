@@ -3761,24 +3761,20 @@ fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
             || space.id() != owner.epoch || p.credentials != credentials {
             return Err(-abi::EACCES);
         }
-        if aligned / 4096 > available { return Err(-abi::ENOMEM); }
-        let base=space.with_mmap_mut(|book|{
+        let scratch=(data.capacity() as u64).div_ceil(4096);
+        let available=available.checked_sub(scratch).ok_or(-abi::ENOMEM)?;
+        let (base,cost)=space.with_mmap_mut(|book|{
             let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
-            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
-            let room=available.checked_sub(aligned/4096)
-                .and_then(|n|n.checked_sub(tables)).ok_or(-abi::ENOMEM)?;
-            book.reserve_region(room)?;
-            Ok::<u64,i64>(base)
-        })?;
-        if (base..base+aligned).step_by(4096).any(|va| space.is_mapped(va)) {
-            return Err(-abi::EEXIST);
-        }
-        for va in (base..base+aligned).step_by(4096) {
-            if space.ensure_mapped_prot(va, super::addrspace::UserProt::R).is_none() {
-                space.unmap_range(base, va-base);
-                return Err(-abi::ENOMEM);
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
+                return Err(-abi::EEXIST);
             }
-        }
+            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
+            let cost=(aligned/4096).checked_add(tables).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.checked_sub(cost).ok_or(-abi::ENOMEM)?)?;
+            Ok::<_,i64>((base,cost))
+        })?;
+        space.map_fresh_range_budgeted(base,aligned,super::addrspace::UserProt::R,cost)
+            .ok_or(-abi::ENOMEM)?;
         // Kernel direct copy; all user PTEs are already read-only + NX.
         if space.write(base, &data).is_none() {
             space.unmap_range(base, aligned);
@@ -7185,7 +7181,9 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
             // Reject mappings crossing full EOF pages (SIGBUS not implemented).
             if off>=size || off.checked_add(aligned).is_none_or(|end|end>size.next_multiple_of(4096)) {return Err(-abi::EINVAL)}
             let n=aligned.min(size-off) as usize;
-            let mut bytes=alloc::vec![0u8;n];
+            let mut bytes=alloc::vec::Vec::new();
+            bytes.try_reserve_exact(n).map_err(|_|-abi::ENOMEM)?;
+            bytes.resize(n,0u8);
             if matches!(slot,Fd::File{..}) {
                 if super::fcache::leer(ino,off as usize,&mut bytes)!=Some(n){return Err(-abi::EIO)}
             }else{with_vfs(||crate::vfs::read_file_range(ino,off as usize,n,&mut bytes))?;}
@@ -7193,31 +7191,29 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
         })?
     };
     super::with_current_memoria(|p, available|{
-        if aligned/4096 > available {return Err(-abi::ENOMEM)}
+        let available=available.checked_sub((data.capacity() as u64).div_ceil(4096)).ok_or(-abi::ENOMEM)?;
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        let base=space.with_mmap_mut(|book|{
-            book.reserve_region(available.saturating_sub(aligned/4096))?;
-            if fixed {
+        let (base,cost)=space.with_mmap_mut(|book|{
+            let base=if fixed {
                 if book.regions.iter().any(|r|addr<r.virt_start.saturating_add(r.len)&&r.virt_start<addr+aligned) {
                     return Err(-abi::EEXIST)
                 }
-                Ok(addr)
+                addr
             } else {
-                super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)
-            }
+                super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?
+            };
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){return Err(-abi::EEXIST);}
+            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
+            let cost=(aligned/4096).checked_add(tables).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.checked_sub(cost).ok_or(-abi::ENOMEM)?)?;
+            Ok::<_,i64>((base,cost))
         })?;
-        if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)) {return Err(-abi::EEXIST)}
         let perm=match prot {
             1=>super::addrspace::UserProt::R,
             5=>super::addrspace::UserProt::Rx,
             _=>super::addrspace::UserProt::Rw,
         };
-        for va in (base..base+aligned).step_by(4096) {
-            if space.ensure_mapped_prot(va,perm).is_none() {
-                space.unmap_range(base,va-base);
-                return Err(-abi::ENOMEM)
-            }
-        }
+        space.map_fresh_range_budgeted(base,aligned,perm,cost).ok_or(-abi::ENOMEM)?;
         if space.write(base,&data).is_none(){
             space.unmap_range(base,aligned);return Err(-abi::EFAULT)
         }

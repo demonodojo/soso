@@ -214,6 +214,18 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
     if space.accounted_pages()!=9 || space.paginas()!=3{
         return Err("page table reuse accounting");
     }
+    let start=va+3*4096;
+    let before=space.accounted_pages();
+    if space.map_fresh_range_budgeted(start,8192,UserProt::Rw,1).is_some() ||
+        space.accounted_pages()!=before || space.is_mapped(start){
+        return Err("eager range denied");
+    }
+    space.map_fresh_range_budgeted(start,8192,UserProt::Rw,2).ok_or("eager range admitted")?;
+    if space.accounted_pages()!=before+2 ||
+        space.map_fresh_range_budgeted(start,8192,UserProt::Rw,10).is_some() ||
+        space.accounted_pages()!=before+2{
+        return Err("eager range must not adopt existing leaves");
+    }
     // Never switch CR3 to this disposable tree. Its last Arc tears down
     // all private tables and frames, including empty intermediates.
     Ok(())
