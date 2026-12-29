@@ -85,6 +85,32 @@ impl Progress{
     }
 }
 
+// The external boot/recovery administrator supplies a commitment to
+// its durable terminal decision and exclusion of every consumer. This
+// is not derived from PairVerified, and is not an EFI or boot permit.
+// Bind that evidence to the exact selected coordinator, grant authority
+// and retention/location authorities, so it cannot be transplanted.
+fn retirement_decision(config:Config,progress:Progress,coordinator:[u8;32],
+    retention:[u8;32],location:[u8;32],grant:[u8;32],exclusion:[u8;32])
+    ->Result<[u8;32],Error>{
+    let identities=[coordinator,retention,location,grant,progress.intent.receipt];
+    let reserved=[config.binding()?,config.pool,config.request.binding,config.source,[0;32]];
+    if progress.stage!=Stage::PairVerified || exclusion==[0;32] ||
+        identities.iter().enumerate().any(|(i,id)|
+            reserved.contains(id) || identities[..i].contains(id)){
+        return Err(Error::Authentication);
+    }
+    let checkpoint=progress.checkpoint(config)?;
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso A2 coordinated retention retirement v1\0");
+    h.update(checkpoint.revision.to_le_bytes());
+    h.update(digest(&checkpoint.payload));
+    for id in identities{h.update(id);}
+    h.update(exclusion);
+    Ok(h.finalize().into())
+}
+
 impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
     fn coordinator_intent<M:NvDigest,T:Slots,R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
         &self,reloc:&Relocation<'_,M,T>,receipt:&nv_checkpoint::Journal<'_,R,U>,
@@ -94,7 +120,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         self.config.check_root(expected)?;
         let c=coordinator.binding();let r=receipt.binding();
         let other=[self.config.binding()?,self.config.pool,self.config.request.binding,
-            self.journal.binding(),reloc.journal.binding()];
+            self.journal.binding(),reloc.journal.binding(),self.config.source,[0;32]];
         if coordinator.domain()!=Domain::OtaCoordinator || receipt.domain()!=Domain::OtaRestore ||
             c==r || other.contains(&c) || other.contains(&r) ||
             binding.id.0!=self.transaction || authorized==[0;32]{
@@ -178,6 +204,85 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             Ok((next.stage,observed))
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
+    // Fresh terminal evidence is required before retirement; this is a
+    // read-only check, not an implicit advancement of the coordinator.
+    // The independent grant must have been provisioned under an
+    // exclusive offline maintenance lease covering all boot consumers.
+    fn terminal_retirement<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],grant_binding:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(Checkpoint,RootPin,[u8;32],RetainedRoot),Error>{
+        let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+        let before=coordinator.current()?;
+        let progress=Progress::decode(self.config,&before)?;
+        if progress.intent!=intent || binding.state!=TxnState::Revertido ||
+            binding.phase!=Phase::Restored{return Err(Error::Authentication);}
+        let decision=retirement_decision(self.config,progress,coordinator.binding(),
+            self.journal.binding(),reloc.journal.binding(),grant_binding,exclusion)?;
+        let live=progress.successor.ok_or(Error::Authentication)?;
+        let old_receipt=receipt.current()?;
+        if self.recover_a2(reloc,pool,authority,key,receipt,expected,binding,authorized,read_installed)?
+            !=(Recovery::OldPairVerified{root:live}){
+            return Err(Error::Authentication);
+        }
+        let retained=self.selected()?.1;
+        if coordinator.current()?!=before || receipt.current()?!=old_receipt ||
+            authority.current()?!=live{return Err(Error::Authentication);}
+        Ok((before,live,decision,retained))
+    }
+
+    /// Build the exact grant for a separately authorized OtaRetire NV
+    /// definition. No initialization, retirement or map write occurs.
+    /// exclusion must commit the durable boot/inventory terminal policy
+    /// and the administrator's exclusion of all historical consumers.
+    /// The caller must not authorize it solely from the observed pair.
+    pub fn preview_a2_retirement_grant<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],grant_binding:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<Checkpoint,Error>{
+        let result=(||{
+            let (_,live,decision,retained)=self.terminal_retirement(reloc,pool,authority,key,
+                receipt,coordinator,expected,binding,authorized,grant_binding,exclusion,read_installed)?;
+            retirement::prepare_grant(self.config,retained,self.journal.binding(),live,decision)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Select a tombstone only with a fresh terminal A2 observation and
+    /// the exact independently selected grant. No physical release here.
+    /// Keep exclusive offline leases until the later reclaim receipt.
+    /// On a cut after tombstone CAS reopen and authenticate the tombstone
+    /// using the same grant; do not re-open the historical catalog.
+    pub fn retire_a2_coordinated<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots,G:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        grant:&mut nv_checkpoint::Journal<'_,G,W>,expected:RootPin,binding:&Binding,
+        authorized:[u8;32],exclusion:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<retirement::RetiredRoot,Error>{
+        let result=(||{
+            if grant.domain()!=Domain::OtaRetire{return Err(Error::Authentication);}
+            let (before,live,decision,retained)=self.terminal_retirement(reloc,pool,authority,key,
+                receipt,coordinator,expected,binding,authorized,grant.binding(),exclusion,read_installed)?;
+            let approved=retirement::prepare_grant(self.config,retained,self.journal.binding(),live,decision)?;
+            let receipt_before=receipt.current()?;
+            if grant.current()?!=approved || coordinator.current()?!=before{
+                return Err(Error::Authentication);
+            }
+            let retired=self.retire(reloc,pool,authority,key,grant,live,decision)?;
+            if retired.retained!=retained || coordinator.current()?!=before ||
+                receipt.current()?!=receipt_before || authority.current()?!=live ||
+                grant.current()?!=approved{return Err(Error::Authentication);}
+            Ok(retired)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
 }
 
 
