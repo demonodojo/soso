@@ -938,6 +938,138 @@ mod tests{
     }
 
     #[test]
+    fn dynamic_packed_catalog_multigroup_admission_and_power_cuts(){
+        use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
+            block::{DataKey,journal::RootAuthority}};
+        use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
+        use sosofs::layout::InodePermissions;
+        let device=[35;32];let owner=[36;32];let root_binding=[37;32];
+        let request=GenesisRequest{device:[38;16],binding:[39;32],key_epoch:1,
+            layout:Layout::Packed,physical_blocks:242};
+        let geometry=encrypted_storage::Geometry::with_layout(request.physical_blocks,request.layout).unwrap();
+        let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+        let content:Vec<u8>=(0..40*BLOCK_SIZE).map(|i|(i%251) as u8).collect();
+        let mut disk=MemBlockDevice::new(512);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut map_slots=MemBlockDevice::new(2);
+        let mut root_nv=Nv::new(Domain::Root,root_binding);
+        let mut root_slots=MemBlockDevice::new(2);
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut a=Allocator::new(0,512).unwrap();a.create_volume(1,512).unwrap();
+        {
+            let mut s=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let first=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut disk,INITIAL,digest(&first.encode().unwrap()),first,&a).unwrap();
+        }
+        let root_before;
+        let constrained;
+        {
+            let mut s=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
+            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+            let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+            root_before=encrypted_storage::pooled::provision(&mut pool,&mut root,&key,
+                request,0,0,permissions).unwrap().1;
+            // Keep room for one full Packed group and its map, but not
+            // the next group's payload. The ordinary volume owns the
+            // remainder as an unmet guarantee; never borrow from it.
+            let before=pool.pin().unwrap();
+            let mut a=Allocator::restore(0,512,&pool.snapshot().unwrap()).unwrap();
+            let guarantee=a.shared_free_blocks().checked_sub(38).unwrap();
+            a.set_policy(1,soso_storage_pool::Policy{limit:512,guarantee}).unwrap();
+            constrained=pool.publish(before,a,&[]).unwrap();
+        }
+        let old_disk=disk.data().to_vec();let old_map_nv=nv.value;let old_root_nv=root_nv.value;
+        {
+            let mut s=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
+            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+            let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+            {
+                let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                // Independently establish that the first batch alone
+                // would fit. Dropping this loan abandons its dry plan.
+                let first:Vec<_>=(32u64..62).collect();
+                assert!(dev.begin_write_sequence(&[&first]).unwrap());
+            }
+            {
+                let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+                assert!(storage.create_catalog_file(&mut root,&key,1,"large",permissions,1,
+                    &content,geometry.slots(),0).is_err());
+            }
+            assert_eq!(pool.pin().unwrap(),constrained);assert_eq!(root.current().unwrap(),root_before);
+        }
+        assert_eq!(disk.data(),old_disk.as_slice());
+        assert_eq!(nv.value,old_map_nv);assert_eq!(root_nv.value,old_root_nv);
+        {
+            let mut s=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
+            let mut a=Allocator::restore(0,512,&pool.snapshot().unwrap()).unwrap();
+            a.set_policy(1,soso_storage_pool::Policy{limit:512,guarantee:0}).unwrap();
+            pool.publish(constrained,a,&[]).unwrap();
+        }
+        // Repeat from the exact same durable image. A physical cut may
+        // leave a pool-map prefix; the catalog root remains old until
+        // its separate authenticated CAS. Root NV cuts select old/new.
+        let baseline=disk.data().to_vec();let baseline_map=map_slots.data().to_vec();
+        let baseline_root=root_slots.data().to_vec();let map_nv=nv.value;
+        for (io_cut,root_cut) in [(0usize,0u8),(1,0),(31,0),(34,0),(40,0),(0,1),(0,2)]{
+            disk.data_mut().copy_from_slice(&baseline);
+            map_slots.data_mut().copy_from_slice(&baseline_map);
+            root_slots.data_mut().copy_from_slice(&baseline_root);
+            nv.value=map_nv;nv.fail=0;root_nv.value=old_root_nv;root_nv.fail=root_cut;
+            {
+                let mut s=BlockSlots::new(&mut map_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+                let mut pool=Dynamic::open(DynamicCut{disk:&mut disk,step:0,cut:io_cut},
+                    auth,device,POOL,0,512).unwrap();
+                let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+                let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+                let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+                let result=storage.create_catalog_file(&mut root,&key,1,"large",permissions,1,
+                    &content,geometry.slots(),0);
+                assert_eq!(result.is_ok(),io_cut==0 && root_cut==0);
+            }
+            root_nv.fail=0;
+            let mut s=BlockSlots::new(&mut map_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
+            let mut pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
+            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+            let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+            let committed=io_cut==0 && root_cut!=1;
+            let pin=root.current().unwrap();
+            assert_eq!(pin.generation,root_before.generation+u64::from(committed));
+            if !committed{assert_eq!(pin,root_before);}
+            let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+            let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+            storage.verify_current(&key,geometry.slots()).unwrap();
+            let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let mut view=encrypted_storage::read_view::ReadView::open(&mut storage,&mut root,&key,id,1,geometry.slots()).unwrap();
+            let mut out=alloc::vec![0u8;content.len()];
+            let read=view.read("/large",0,&mut out);
+            if committed{
+                assert_eq!(read.unwrap(),content.len());assert_eq!(out,content);
+            }else{assert!(read.is_err());}
+        }
+    }
+
+    #[test]
     fn dynamic_pool_sequence_admits_all_batches_before_writing(){
         use soso_storage_pool::commit::authenticated::dynamic::{self,Dynamic};
         let device=[10;32];let owner=[11;32];
