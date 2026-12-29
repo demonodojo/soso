@@ -23,7 +23,7 @@ impl PoolSelector{
 
 /// Non-cloneable and backend-tagged admission. No caller can construct
 /// a token or substitute a different pool format.
-pub struct ClassifiedSequence(SequenceKind);
+pub struct ClassifiedSequence(Option<SequenceKind>);
 enum SequenceKind{Dynamic(EncryptedSequence),Primary(PrimarySequence)}
 
 mod sealed{
@@ -135,19 +135,20 @@ impl<D:BlockDevice,A:LocationAuthority> EncryptedPool for Dynamic<D,A>{
     }
     fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
         ->Result<Option<ClassifiedSequence>,CommitError>{
-        Dynamic::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(SequenceKind::Dynamic(t))))
+        Dynamic::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(Some(SequenceKind::Dynamic(t)))))
     }
     fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut ClassifiedSequence,
         writes:&[(u64,&block_dev::Block)])->Result<(),CommitError>{
-        match &mut sequence.0{
-            SequenceKind::Dynamic(t)=>Dynamic::write_encrypted_sequence(self,loc,t,writes),
-            _=>Err(CommitError::Conflict),
-        }
+        let Some(SequenceKind::Dynamic(mut token))=sequence.0.take() else{
+            return Err(CommitError::Conflict);
+        };
+        Dynamic::write_encrypted_sequence(self,loc,&mut token,writes)?;
+        sequence.0=Some(SequenceKind::Dynamic(token));Ok(())
     }
     fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:ClassifiedSequence)
         ->Result<(),CommitError>{
         match sequence.0{
-            SequenceKind::Dynamic(t)=>Dynamic::finish_encrypted_sequence(self,loc,t),
+            Some(SequenceKind::Dynamic(t))=>Dynamic::finish_encrypted_sequence(self,loc,t),
             _=>Err(CommitError::Conflict),
         }
     }
@@ -181,19 +182,20 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
     }
     fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
         ->Result<Option<ClassifiedSequence>,CommitError>{
-        Primary::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(SequenceKind::Primary(t))))
+        Primary::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(Some(SequenceKind::Primary(t)))))
     }
     fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut ClassifiedSequence,
         writes:&[(u64,&block_dev::Block)])->Result<(),CommitError>{
-        match &mut sequence.0{
-            SequenceKind::Primary(t)=>Primary::write_encrypted_sequence(self,loc,t,writes),
-            _=>Err(CommitError::Conflict),
-        }
+        let Some(SequenceKind::Primary(mut token))=sequence.0.take() else{
+            return Err(CommitError::Conflict);
+        };
+        Primary::write_encrypted_sequence(self,loc,&mut token,writes)?;
+        sequence.0=Some(SequenceKind::Primary(token));Ok(())
     }
     fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:ClassifiedSequence)
         ->Result<(),CommitError>{
         match sequence.0{
-            SequenceKind::Primary(t)=>Primary::finish_encrypted_sequence(self,loc,t),
+            Some(SequenceKind::Primary(t))=>Primary::finish_encrypted_sequence(self,loc,t),
             _=>Err(CommitError::Conflict),
         }
     }
