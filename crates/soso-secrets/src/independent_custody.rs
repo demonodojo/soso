@@ -107,6 +107,9 @@ impl<'a,N:NvDigest,S:Slots> Provider<'a,N,S>{
         if self.fenced{return Err(Error::Authentication);}
         let Some(c)=self.journal.current_or_unused(self.config.initial)? else{return Ok(None);};
         let (root,pin)=open(self.config,&self.protector,&c)?;
+        if c.revision==1 && digest(&pin.encode()?)!=self.config.genesis_pin_digest{
+            return Err(Error::Authentication);
+        }
         Ok(Some((c,root,pin)))
     }
 }
