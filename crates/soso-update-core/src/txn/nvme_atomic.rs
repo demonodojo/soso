@@ -83,6 +83,36 @@ impl AtomicEvidence {
         true
     }
 }
+/// Stable Identify fingerprint for independently provisioned offline
+/// storage. Capacity and LBA format are checked by AtomicEvidence and
+/// the mount profile separately; they are not substitute identifiers.
+/// Identify is not attestation: the caller must establish trust in the
+/// physical controller/namespace and pin the expected digest out of band.
+/// Refuse devices without an unambiguous reported NGUID or EUI-64.
+/// No serial-only fallback and no inference from a filesystem header.
+pub fn namespace_fingerprint(ctrl:&[u8;4096],ns:&[u8;4096],nsid:u32)->Option<[u8;32]>{
+    use sha2::{Digest,Sha256};
+    let serial=&ctrl[4..24];
+    let model=&ctrl[24..64];
+    let nguid=&ns[104..120];
+    let eui=&ns[120..128];
+    let absent=|id:&[u8]|id.iter().all(|&b|b==0) || id.iter().all(|&b|b==0xff);
+    if nsid==0 || nsid==u32::MAX ||
+        serial.iter().all(|&b|b==0 || b==b' ') ||
+        model.iter().all(|&b|b==0 || b==b' ') ||
+        (absent(nguid) && absent(eui)){
+        return None;
+    }
+    let mut h=Sha256::new();
+    h.update(b"soso provisioned NVMe namespace identify v1\0");
+    h.update(&ctrl[..4]);h.update(serial);h.update(model);
+    h.update(&ctrl[73..76]);h.update(nsid.to_le_bytes());
+    // Include both fields exactly; adding/removing/changing an ID
+    // requires explicit re-provisioning, even if the other stays valid.
+    h.update(nguid);h.update(eui);
+    Some(h.finalize().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +122,28 @@ mod tests {
         n[..8].copy_from_slice(&1024u64.to_le_bytes());
         n[130]=9;
         (c,n)
+    }
+    #[test]
+    fn namespace_identity_requires_stable_identifier_and_binds_controller(){
+        let (mut c,mut n)=fixture();
+        c[4..24].fill(b'S');c[24..64].fill(b'M');
+        assert!(namespace_fingerprint(&c,&n,1).is_none());
+        n[104..120].fill(0xff);
+        assert!(namespace_fingerprint(&c,&n,1).is_none());
+        n[104..120].fill(5);
+        let id=namespace_fingerprint(&c,&n,1).unwrap();
+        assert_ne!(id,namespace_fingerprint(&c,&n,2).unwrap());
+        assert!(namespace_fingerprint(&c,&n,0).is_none());
+        c[4]^=1;assert_ne!(id,namespace_fingerprint(&c,&n,1).unwrap());c[4]^=1;
+        n[104]^=1;assert_ne!(id,namespace_fingerprint(&c,&n,1).unwrap());n[104]^=1;
+        n[120]=7;assert_ne!(id,namespace_fingerprint(&c,&n,1).unwrap());n[120]=0;
+        // Capacity is deliberately independent of the physical identity.
+        n[..8].copy_from_slice(&2048u64.to_le_bytes());
+        assert_eq!(id,namespace_fingerprint(&c,&n,1).unwrap());
+        n[104..120].fill(0);n[120]=7;
+        assert!(namespace_fingerprint(&c,&n,1).is_some());
+        c[4..24].fill(b' ');
+        assert!(namespace_fingerprint(&c,&n,1).is_none());
     }
     #[test]
     fn checks_atomic_count_and_every_boundary() {
