@@ -6,7 +6,7 @@
 //! consumer needs this copy and approve an exact terminal decision.
 //! PairVerified, absence of an EFI file, or age alone are not grants.
 use super::*;
-use soso_storage_pool::commit::MapPin;
+use soso_storage_pool::commit::authenticated::MapPin;
 
 const GRANT_MAGIC:&[u8;8]=b"SOSOTG01";
 const GRANT_BYTES:usize=208;
