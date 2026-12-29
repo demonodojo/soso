@@ -5,6 +5,7 @@
 //! This is an offline/maintenance integration entry, not yet a kernel
 //! VFS dispatcher. All handles are scoped to one exclusive device lease.
 use super::*;
+pub mod provision;
 use crate::{nv_checkpoint::{self,Domain,NvDigest,BlockSlots},
     tpm_authority::{Definition,validate_independent_definitions}};
 use soso_storage_pool::{device::lease::{DeviceLease,DynamicGeometry},
