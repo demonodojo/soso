@@ -532,7 +532,8 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
 
     /// Read the selected tombstone after a fresh open and reauthenticate
     /// the independent grant. This returns evidence, not a deletion
-    /// capability. The original allocation remains physically retained.
+    /// capability. Physical retention is determined separately by the
+    /// exact selected map and, if reclaimed, its independent receipt.
     pub fn retired<R:NvDigest,U:Slots>(&mut self,grant:&mut nv_checkpoint::Journal<'_,R,U>)
         ->Result<RetiredRoot,Error>{
         let result=(||{
