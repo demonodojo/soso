@@ -363,6 +363,18 @@ pub(in crate::commit::authenticated) fn allocator_entries(a:&Allocator)->impl It
 /// staging allocator must account for its own new metadata pages outside
 /// this snapshot; this function alone is NOT a complete pool publication.
 pub fn build_from_allocator(store:&mut impl PageStore,a:&Allocator)->Result<Option<PageRef>,CommitError>{
+    let root=build_dense_staged(store,a)?;
+    verify_against_allocator(store,root,a)?;
+    Ok(root)
+}
+
+/// Internal deterministic generator. Every staged page is immediately
+/// read back and authenticated by stage(). A migration preview may keep
+/// only that last page and its digest, not a second copy of the entire
+/// tree. The publishing caller MUST separately verify the complete
+/// graph from fresh physical reads after flush and before NV CAS.
+pub(in crate::commit::authenticated) fn build_dense_staged(store:&mut impl PageStore,a:&Allocator)
+    ->Result<Option<PageRef>,CommitError>{
     let (leaves,pages)=dense_layout(a)?;
     if leaves==0{return Ok(None);}
     let mut refs=Vec::new();refs.try_reserve_exact(leaves).map_err(|_|ImageError::TooLarge)?;
@@ -387,9 +399,7 @@ pub fn build_from_allocator(store:&mut impl PageStore,a:&Allocator)->Result<Opti
         }
         refs=parents;
     }
-    let root=refs.pop().ok_or(CommitError::Corrupt)?;
-    verify_against_allocator(store,Some(root),a)?;
-    Ok(Some(root))
+    Ok(Some(refs.pop().ok_or(CommitError::Corrupt)?))
 }
 
 /// The index is not authoritative independently of its pinned root and
