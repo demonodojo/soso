@@ -275,7 +275,9 @@ mod tests{
         SignedAnchor::new(record,signature).unwrap()
     }
     fn initialize_pool(disk:&mut MemBlockDevice,nv:&mut Nv,slots:&mut MemBlockDevice){
-        let g=geometry();
+        initialize_pool_at(geometry(),disk,nv,slots);
+    }
+    fn initialize_pool_at(g:Geometry,disk:&mut MemBlockDevice,nv:&mut Nv,slots:&mut MemBlockDevice){
         let mut adapter=Adapter::new(Borrowed(disk),g).unwrap();
         let mut a=Allocator::new(g.data_start(),g.data_blocks()).unwrap();
         a.create_volume(1,100).unwrap();
@@ -613,8 +615,9 @@ mod tests{
             let mut disk=MemBlockDevice::new(512);
             let mut map=Nv::new(Domain::PoolMap,MAP);
             let mut ms=MemBlockDevice::new(2);
-            initialize_pool(&mut disk,&mut map,&mut ms);
-            let g=geometry();
+            // The live and retained copies need simultaneous physical guarantees.
+            let g=Geometry::with_payload_blocks(0,256,512,1).unwrap();
+            initialize_pool_at(g,&mut disk,&mut map,&mut ms);
             let mut map_slots=BlockSlots::new(&mut ms).unwrap();
             let j=nv_checkpoint::Journal::new(&mut map,&mut map_slots,Domain::PoolMap,MAP).unwrap();
             let pool=AuthenticatedSession::open(Adapter::new(Borrowed(&mut disk),g).unwrap(),
