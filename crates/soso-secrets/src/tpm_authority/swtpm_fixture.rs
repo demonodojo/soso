@@ -452,15 +452,37 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             root:Root::import(Zeroizing::new(bytes32(&dir,&std::format!("media-root-{i}")))).unwrap(),
             pin:pins[i],record:material[i].3})};
     let socket=||Socket{path:dir.join("tpm.sock"),fenced:false};
-    struct Cut<'a>{disk:&'a mut Image,policy_slot:u64,hit:bool}
+    struct Cut<'a>{disk:&'a mut Image,target:u64,flush_cut:bool,armed:bool,hit:bool}
     impl BlockDevice for Cut<'_>{
         fn block_count(&self)->u64{self.disk.block_count()}
         fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
         fn write_block(&mut self,n:u64,b:&Block)->Result<(),BlockError>{
-            if n==self.policy_slot{self.hit=true;return Err(BlockError::Io);}
+            if n==self.target{
+                if !self.flush_cut{self.hit=true;return Err(BlockError::Io);}
+                self.armed=true;
+            }
             self.disk.write_block(n,b)
         }
-        fn flush(&mut self)->Result<(),BlockError>{self.disk.flush()}
+        fn flush(&mut self)->Result<(),BlockError>{
+            if self.armed{self.hit=true;return Err(BlockError::Io);}
+            self.disk.flush()
+        }
+    }
+    // A real emulator command succeeds, but its response is discarded.
+    // The client must fence the entire transport and reopen before retry.
+    // Test only: never inject errors into an installed TPM.
+    struct LostExtend<'a>{inner:Socket,index:u32,hit:&'a core::cell::Cell<bool>}
+    impl Transport for LostExtend<'_>{
+        fn exchange(&mut self,command:&[u8],response:&mut [u8])->Result<usize,Error>{
+            let n=self.inner.exchange(command,response)?;
+            if command.len()>=18 && command[6..10]==0x136u32.to_be_bytes() &&
+                command[10..14]==self.index.to_be_bytes() &&
+                command[14..18]==self.index.to_be_bytes() && response[6..10]==[0;4]{
+                self.hit.set(true);self.inner.fence();return Err(Error::Authentication);
+            }
+            Ok(n)
+        }
+        fn fence(&mut self){self.inner.fence();}
     }
     struct Check<'a>{dir:&'a Path,create:bool,calls:usize}
     impl AuthorizedConsumer<Socket> for Check<'_>{
@@ -534,19 +556,61 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             }
         }
         disk.flush().unwrap();
-        // Fail after all nine providers have committed, immediately
-        // before policy publication. The selected providers must not
-        // be rewritten, even across a later process/TPM restart.
-        {
-            let mut cut=Cut{disk:&mut disk,policy_slot:media.policy_slot,hit:false};
+        // Bootstrap is always first. For each of the nine providers,
+        // cut seed and checkpoint writes and their flushes. Then let
+        // the actual TPM extend succeed and lose its response. The
+        // next iteration reopens every lease and observes that selection.
+        // No resetting or redefining any index between these failures.
+        let mut selected=Vec::<(u64,Block)>::new();
+        for i in [8usize,0,1,2,3,4,5,6,7]{
+            let placement=&media.custody[i];
+            for target in [placement.seed_slot,placement.provider_slot]{
+                for flush_cut in [false,true]{
+                    {
+                        let mut cut=Cut{disk:&mut disk,target,flush_cut,armed:false,hit:false};
+                        assert!(media::provision_media(&media,&profile,&mut cut,media.device,authorized,socket(),
+                            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).is_err());
+                        assert!(cut.hit,"provider {i} target {target} flush {flush_cut}");
+                    }
+                    // Make the simulated persisted prefix deterministic.
+                    // A failed flush may leave candidate bytes on disk;
+                    // they still cannot authorize an NV selection.
+                    disk.flush().unwrap();
+                    for (n,expected) in &selected{
+                        let mut actual=[0;BLOCK_SIZE];disk.read_block(*n,&mut actual).unwrap();
+                        assert_eq!(&actual,expected);
+                    }
+                }
+            }
+            let hit=core::cell::Cell::new(false);
+            let transport=LostExtend{inner:socket(),index:placement.definition.index,hit:&hit};
+            assert!(media::provision_media(&media,&profile,&mut disk,media.device,authorized,transport,
+                secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).is_err());
+            assert!(hit.get(),"provider {i} did not lose committed TPM response");
+            for n in [placement.seed_slot,placement.provider_slot]{
+                let mut actual=[0;BLOCK_SIZE];disk.read_block(n,&mut actual).unwrap();
+                selected.push((n,actual));
+            }
+        }
+        // All nine providers are selected but policy is still unused.
+        // Save the old image before any policy write, then cover both
+        // publication I/O failures and a lost successful NV response.
+        disk.flush().unwrap();
+        fs::copy(&path,dir.join("custody-before-policy.img")).unwrap();
+        assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+        for flush_cut in [false,true]{
+            let mut cut=Cut{disk:&mut disk,target:media.policy_slot,flush_cut,armed:false,hit:false};
             assert!(media::provision_media(&media,&profile,&mut cut,media.device,authorized,socket(),
                 secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).is_err());
             assert!(cut.hit);
         }
         disk.flush().unwrap();
-        fs::copy(&path,dir.join("custody-before-policy.img")).unwrap();
-        assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
-            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+        let hit=core::cell::Cell::new(false);
+        let transport=LostExtend{inner:socket(),index:media.selector.index,hit:&hit};
+        assert!(media::provision_media(&media,&profile,&mut disk,media.device,authorized,transport,
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).is_err());
+        assert!(hit.get(),"policy did not lose committed TPM response");
     }
     media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
