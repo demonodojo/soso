@@ -69,6 +69,7 @@ impl IndexPin{
 /// Never retry against the old in-memory pin. The real adapter must
 /// authenticate its own independent NV definition and use SHA-256.
 pub trait IndexAuthority{
+    fn binding(&self)->[u8;32];
     fn current(&mut self)->Result<IndexPin,CommitError>;
     fn check_unused(&mut self,initial:[u8;32])->Result<(),CommitError>;
     fn initialize(&mut self,initial:[u8;32],pin:IndexPin)->Result<(),CommitError>;

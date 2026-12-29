@@ -13,6 +13,7 @@ pub mod nv_checkpoint;
 pub mod nv_pool;
 pub mod nv_log;
 pub mod nv_dynamic;
+pub mod nv_extent_index;
 mod pool_records;
 pub mod capacity;
 pub mod quota_registry;

@@ -67,6 +67,7 @@ impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
     }
 }
 impl<N:NvDigest,S:Slots> LocationAuthority for Authority<'_,N,S>{
+    fn checkpoint_binding(&self)->Option<[u8;32]>{Some(self.journal.binding())}
     fn current(&mut self)->Result<LocationPin,CommitError>{
         let r=self.selected();if r.is_err(){self.fenced=true;}r
     }

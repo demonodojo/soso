@@ -78,6 +78,10 @@ impl LocationPin{
 /// in real deployments. Any ambiguous CAS requires complete reopen.
 pub trait LocationAuthority{
     fn current(&mut self)->Result<LocationPin,CommitError>;
+    /// Optional independently provisioned checkpoint identity. Required
+    /// by the explicit auxiliary-index profile; old mock backends need
+    /// not invent a binding for their existing uses.
+    fn checkpoint_binding(&self)->Option<[u8;32]>{None}
     fn compare_exchange(&mut self,old:LocationPin,next:LocationPin)->Result<(),CommitError>;
     fn sha256(&self,bytes:&[u8])->[u8;32];
     /// Same digest as sha256(canonical SOSPIMG1 bytes). Authorities
@@ -795,6 +799,10 @@ impl<'a,'d,D:BlockDevice,A:LocationAuthority> Dynamic<crate::device::lease::Regi
         ->Result<super::extent_index::arena::IndexPin,CommitError>{
         let source=self.pin()?;
         geometry.check(source)?;
+        let binding=self.authority.checkpoint_binding().ok_or(CommitError::Conflict)?;
+        let aux=authority.binding();
+        if binding==[0;32] || aux==[0;32] || aux==binding ||
+            aux==source.device || aux==source.map.binding{return Err(CommitError::Conflict);}
         if !self.dev.matches_local(geometry.device_blocks,source.start,source.blocks) ||
             !index.matches_local(geometry.device_blocks,geometry.start,geometry.blocks) ||
             !self.dev.shares_local_lease(index){return Err(CommitError::Geometry);}
@@ -816,6 +824,10 @@ impl<'a,'d,D:BlockDevice,A:LocationAuthority> Dynamic<crate::device::lease::Regi
         ->Result<super::extent_index::arena::IndexPin,CommitError>{
         let source=self.pin()?;
         geometry.check(source)?;
+        let binding=self.authority.checkpoint_binding().ok_or(CommitError::Conflict)?;
+        let aux=authority.binding();
+        if binding==[0;32] || aux==[0;32] || aux==binding ||
+            aux==source.device || aux==source.map.binding{return Err(CommitError::Conflict);}
         if !self.dev.matches_local(geometry.device_blocks,source.start,source.blocks) ||
             !index.matches_local(geometry.device_blocks,geometry.start,geometry.blocks) ||
             !self.dev.shares_local_lease(index){return Err(CommitError::Geometry);}
