@@ -142,8 +142,10 @@ impl Profile{
         let mut storage=Storage::attach_current(&mut device,&mut root)?;
         let slots=validate_floor(self.config.request,self.config.floor)?.slots();
         storage.verify_current(key,slots)?;
+        if root.current()?!=storage.active_pin{return Err(Error::Authentication);}
         let output=consumer.consume(&mut storage,&mut root,key,slots)?;
         storage.verify_current(key,slots)?;
+        if root.current()?!=storage.active_pin{return Err(Error::Authentication);}
         Ok(output)
     }
 }

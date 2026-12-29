@@ -303,10 +303,26 @@ fn swtpm_primary_guarded_catalog_survives_restart(){
     assert!(profile.with_mount(&mut disk,[0;32],authorized,&mut clients,&key,&mut Mounted{create:false}).is_err());
     let mut wrong=profile.clone();wrong.authorities.swap(1,2);
     assert!(wrong.with_mount(&mut disk,device,authorized,&mut clients,&key,&mut Mounted{create:false}).is_err());
+    if create{
+        disk.flush().unwrap();
+        fs::copy(dir.join("primary.img"),dir.join("old-primary.img")).unwrap();
+    }
     let pin=profile.with_mount(&mut disk,device,authorized,&mut clients,&key,&mut Mounted{create}).unwrap();
     let mut pin_bytes=[0;40];pin_bytes[..8].copy_from_slice(&pin.generation.to_le_bytes());
     pin_bytes[8..].copy_from_slice(&pin.digest);
     if create{fs::write(dir.join("catalog-pin"),pin_bytes).unwrap();}
     else{assert_eq!(fs::read(dir.join("catalog-pin")).unwrap(),pin_bytes.as_slice());}
     disk.flush().unwrap();
+    if !create{
+        struct Never;
+        impl Consumer for Never{
+            type Output=();
+            fn consume<D:BlockDevice,A:RootAuthority>(&mut self,_:&mut Storage<'_,D>,_:&mut A,
+                _:&DataKey,_:u64)->Result<(),Error>{
+                panic!("rollback image must never reach mount consumer")
+            }
+        }
+        let mut old=Image::open(&dir.join("old-primary.img"),PAGES,false);
+        assert!(profile.with_mount(&mut old,device,authorized,&mut clients,&key,&mut Never).is_err());
+    }
 }
