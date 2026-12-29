@@ -10,6 +10,8 @@ use super::super::extent_index::{self,PageRef,PageStore,REF_BYTES};
 use alloc::collections::BTreeSet;
 use crate::Volume;
 mod update;
+mod classified;
+pub use classified::PrimaryEncryptedDevice;
 
 const MAGIC:&[u8;8]=b"SOSPXP01";
 const POLICY_MAGIC:&[u8;8]=b"SOSPVL01";
