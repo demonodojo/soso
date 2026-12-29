@@ -508,6 +508,28 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Recover historical evidence of a completed reclamation without
+    /// reopening its predecessor map or mutating the pool. The durable
+    /// receipt attests the exact CAS that was verified at completion;
+    /// it says nothing about current free space, subsequent allocations,
+    /// or the current live root. It never authorizes another deletion.
+    pub fn completed_reclaim_receipt<R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,grant:&mut nv_checkpoint::Journal<'_,R,U>,
+        journal:&mut nv_checkpoint::Journal<'_,Q,V>)->Result<ReclaimPublication,Error>{
+        let result=(||{
+            self.check_grant(grant)?;
+            if journal.domain()!=Domain::OtaReclaim{return Err(Error::Authentication);}
+            let before=journal.current()?;
+            let (record,completed)=ReclaimPublication::decode(self.config,self.transaction,journal.binding(),&before)?;
+            let c=record.intent.candidate;
+            if !completed || c.retention_binding!=self.journal.binding() ||
+                self.retired(grant)?!=c.retired || journal.current()?!=before{
+                return Err(Error::Authentication);
+            }
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Read the selected tombstone after a fresh open and reauthenticate
     /// the independent grant. This returns evidence, not a deletion
     /// capability. The original allocation remains physically retained.
