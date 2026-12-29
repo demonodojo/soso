@@ -6,7 +6,7 @@
 //! consumer needs this copy and approve an exact terminal decision.
 //! PairVerified, absence of an EFI file, or age alone are not grants.
 use super::*;
-use soso_storage_pool::commit::authenticated::MapPin;
+use soso_storage_pool::commit::authenticated::{MapPin,PIN_BYTES as MAP_PIN_BYTES};
 
 const GRANT_MAGIC:&[u8;8]=b"SOSOTG01";
 const GRANT_BYTES:usize=208;
@@ -85,6 +85,71 @@ impl ReclaimCandidate{
     pub fn active(&self)->EncryptedAllocation{self.active}
     pub fn map(&self)->MapPin{self.map}
     pub fn retired(&self)->RetiredRoot{self.retired}
+    /// Pure preview for independent authorization of an exact intent.
+    /// No map mutation, deletion right or NV initialization.
+    pub fn reclamation_commitment(&self,config:Config,binding:[u8;32])->Result<[u8;32],Error>{
+        let intent=ReclaimIntent{candidate:*self,binding};
+        Ok(digest(&intent.checkpoint(config)?.payload))
+    }
+}
+
+const INTENT_MAGIC:&[u8;8]=b"SOSORI01";
+const INTENT_PREFIX:usize=208+MAP_PIN_BYTES;
+const INTENT_BYTES:usize=INTENT_PREFIX+RETIRED_BYTES;
+
+/// Durable precondition for reclamation, NOT a completed receipt.
+/// Revision 1 selects the exact predecessor map, active allocation,
+/// retired allocation, live root and independent terminal grant.
+/// Future removal must bind a new map successor before releasing space.
+/// This profile intentionally exposes no generic encrypted-volume delete.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReclaimIntent{candidate:ReclaimCandidate,binding:[u8;32]}
+impl ReclaimIntent{
+    pub fn candidate(&self)->ReclaimCandidate{self.candidate}
+    pub fn binding(&self)->[u8;32]{self.binding}
+    fn checkpoint(self,config:Config)->Result<Checkpoint,Error>{
+        let c=self.candidate;
+        config.check_allocation(c.active)?;
+        let retained=c.retained();
+        if c.map.binding!=config.pool || c.map.generation<c.active.birth ||
+            c.map.generation<retained.birth || c.active.owner==retained.owner ||
+            c.active.volume==retained.volume{
+            return Err(Error::Authentication);
+        }
+        let identities=[config.binding()?,config.pool,config.request.binding,config.source,[0;32]];
+        let authorities=[self.binding,c.retention_binding,c.location_binding,c.retired.grant_binding];
+        for (i,binding) in authorities.iter().enumerate(){
+            if identities.contains(binding) || authorities[..i].contains(binding){return Err(Error::Authentication);}
+        }
+        let tombstone=c.retired.checkpoint(config,c.retired.retained.anchor.transaction,c.retention_binding)?;
+        let mut p=Vec::new();p.try_reserve_exact(INTENT_BYTES).map_err(|_|Error::InvalidContext)?;
+        p.extend_from_slice(INTENT_MAGIC);
+        for field in [self.binding,c.retention_binding,c.location_binding,c.active.pool,c.active.owner]{
+            p.extend_from_slice(&field);
+        }
+        for field in [c.active.birth,c.active.volume,c.active.blocks,c.active.floor,c.active.guarantee]{
+            p.extend_from_slice(&field.to_le_bytes());
+        }
+        p.extend_from_slice(&c.map.encode().map_err(|_|Error::Authentication)?);
+        p.extend_from_slice(&tombstone.payload);
+        if p.len()!=INTENT_BYTES{return Err(Error::Authentication);}
+        Ok(Checkpoint{revision:1,payload:p})
+    }
+    fn decode(config:Config,transaction:[u8;32],binding:[u8;32],c:&Checkpoint)->Result<Self,Error>{
+        let p=&c.payload;
+        if c.revision!=1 || p.len()!=INTENT_BYTES || !p.starts_with(INTENT_MAGIC) ||
+            p[8..40]!=binding{return Err(Error::Authentication);}
+        let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
+        let retention_binding=p[40..72].try_into().unwrap();
+        let retired=RetiredRoot::decode(config,transaction,retention_binding,
+            &Checkpoint{revision:2,payload:p[INTENT_PREFIX..].to_vec()})?;
+        let candidate=ReclaimCandidate{retired,retention_binding,location_binding:p[72..104].try_into().unwrap(),
+            active:EncryptedAllocation{pool:p[104..136].try_into().unwrap(),owner:p[136..168].try_into().unwrap(),
+                birth:field(168),volume:field(176),blocks:field(184),floor:field(192),guarantee:field(200)},
+            map:MapPin::decode(&p[208..INTENT_PREFIX]).map_err(|_|Error::Authentication)?};
+        let intent=Self{candidate,binding};
+        if intent.checkpoint(config)?!=*c{return Err(Error::Authentication);}Ok(intent)
+    }
 }
 
 impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
@@ -183,6 +248,53 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             }
             Ok(ReclaimCandidate{retired,active,map,retention_binding:self.journal.binding(),
                 location_binding:reloc.journal.binding()})
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Persist the exact authenticated predecessor on a SEPARATELY
+    /// provisioned NV journal. The authorized digest must have been
+    /// independently approved after candidate inspection. No physical
+    /// free, root advance or map change occurs in this operation.
+    pub fn record_reclaim_intent<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,journal:&mut nv_checkpoint::Journal<'_,Q,V>,
+        initial:[u8;32],authorized:[u8;32])->Result<ReclaimIntent,Error>{
+        let result=(||{
+            if journal.domain()!=Domain::OtaReclaim{return Err(Error::Authentication);}
+            let candidate=self.inspect_reclamation(reloc,pool,authority,key,grant)?;
+            let intent=ReclaimIntent{candidate,binding:journal.binding()};
+            let checkpoint=intent.checkpoint(self.config)?;
+            if digest(&checkpoint.payload)!=authorized{return Err(Error::Authentication);}
+            journal.check_unused(initial)?;
+            if self.inspect_reclamation(reloc,pool,authority,key,grant)?!=candidate{
+                return Err(Error::Authentication);
+            }
+            journal.initialize(initial,&checkpoint)?;
+            if journal.current()?!=checkpoint ||
+                self.inspect_reclamation(reloc,pool,authority,key,grant)?!=candidate{
+                return Err(Error::Authentication);
+            }
+            Ok(intent)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Reopen an intent after an ambiguous initialization. It is valid
+    /// only for the exact still-selected map and both authenticated
+    /// allocations. A later map or live-root advance is NOT authorization
+    /// to replay this intent against a different incarnation.
+    pub fn recover_reclaim_intent<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,journal:&mut nv_checkpoint::Journal<'_,Q,V>)
+        ->Result<ReclaimIntent,Error>{
+        let result=(||{
+            if journal.domain()!=Domain::OtaReclaim{return Err(Error::Authentication);}
+            let checkpoint=journal.current()?;
+            let intent=ReclaimIntent::decode(self.config,self.transaction,journal.binding(),&checkpoint)?;
+            if self.inspect_reclamation(reloc,pool,authority,key,grant)?!=intent.candidate ||
+                journal.current()?!=checkpoint{return Err(Error::Authentication);}
+            Ok(intent)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
