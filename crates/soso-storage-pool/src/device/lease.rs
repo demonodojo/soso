@@ -155,6 +155,13 @@ impl<D:BlockDevice> Region<'_,'_,D>{
         !self.absolute && !self.lease.failed.get() && self.lease.blocks==device_blocks &&
             self.start==start && start.checked_add(blocks)==Some(self.end)
     }
+    /// Check the same exclusive parent lease as another local view.
+    /// Geometry equality alone cannot establish physical identity.
+    pub(crate) fn shares_local_lease(&self,other:&Region<'_,'_,D>)->bool{
+        !self.absolute && !other.absolute && !self.lease.failed.get() &&
+            !other.lease.failed.get() &&
+            core::ptr::from_ref(self.lease).cast::<()>()==core::ptr::from_ref(other.lease).cast::<()>()
+    }
     /// Keep the same bounded region but use whole-device coordinates.
     /// Useful for authenticated legacy locators; no access outside it.
     pub fn into_absolute(mut self)->Self{self.absolute=true;self}

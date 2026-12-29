@@ -204,6 +204,11 @@ pub(in crate::commit::authenticated) fn refresh<D:BlockDevice,A:IndexAuthority>(
             }
             let previous=old.and_then(|p|p.root);
             let (changed,single)=inspect(&mut arena,previous,map)?;
+            if old.is_some_and(|p|p.source==source) && changed!=0{
+                // A selected index for this exact map must agree with
+                // it. Do not turn inconsistency into an implicit repair.
+                return Err(CommitError::Corrupt);
+            }
             let root=if old.is_none(){
                 build_from_allocator(&mut arena,map)?
             }else if changed==0{

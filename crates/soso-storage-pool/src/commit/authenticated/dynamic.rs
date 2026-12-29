@@ -783,6 +783,51 @@ impl<'a,'d,D:BlockDevice,A:LocationAuthority> Dynamic<crate::device::lease::Regi
         if !dev.matches_local(device_blocks,start,blocks){return Err(CommitError::Geometry);}
         Self::open(dev,authority,device,pool,start,blocks)
     }
+
+    /// Explicit auxiliary extent-index provisioning/refresh. The arena
+    /// must be a nonoverlapping sibling of THIS installed pool's device
+    /// lease. Its separately selected root never authorizes allocator
+    /// access. A cut between map and index publication leaves a stale
+    /// index that cannot be opened for the new map.
+    pub fn refresh_extent_index<I:super::extent_index::arena::IndexAuthority>(
+        &mut self,index:&mut crate::device::lease::Region<'_,'_,D>,authority:&mut I,
+        geometry:super::extent_index::arena::Geometry,initial:Option<[u8;32]>)
+        ->Result<super::extent_index::arena::IndexPin,CommitError>{
+        let source=self.pin()?;
+        geometry.check(source)?;
+        if !self.dev.matches_local(geometry.device_blocks,source.start,source.blocks) ||
+            !index.matches_local(geometry.device_blocks,geometry.start,geometry.blocks) ||
+            !self.dev.shares_local_lease(index){return Err(CommitError::Geometry);}
+        if self.authority.current()!=Ok(source){
+            self.fenced=true;authority.fence();return Err(CommitError::Conflict);
+        }
+        let result=super::extent_index::arena::refresh(index,authority,geometry,source,&self.active,initial);
+        if self.authority.current()!=Ok(source){
+            self.fenced=true;authority.fence();return Err(CommitError::Conflict);
+        }
+        result
+    }
+
+    /// Audit only the selected index for the exact live map. An older
+    /// index is a conflict, not a candidate for opening or rollback.
+    pub fn verify_extent_index<I:super::extent_index::arena::IndexAuthority>(
+        &mut self,index:&mut crate::device::lease::Region<'_,'_,D>,authority:&mut I,
+        geometry:super::extent_index::arena::Geometry)
+        ->Result<super::extent_index::arena::IndexPin,CommitError>{
+        let source=self.pin()?;
+        geometry.check(source)?;
+        if !self.dev.matches_local(geometry.device_blocks,source.start,source.blocks) ||
+            !index.matches_local(geometry.device_blocks,geometry.start,geometry.blocks) ||
+            !self.dev.shares_local_lease(index){return Err(CommitError::Geometry);}
+        if self.authority.current()!=Ok(source){
+            self.fenced=true;authority.fence();return Err(CommitError::Conflict);
+        }
+        let result=super::extent_index::arena::verify_selected(index,authority,geometry,source,&self.active);
+        if self.authority.current()!=Ok(source){
+            self.fenced=true;authority.fence();return Err(CommitError::Conflict);
+        }
+        result
+    }
 }
 
 use super::encrypted::EncryptedAllocation;
