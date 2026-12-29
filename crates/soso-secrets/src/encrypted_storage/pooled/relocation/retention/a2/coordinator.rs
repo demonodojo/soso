@@ -666,6 +666,22 @@ mod tests{
                 assert_eq!(&out,b"old root");
             }
             assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(planned.successor()));
+            // The selected tombstone still blocks substituted unused
+            // authorities, even though a real receipt has completed.
+            {
+                let mut fake_grant=Nv::new(Domain::OtaRetire,[41;32],INITIAL);
+                let mut fake_reclaim=Nv::new(Domain::OtaReclaim,[42;32],INITIAL);
+                let mut fg=MemBlockDevice::new(2);let mut fq=MemBlockDevice::new(2);
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(fake_grant,fg,gs,grant,OtaRetire,41);
+                open!(fake_reclaim,fq,qs,reclaim,OtaReclaim,42);
+                assert!(retention.open_primary_reclaim_guarded(
+                    &mut reloc,&mut pool,&mut root,&key,&mut grant,INITIAL,&mut reclaim,INITIAL).is_err());
+            }
+            assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(planned.successor()));
         }
     }
 

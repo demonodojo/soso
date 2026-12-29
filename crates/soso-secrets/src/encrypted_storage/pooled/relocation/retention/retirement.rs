@@ -546,22 +546,31 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
                 self.config.request.binding,self.config.source,[0;32]].contains(&reclaim.binding()){
             return Err(Error::Authentication);
         }
+        let retention=self.journal.current()?;
         let g=grant.current_or_unused(grant_initial)?;
         let q=reclaim.current_or_unused(reclaim_initial)?;
         match (&g,&q){
-            (None,None)=>{},
+            (None,None)=>{
+                // A tombstone is never compatible with unused grant and
+                // reclaim authorities. Do not let a substituted fresh
+                // pair of NV definitions re-open consumer admission.
+                RetainedRoot::decode(self.config,self.transaction,&retention)?;
+            },
             (Some(_),Some(c)) if c.revision==3=>{
                 self.completed_reclaim_receipt(grant,reclaim)?;
             },
             _=>return Err(Error::Authentication),
         }
-        if grant.current_or_unused(grant_initial)?!=g ||
+        if self.journal.current()?!=retention ||
+            grant.current_or_unused(grant_initial)?!=g ||
             reclaim.current_or_unused(reclaim_initial)?!=q{return Err(Error::Authentication);}
         Ok((g,q))
     }
 
     /// Experimental primary-only writable mount admission for a
-    /// configured retirement transaction. Keep the map, root, location,
+    /// configured retirement transaction with a selected retention copy.
+    /// A missing retention record is not an unstarted transaction.
+    /// Keep the map, root, location,
     /// retention, grant and reclaim leases for the entire returned
     /// device/root borrow. Neither grant selection alone nor a rev1/2
     /// reclaim record permits a new consumer. A verified historical rev3
