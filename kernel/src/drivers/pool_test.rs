@@ -119,7 +119,9 @@ impl BlockDevice for DynamicNvme<'_>{
 // Only the monotonic TPM digest is simulated; checkpoint slots, map,
 // data, readback and flush all use the real emulated NVMe namespace.
 // No persistence of this simulated NV across guest boots.
-struct FixtureNv{value:[u8;32]}
+struct FixtureNv{
+    value:[u8;32],domain:soso_secrets::nv_checkpoint::Domain,binding:[u8;32],
+}
 impl sosofs::shared_policy::journal::authority::nv_extend::NvDigest for FixtureNv{
     fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
     fn extend_once(&mut self,old:[u8;32],c:[u8;32])->Result<[u8;32],sosofs::FsError>{
@@ -129,27 +131,36 @@ impl sosofs::shared_policy::journal::authority::nv_extend::NvDigest for FixtureN
     }
 }
 impl soso_secrets::nv_checkpoint::NvDigest for FixtureNv{
-    fn domain(&self)->soso_secrets::nv_checkpoint::Domain{soso_secrets::nv_checkpoint::Domain::DynamicPool}
-    fn binding(&self)->[u8;32]{[0x92;32]}
+    fn domain(&self)->soso_secrets::nv_checkpoint::Domain{self.domain}
+    fn binding(&self)->[u8;32]{self.binding}
 }
 fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),&'static str>{
     use sha2::{Digest,Sha256};
     use soso_storage_pool::{device::lease::DeviceLease,
         commit::authenticated::dynamic::{self,Dynamic,LocationAuthority}};
-    use soso_secrets::{nv_checkpoint::{BlockSlots,Domain,Journal},nv_dynamic::Authority};
+    use soso_secrets::{nv_checkpoint::{BlockSlots,Domain,Journal},nv_dynamic::Authority,
+        nv_extent_index::Authority as IndexAuthority};
+    use soso_storage_pool::commit::authenticated::extent_index::arena::Geometry as IndexGeometry;
     let mut h=Sha256::new();
     h.update(b"soso disposable NVMe fixture: soso-pool-test-only");
     h.update((bytes as u64).to_le_bytes());h.update(PAGES.to_le_bytes());
     let device:[u8;32]=h.finalize().into();
     let pool_id=[0x91;32];
-    let start=3;let blocks=POOL_END-start;
+    // These are explicit disposable fixture regions, not pool limits or
+    // an installed allocation policy. The selector slots never overlap.
+    let index_geometry=IndexGeometry{device_blocks:PAGES,start:5,blocks:16};
+    let start=index_geometry.start+index_geometry.blocks;let blocks=POOL_END-start;
+    let extras=[(1,2),(3,2),(index_geometry.start,index_geometry.blocks)];
     let initial=[0x93;32];
-    let mut nv=FixtureNv{value:initial};
+    let index_initial=[0x95;32];let index_binding=[0x96;32];
+    let mut nv=FixtureNv{value:initial,domain:Domain::DynamicPool,binding:[0x92;32]};
+    let mut index_nv=FixtureNv{value:index_initial,domain:Domain::ExtentIndex,binding:index_binding};
     let mut disk=DynamicNvme{lease,per_page:(BLOCK_SIZE/bytes) as u64};
     let mut physical=DeviceLease::new(&mut disk,PAGES).map_err(|_|"dynamic lease")?;
-    let (selected,allocation)={
-        let (mut region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"dynamic split")?;
-        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"dynamic slots")?;
+    let (selected,allocation,index_pin)={
+        let (mut region,mut extra)=physical.split_dynamic(start,blocks,&extras).map_err(|_|"dynamic split")?;
+        let [map_slots_region,index_slots_region,index_region]=extra.as_mut_slice() else{return Err("dynamic regions");};
+        let mut slots=BlockSlots::new(map_slots_region).map_err(|_|"dynamic slots")?;
         let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"dynamic journal")?;
         let mut auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"dynamic authority")?;
         let a=Allocator::new(start,blocks).map_err(|_|"dynamic allocator")?;
@@ -159,6 +170,13 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
         let mut pool=Dynamic::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
             .map_err(|_|"dynamic open")?;
         let allocation=pool.create_encrypted([0x94;32],32,8,0).map_err(|_|"dynamic encrypted volume")?;
+        let mut index_slots=BlockSlots::new(index_slots_region).map_err(|_|"dynamic index slots")?;
+        let index_journal=Journal::new(&mut index_nv,&mut index_slots,Domain::ExtentIndex,index_binding)
+            .map_err(|_|"dynamic index journal")?;
+        let mut index=IndexAuthority::new(index_journal,index_geometry,pool.pin().map_err(|_|"dynamic source pin")?)
+            .map_err(|_|"dynamic index authority")?;
+        let first_index=pool.refresh_extent_index(index_region,&mut index,index_geometry,Some(index_initial))
+            .map_err(|_|"dynamic index genesis")?;
         {
             let mut view=pool.borrow_encrypted(allocation).map_err(|_|"dynamic encrypted loan")?;
             view.write_block_batch(&[(0,&[0x51;BLOCK_SIZE]),(1,&[0x52;BLOCK_SIZE])])
@@ -168,11 +186,18 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
         }
         let mut out=[0;BLOCK_SIZE];
         if pool.read(allocation.volume,0,&mut out).is_ok(){return Err("dynamic classified bypass");}
-        (pool.pin().map_err(|_|"dynamic selected pin")?,allocation)
+        let index_pin=pool.refresh_extent_index(index_region,&mut index,index_geometry,None)
+            .map_err(|_|"dynamic index refresh")?;
+        if index_pin.revision!=first_index.revision+1 || index_pin.source==first_index.source ||
+            pool.verify_extent_index(index_region,&mut index,index_geometry).map_err(|_|"dynamic index verify")?!=index_pin{
+            return Err("dynamic index publication");
+        }
+        (pool.pin().map_err(|_|"dynamic selected pin")?,allocation,index_pin)
     };
     {
-        let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"dynamic reopen split")?;
-        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"dynamic reopen slots")?;
+        let (region,mut extra)=physical.split_dynamic(start,blocks,&extras).map_err(|_|"dynamic reopen split")?;
+        let [map_slots_region,index_slots_region,index_region]=extra.as_mut_slice() else{return Err("dynamic reopen regions");};
+        let mut slots=BlockSlots::new(map_slots_region).map_err(|_|"dynamic reopen slots")?;
         let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"dynamic reopen journal")?;
         let auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"dynamic reopen authority")?;
         let mut pool=Dynamic::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
@@ -181,6 +206,14 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
             pool.encrypted_allocation(allocation.owner).map_err(|_|"dynamic reopened allocation")?!=allocation{
             return Err("dynamic recovered identity");
         }
+        let mut index_slots=BlockSlots::new(index_slots_region).map_err(|_|"dynamic reopened index slots")?;
+        let index_journal=Journal::new(&mut index_nv,&mut index_slots,Domain::ExtentIndex,index_binding)
+            .map_err(|_|"dynamic reopened index journal")?;
+        let mut index=IndexAuthority::new(index_journal,index_geometry,selected)
+            .map_err(|_|"dynamic reopened index authority")?;
+        if pool.verify_extent_index(index_region,&mut index,index_geometry).map_err(|_|"dynamic reopened index")?!=index_pin{
+            return Err("dynamic recovered index pin");
+        }
         let mut view=pool.borrow_encrypted(allocation).map_err(|_|"dynamic reopened loan")?;
         let mut out=[0;BLOCK_SIZE];
         for (n,expected) in [(0,0x53),(1,0x52),(2,0)]{
@@ -188,6 +221,7 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
             if out!=[expected;BLOCK_SIZE]{return Err("dynamic payload mismatch");}
         }
     }
+    crate::println!("POOL_NVME_AUX_INDEX_OK sector={bytes}");
     crate::println!("POOL_NVME_DYNAMIC_OK sector={bytes}");
     Ok(())
 }
