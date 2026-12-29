@@ -283,6 +283,111 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    // Authenticate the terminal pair after the retention tombstone.
+    // The historical root allocation may already have been reclaimed;
+    // validate the original restore receipt from the authenticated
+    // tombstone instead of trying to reopen that historical volume.
+    fn retired_a2_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots,G:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        grant:&mut nv_checkpoint::Journal<'_,G,W>,expected:RootPin,binding:&Binding,
+        authorized:[u8;32],exclusion:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(Checkpoint,Checkpoint,retirement::RetiredRoot),Error>{
+        let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+        let before=coordinator.current()?;
+        let progress=Progress::decode(self.config,&before)?;
+        if progress.intent!=intent || binding.state!=TxnState::Revertido ||
+            binding.phase!=Phase::Restored{return Err(Error::Authentication);}
+        let live=progress.successor.ok_or(Error::Authentication)?;
+        let decision=retirement_decision(self.config,progress,coordinator.binding(),
+            self.journal.binding(),reloc.journal.binding(),grant.binding(),exclusion)?;
+        let retired=self.retired(grant)?;
+        if retired.live!=live || retired.decision!=decision || authority.current()?!=live ||
+            binding.authorize(retired.retained,self.config,expected,receipt.binding())?!=authorized{
+            return Err(Error::Authentication);
+        }
+        let receipt_before=receipt.current()?;
+        let actual=RestoreReceipt::decode(self.config,&receipt_before,authorized)?;
+        let retained_digest=digest(&retired.retained.checkpoint(self.config,self.transaction)?.payload);
+        if actual!=(RestoreReceipt{retained:retained_digest,kernel:binding.commitment,
+            predecessor:expected,successor:live}){return Err(Error::Authentication);}
+        verify_image(&binding.kernel,read_installed)?;
+        let (location,_)=reloc.selected()?;
+        if digest(&location.payload)!=retired.retained.anchor.location{return Err(Error::Authentication);}
+        {
+            let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+            let mut storage=Storage::attach_current(&mut device,&mut root)?;
+            storage.verify_current(key,validate_floor(self.config.request,self.config.floor)?.slots())?;
+        }
+        if coordinator.current()?!=before || receipt.current()?!=receipt_before ||
+            self.retired(grant)?!=retired || authority.current()?!=live ||
+            reloc.selected()?.0!=location{return Err(Error::Authentication);}
+        Ok((before,receipt_before,retired))
+    }
+
+    /// Recover after a tombstone CAS or a physical reclaim CAS, without
+    /// trying to open a retired historical root. Authenticate the
+    /// original coordinated rollback, live root and installed kernel.
+    pub fn recover_a2_retirement<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots,G:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        grant:&mut nv_checkpoint::Journal<'_,G,W>,expected:RootPin,binding:&Binding,
+        authorized:[u8;32],exclusion:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<retirement::RetiredRoot,Error>{
+        let result=self.retired_a2_evidence(reloc,pool,authority,key,receipt,coordinator,
+            grant,expected,binding,authorized,exclusion,read_installed).map(|(_,_,r)|r);
+        if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Offline recovery of the exact selected rev2 reclaim publication.
+    /// Require coordinated terminal evidence before any physical release
+    /// and recheck all coordinator/receipt evidence after completion.
+    /// Caller holds exclusive physical leases and durable exclusion of
+    /// boot consumers and unrelated publications until receipt rev3.
+    /// This does not initialize the grant or either reclaim intent.
+    pub fn finish_a2_reclaim<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,C:NvDigest,V:Slots,G:NvDigest,W:Slots,Q:NvDigest,X:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        grant:&mut nv_checkpoint::Journal<'_,G,W>,reclaim:&mut nv_checkpoint::Journal<'_,Q,X>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],exclusion:[u8;32],
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<retirement::ReclaimPublication,Error>{
+        let result=(||{
+            use soso_storage_pool::commit::authenticated::classified::PoolSelector;
+            if reclaim.domain()!=Domain::OtaReclaim{return Err(Error::Authentication);}
+            let external=[self.journal.binding(),reloc.journal.binding(),receipt.binding(),
+                coordinator.binding(),grant.binding(),reclaim.binding()];
+            let reserved=[self.config.binding()?,self.config.pool,self.config.request.binding,
+                self.config.source,[0;32]];
+            if external.iter().enumerate().any(|(i,id)|
+                reserved.contains(id) || external[..i].contains(id)){return Err(Error::Authentication);}
+            let evidence=self.retired_a2_evidence(reloc,pool,authority,key,receipt,coordinator,
+                grant,expected,binding,authorized,exclusion,&mut read_installed)?;
+            let before=reclaim.current()?;
+            let (planned,_)=retirement::ReclaimPublication::decode(
+                self.config,self.transaction,reclaim.binding(),&before)?;
+            if planned.intent().candidate().retired()!=evidence.2{return Err(Error::Authentication);}
+            let PoolSelector::Primary(selected)=pool.selector().map_err(|_|Error::Authentication)?
+                else{return Err(Error::Authentication);};
+            pool.verify_reclaim_context(selected,&external).map_err(|_|Error::Authentication)?;
+            if reclaim.current()?!=before || coordinator.current()?!=evidence.0 ||
+                receipt.current()?!=evidence.1{return Err(Error::Authentication);}
+            let completed=self.finish_reclaim_publication(reloc,pool,authority,key,grant,reclaim)?;
+            if completed!=planned{return Err(Error::Authentication);}
+            pool.verify_reclaim_context(completed.successor(),&external).map_err(|_|Error::Authentication)?;
+            if self.retired_a2_evidence(reloc,pool,authority,key,receipt,coordinator,
+                grant,expected,binding,authorized,exclusion,&mut read_installed)?!=evidence{
+                return Err(Error::Authentication);
+            }
+            Ok(completed)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
 }
 
 

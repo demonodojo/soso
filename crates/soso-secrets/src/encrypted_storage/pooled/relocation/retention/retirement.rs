@@ -221,7 +221,7 @@ impl ReclaimPublication{
     pub fn commitment(&self,config:Config)->Result<[u8;32],Error>{
         Ok(digest(&self.checkpoint(config,false)?.payload))
     }
-    fn decode(config:Config,transaction:[u8;32],binding:[u8;32],c:&Checkpoint)
+    pub(super) fn decode(config:Config,transaction:[u8;32],binding:[u8;32],c:&Checkpoint)
         ->Result<(Self,bool),Error>{
         let p=&c.payload;
         let completed=match c.revision{2=>false,3=>true,_=>return Err(Error::Authentication)};

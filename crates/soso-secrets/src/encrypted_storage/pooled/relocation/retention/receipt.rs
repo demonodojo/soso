@@ -33,7 +33,7 @@ impl RestoreReceipt{
         }
         Ok(Checkpoint{revision:1,payload:p})
     }
-    fn decode(config:Config,c:&Checkpoint,authorization:[u8;32])->Result<Self,Error>{
+    pub(super) fn decode(config:Config,c:&Checkpoint,authorization:[u8;32])->Result<Self,Error>{
         let p=&c.payload;
         if p.len()!=SIZE || &p[..8]!=MAGIC{return Err(Error::Authentication);}
         let r=config.request;
