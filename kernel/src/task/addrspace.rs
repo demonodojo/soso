@@ -241,6 +241,7 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
     }
     space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table remap after prune")?;
     if space.accounted_pages()!=5{return Err("page table prune remap accounting");}
+    space.set_prot(va,4096,UserProt::R,false).ok_or("eviction RO fixture")?;
     let phys=space.reclaim_identity(va,false).ok_or("eviction physical identity")?;
     if !space.evict_page_if_identity(va,false,phys) || space.is_mapped(va) ||
         space.paginas()!=0 || space.accounted_pages()!=1{
