@@ -148,23 +148,64 @@ impl Descriptor{
     }
 }
 
-struct PlannedPages<'a,A>{authority:&'a A,blocks:u64,addresses:Vec<u64>,pages:Vec<(u64,Block)>,reserved:u64}
-impl<A:LocationAuthority> PageStore for PlannedPages<'_,A>{
+// The preview and replay share one exact physical reservation. Preview
+// retains a digest per page plus only the most recently generated page;
+// replay validates every generated page against that digest before I/O.
+struct PreviewPages<'a,A>{
+    authority:&'a A,blocks:u64,addresses:&'a [u64],hashes:Vec<[u8;32]>,
+    last:Option<(u64,Block)>,reserved:usize,
+}
+impl<A:LocationAuthority> PageStore for PreviewPages<'_,A>{
     fn block_count(&self)->u64{self.blocks}
     fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>{
-        let i=self.pages.binary_search_by_key(&address,|p|p.0).map_err(|_|CommitError::Corrupt)?;
-        *out=self.pages[i].1;Ok(())
+        let (at,page)=self.last.as_ref().ok_or(CommitError::Corrupt)?;
+        if *at!=address{return Err(CommitError::Corrupt);}
+        *out=*page;Ok(())
     }
     fn reserve_new(&mut self,pages:u64)->Result<(),CommitError>{
-        if self.reserved!=0 || pages>self.addresses.len().saturating_sub(self.pages.len()) as u64{
+        let n=usize::try_from(pages).map_err(|_|ImageError::TooLarge)?;
+        if self.reserved!=0 || n>self.addresses.len().saturating_sub(self.hashes.len()){
             return Err(CommitError::Allocation(crate::Error::NoSpace));
         }
-        self.reserved=pages;Ok(())
+        self.reserved=n;Ok(())
     }
     fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
         if self.reserved==0{return Err(CommitError::Conflict);}
-        let address=*self.addresses.get(self.pages.len()).ok_or(CommitError::Corrupt)?;
-        self.pages.push((address,*page));self.reserved-=1;Ok(address)
+        let address=*self.addresses.get(self.hashes.len()).ok_or(CommitError::Corrupt)?;
+        self.hashes.push(self.authority.sha256(page));self.last=Some((address,*page));
+        self.reserved-=1;Ok(address)
+    }
+    fn sha256(&self,page:&Block)->[u8;32]{self.authority.sha256(page)}
+}
+
+struct ReplayPages<'a,D,A>{
+    dev:&'a mut D,authority:&'a A,addresses:&'a [u64],hashes:&'a [[u8;32]],
+    index:usize,reserved:usize,
+}
+impl<D:BlockDevice,A:LocationAuthority> PageStore for ReplayPages<'_,D,A>{
+    fn block_count(&self)->u64{self.dev.block_count()}
+    fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>{
+        if self.index==0 || self.addresses.get(self.index-1)!=Some(&address){
+            return Err(CommitError::Corrupt);
+        }
+        fresh(self.dev,address,out)
+    }
+    fn reserve_new(&mut self,pages:u64)->Result<(),CommitError>{
+        let n=usize::try_from(pages).map_err(|_|ImageError::TooLarge)?;
+        if self.reserved!=0 || n>self.addresses.len().saturating_sub(self.index){
+            return Err(CommitError::Conflict);
+        }
+        self.reserved=n;Ok(())
+    }
+    fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
+        if self.reserved==0{return Err(CommitError::Conflict);}
+        let address=*self.addresses.get(self.index).ok_or(CommitError::Corrupt)?;
+        if self.hashes.get(self.index)!=Some(&self.authority.sha256(page)){
+            return Err(CommitError::Corrupt);
+        }
+        self.dev.write_block(address,page).map_err(|_|CommitError::Io)?;
+        self.dev.invalidate_block(address);
+        self.index+=1;self.reserved-=1;Ok(address)
     }
     fn sha256(&self,page:&Block)->[u8;32]{self.authority.sha256(page)}
 }
@@ -252,54 +293,68 @@ fn same_map(a:&Allocator,b:&Allocator)->bool{
 }
 
 struct Plan{pin:PrimaryPin,pages:Vec<(u64,Block)>,candidate:Allocator}
-fn plan(authority:&impl LocationAuthority,old_pin:LocationPin,old:&Allocator)->Result<Plan,CommitError>{
+struct MigrationPlan{
+    pin:PrimaryPin,candidate:Allocator,runs:Vec<crate::Extent>,
+    addresses:Vec<u64>,hashes:Vec<[u8;32]>,
+}
+fn generate_migration(store:&mut impl PageStore,mut pin:PrimaryPin,payload:&Allocator)
+    ->Result<PrimaryPin,CommitError>{
+    // Every stage verifies its own page; the complete graph is verified
+    // after replay + flush, before the sole monotonic selector advances.
+    pin.extents=extent_index::build_dense_staged(store,payload)?;
+    let policy_pages=payload.volumes.len().div_ceil(PER_PAGE).max(1);
+    store.reserve_new(policy_pages as u64)?;
+    let mut records=payload.volumes.iter().rev();let mut next=0;let mut digest=[0;32];
+    for i in (0..policy_pages).rev(){
+        let len=(payload.volumes.len()-i*PER_PAGE).min(PER_PAGE);
+        let mut page=[0;BLOCK_SIZE];page[..8].copy_from_slice(POLICY_MAGIC);
+        put(&mut page,8,next);page[16..48].copy_from_slice(&digest);put(&mut page,48,len as u64);
+        for j in (0..len).rev(){
+            let (&id,v)=records.next().ok_or(CommitError::Corrupt)?;
+            let at=POLICY_HEADER+j*RECORD_BYTES;
+            page[at..at+RECORD_BYTES].copy_from_slice(&Descriptor::from_volume(id,v).encode(&pin)?);
+        }
+        next=store.stage_new(&page)?;digest=store.sha256(&page);
+        if digest==[0;32]{return Err(CommitError::Corrupt);}
+    }
+    if records.next().is_some(){return Err(CommitError::Corrupt);}
+    pin.policy_address=next;pin.policy_digest=digest;pin.encode()?;Ok(pin)
+}
+fn plan(authority:&impl LocationAuthority,old_pin:LocationPin,old:&Allocator)->Result<MigrationPlan,CommitError>{
     check_bank(old,old_pin)?;
     let mut candidate=clone_map(old)?;
     candidate.remove_registry(old_pin.bank_volume).map_err(CommitError::Allocation)?;
     let (_,tree_pages)=extent_index::dense_layout(&candidate)?;
     let policy_pages=candidate.volumes.len().div_ceil(PER_PAGE).max(1) as u64;
     let total=tree_pages.checked_add(policy_pages).ok_or(CommitError::Geometry)?;
-    // The old bank remains occupied, even though it will disappear after
-    // CAS. Admission charges the entire new tree and policy chain.
     let runs=joint_runs(old,&candidate,total,old.shared_free_blocks())?;
     let count=usize::try_from(total).map_err(|_|ImageError::TooLarge)?;
     let mut addresses=Vec::new();addresses.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
     for run in &runs{
         for p in run.physical..run.physical+run.blocks{addresses.push(p-old_pin.start);}
     }
-    let mut pages=Vec::new();pages.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
-    let mut store=PlannedPages{authority,blocks:old_pin.blocks,addresses,pages,reserved:0};
-    let mut pin=PrimaryPin{device:old_pin.device,pool:old_pin.map.binding,start:old_pin.start,
+    if addresses.len()!=count{return Err(CommitError::Corrupt);}
+    let mut hashes=Vec::new();hashes.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
+    let initial=PrimaryPin{device:old_pin.device,pool:old_pin.map.binding,start:old_pin.start,
         blocks:old_pin.blocks,generation:old_pin.map.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?,
         metadata_volume:old_pin.bank_volume,migration:authority.sha256(&old_pin.encode()?),
         policy_address:0,policy_digest:[0;32],volumes:candidate.volumes.len() as u64,extents:None};
-    pin.extents=extent_index::build_from_allocator(&mut store,&candidate)?;
-    let mut records=Vec::new();records.try_reserve_exact(candidate.volumes.len()).map_err(|_|ImageError::TooLarge)?;
-    for (&id,v) in &candidate.volumes{records.push(Descriptor::from_volume(id,v).encode(&pin)?);}
-    store.reserve_new(policy_pages)?;
-    let mut next=0;let mut digest=[0;32];
-    // Tail first, including one canonical empty policy page for an empty
-    // user pool. A page hash authenticates the next locator before use.
-    for i in (0..policy_pages as usize).rev(){
-        let from=i*PER_PAGE;let to=records.len().min(from+PER_PAGE);
-        let mut page=[0;BLOCK_SIZE];page[..8].copy_from_slice(POLICY_MAGIC);
-        put(&mut page,8,next);page[16..48].copy_from_slice(&digest);put(&mut page,48,(to-from) as u64);
-        for (j,record) in records[from..to].iter().enumerate(){
-            let at=POLICY_HEADER+j*RECORD_BYTES;page[at..at+RECORD_BYTES].copy_from_slice(record);
-        }
-        next=store.stage_new(&page)?;digest=store.sha256(&page);
-        if digest==[0;32]{return Err(CommitError::Corrupt);}
-    }
-    pin.policy_address=next;pin.policy_digest=digest;pin.check_migration(old_pin,authority)?;
-    if store.reserved!=0 || store.pages.len()!=count{return Err(CommitError::Corrupt);}
+    let (pin,hashes)={
+        let mut preview=PreviewPages{authority,blocks:old_pin.blocks,addresses:&addresses,hashes,last:None,reserved:0};
+        let pin=generate_migration(&mut preview,initial,&candidate)?;
+        if preview.reserved!=0 || preview.hashes.len()!=count{return Err(CommitError::Corrupt);}
+        (pin,preview.hashes)
+    };
+    pin.check_migration(old_pin,authority)?;
+    // Preflight the complete durable allocation and all existing
+    // guarantees before permitting any writes. No dense page Vec.
     reserve(&mut candidate,pin.metadata_volume,pin.device,METADATA_BIRTH,&runs,total)?;
     validate_transition(old,&candidate)?;
-    if !same_map(&reconstruct(&mut store,pin)?,&candidate){return Err(CommitError::Corrupt);}
-    Ok(Plan{pin,pages:store.pages,candidate})
+    Ok(MigrationPlan{pin,candidate,runs,addresses,hashes})
 }
 
 impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Region<'a,'d,D>,A>{
-    fn primary_plan(&mut self)->Result<Plan,CommitError>{
+    fn primary_plan(&mut self)->Result<MigrationPlan,CommitError>{
         let old=self.pin()?;
         if self.authority.current()!=Ok(old){self.fenced=true;return Err(CommitError::Conflict);}
         let fresh=read_map(&mut self.dev,&self.authority,old);
@@ -323,14 +378,18 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Regio
     /// the old session, even if the CAS may have committed.
     pub fn migrate_primary(&mut self,authorized:[u8;32])->Result<PrimaryPin,CommitError>{
         let old=self.pin()?;
-        let Plan{pin,pages,candidate}=self.primary_plan()?;
+        let MigrationPlan{pin,mut candidate,runs,addresses,hashes}=self.primary_plan()?;
         if self.authority.sha256(&pin.encode()?)!=authorized{return Err(CommitError::Conflict);}
+        candidate.remove_registry(pin.metadata_volume).map_err(CommitError::Allocation)?;
         self.fenced=true;
         if self.authority.current()?!=old{return Err(CommitError::Conflict);}
-        for (address,page) in pages{
-            self.dev.write_block(address,&page).map_err(|_|CommitError::Io)?;
-            self.dev.invalidate_block(address);
+        {
+            let mut replay=ReplayPages{dev:&mut self.dev,authority:&self.authority,
+                addresses:&addresses,hashes:&hashes,index:0,reserved:0};
+            if generate_migration(&mut replay,pin,&candidate)?!=pin ||
+                replay.reserved!=0 || replay.index!=addresses.len(){return Err(CommitError::Corrupt);}
         }
+        reserve(&mut candidate,pin.metadata_volume,pin.device,METADATA_BIRTH,&runs,addresses.len() as u64)?;
         self.dev.flush().map_err(|_|CommitError::Io)?;
         let read=reconstruct(&mut DiskPages{dev:&mut self.dev,authority:&self.authority},pin)?;
         if !same_map(&read,&candidate) || self.authority.current()?!=old{return Err(CommitError::Corrupt);}
