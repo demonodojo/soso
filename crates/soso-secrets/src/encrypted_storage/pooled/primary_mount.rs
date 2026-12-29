@@ -158,3 +158,68 @@ pub trait Consumer{
     fn consume<D:BlockDevice,A:RootAuthority>(&mut self,storage:&mut Storage<'_,D>,
         root:&mut A,key:&DataKey,slots:u64)->Result<Self::Output,Error>;
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use soso_hw::tpm::nv;
+    use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+    struct NoIo{domain:Domain,binding:[u8;32]}
+    impl WireNvDigest for NoIo{
+        fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{panic!("unexpected NV I/O")}
+        fn extend_once(&mut self,_:[u8;32],_:[u8;32])->Result<[u8;32],sosofs::FsError>{
+            panic!("unexpected NV mutation")
+        }
+    }
+    impl NvDigest for NoIo{
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
+    }
+    fn profile()->Profile{
+        let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:64};
+        Profile{device:[11;32],geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
+            config:Config{source:[4;32],pool:[5;32],request,guarantee:64,floor:0},
+            transaction:[6;32],authorities:core::array::from_fn(|i|{
+                let mut name=[i as u8+1;34];
+                name[..2].copy_from_slice(&nv::SHA256.to_be_bytes());
+                AuthorityPlacement{definition:Definition{device:[2;16],tpm_identity:[9;32],
+                    domain:DOMAINS[i],index:0x01501240+i as u32,name,
+                    attributes:nv::AUTHREAD|nv::WRITTEN|(1<<2)|0x40,policy:Vec::new()},
+                    slot_start:2*i as u64,initial:[i as u8+10;32]}
+            })}
+    }
+    #[test]
+    fn primary_mount_profile_rejects_identity_layout_and_authority_substitution(){
+        let p=profile();let pin=p.commitment().unwrap();
+        let mut clients=core::array::from_fn(|i|NoIo{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap()});
+        p.check(p.device,pin,&clients).unwrap();
+        assert!(p.check([12;32],pin,&clients).is_err());
+        assert!(p.check(p.device,[0;32],&clients).is_err());
+        clients.swap(1,2);
+        assert!(p.check(p.device,pin,&clients).is_err());
+        clients.swap(1,2);
+        let mut other=p.clone();other.authorities[1].slot_start=528;
+        assert_ne!(other.commitment().unwrap(),pin);
+        assert!(other.check(p.device,pin,&clients).is_err());
+        let mut other=p.clone();other.authorities[1].slot_start=16;
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[2].slot_start=3;
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[0].slot_start=14;
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[1].definition.index=p.authorities[0].definition.index;
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[1].definition.tpm_identity=[10;32];
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[6].initial=[0;32];
+        assert!(other.commitment().is_err());
+        let mut other=p.clone();other.authorities[6].initial=[88;32];
+        assert_ne!(other.commitment().unwrap(),pin);
+        assert!(other.check(p.device,pin,&clients).is_err());
+        let mut other=p.clone();other.transaction=[33;32];
+        assert_ne!(other.commitment().unwrap(),pin);
+        assert!(other.check(p.device,pin,&clients).is_err());
+    }
+}
