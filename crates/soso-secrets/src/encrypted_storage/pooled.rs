@@ -105,7 +105,8 @@ pub fn attach<'p,'r,P:EncryptedPool,A:RootAuthority>(
 fn attach_allocation<'p,'r,P:EncryptedPool,A:RootAuthority>(
     pool:&'p mut P,authority:&'r mut A,request:GenesisRequest,allocation:EncryptedAllocation,pin:RootPin)
     ->Result<(P::Device<'p>,PooledAuthority<'r,A>),Error>{
-    if allocation.blocks!=request.physical_blocks || authority.current()?!=pin ||
+    if pool.encrypted_role(allocation).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified ||
+        allocation.blocks!=request.physical_blocks || authority.current()?!=pin ||
         pool.selector().map_err(|_|Error::Authentication)?.binding()!=allocation.pool{
         return Err(Error::Authentication);
     }

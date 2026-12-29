@@ -230,6 +230,9 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             let (_,selection)=reloc.selected()?;
             let source=selection.allocation.ok_or(Error::Authentication)?;
             config.check_allocation(source)?;
+            if pool.encrypted_role(source).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+                return Err(Error::Authentication);
+            }
             let owner=retention_owner(config,anchor)?;
             let limit=(copy_memory_bytes/(core::mem::size_of::<(u64,Block)>()+
                 core::mem::size_of::<(u64,&Block)>())).min(usize::try_from(source.blocks).unwrap_or(usize::MAX));
@@ -240,7 +243,7 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             let allocation=if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
                 pool.encrypted_allocation(owner).map_err(|_|Error::Authentication)?
             }else{
-                pool.create_encrypted(owner,source.blocks,config.guarantee,config.floor)
+                pool.create_retained(owner,source.blocks,config.guarantee,config.floor)
                     .map_err(|_|Error::Authentication)?
             };
             let record=RetainedRoot{anchor,allocation};

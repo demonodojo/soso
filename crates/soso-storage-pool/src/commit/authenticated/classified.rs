@@ -83,6 +83,14 @@ pub trait EncryptedPool:RegistryPool{
     type Device<'a>:BlockDevice where Self:'a;
     fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)
         ->Result<EncryptedAllocation,CommitError>;
+    /// Legacy profiles retain historical copies but cannot authorize
+    /// reclamation via a role. Primary persists the role at creation.
+    fn create_retained(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)
+        ->Result<EncryptedAllocation,CommitError>{self.create_encrypted(owner,blocks,guarantee,floor)}
+    fn encrypted_role(&self,loc:EncryptedAllocation)->Result<crate::EncryptedRole,CommitError>{
+        if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
+        Ok(crate::EncryptedRole::Unclassified)
+    }
     fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>;
     fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>;
 
@@ -173,6 +181,12 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
     type Device<'a>=PrimaryEncryptedDevice<'a,D,A> where Self:'a;
     fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
         Primary::create_encrypted(self,owner,blocks,guarantee,floor)
+    }
+    fn create_retained(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        Primary::create_retained(self,owner,blocks,guarantee,floor)
+    }
+    fn encrypted_role(&self,loc:EncryptedAllocation)->Result<crate::EncryptedRole,CommitError>{
+        Primary::encrypted_role(self,loc)
     }
     fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
         Primary::encrypted_allocation(self,owner)
