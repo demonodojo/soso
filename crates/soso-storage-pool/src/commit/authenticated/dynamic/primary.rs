@@ -8,6 +8,7 @@
 use super::*;
 use super::super::extent_index::{self,PageRef,PageStore,REF_BYTES};
 use alloc::collections::BTreeSet;
+use crate::Volume;
 
 const MAGIC:&[u8;8]=b"SOSPXP01";
 const POLICY_MAGIC:&[u8;8]=b"SOSPVL01";
@@ -283,7 +284,9 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Regio
         let fresh=read_map(&mut self.dev,&self.authority,old);
         let (actual,_)=match fresh{Ok(v)=>v,Err(e)=>{self.fenced=true;return Err(e);}};
         if !same_map(&actual,&self.active){self.fenced=true;return Err(CommitError::Corrupt);}
-        plan(&self.authority,old,&actual)
+        let planned=plan(&self.authority,old,&actual)?;
+        if self.authority.current()!=Ok(old){self.fenced=true;return Err(CommitError::Conflict);}
+        Ok(planned)
     }
 
     /// Offline/disposable migration preview. No writes or NV changes.
@@ -318,7 +321,7 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Regio
 
 /// Read-only audit of a selected SOSPXP01 pool. No legacy fallback,
 /// generic classified writes, or raw metadata exposure.
-pub struct Primary<D:BlockDevice,A:PrimaryAuthority>{dev:D,authority:A,pin:PrimaryPin,active:Allocator}
+pub struct Primary<D:BlockDevice,A:PrimaryAuthority>{dev:D,authority:A,pin:PrimaryPin,active:Allocator,fenced:bool}
 impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Primary<crate::device::lease::Region<'a,'d,D>,A>{
     pub fn open_leased(mut dev:crate::device::lease::Region<'a,'d,D>,mut authority:A,
         device:[u8;32],pool:[u8;32],device_blocks:u64,start:u64,blocks:u64)->Result<Self,CommitError>{
@@ -327,18 +330,23 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Primary<crate::device::lease::Regio
             !dev.matches_local(device_blocks,start,blocks){return Err(CommitError::Conflict);}
         let active=reconstruct(&mut DiskPages{dev:&mut dev,authority:&authority},pin)?;
         if authority.current_primary()?!=pin{return Err(CommitError::Conflict);}
-        Ok(Self{dev,authority,pin,active})
+        Ok(Self{dev,authority,pin,active,fenced:false})
     }
 }
 impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
-    pub fn pin(&self)->PrimaryPin{self.pin}
-    pub fn snapshot(&self)->crate::Snapshot{self.active.snapshot()}
+    pub fn pin(&self)->Result<PrimaryPin,CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}Ok(self.pin)
+    }
+    pub fn snapshot(&self)->Result<crate::Snapshot,CommitError>{self.pin()?;Ok(self.active.snapshot())}
     pub fn audit(&mut self)->Result<(),CommitError>{
-        if self.authority.current_primary()?!=self.pin{return Err(CommitError::Conflict);}
-        let actual=reconstruct(&mut DiskPages{dev:&mut self.dev,authority:&self.authority},self.pin)?;
-        if !same_map(&actual,&self.active) || self.authority.current_primary()?!=self.pin{
-            return Err(CommitError::Corrupt);
-        }
-        Ok(())
+        let pin=self.pin()?;
+        let result=(||{
+            if self.authority.current_primary()?!=pin{return Err(CommitError::Conflict);}
+            let actual=reconstruct(&mut DiskPages{dev:&mut self.dev,authority:&self.authority},pin)?;
+            if !same_map(&actual,&self.active) || self.authority.current_primary()?!=pin{
+                return Err(CommitError::Corrupt);
+            }
+            Ok(())
+        })();if result.is_err(){self.fenced=true;}result
     }
 }
