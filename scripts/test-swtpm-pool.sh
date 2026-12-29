@@ -39,6 +39,17 @@ start() {
 for i in {0..6}; do
     for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-p$i"; done
 done
+# Independent disposable credentials for the full custody placement test.
+for name in custody-device media-data-key media-sign-ed media-sign-pq; do
+    head -c 32 /dev/urandom > "$dir/$name"
+done
+for i in {0..16}; do
+    for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-m$i"; done
+done
+for i in {0..8}; do
+    for kind in root protector; do head -c 32 /dev/urandom > "$dir/media-$kind-$i"; done
+    head -c 64 /dev/urandom > "$dir/media-seed-$i"
+done
 start
 # Every command explicitly addresses the private emulator; never default
 # to a resource-manager device or discover hardware from the host.
@@ -56,6 +67,13 @@ for i in {0..6}; do
     tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-p$i" "$index"
+done
+for i in {0..16}; do
+    index=$(printf '0x%08x' "$((0x01501260+i))")
+    auth="hex:$(od -An -v -tx1 "$dir/auth-m$i" | tr -d ' \n')"
+    tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
+        -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
+    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-m$i" "$index"
 done
 export SOSO_SWTPM_FIXTURE_DIR="$dir"
 SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm \

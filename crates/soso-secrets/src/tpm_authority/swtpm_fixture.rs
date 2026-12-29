@@ -327,3 +327,192 @@ fn swtpm_primary_guarded_catalog_survives_restart(){
         assert!(profile.with_mount(&mut old,device,authorized,&mut clients,&key,&mut Never).is_err());
     }
 }
+
+
+// Positive integration of real hybrid envelopes, all seventeen swtpm
+// indices and the external custody medium. Only disposable fixture
+// material lives in the private runner directory, never in the image.
+#[test]
+#[ignore="requires isolated swtpm restart fixture; use scripts/test-swtpm-pool.sh"]
+fn swtpm_custody_media_genesis_resumes_and_recovers(){
+    use crate::{Context,block::{self,DataKey,Layout,BlockContext,Kind,PLAINTEXT_BYTES},
+        authority::Manifest,custody::{self,Root,Binding,BootstrapPin,RECORD_BYTES,
+            publication::{Genesis,SignedEnvelope}},
+        encrypted_storage::{GenesisRequest,pooled::{relocation::Config,
+            primary_mount::{Profile,AuthorityPlacement,DOMAINS,
+                provision::{self,Policy,AuthorizedConsumer,media::{self,Media,CustodyPlacement,
+                    BootstrapSecrets,GenesisPlan}}}}}};
+    use block_dev::{BlockDevice,BlockError,Block};
+    use soso_storage_pool::device::lease::DynamicGeometry;
+    use ed25519_dalek::Signer as _;
+    use ml_dsa::{Keypair,KeyExport,MlDsa65,Seed};
+    let dir=PathBuf::from(env::var_os("SOSO_SWTPM_FIXTURE_DIR").unwrap());
+    let phase=env::var("SOSO_SWTPM_FIXTURE_PHASE").unwrap();
+    let create=match phase.as_str(){"write"=>true,"recover"=>false,_=>panic!("invalid fixture phase")};
+    let identity=bytes32(&dir,"identity");
+    let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
+        layout:Layout::Pairs,physical_blocks:64};
+    let profile=Profile{device:bytes32(&dir,"pool-device"),
+        geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
+        config:Config{source:[4;32],pool:[5;32],request,guarantee:64,floor:0},
+        transaction:[6;32],authorities:core::array::from_fn(|i|AuthorityPlacement{
+            definition:definition(0x01501260+i as u32,DOMAINS[i],identity),
+            slot_start:2*i as u64,initial:initial(&dir,&std::format!("init-m{i}"))})};
+    let selector=definition(0x01501267,Domain::PrimaryMountPolicy,identity);
+    let ed=ed25519_dalek::SigningKey::from_bytes(&bytes32(&dir,"media-sign-ed"));
+    let mut pq_seed=Seed::default();pq_seed.copy_from_slice(&bytes32(&dir,"media-sign-pq"));
+    let pq=ml_dsa::SigningKey::<MlDsa65>::from_seed(&pq_seed);
+    let sign=|message:&[u8]|{
+        let sig:ml_dsa::Signature<MlDsa65>=signature::Signer::sign(&pq,message);
+        let mut bytes=Vec::from(ed.sign(message).to_bytes());
+        bytes.extend_from_slice(sig.encode().as_slice());bytes
+    };
+    let mut public=Vec::from(ed.verifying_key().to_bytes());
+    public.extend_from_slice(pq.verifying_key().to_bytes().as_slice());
+    let keys=[public];
+    let trusted=provision::keyring_commitment(&keys).unwrap();
+    let mut material=Vec::new();let mut pins=Vec::new();
+    for i in 0..9{
+        let purpose=if i==7{Purpose::DataKey}else{Purpose::TpmNvAuth};
+        let binding=if i<7{profile.authorities[i].definition.binding().unwrap()}
+            else if i==7{request.binding}else{selector.binding().unwrap()};
+        let seed:Zeroizing<[u8;crate::SEED_BYTES]>=Zeroizing::new(fs::read(
+            dir.join(std::format!("media-seed-{i}"))).unwrap().try_into().unwrap());
+        let root=Root::import(Zeroizing::new(bytes32(&dir,&std::format!("media-root-{i}")))).unwrap();
+        let public=crate::public_key(&seed).unwrap();
+        let context=Context{device:request.device,recipient:digest(&public),revision:1,purpose};
+        let name=|suffix:&str|dir.join(std::format!("media-{i}-{suffix}"));
+        let custody_binding=Binding{context,provisioning:binding,root_epoch:1};
+        if create{
+            let secret=Zeroizing::new(if i==7{bytes32(&dir,"media-data-key")}else{
+                bytes32(&dir,&std::format!("auth-m{}",if i==8{7}else{i}))});
+            let envelope=crate::seal(&public,context,&secret).unwrap();
+            let manifest=Manifest::for_envelope(context,binding,&envelope).unwrap().encode().unwrap();
+            let signature=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+            let record=custody::seal_seed(&root,custody_binding,&seed).unwrap();
+            fs::write(name("envelope"),envelope).unwrap();
+            fs::write(name("manifest"),manifest).unwrap();
+            fs::write(name("signature"),signature).unwrap();
+            fs::write(name("wrapped"),record).unwrap();
+        }
+        let manifest=fs::read(name("manifest")).unwrap();
+        let signature=fs::read(name("signature")).unwrap();
+        let envelope=fs::read(name("envelope")).unwrap();
+        let record:[u8;RECORD_BYTES]=fs::read(name("wrapped")).unwrap().try_into().unwrap();
+        pins.push(BootstrapPin{binding:custody_binding,manifest_digest:digest(&manifest),
+            custody_digest:digest(&record)});
+        material.push((manifest,signature,envelope,record));
+    }
+    let bundles=core::array::from_fn(|i|SignedEnvelope{manifest:&material[i].0,
+        signature:&material[i].1,envelope:&material[i].2,keys:&keys});
+    let bootstrap=SignedEnvelope{manifest:&material[8].0,signature:&material[8].1,
+        envelope:&material[8].2,keys:&keys};
+    let media=Media{device:bytes32(&dir,"custody-device"),blocks:64,policy_slot:1,selector,
+        custody:core::array::from_fn(|i|CustodyPlacement{
+            definition:definition(0x01501268+i as u32,Domain::Custody,identity),
+            provider_slot:3+2*i as u64,seed_slot:23+2*i as u64,
+            initial:initial(&dir,&std::format!("init-m{}",8+i)),
+            genesis_pin_digest:digest(&pins[i].encode().unwrap())})};
+    let candidate=media.commitment(&profile,&keys,&bundles,&bootstrap).unwrap();
+    let policy=Policy::prepare(&profile,&media.selector,
+        &core::array::from_fn(|i|media.custody[i].definition.clone()),&keys,&bundles).unwrap();
+    let initial=initial(&dir,"init-m7");
+    if create{
+        fs::write(dir.join("media-pin"),candidate).unwrap();
+        fs::write(dir.join("media-genesis-pin"),media::genesis_commitment(candidate,initial).unwrap()).unwrap();
+        fs::write(dir.join("media-policy-signature"),
+            sign(&soso_firma::primary_mount_policy_message(&policy.encode().unwrap()).unwrap())).unwrap();
+    }
+    let authorized=bytes32(&dir,"media-pin");
+    let signature=fs::read(dir.join("media-policy-signature")).unwrap();
+    let secrets=||core::array::from_fn(|i|BootstrapSecrets{
+        auth:Zeroizing::new(bytes32(&dir,&std::format!("auth-m{}",8+i))),
+        protector:Zeroizing::new(bytes32(&dir,&std::format!("media-protector-{i}")))});
+    let genesis=||GenesisPlan{policy_initial:initial,authorized:bytes32(&dir,"media-genesis-pin"),
+        custodians:core::array::from_fn(|i|Genesis{
+            root:Root::import(Zeroizing::new(bytes32(&dir,&std::format!("media-root-{i}")))).unwrap(),
+            pin:pins[i],record:material[i].3})};
+    let socket=||Socket{path:dir.join("tpm.sock"),fenced:false};
+    struct Cut<'a>{disk:&'a mut Image,policy_slot:u64,hit:bool}
+    impl BlockDevice for Cut<'_>{
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
+        fn write_block(&mut self,n:u64,b:&Block)->Result<(),BlockError>{
+            if n==self.policy_slot{self.hit=true;return Err(BlockError::Io);}
+            self.disk.write_block(n,b)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{self.disk.flush()}
+    }
+    struct Check<'a>{dir:&'a Path,create:bool,calls:usize}
+    impl AuthorizedConsumer<Socket> for Check<'_>{
+        type Output=();
+        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,Socket>>;7],
+            key:&DataKey)->Result<(),Error>{
+            p.check(p.device,pin,clients)?;
+            for (i,c) in clients.iter_mut().enumerate(){
+                assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
+            }
+            let r=p.config.request;
+            let ctx=BlockContext{device:r.device,key_epoch:r.key_epoch,generation:1,
+                physical:2,owner:1,logical:0,kind:Kind::Data};
+            let path=self.dir.join("media-encrypted-record");
+            if self.create{fs::write(&path,block::seal_block(key,ctx,&[0x5a;PLAINTEXT_BYTES])?).unwrap();}
+            let bytes=fs::read(path).unwrap();
+            assert_eq!(&block::open_block(key,ctx,digest(&bytes),&bytes.try_into().map_err(|_|Error::InvalidEnvelope)?)?[..],
+                &[0x5a;PLAINTEXT_BYTES]);
+            self.calls+=1;Ok(())
+        }
+    }
+    struct Never;
+    impl AuthorizedConsumer<Socket> for Never{
+        type Output=();
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,Socket>>;7],_:&DataKey)
+            ->Result<(),Error>{panic!("incomplete custody must not admit a consumer")}
+    }
+    let path=dir.join("custody.img");
+    let mut disk=Image::open(&path,media.blocks,create);
+    if create{
+        for n in 0..media.blocks{
+            if !media.ranges().iter().any(|&(s,len)|n>=s && n-s<len){
+                disk.write_block(n,&[0xa5;BLOCK_SIZE]).unwrap();
+            }
+        }
+        disk.flush().unwrap();
+        // Fail after all nine providers have committed, immediately
+        // before policy publication. The selected providers must not
+        // be rewritten, even across a later process/TPM restart.
+        {
+            let mut cut=Cut{disk:&mut disk,policy_slot:media.policy_slot,hit:false};
+            assert!(media::provision_media(&media,&profile,&mut cut,media.device,authorized,socket(),
+                secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).is_err());
+            assert!(cut.hit);
+        }
+        disk.flush().unwrap();
+        fs::copy(&path,dir.join("custody-before-policy.img")).unwrap();
+        assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+    }
+    media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
+    disk.flush().unwrap();
+    let image=fs::read(&path).unwrap();
+    let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
+    for n in 0..media.blocks as usize{
+        if n!=media.policy_slot as usize{
+            assert_eq!(&image[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
+        }
+    }
+    let mut check=Check{dir:&dir,create,calls:0};
+    media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut check).unwrap();
+    assert_eq!(check.calls,1);
+    // Exact genesis replay after successful selection is a read-only
+    // confirmation. A prior image cannot use the newer TPM selection.
+    media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
+    disk.flush().unwrap();
+    assert_eq!(fs::read(&path).unwrap(),image);
+    let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
+    assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+}
