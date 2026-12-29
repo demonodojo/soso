@@ -242,7 +242,7 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
             return Err("primary legacy fallback");
         }
     }
-    {
+    let (written,registry)={
         let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"primary reopen split")?;
         let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"primary reopen slots")?;
         let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"primary reopen journal")?;
@@ -258,7 +258,50 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
             .eq(after.volumes.iter().filter(|v|v.id!=primary_pin.metadata_volume)){
             return Err("primary changed payload ownership");
         }
+        let mut out=[0;BLOCK_SIZE];
+        if pool.read(allocation.volume,0,&mut out).is_ok(){return Err("primary classified bypass");}
+        {
+            let mut view=pool.borrow_encrypted(allocation).map_err(|_|"primary loan")?;
+            for (n,expected) in [(0,0x53),(1,0x52),(2,0)]{
+                view.read_block(n,&mut out).map_err(|_|"primary migrated payload")?;
+                if out!=[expected;BLOCK_SIZE]{return Err("primary migration payload mismatch");}
+            }
+            if !view.begin_write_sequence(&[&[0],&[2,3]]).map_err(|_|"primary sequence admission")?{
+                return Err("primary sequence unsupported");
+            }
+            view.write_block(0,&[0x61;BLOCK_SIZE]).map_err(|_|"primary CoW")?;
+            view.write_block_batch(&[(2,&[0x62;BLOCK_SIZE]),(3,&[0x63;BLOCK_SIZE])])
+                .map_err(|_|"primary batch")?;
+            view.finish_write_sequence().map_err(|_|"primary sequence finish")?;
+        }
+        let registry=pool.stage_registry([0x97;32],b"primary NVMe registry").map_err(|_|"primary registry")?;
+        pool.audit().map_err(|_|"primary post-write audit")?;
+        let written=pool.pin().map_err(|_|"primary written pin")?;
+        if written.generation!=primary_pin.generation+3{return Err("primary write generations");}
+        (written,registry)
+    };
+    {
+        let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"primary written split")?;
+        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"primary written slots")?;
+        let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"primary written journal")?;
+        let auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"primary written authority")?;
+        let mut pool=Primary::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
+            .map_err(|_|"primary written reopen")?;
+        if pool.pin().map_err(|_|"primary written pin")?!=written ||
+            pool.encrypted_allocation(allocation.owner).map_err(|_|"primary written allocation")?!=allocation{
+            return Err("primary written identity");
+        }
+        if pool.read_registry(registry,b"primary NVMe registry".len()).map_err(|_|"primary registry read")?.as_slice()!=b"primary NVMe registry"{
+            return Err("primary registry mismatch");
+        }
+        let mut view=pool.borrow_encrypted(allocation).map_err(|_|"primary written loan")?;
+        let mut out=[0;BLOCK_SIZE];
+        for (n,expected) in [(0,0x61),(1,0x52),(2,0x62),(3,0x63),(4,0)]{
+            view.read_block(n,&mut out).map_err(|_|"primary written read")?;
+            if out!=[expected;BLOCK_SIZE]{return Err("primary written payload mismatch");}
+        }
     }
+    crate::println!("POOL_NVME_PRIMARY_WRITE_OK sector={bytes}");
     crate::println!("POOL_NVME_PRIMARY_INDEX_OK sector={bytes}");
     crate::println!("POOL_NVME_AUX_INDEX_OK sector={bytes}");
     crate::println!("POOL_NVME_DYNAMIC_OK sector={bytes}");
