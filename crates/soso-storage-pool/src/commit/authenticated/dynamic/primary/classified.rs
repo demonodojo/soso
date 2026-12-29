@@ -1,7 +1,6 @@
 //! Classified offline primary loans. Incarnations are exact, including
-//! owner, birth, policy and volume ID. The old MapPin-based EncryptedPool
-//! trait is intentionally not implemented: SOSPXP01 is a distinct selector.
-//! No generic encrypted or registry deletion is introduced here.
+//! owner, birth, policy and volume ID. SOSPXP01 remains a distinct selector.
+//! No generic encrypted deletion is introduced here.
 use super::*;
 use super::super::super::encrypted::{self,EncryptedAllocation};
 use block_dev::BlockError;
@@ -154,6 +153,39 @@ impl<D:BlockDevice> BlockDevice for DryDisk<'_,D>{
 }
 struct Batch{addresses:Vec<u64>,prior:PrimaryPin,next:PrimaryPin}
 struct Sequence{pending:Vec<Batch>,final_pin:PrimaryPin}
+/// Opaque exact admission across short classified loans. It cannot be
+/// cloned or replayed after a failed batch; no physical write occurs
+/// during planning.
+pub(crate) struct PrimarySequence{allocation:EncryptedAllocation,state:Option<Sequence>}
+impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
+    pub(crate) fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
+        ->Result<PrimarySequence,CommitError>{
+        let mut dev=self.borrow_encrypted(loc)?;
+        if let Err(e)=dev.admit(batches){
+            if matches!(e,CommitError::Io|CommitError::Corrupt|CommitError::Conflict|CommitError::Poisoned){
+                dev.pool.fenced=true;
+            }
+            return Err(e);
+        }
+        Ok(PrimarySequence{allocation:loc,state:dev.sequence.take()})
+    }
+    pub(crate) fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,token:&mut PrimarySequence,
+        writes:&[(u64,&Block)])->Result<(),CommitError>{
+        let state=token.state.take().ok_or(CommitError::Conflict)?;
+        if loc!=token.allocation{return Err(CommitError::Conflict);}
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.sequence=Some(state);
+        dev.write_batch(writes)?;
+        token.state=dev.sequence.take();Ok(())
+    }
+    pub(crate) fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,mut token:PrimarySequence)
+        ->Result<(),CommitError>{
+        let state=token.state.take().ok_or(CommitError::Conflict)?;
+        if loc!=token.allocation{return Err(CommitError::Conflict);}
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.sequence=Some(state);dev.finish()
+    }
+}
 pub struct PrimaryEncryptedDevice<'a,D:BlockDevice,A:PrimaryAuthority>{
     pool:&'a mut Primary<D,A>,loc:EncryptedAllocation,failed:bool,sequence:Option<Sequence>,
 }

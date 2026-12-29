@@ -1,16 +1,41 @@
-//! Closed typed interface for the two authenticated pool backends.
+//! Closed typed interface for authenticated pool backends.
 //! No caller-supplied implementation can masquerade as an authenticated
 //! allocator. Reclamation still requires the separate registry authority.
 use super::*;
 use block_dev::BlockDevice;
 use delta::log::data::rotation::{BankAuthority,Rotating};
-use dynamic::{Dynamic,LocationAuthority,DynamicEncryptedDevice,EncryptedSequence};
+use dynamic::{Dynamic,LocationAuthority,DynamicEncryptedDevice,EncryptedSequence,
+    primary::{Primary,PrimaryAuthority,PrimaryPin,PrimaryEncryptedDevice,PrimarySequence}};
+
+/// Versioned selection, not a conversion between digest formats.
+/// Canonical refers to the authenticated allocator image; Primary binds
+/// the exact primary locator and roots. Consumers needing an exact map
+/// pin must explicitly handle the profile rather than reinterpret it.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PoolSelector{Canonical(MapPin),Primary(PrimaryPin)}
+impl PoolSelector{
+    pub fn binding(self)->[u8;32]{match self{Self::Canonical(p)=>p.binding,Self::Primary(p)=>p.pool}}
+    pub fn generation(self)->u64{match self{Self::Canonical(p)=>p.generation,Self::Primary(p)=>p.generation}}
+    pub fn canonical(self)->Result<MapPin,CommitError>{
+        match self{Self::Canonical(p)=>Ok(p),Self::Primary(_)=>Err(CommitError::Conflict)}
+    }
+}
+
+/// Non-cloneable and backend-tagged admission. No caller can construct
+/// a token or substitute a different pool format.
+pub struct ClassifiedSequence(SequenceKind);
+enum SequenceKind{Dynamic(EncryptedSequence),Primary(PrimarySequence)}
 
 mod sealed{
     pub trait Sealed{}
 }
 pub trait RegistryPool:sealed::Sealed{
+    /// Compatibility accessor for protocols whose persisted format
+    /// explicitly contains a canonical MapPin. Primary fails closed.
     fn pin(&self)->Result<MapPin,CommitError>;
+    fn selector(&self)->Result<PoolSelector,CommitError>{
+        Ok(PoolSelector::Canonical(self.pin()?))
+    }
     fn snapshot(&self)->Result<crate::Snapshot,CommitError>;
     fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])->Result<RegistryAllocation,CommitError>;
     fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>;
@@ -66,10 +91,10 @@ pub trait EncryptedPool:RegistryPool{
     /// interleave authenticated reads of a distinct historical volume.
     /// None means unsupported, not successful admission.
     fn plan_encrypted_sequence(&mut self,_:EncryptedAllocation,_:&[&[u64]])
-        ->Result<Option<EncryptedSequence>,CommitError>{Ok(None)}
-    fn write_encrypted_sequence(&mut self,_:EncryptedAllocation,_:&mut EncryptedSequence,
+        ->Result<Option<ClassifiedSequence>,CommitError>{Ok(None)}
+    fn write_encrypted_sequence(&mut self,_:EncryptedAllocation,_:&mut ClassifiedSequence,
         _:&[(u64,&block_dev::Block)])->Result<(),CommitError>{Err(CommitError::Conflict)}
-    fn finish_encrypted_sequence(&mut self,_:EncryptedAllocation,_:EncryptedSequence)
+    fn finish_encrypted_sequence(&mut self,_:EncryptedAllocation,_:ClassifiedSequence)
         ->Result<(),CommitError>{Err(CommitError::Conflict)}
 }
 impl<D:DataIo,A:MapAuthority> EncryptedPool for AuthenticatedSession<D,A>{
@@ -109,15 +134,67 @@ impl<D:BlockDevice,A:LocationAuthority> EncryptedPool for Dynamic<D,A>{
         Dynamic::borrow_encrypted(self,loc)
     }
     fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
-        ->Result<Option<EncryptedSequence>,CommitError>{
-        Dynamic::plan_encrypted_sequence(self,loc,batches).map(Some)
+        ->Result<Option<ClassifiedSequence>,CommitError>{
+        Dynamic::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(SequenceKind::Dynamic(t))))
     }
-    fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut EncryptedSequence,
+    fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut ClassifiedSequence,
         writes:&[(u64,&block_dev::Block)])->Result<(),CommitError>{
-        Dynamic::write_encrypted_sequence(self,loc,sequence,writes)
+        match &mut sequence.0{
+            SequenceKind::Dynamic(t)=>Dynamic::write_encrypted_sequence(self,loc,t,writes),
+            _=>Err(CommitError::Conflict),
+        }
     }
-    fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:EncryptedSequence)
+    fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:ClassifiedSequence)
         ->Result<(),CommitError>{
-        Dynamic::finish_encrypted_sequence(self,loc,sequence)
+        match sequence.0{
+            SequenceKind::Dynamic(t)=>Dynamic::finish_encrypted_sequence(self,loc,t),
+            _=>Err(CommitError::Conflict),
+        }
+    }
+}
+
+impl<D:BlockDevice,A:PrimaryAuthority> sealed::Sealed for Primary<D,A>{}
+impl<D:BlockDevice,A:PrimaryAuthority> RegistryPool for Primary<D,A>{
+    fn pin(&self)->Result<MapPin,CommitError>{self.selector()?.canonical()}
+    fn selector(&self)->Result<PoolSelector,CommitError>{Ok(PoolSelector::Primary(Primary::pin(self)?))}
+    fn snapshot(&self)->Result<crate::Snapshot,CommitError>{Primary::snapshot(self)}
+    fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])->Result<RegistryAllocation,CommitError>{
+        Primary::stage_registry(self,owner,bytes)
+    }
+    fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+        Primary::read_registry(self,loc,len)
+    }
+    fn reclaim_registries(&mut self,owner:[u8;32],keep:Option<RegistryAllocation>)->Result<u64,CommitError>{
+        Primary::reclaim_registries(self,owner,keep)
+    }
+}
+impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
+    type Device<'a>=PrimaryEncryptedDevice<'a,D,A> where Self:'a;
+    fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)->Result<EncryptedAllocation,CommitError>{
+        Primary::create_encrypted(self,owner,blocks,guarantee,floor)
+    }
+    fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>{
+        Primary::encrypted_allocation(self,owner)
+    }
+    fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
+        Primary::borrow_encrypted(self,loc)
+    }
+    fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
+        ->Result<Option<ClassifiedSequence>,CommitError>{
+        Primary::plan_encrypted_sequence(self,loc,batches).map(|t|Some(ClassifiedSequence(SequenceKind::Primary(t))))
+    }
+    fn write_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut ClassifiedSequence,
+        writes:&[(u64,&block_dev::Block)])->Result<(),CommitError>{
+        match &mut sequence.0{
+            SequenceKind::Primary(t)=>Primary::write_encrypted_sequence(self,loc,t,writes),
+            _=>Err(CommitError::Conflict),
+        }
+    }
+    fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:ClassifiedSequence)
+        ->Result<(),CommitError>{
+        match sequence.0{
+            SequenceKind::Primary(t)=>Primary::finish_encrypted_sequence(self,loc,t),
+            _=>Err(CommitError::Conflict),
+        }
     }
 }

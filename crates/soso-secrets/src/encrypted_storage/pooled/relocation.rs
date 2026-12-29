@@ -230,7 +230,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             let r=config.request;
             let pin=authority.current()?;
             if source_binding!=config.source || selection.allocation.is_some() ||
-                selection.root!=pin || pool.pin().map_err(|_|Error::Authentication)?.binding!=config.pool ||
+                selection.root!=pin || pool.selector().map_err(|_|Error::Authentication)?.binding()!=config.pool ||
                 source.block_count()!=r.physical_blocks{return Err(Error::Authentication);}
             let geometry=validate_floor(r,config.floor)?;
             {

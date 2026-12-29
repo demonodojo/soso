@@ -100,7 +100,7 @@ struct RestorePool<'p,P>{
 }
 struct RestoreDevice<'s,'p,P>{
     session:&'s RestorePool<'p,P>,allocation:EncryptedAllocation,writable:bool,
-    sequence:Option<soso_storage_pool::commit::authenticated::dynamic::EncryptedSequence>,
+    sequence:Option<soso_storage_pool::commit::authenticated::classified::ClassifiedSequence>,
 }
 impl<P:EncryptedPool> RestoreDevice<'_,'_,P>{
     fn io<T>(&self,f:impl FnOnce(&mut P)->Result<T,block_dev::BlockError>)

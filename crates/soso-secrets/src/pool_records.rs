@@ -111,7 +111,7 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         genesis_digest(self.journal.domain(),self.pool,self.journal.binding(),bytes,auth)
     }
     fn check(&self,pool:&impl RegistryPool)->Result<(),Error>{
-        if self.fenced || pool.pin().map_err(|_|Error::Authentication)?.binding!=self.pool{
+        if self.fenced || pool.selector().map_err(|_|Error::Authentication)?.binding()!=self.pool{
             return Err(Error::Authentication);
         }
         Ok(())

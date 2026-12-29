@@ -78,7 +78,7 @@ pub fn provision<P:EncryptedPool,A:GenesisAuthority>(
     let geometry=validate_floor(request,floor)?;
     authority.authorize_empty(request)?;
     if guarantee<floor || guarantee>request.physical_blocks{return Err(Error::InvalidContext);}
-    let binding=pool.pin().map_err(|_|Error::Authentication)?.binding;
+    let binding=pool.selector().map_err(|_|Error::Authentication)?.binding();
     let allocation=pool.create_encrypted(owner(binding,request),request.physical_blocks,guarantee,floor)
         .map_err(|_|Error::Authentication)?;
     let mut device=pool.borrow_encrypted(allocation).map_err(|_|Error::Authentication)?;
@@ -96,7 +96,7 @@ pub fn attach<'p,'r,P:EncryptedPool,A:RootAuthority>(
     let pin=authority.current()?;
     if pin.device!=request.device || pin.binding!=request.binding ||
         pin.key_epoch!=request.key_epoch || pin.generation==0{return Err(Error::Authentication);}
-    let binding=pool.pin().map_err(|_|Error::Authentication)?.binding;
+    let binding=pool.selector().map_err(|_|Error::Authentication)?.binding();
     let allocation=pool.encrypted_allocation(owner(binding,request)).map_err(|_|Error::Authentication)?;
     attach_allocation(pool,authority,request,allocation,pin)
 }
@@ -106,7 +106,7 @@ fn attach_allocation<'p,'r,P:EncryptedPool,A:RootAuthority>(
     pool:&'p mut P,authority:&'r mut A,request:GenesisRequest,allocation:EncryptedAllocation,pin:RootPin)
     ->Result<(P::Device<'p>,PooledAuthority<'r,A>),Error>{
     if allocation.blocks!=request.physical_blocks || authority.current()?!=pin ||
-        pool.pin().map_err(|_|Error::Authentication)?.binding!=allocation.pool{
+        pool.selector().map_err(|_|Error::Authentication)?.binding()!=allocation.pool{
         return Err(Error::Authentication);
     }
     let geometry=validate_floor(request,allocation.floor)?;
