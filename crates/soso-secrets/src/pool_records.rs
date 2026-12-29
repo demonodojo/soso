@@ -667,6 +667,103 @@ mod tests{
             assert_eq!(root.current().unwrap(),current);
             // Old physical allocation is NOT released by the tombstone.
             assert_eq!(pool.encrypted_allocation(retained.allocation.owner).unwrap(),retained.allocation);
+            use soso_storage_pool::{EncryptedRole,commit::authenticated::classified::PoolSelector};
+            if let PoolSelector::Primary(prior)=intent_candidate.map(){
+                assert_eq!(pool.encrypted_role(intent_candidate.active()).unwrap(),EncryptedRole::Unclassified);
+                assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Retention);
+                assert!(pool.preview_retention_reclaim(prior,retained.allocation,intent_candidate.active()).is_err());
+                assert!(pool.preview_retention_reclaim(prior,intent_candidate.active(),intent_candidate.active()).is_err());
+                let released=before_retire.volumes.iter().find(|v|v.id==retained.allocation.volume)
+                    .unwrap().extents.iter().map(|e|e.blocks).sum::<u64>();
+                let authorized;
+                let planned;
+                drop(reloc);
+                intent_nv.fail=cut;
+                {
+                    let mut ls=BlockSlots::new(&mut ls).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut location,&mut ls,Domain::VolumeLocation,[14;32]).unwrap();
+                    let mut reloc=Relocation::new(j,config).unwrap();
+                    let mut rs=BlockSlots::new(&mut rs).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut rs,Domain::OtaRetention,[17;32]).unwrap();
+                    let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                    let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                    let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                    let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                    let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                    planned=retention.preview_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).unwrap();
+                    assert_eq!(planned.released_blocks(),released);
+                    assert_eq!(planned.successor().generation,prior.generation+1);
+                    authorized=planned.commitment(config).unwrap();
+                    assert_eq!(retention.record_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
+                        authorized).is_ok(),cut==0);
+                }
+                assert_eq!(pool.selector().unwrap(),PoolSelector::Primary(prior));
+                assert_eq!(pool.snapshot().unwrap(),before_retire);
+                intent_nv.fail=0;
+                {
+                    let mut ls=BlockSlots::new(&mut ls).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut location,&mut ls,Domain::VolumeLocation,[14;32]).unwrap();
+                    let mut reloc=Relocation::new(j,config).unwrap();
+                    let mut rs=BlockSlots::new(&mut rs).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut rs,Domain::OtaRetention,[17;32]).unwrap();
+                    let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                    let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                    let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                    let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                    let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                    if cut==1{
+                        assert_eq!(intent.current().unwrap().revision,1);
+                        assert_eq!(retention.record_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
+                            authorized).unwrap(),planned);
+                    }
+                    assert_eq!(intent.current().unwrap().revision,2);
+                    assert!(intent.current().unwrap().payload.starts_with(b"SOSORP01"));
+                }
+                // Independent receipt NV cuts occur AFTER map publication.
+                // Neither outcome permits a second deletion or root advance.
+                intent_nv.fail=cut;
+                {
+                    let mut ls=BlockSlots::new(&mut ls).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut location,&mut ls,Domain::VolumeLocation,[14;32]).unwrap();
+                    let mut reloc=Relocation::new(j,config).unwrap();
+                    let mut rs=BlockSlots::new(&mut rs).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut rs,Domain::OtaRetention,[17;32]).unwrap();
+                    let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                    let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                    let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                    let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                    let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                    assert_eq!(retention.finish_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).is_ok(),cut==0);
+                }
+                let after=pool.snapshot().unwrap();
+                assert_eq!(pool.selector().unwrap(),PoolSelector::Primary(planned.successor()));
+                assert!(!after.volumes.iter().any(|v|v.id==retained.allocation.volume));
+                assert_eq!(pool.encrypted_allocation(intent_candidate.active().owner).unwrap(),intent_candidate.active());
+                assert_eq!(root.current().unwrap(),current);
+                intent_nv.fail=0;
+                {
+                    let mut ls=BlockSlots::new(&mut ls).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut location,&mut ls,Domain::VolumeLocation,[14;32]).unwrap();
+                    let mut reloc=Relocation::new(j,config).unwrap();
+                    let mut rs=BlockSlots::new(&mut rs).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut rs,Domain::OtaRetention,[17;32]).unwrap();
+                    let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                    let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                    let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                    let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                    let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                    assert_eq!(retention.finish_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).unwrap(),planned);
+                    assert_eq!(intent.current().unwrap().revision,3);
+                    assert!(intent.current().unwrap().payload.starts_with(b"SOSORC01"));
+                    assert_eq!(retention.finish_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).unwrap(),planned);
+                    assert!(retention.open(&mut reloc,&mut pool,&mut root,&key).is_err());
+                }
+                assert_eq!(pool.snapshot().unwrap(),after);
+            }else{
+                assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Unclassified);
+                // Old formats remain retained, never silently acquire
+                // physical-deletion authorization.
+            }
             assert_eq!(source.data(),source_bytes.as_slice());
         }
 
