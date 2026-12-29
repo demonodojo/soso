@@ -1181,7 +1181,7 @@ impl block_dev::BlockDevice for OfflinePrimaryDisk<'_>{
 /// No ordinary boot caller is added. A failed operation after admission
 /// conservatively fences further namespace I/O until reset/recovery.
 #[cfg(feature = "storage-pool-nvme-offline")]
-pub(crate) fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
+fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
     slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
     authorized:[u8;32],clients:&mut [soso_secrets::tpm_authority::Client<
         soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>;7],
@@ -1202,4 +1202,39 @@ pub(crate) fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pool
         if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
     }
     result
+}
+
+/// The only kernel-facing offline mount entry. The signed, independently
+/// selected policy must authenticate the profile and all eight custody
+/// envelopes before the namespace is admitted. No boot caller yet.
+/// Call on the privileged maintenance stack sized for hybrid signatures;
+/// all providers, TPM transport and separate custody media are leased by
+/// the provisioner. No firmware or userspace consumer is started here.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn with_provisioned_primary_mount<
+    N:soso_secrets::nv_checkpoint::NvDigest,U:soso_secrets::nv_checkpoint::Slots,
+    P:soso_secrets::custody::publication::RootProvider,S:soso_secrets::custody::publication::CustodySlots,
+    C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
+    slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    selector:&soso_secrets::tpm_authority::Definition,
+    custody:&[soso_secrets::tpm_authority::Definition;8],
+    journal:&mut soso_secrets::nv_checkpoint::Journal<'_,N,U>,
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    managers:&mut [soso_secrets::custody::publication::Manager<'_,P,S>;8],
+    transport:&soso_secrets::tpm_authority::TransportSet<super::tpm::StorageTransport>,
+    consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::pooled::primary_mount::{Profile,Consumer,provision::{self,AuthorizedConsumer}}};
+    type T=super::tpm::StorageTransport;
+    struct Mount<'a,C>{slot:usize,consumer:&'a mut C}
+    impl<C:Consumer> AuthorizedConsumer<T> for Mount<'_,C>{
+        type Output=C::Output;
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
+            with_offline_primary_mount(self.slot,profile,authorized,clients,key,self.consumer)
+        }
+    }
+    provision::with_authorized(profile,selector,custody,journal,signature,keys,trusted_keyring,
+        bundles,managers,transport,&mut Mount{slot,consumer})
 }
