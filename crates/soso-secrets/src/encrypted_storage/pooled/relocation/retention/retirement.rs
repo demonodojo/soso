@@ -1,7 +1,8 @@
 //! Explicit irreversible retirement of an OTA retention selector.
 //! This is the durable first half of reclamation: historical open,
 //! restore and recapture cease to be authorized after the tombstone
-//! is selected. No physical blocks are released by this module.
+//! is selected. Physical reclamation requires a separate exact primary
+//! successor intent and independently selected completion receipt.
 //! An independent provisioner must establish that no boot/recovery
 //! consumer needs this copy and approve an exact terminal decision.
 //! PairVerified, absence of an EFI file, or age alone are not grants.
@@ -174,6 +175,67 @@ impl ReclaimIntent{
     }
 }
 
+const PUBLICATION_MAGIC:&[u8;8]=b"SOSORP01";
+const COMPLETION_MAGIC:&[u8;8]=b"SOSORC01";
+const PUBLICATION_HEADER:usize=16+PRIMARY_PIN_BYTES;
+const PUBLICATION_BYTES:usize=PUBLICATION_HEADER+PRIMARY_INTENT_PREFIX+RETIRED_BYTES;
+
+/// Exact pre-authorized primary-map transition. The predecessor
+/// intent is embedded byte for byte. Released counts payload blocks
+/// returned to the allocator, not a net free-space delta or erasure.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReclaimPublication{intent:ReclaimIntent,next:PrimaryPin,released:u64}
+impl ReclaimPublication{
+    pub fn intent(&self)->ReclaimIntent{self.intent}
+    pub fn successor(&self)->PrimaryPin{self.next}
+    pub fn released_blocks(&self)->u64{self.released}
+    fn prior(&self)->Result<PrimaryPin,Error>{
+        match self.intent.candidate.map{
+            PoolSelector::Primary(pin)=>Ok(pin),
+            _=>Err(Error::Authentication),
+        }
+    }
+    fn checkpoint(self,config:Config,completed:bool)->Result<Checkpoint,Error>{
+        let prior=self.prior()?;
+        prior.successor(self.next).map_err(|_|Error::Authentication)?;
+        if prior.volumes.checked_sub(1)!=Some(self.next.volumes) ||
+            self.released==0 || self.released>self.intent.candidate.retained().blocks{
+            return Err(Error::Authentication);
+        }
+        let intent=self.intent.checkpoint(config)?;
+        if !intent.payload.starts_with(PRIMARY_INTENT_MAGIC) || PUBLICATION_BYTES>nv_checkpoint::MAX_PAYLOAD{
+            return Err(Error::InvalidContext);
+        }
+        let mut p=Vec::new();p.try_reserve_exact(PUBLICATION_BYTES).map_err(|_|Error::InvalidContext)?;
+        p.extend_from_slice(if completed{COMPLETION_MAGIC}else{PUBLICATION_MAGIC});
+        p.extend_from_slice(&self.released.to_le_bytes());
+        p.extend_from_slice(&self.next.encode().map_err(|_|Error::Authentication)?);
+        p.extend_from_slice(&intent.payload);
+        if p.len()!=PUBLICATION_BYTES{return Err(Error::Authentication);}
+        Ok(Checkpoint{revision:if completed{3}else{2},payload:p})
+    }
+    pub fn commitment(&self,config:Config)->Result<[u8;32],Error>{
+        Ok(digest(&self.checkpoint(config,false)?.payload))
+    }
+    fn decode(config:Config,transaction:[u8;32],binding:[u8;32],c:&Checkpoint)
+        ->Result<(Self,bool),Error>{
+        let p=&c.payload;
+        let completed=match c.revision{2=>false,3=>true,_=>return Err(Error::Authentication)};
+        if p.len()!=PUBLICATION_BYTES ||
+            !p.starts_with(if completed{COMPLETION_MAGIC}else{PUBLICATION_MAGIC}){
+            return Err(Error::Authentication);
+        }
+        let record=Self{
+            intent:ReclaimIntent::decode(config,transaction,binding,
+                &Checkpoint{revision:1,payload:p[PUBLICATION_HEADER..].to_vec()})?,
+            next:PrimaryPin::decode(&p[16..PUBLICATION_HEADER]).map_err(|_|Error::Authentication)?,
+            released:u64::from_le_bytes(p[8..16].try_into().unwrap()),
+        };
+        if record.checkpoint(config,completed)?!=*c{return Err(Error::Authentication);}
+        Ok((record,completed))
+    }
+}
+
 impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
     fn check_grant<R:NvDigest,U:Slots>(&self,grant:&nv_checkpoint::Journal<'_,R,U>)->Result<(),Error>{
         if self.fenced || grant.domain()!=Domain::OtaRetire ||
@@ -317,6 +379,124 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             if self.inspect_reclamation(reloc,pool,authority,key,grant)?!=intent.candidate ||
                 journal.current()?!=checkpoint{return Err(Error::Authentication);}
             Ok(intent)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Reauthenticate the revision-1 intent, both catalogs and roles,
+    /// then compute the exact successor without any physical writes.
+    /// No legacy or unclassified retained allocation can be reclaimed.
+    pub fn preview_reclaim_publication<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,journal:&mut nv_checkpoint::Journal<'_,Q,V>)
+        ->Result<ReclaimPublication,Error>{
+        let result=(||{
+            let intent=self.recover_reclaim_intent(reloc,pool,authority,key,grant,journal)?;
+            let c=intent.candidate;
+            let PoolSelector::Primary(prior)=c.map else{return Err(Error::Authentication);};
+            let (next,released)=pool.preview_retention_reclaim(prior,c.active,c.retained())
+                .map_err(|_|Error::Authentication)?;
+            let record=ReclaimPublication{intent,next,released};
+            record.checkpoint(self.config,false)?;
+            if self.recover_reclaim_intent(reloc,pool,authority,key,grant,journal)?!=intent{
+                return Err(Error::Authentication);
+            }
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// The external coordinator approves the preview's exact commitment.
+    /// Revision 2 must be selected BEFORE a pool-map CAS can free blocks.
+    /// After an ambiguous error reopen every authority; no retry here.
+    pub fn record_reclaim_publication<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,journal:&mut nv_checkpoint::Journal<'_,Q,V>,
+        authorized:[u8;32])->Result<ReclaimPublication,Error>{
+        let result=(||{
+            let record=self.preview_reclaim_publication(reloc,pool,authority,key,grant,journal)?;
+            if record.commitment(self.config)?!=authorized{return Err(Error::Authentication);}
+            let old=record.intent.checkpoint(self.config)?;
+            let next=record.checkpoint(self.config,false)?;
+            if journal.current()?!=old{return Err(Error::Authentication);}
+            journal.compare_exchange(&old,&next)?;
+            if journal.current()?!=next || pool.selector().map_err(|_|Error::Authentication)?!=record.intent.candidate.map{
+                return Err(Error::Authentication);
+            }
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    // After publication the retained graph is deliberately unavailable.
+    // Instead authenticate the exact successor, verify absence of the
+    // old ID AND owner, and authenticate the unchanged live catalog and
+    // external decision again. Never infer success from ENOENT alone.
+    fn verify_reclaimed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,record:ReclaimPublication)->Result<(),Error>{
+        self.check_relocation(reloc)?;self.check_grant(grant)?;
+        let c=record.intent.candidate;let retained=c.retained();
+        if self.journal.binding()!=c.retention_binding || reloc.journal.binding()!=c.location_binding ||
+            self.retired(grant)?!=c.retired || authority.current()?!=c.retired.live ||
+            pool.selector().map_err(|_|Error::Authentication)?!=PoolSelector::Primary(record.next){
+            return Err(Error::Authentication);
+        }
+        let (location,selection)=reloc.selected()?;
+        if selection.allocation!=Some(c.active) || digest(&location.payload)!=c.retired.retained.anchor.location ||
+            pool.encrypted_allocation(c.active.owner).map_err(|_|Error::Authentication)?!=c.active ||
+            pool.snapshot().map_err(|_|Error::Authentication)?.volumes.iter().any(|v|
+                v.id==retained.volume || v.encrypted.is_some_and(|t|t.owner==retained.owner)){
+            return Err(Error::Authentication);
+        }
+        {
+            let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+            let mut storage=Storage::attach_current(&mut device,&mut root)?;
+            storage.verify_current(key,validate_floor(self.config.request,self.config.floor)?.slots())?;
+        }
+        if self.retired(grant)?!=c.retired || reloc.selected()?.0!=location ||
+            authority.current()?!=c.retired.live ||
+            pool.selector().map_err(|_|Error::Authentication)?!=PoolSelector::Primary(record.next){
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    /// Finish/recover the exact revision-2 publication, or confirm an
+    /// already completed revision-3 receipt. Caller holds exclusive
+    /// leases and MUST exclude unrelated map/root changes until the
+    /// receipt is durable. A third map/root is never accepted. This
+    /// returns an authenticated receipt, not permission to erase media.
+    pub fn finish_reclaim_publication<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>,journal:&mut nv_checkpoint::Journal<'_,Q,V>)
+        ->Result<ReclaimPublication,Error>{
+        let result=(||{
+            if journal.domain()!=Domain::OtaReclaim{return Err(Error::Authentication);}
+            let before=journal.current()?;
+            let (record,completed)=ReclaimPublication::decode(self.config,self.transaction,journal.binding(),&before)?;
+            let c=record.intent.candidate;
+            let prior=record.prior()?;
+            let selected=pool.selector().map_err(|_|Error::Authentication)?;
+            if !completed && selected==c.map{
+                if self.inspect_reclamation(reloc,pool,authority,key,grant)?!=c ||
+                    pool.preview_retention_reclaim(prior,c.active,c.retained()).map_err(|_|Error::Authentication)?
+                        !=(record.next,record.released) ||
+                    journal.current()?!=before{
+                    return Err(Error::Authentication);
+                }
+                pool.publish_retention_reclaim(prior,c.active,c.retained(),record.next,record.released)
+                    .map_err(|_|Error::Authentication)?;
+            }else if selected!=PoolSelector::Primary(record.next){
+                return Err(Error::Authentication);
+            }
+            self.verify_reclaimed(reloc,pool,authority,key,grant,record)?;
+            if journal.current()?!=before{return Err(Error::Authentication);}
+            let receipt=record.checkpoint(self.config,true)?;
+            if !completed{journal.compare_exchange(&before,&receipt)?;}
+            if journal.current()?!=receipt{return Err(Error::Authentication);}
+            self.verify_reclaimed(reloc,pool,authority,key,grant,record)?;
+            Ok(record)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
