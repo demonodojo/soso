@@ -137,7 +137,7 @@ impl soso_secrets::nv_checkpoint::NvDigest for FixtureNv{
 fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),&'static str>{
     use sha2::{Digest,Sha256};
     use soso_storage_pool::{device::lease::DeviceLease,
-        commit::authenticated::dynamic::{self,Dynamic,LocationAuthority}};
+        commit::authenticated::dynamic::{self,Dynamic,LocationAuthority,primary::Primary}};
     use soso_secrets::{nv_checkpoint::{BlockSlots,Domain,Journal},nv_dynamic::Authority,
         nv_extent_index::Authority as IndexAuthority};
     use soso_storage_pool::commit::authenticated::extent_index::arena::Geometry as IndexGeometry;
@@ -194,7 +194,7 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
         }
         (pool.pin().map_err(|_|"dynamic selected pin")?,allocation,index_pin)
     };
-    {
+    let (primary_pin,before_primary)={
         let (region,mut extra)=physical.split_dynamic(start,blocks,&extras).map_err(|_|"dynamic reopen split")?;
         let [map_slots_region,index_slots_region,index_region]=extra.as_mut_slice() else{return Err("dynamic reopen regions");};
         let mut slots=BlockSlots::new(map_slots_region).map_err(|_|"dynamic reopen slots")?;
@@ -220,7 +220,46 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
             view.read_block(n,&mut out).map_err(|_|"dynamic reopened read")?;
             if out!=[expected;BLOCK_SIZE]{return Err("dynamic payload mismatch");}
         }
+        drop(view);
+        let before=pool.snapshot().map_err(|_|"primary source snapshot")?;
+        let preview=pool.preview_primary_migration().map_err(|_|"primary preview")?;
+        let authorized:[u8;32]=Sha256::digest(preview.encode().map_err(|_|"primary encoding")?).into();
+        let migrated=pool.migrate_primary(authorized).map_err(|_|"primary migration")?;
+        if migrated!=preview || migrated.generation!=selected.map.generation+1{
+            return Err("primary successor identity");
+        }
+        (migrated,before)
+    };
+    // Only the original two NV slots and the pool region are required
+    // to reopen the new format; the auxiliary arena and its authority
+    // are intentionally not borrowed here.
+    {
+        let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"primary old split")?;
+        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"primary old slots")?;
+        let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"primary old journal")?;
+        let auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"primary old authority")?;
+        if Dynamic::open_leased(region,auth,device,pool_id,PAGES,start,blocks).is_ok(){
+            return Err("primary legacy fallback");
+        }
     }
+    {
+        let (region,mut extra)=physical.split_dynamic(start,blocks,&[(1,2)]).map_err(|_|"primary reopen split")?;
+        let mut slots=BlockSlots::new(&mut extra[0]).map_err(|_|"primary reopen slots")?;
+        let journal=Journal::new(&mut nv,&mut slots,Domain::DynamicPool,[0x92;32]).map_err(|_|"primary reopen journal")?;
+        let auth=Authority::new(journal,device,pool_id,start,blocks).map_err(|_|"primary reopen authority")?;
+        let mut pool=Primary::open_leased(region,auth,device,pool_id,PAGES,start,blocks)
+            .map_err(|_|"primary reopen")?;
+        if pool.pin().map_err(|_|"primary reopened pin")?!=primary_pin{
+            return Err("primary recovered identity");
+        }
+        pool.audit().map_err(|_|"primary audit")?;
+        let after=pool.snapshot().map_err(|_|"primary snapshot")?;
+        if !before_primary.volumes.iter().filter(|v|v.id!=selected.bank_volume)
+            .eq(after.volumes.iter().filter(|v|v.id!=primary_pin.metadata_volume)){
+            return Err("primary changed payload ownership");
+        }
+    }
+    crate::println!("POOL_NVME_PRIMARY_INDEX_OK sector={bytes}");
     crate::println!("POOL_NVME_AUX_INDEX_OK sector={bytes}");
     crate::println!("POOL_NVME_DYNAMIC_OK sector={bytes}");
     Ok(())
