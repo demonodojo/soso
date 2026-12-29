@@ -100,6 +100,12 @@ pub trait EncryptedPool:RegistryPool{
     fn verify_reclaim_context(&mut self,_:PrimaryPin,_:&[[u8;32]])->Result<(),CommitError>{
         Err(CommitError::Conflict)
     }
+    /// Trusted offline migration of an authenticated legacy retained
+    /// incarnation, never a generic role setter. Other formats reject.
+    fn preview_legacy_retention_role(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation)
+        ->Result<PrimaryPin,CommitError>{Err(CommitError::Conflict)}
+    fn publish_legacy_retention_role(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation,
+        _:PrimaryPin)->Result<(),CommitError>{Err(CommitError::Conflict)}
     fn preview_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation)
         ->Result<(PrimaryPin,u64),CommitError>{Err(CommitError::Conflict)}
     fn publish_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation,
@@ -207,6 +213,14 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
     }
     fn verify_reclaim_context(&mut self,expected:PrimaryPin,external:&[[u8;32]])->Result<(),CommitError>{
         Primary::verify_reclaim_context(self,expected,external)
+    }
+    fn preview_legacy_retention_role(&mut self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation)->Result<PrimaryPin,CommitError>{
+        Primary::preview_legacy_retention_role(self,expected,active,retained)
+    }
+    fn publish_legacy_retention_role(&mut self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation,next:PrimaryPin)->Result<(),CommitError>{
+        Primary::publish_legacy_retention_role(self,expected,active,retained,next)
     }
     fn preview_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation)
         ->Result<(PrimaryPin,u64),CommitError>{

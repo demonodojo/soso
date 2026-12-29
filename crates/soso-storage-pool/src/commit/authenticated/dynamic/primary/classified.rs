@@ -64,6 +64,57 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         Ok(())
     }
 
+    // Offline role migration for the exact historical incarnation.
+    // The upper layer MUST authenticate an already selected RetainedRoot
+    // and the independent live location and authorize the exact plan.
+    // This does not create, copy, delete or change any payload mapping.
+    fn legacy_retention_candidate(&self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation)->Result<Allocator,CommitError>{
+        if self.pin()?!=expected || active.owner==retained.owner || active.volume==retained.volume ||
+            self.encrypted_role(active)?!=crate::EncryptedRole::Unclassified ||
+            self.encrypted_role(retained)?!=crate::EncryptedRole::Unclassified{
+            return Err(CommitError::Conflict);
+        }
+        let mut candidate=clone_map(&self.active)?;
+        let v=candidate.volumes.get_mut(&retained.volume).ok_or(CommitError::Corrupt)?;
+        if v.used==0{return Err(CommitError::Conflict);}
+        let tag=v.encrypted.as_mut().ok_or(CommitError::Corrupt)?;
+        tag.role=crate::EncryptedRole::Retention;
+        validate_transition(&self.active,&candidate)?;
+        Ok(candidate)
+    }
+
+    /// Preview only; no mutation or authority advance. The caller must
+    /// derive both incarnations from authenticated OTA and location
+    /// records, not from caller-supplied volume IDs.
+    pub fn preview_legacy_retention_role(&mut self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation)->Result<PrimaryPin,CommitError>{
+        self.audit()?;
+        let candidate=self.legacy_retention_candidate(expected,active,retained)?;
+        let plan=super::update::successor_plan(&mut self.dev,&self.authority,expected,&self.active,candidate,None)?;
+        if plan.pin.extents!=expected.extents || self.authority.current_primary()?!=expected{
+            self.fenced=true;return Err(CommitError::Conflict);
+        }
+        Ok(plan.pin)
+    }
+
+    /// Trusted offline publication; no generic role setter. A durable,
+    /// independently authorized migration intent must select these exact
+    /// allocations and pins before the caller invokes this method.
+    pub fn publish_legacy_retention_role(&mut self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation,next:PrimaryPin)->Result<(),CommitError>{
+        let candidate=self.legacy_retention_candidate(expected,active,retained)?;
+        if self.preview_legacy_retention_role(expected,active,retained)?!=next{
+            return Err(CommitError::Conflict);
+        }
+        let actual=self.publish_inner(expected,candidate,&[],None,Some(next))?;
+        if actual!=next || self.encrypted_role(active)?!=crate::EncryptedRole::Unclassified ||
+            self.encrypted_role(retained)?!=crate::EncryptedRole::Retention{
+            self.fenced=true;return Err(CommitError::Corrupt);
+        }
+        Ok(())
+    }
+
     // Narrow removal path. A caller must hold all external OTA authority
     // leases and authenticate retirement, exclusion of consumers, and
     // the exact selected publication intent before calling publish.
