@@ -266,3 +266,72 @@ pub(in crate::commit::authenticated) fn verify_selected<D:BlockDevice,A:IndexAut
     if result.is_err(){authority.fence();}
     result
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use block_dev::MemBlockDevice;
+    struct Authority{pin:Option<IndexPin>,fenced:bool}
+    impl IndexAuthority for Authority{
+        fn binding(&self)->[u8;32]{[3;32]}
+        fn current(&mut self)->Result<IndexPin,CommitError>{
+            if self.fenced{return Err(CommitError::Poisoned);}
+            self.pin.ok_or(CommitError::Conflict)
+        }
+        fn check_unused(&mut self,initial:[u8;32])->Result<(),CommitError>{
+            if self.fenced || self.pin.is_some() || initial!=[1;32]{return Err(CommitError::Conflict);}
+            Ok(())
+        }
+        fn initialize(&mut self,initial:[u8;32],pin:IndexPin)->Result<(),CommitError>{
+            self.check_unused(initial)?;
+            if pin.revision!=1{return Err(CommitError::Conflict);}
+            self.pin=Some(pin);Ok(())
+        }
+        fn compare_exchange(&mut self,old:IndexPin,next:IndexPin)->Result<(),CommitError>{
+            if self.current()?!=old{return Err(CommitError::Conflict);}
+            old.successor(next)?;self.pin=Some(next);Ok(())
+        }
+        fn sha256(&self,page:&Block)->[u8;32]{
+            // Test oracle, not cryptographic authority.
+            let mut out=[1u8;32];
+            for (i,&byte) in page.iter().enumerate(){out[i%32]=out[i%32].wrapping_mul(31).wrapping_add(byte);}
+            out[0]|=1;out
+        }
+        fn fence(&mut self){self.fenced=true;}
+    }
+    fn source(generation:u64)->LocationPin{
+        LocationPin{device:[4;32],start:0,blocks:64,bank_start:generation%64,
+            bank_blocks:1,bank_volume:2,len:100,
+            map:super::super::super::MapPin{binding:[5;32],generation,
+                slot:((generation-1)&1) as u8,digest:[generation as u8;32]},head_digest:[6;32]}
+    }
+    #[test]
+    fn auxiliary_index_enospc_never_reuses_current_page(){
+        let mut map=Allocator::new(0,64).unwrap();
+        map.create_volume(1,64).unwrap();map.allocate(1,0,1,1).unwrap();
+        let geometry=Geometry{device_blocks:65,start:64,blocks:1};
+        let mut disk=MemBlockDevice::new(1);
+        let mut authority=Authority{pin:None,fenced:false};
+        let selected=refresh(&mut disk,&mut authority,geometry,source(1),&map,Some([1;32])).unwrap();
+        let bytes=disk.data().to_vec();
+        map.allocate(1,2,1,1).unwrap();
+        assert_eq!(refresh(&mut disk,&mut authority,geometry,source(2),&map,None),
+            Err(CommitError::Allocation(crate::Error::NoSpace)));
+        assert_eq!(disk.data(),bytes.as_slice());assert_eq!(authority.pin,Some(selected));
+        authority.fenced=false;
+        assert!(verify_selected(&mut disk,&mut authority,geometry,source(2),&map).is_err());
+        assert_eq!(disk.data(),bytes.as_slice());
+    }
+    #[test]
+    fn auxiliary_index_provisioning_refuses_nonblank_and_overlapping_region(){
+        let mut map=Allocator::new(0,64).unwrap();map.create_volume(1,64).unwrap();
+        let geometry=Geometry{device_blocks:65,start:64,blocks:1};
+        let mut disk=MemBlockDevice::new(1);disk.data_mut()[7]=9;
+        let before=disk.data().to_vec();
+        let mut authority=Authority{pin:None,fenced:false};
+        assert_eq!(refresh(&mut disk,&mut authority,geometry,source(1),&map,Some([1;32])),Err(CommitError::NotBlank));
+        assert_eq!(disk.data(),before.as_slice());assert_eq!(authority.pin,None);
+        assert!(Geometry{device_blocks:65,start:63,blocks:1}.check(source(1)).is_err());
+    }
+}
