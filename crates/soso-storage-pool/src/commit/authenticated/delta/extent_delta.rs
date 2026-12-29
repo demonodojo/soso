@@ -38,6 +38,9 @@ impl Patch{
     }
 }
 fn upsert(out:&mut Vec<u8>,id:u64,old:Option<&Volume>,v:&Volume)->Result<(),CommitError>{
+    if v.encrypted.is_some_and(|t|t.role!=crate::EncryptedRole::Unclassified){
+        return Err(ImageError::Unsupported.into());
+    }
     put(out,id)?;put(out,UPSERT)?;put(out,v.capacity)?;
     put(out,v.policy.limit)?;put(out,v.policy.guarantee)?;
     let (kind,owner,birth,floor)=if let Some(t)=v.registry{(1,t.owner,t.birth,0)}
@@ -104,7 +107,7 @@ fn changed(r:&mut Reader<'_>,id:u64,old:Option<&Volume>)->Result<VolumeSnapshot,
     let (registry,encrypted)=match kind{
         0 if owner==[0;32] && birth==0 && floor==0=>(None,None),
         1 if owner!=[0;32] && birth!=0 && floor==0=>(Some(RegistryTag{owner,birth}),None),
-        2 if owner!=[0;32] && birth!=0=>(None,Some(EncryptedTag{owner,birth,floor})),
+        2 if owner!=[0;32] && birth!=0=>(None,Some(EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified})),
         _=>return Err(CommitError::Corrupt)
     };
     let nr=r.u64()?;let na=r.u64()?;

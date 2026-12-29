@@ -16,6 +16,12 @@ pub(crate) use classified::PrimarySequence;
 
 const MAGIC:&[u8;8]=b"SOSPXP01";
 const POLICY_MAGIC:&[u8;8]=b"SOSPVL01";
+const ROLE_POLICY_MAGIC:&[u8;8]=b"SOSPVL02";
+fn policy_format(page:&Block)->Result<bool,CommitError>{
+    if page.starts_with(POLICY_MAGIC){Ok(false)}
+    else if page.starts_with(ROLE_POLICY_MAGIC){Ok(true)}
+    else{Err(CommitError::Corrupt)}
+}
 const POLICY_HEADER:usize=56;
 const RECORD_BYTES:usize=88;
 const PER_PAGE:usize=(BLOCK_SIZE-POLICY_HEADER)/RECORD_BYTES;
@@ -122,7 +128,8 @@ impl Descriptor{
         let (kind,owner,birth,floor)=match (self.registry,self.encrypted){
             (None,None)=>(0,[0;32],0,0),
             (Some(t),None) if self.policy.limit==self.capacity && self.policy.guarantee==0=>(1,t.owner,t.birth,0),
-            (None,Some(t)) if self.policy.limit==self.capacity && t.floor<=self.policy.guarantee=>(2,t.owner,t.birth,t.floor),
+            (None,Some(t)) if self.policy.limit==self.capacity && t.floor<=self.policy.guarantee=>
+                (match t.role{crate::EncryptedRole::Unclassified=>2,crate::EncryptedRole::Retention=>3},t.owner,t.birth,t.floor),
             _=>return Err(CommitError::Corrupt),
         };
         if kind!=0 && (owner==[0;32] || owner==pin.device || birth<=METADATA_BIRTH || birth>pin.generation){
@@ -135,12 +142,13 @@ impl Descriptor{
         bytes[40..72].copy_from_slice(&owner);put(&mut bytes,72,birth);put(&mut bytes,80,floor);
         Ok(bytes)
     }
-    fn decode(bytes:&[u8],pin:&PrimaryPin)->Result<Self,CommitError>{
+    fn decode(bytes:&[u8],pin:&PrimaryPin,roles:bool)->Result<Self,CommitError>{
         let owner=bytes[40..72].try_into().unwrap();let birth=n(bytes,72);let floor=n(bytes,80);
         let (registry,encrypted)=match n(bytes,32){
             0=>(None,None),
             1=>(Some(crate::RegistryTag{owner,birth}),None),
-            2=>(None,Some(crate::EncryptedTag{owner,birth,floor})),
+            2=>(None,Some(crate::EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified})),
+            3 if roles=>(None,Some(crate::EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Retention})),
             _=>return Err(CommitError::Corrupt),
         };
         let d=Self{id:n(bytes,0),capacity:n(bytes,8),policy:crate::Policy{limit:n(bytes,16),guarantee:n(bytes,24)},
@@ -248,19 +256,23 @@ fn reconstruct(store:&mut impl PageStore,pin:PrimaryPin)->Result<Allocator,Commi
     for _ in 0..pin.volumes.div_ceil(PER_PAGE as u64).max(1){
         if address>=pin.blocks || !seen.insert(address){return Err(CommitError::Corrupt);}
         let mut page=[0;BLOCK_SIZE];store.read_fresh(address,&mut page)?;
-        if store.sha256(&page)!=digest || !page.starts_with(POLICY_MAGIC){return Err(CommitError::Corrupt);}
+        if store.sha256(&page)!=digest{return Err(CommitError::Corrupt);}
+        let roles=policy_format(&page)?;
         let count=remaining.min(PER_PAGE as u64) as usize;
         if n(&page,48)!=count as u64 ||
             page[POLICY_HEADER+count*RECORD_BYTES..].iter().any(|&b|b!=0){
             return Err(CommitError::Corrupt);
         }
         descriptors.try_reserve(count).map_err(|_|ImageError::TooLarge)?;
+        let mut has_role=false;
         for raw in page[POLICY_HEADER..POLICY_HEADER+count*RECORD_BYTES].chunks_exact(RECORD_BYTES){
-            let d=Descriptor::decode(raw,&pin)?;
+            let d=Descriptor::decode(raw,&pin,roles)?;
+            has_role|=d.encrypted.is_some_and(|t|t.role==crate::EncryptedRole::Retention);
             if d.id<=previous{return Err(CommitError::Corrupt);}previous=d.id;
             candidate.create_volume(d.id,d.capacity).map_err(CommitError::Allocation)?;
             descriptors.push(d);
         }
+        if roles!=has_role{return Err(CommitError::Corrupt);}
         remaining-=count as u64;address=n(&page,8);digest=page[16..48].try_into().unwrap();
         if remaining==0{
             if address!=0 || digest!=[0;32]{return Err(CommitError::Corrupt);}
@@ -323,6 +335,9 @@ fn generate_migration(store:&mut impl PageStore,mut pin:PrimaryPin,payload:&Allo
 }
 fn plan(authority:&impl LocationAuthority,old_pin:LocationPin,old:&Allocator)->Result<MigrationPlan,CommitError>{
     check_bank(old,old_pin)?;
+    if old.volumes.values().any(|v|v.encrypted.is_some_and(|t|t.role!=crate::EncryptedRole::Unclassified)){
+        return Err(CommitError::Corrupt);
+    }
     let mut candidate=clone_map(old)?;
     candidate.remove_registry(old_pin.bank_volume).map_err(CommitError::Allocation)?;
     let (_,tree_pages)=extent_index::dense_layout(&candidate)?;

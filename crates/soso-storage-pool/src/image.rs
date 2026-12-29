@@ -69,6 +69,10 @@ pub fn encode(a: &Allocator, generation: u64) -> Result<Vec<u8>, ImageError> {
 /// Bound canonical metadata by the actual slot budget and the u32
 /// fields of the existing format, not a fixed volume or extent count.
 pub fn encoded_len(a:&Allocator,capacity:usize)->Result<usize,ImageError>{
+    // Never silently erase a primary-only retention role in SOSPIMG1.
+    if a.volumes.values().any(|v|v.encrypted.is_some_and(|t|t.role!=crate::EncryptedRole::Unclassified)){
+        return Err(ImageError::Unsupported);
+    }
     let volumes=a.volumes.len();
     u32::try_from(volumes).map_err(|_|ImageError::TooLarge)?;
     let volume_bytes=VOLUME+if a.volumes.values().any(|v|v.encrypted.is_some()){ENCRYPTED_FIELDS}else if a.volumes.values().any(|v|v.registry.is_some()){REGISTRY_FIELDS}else{0};
@@ -263,7 +267,7 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             match kind{
                 0 if owner==[0;32] && birth==0 && floor==0=>(None,None),
                 1 if owner!=[0;32] && birth!=0 && birth<=generation && floor==0=>(Some(RegistryTag{owner,birth}),None),
-                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth,floor})),
+                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified})),
                 _=>return Err(ImageError::Invalid),
             }
         }else if version==REGISTRY_VERSION{
@@ -367,7 +371,7 @@ fn legacy_encode(a:&Allocator,generation:u64,capacity:usize)->Result<Vec<u8>,Ima
             if profile==2{
                 a.create_volume(4,20).unwrap();
                 a.set_policy(4,Policy{limit:20,guarantee:2}).unwrap();
-                a.mark_encrypted(4,EncryptedTag{owner:[8;32],birth:3,floor:2}).unwrap();
+                a.mark_encrypted(4,EncryptedTag{owner:[8;32],birth:3,floor:2,role:crate::EncryptedRole::Unclassified}).unwrap();
             }
             let generation=4;
             let old=legacy_encode(&a,generation,usize::MAX).unwrap();

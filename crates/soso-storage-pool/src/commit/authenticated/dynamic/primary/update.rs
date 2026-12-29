@@ -129,7 +129,8 @@ fn policies<D:BlockDevice,A:PrimaryAuthority>(store:&mut Overlay<'_,D,A>,
         .map_err(|_|ImageError::TooLarge)?;
     for _ in 0..count{
         let mut page=[0;BLOCK_SIZE];store.read_fresh(address,&mut page)?;
-        if store.sha256(&page)!=digest || !page.starts_with(POLICY_MAGIC){return Err(CommitError::Corrupt);}
+        if store.sha256(&page)!=digest{return Err(CommitError::Corrupt);}
+        policy_format(&page)?;
         previous.push((address,digest));
         address=n(&page,8);digest=page[16..48].try_into().unwrap();
     }
@@ -144,6 +145,9 @@ fn policies<D:BlockDevice,A:PrimaryAuthority>(store:&mut Overlay<'_,D,A>,
         for j in (0..len).rev(){
             let (&id,v)=records.next().ok_or(CommitError::Corrupt)?;
             let at=POLICY_HEADER+j*RECORD_BYTES;
+            if v.encrypted.is_some_and(|t|t.role==crate::EncryptedRole::Retention){
+                page[..8].copy_from_slice(ROLE_POLICY_MAGIC);
+            }
             page[at..at+RECORD_BYTES].copy_from_slice(&Descriptor::from_volume(id,v).encode(next)?);
         }
         hash=store.sha256(&page);

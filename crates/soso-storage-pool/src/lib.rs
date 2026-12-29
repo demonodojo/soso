@@ -62,7 +62,12 @@ pub struct RegistryTag {
 
 /// Separate classification for mutable root-authenticated volumes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64, pub floor:u64 }
+pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64, pub floor:u64, pub role:EncryptedRole }
+/// Old authenticated encodings only represent Unclassified. A retention
+/// role is assigned at creation by the primary profile, never inferred
+/// from an owner hash or retroactively granted by a legacy decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncryptedRole { Unclassified, Retention }
 
 /// Portable in-memory metadata image, not an on-disk encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]

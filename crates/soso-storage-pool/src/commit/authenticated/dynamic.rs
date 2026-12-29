@@ -853,7 +853,7 @@ impl<D:BlockDevice,A:LocationAuthority> Dynamic<D,A>{
         let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
-        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified}).map_err(CommitError::Allocation)?;
         self.apply_inner(pin,a,&[],None)?;
         Ok(EncryptedAllocation{pool:pin.map.binding,owner,birth,volume:id,blocks,floor,guarantee})
     }
@@ -1093,7 +1093,7 @@ mod headroom_tests {
         a.create_volume(3,32).unwrap();
         a.set_policy(3,crate::Policy{limit:32,guarantee:12}).unwrap();
         a.allocate(3,9,3,1).unwrap();
-        a.mark_encrypted(3,crate::EncryptedTag{owner:[7;32],birth:3,floor:2}).unwrap();
+        a.mark_encrypted(3,crate::EncryptedTag{owner:[7;32],birth:3,floor:2,role:crate::EncryptedRole::Unclassified}).unwrap();
         let copy=clone_map(&a).unwrap();
         assert_eq!(copy.snapshot(),a.snapshot());
         assert_eq!(copy.free,a.free);

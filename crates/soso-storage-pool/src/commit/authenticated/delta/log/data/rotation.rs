@@ -350,7 +350,7 @@ impl<B:BlockDevice,D:BlockDevice,A:MapAuthority,S:BankAuthority> Rotating<B,D,A,
         let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
-        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified}).map_err(CommitError::Allocation)?;
         self.apply_inner(pin,a,&[])?;
         Ok(EncryptedAllocation{pool:pin.binding,owner,birth,volume:id,blocks,floor,guarantee})
     }

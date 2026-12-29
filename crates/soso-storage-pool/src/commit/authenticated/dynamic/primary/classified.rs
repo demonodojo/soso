@@ -8,6 +8,16 @@ use block_dev::BlockError;
 impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
     pub fn create_encrypted(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)
         ->Result<EncryptedAllocation,CommitError>{
+        self.create_role(owner,blocks,guarantee,floor,crate::EncryptedRole::Unclassified)
+    }
+    /// Explicit new retention incarnation. Existing allocations can
+    /// never be reclassified by this operation.
+    pub fn create_retained(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64)
+        ->Result<EncryptedAllocation,CommitError>{
+        self.create_role(owner,blocks,guarantee,floor,crate::EncryptedRole::Retention)
+    }
+    fn create_role(&mut self,owner:[u8;32],blocks:u64,guarantee:u64,floor:u64,role:crate::EncryptedRole)
+        ->Result<EncryptedAllocation,CommitError>{
         let pin=self.pin()?;
         if owner==[0;32] || owner==pin.device{return Err(CommitError::InvalidDataWrite);}
         let birth=pin.generation.checked_add(1).ok_or(CommitError::GenerationOverflow)?;
@@ -15,7 +25,7 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         let id=free_id(&a)?;
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
-        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor,role}).map_err(CommitError::Allocation)?;
         self.publish_inner(pin,a,&[],None,None)?;
         Ok(EncryptedAllocation{pool:pin.pool,owner,birth,volume:id,blocks,floor,guarantee})
     }
@@ -27,6 +37,10 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         let tag=v.encrypted.ok_or(CommitError::Corrupt)?;
         Ok(EncryptedAllocation{pool:pin.pool,owner,birth:tag.birth,volume:id,blocks:v.capacity,
             floor:tag.floor,guarantee:v.policy.guarantee})
+    }
+    pub fn encrypted_role(&self,loc:EncryptedAllocation)->Result<crate::EncryptedRole,CommitError>{
+        if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
+        self.active.volumes.get(&loc.volume).and_then(|v|v.encrypted).map(|t|t.role).ok_or(CommitError::Corrupt)
     }
     pub fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<PrimaryEncryptedDevice<'_,D,A>,CommitError>{
         if self.encrypted_allocation(loc.owner)?!=loc{return Err(CommitError::Conflict);}
