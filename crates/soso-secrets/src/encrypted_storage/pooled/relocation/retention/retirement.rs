@@ -6,7 +6,8 @@
 //! consumer needs this copy and approve an exact terminal decision.
 //! PairVerified, absence of an EFI file, or age alone are not grants.
 use super::*;
-use soso_storage_pool::commit::authenticated::{MapPin,PIN_BYTES as MAP_PIN_BYTES};
+use soso_storage_pool::commit::authenticated::{MapPin,PIN_BYTES as MAP_PIN_BYTES,
+    classified::PoolSelector,dynamic::primary::{PrimaryPin,PRIMARY_PIN_BYTES}};
 
 const GRANT_MAGIC:&[u8;8]=b"SOSOTG01";
 const GRANT_BYTES:usize=208;
@@ -77,13 +78,13 @@ impl RetiredRoot{
 /// before any future mutation, rather than replaying this value.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ReclaimCandidate{
-    retired:RetiredRoot,active:EncryptedAllocation,map:MapPin,
+    retired:RetiredRoot,active:EncryptedAllocation,map:PoolSelector,
     retention_binding:[u8;32],location_binding:[u8;32],
 }
 impl ReclaimCandidate{
     pub fn retained(&self)->EncryptedAllocation{self.retired.retained.allocation}
     pub fn active(&self)->EncryptedAllocation{self.active}
-    pub fn map(&self)->MapPin{self.map}
+    pub fn map(&self)->PoolSelector{self.map}
     pub fn retired(&self)->RetiredRoot{self.retired}
     /// Pure preview for independent authorization of an exact intent.
     /// No map mutation, deletion right or NV initialization.
@@ -93,9 +94,14 @@ impl ReclaimCandidate{
     }
 }
 
+// SOSORI01 remains byte-for-byte compatible with canonical MapPin.
+// SOSORI02 selects a full SOSPXP01 pin. Neither decoder guesses a
+// digest format from length, nor changes a persisted intent in place.
 const INTENT_MAGIC:&[u8;8]=b"SOSORI01";
-const INTENT_PREFIX:usize=208+MAP_PIN_BYTES;
-const INTENT_BYTES:usize=INTENT_PREFIX+RETIRED_BYTES;
+const PRIMARY_INTENT_MAGIC:&[u8;8]=b"SOSORI02";
+const INTENT_FIXED:usize=208;
+const INTENT_PREFIX:usize=INTENT_FIXED+MAP_PIN_BYTES;
+const PRIMARY_INTENT_PREFIX:usize=INTENT_FIXED+PRIMARY_PIN_BYTES;
 
 /// Durable precondition for reclamation, NOT a completed receipt.
 /// Revision 1 selects the exact predecessor map, active allocation,
@@ -111,8 +117,8 @@ impl ReclaimIntent{
         let c=self.candidate;
         config.check_allocation(c.active)?;
         let retained=c.retained();
-        if c.map.binding!=config.pool || c.map.generation<c.active.birth ||
-            c.map.generation<retained.birth || c.active.owner==retained.owner ||
+        if c.map.binding()!=config.pool || c.map.generation()<c.active.birth ||
+            c.map.generation()<retained.birth || c.active.owner==retained.owner ||
             c.active.volume==retained.volume{
             return Err(Error::Authentication);
         }
@@ -122,31 +128,47 @@ impl ReclaimIntent{
             if identities.contains(binding) || authorities[..i].contains(binding){return Err(Error::Authentication);}
         }
         let tombstone=c.retired.checkpoint(config,c.retired.retained.anchor.transaction,c.retention_binding)?;
-        let mut p=Vec::new();p.try_reserve_exact(INTENT_BYTES).map_err(|_|Error::InvalidContext)?;
-        p.extend_from_slice(INTENT_MAGIC);
+        let (magic,prefix)=match c.map{
+            PoolSelector::Canonical(_)=>(INTENT_MAGIC,INTENT_PREFIX),
+            PoolSelector::Primary(_)=>(PRIMARY_INTENT_MAGIC,PRIMARY_INTENT_PREFIX),
+        };
+        let len=prefix.checked_add(RETIRED_BYTES).ok_or(Error::InvalidContext)?;
+        if len>nv_checkpoint::MAX_PAYLOAD{return Err(Error::InvalidContext);}
+        let mut p=Vec::new();p.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+        p.extend_from_slice(magic);
         for field in [self.binding,c.retention_binding,c.location_binding,c.active.pool,c.active.owner]{
             p.extend_from_slice(&field);
         }
         for field in [c.active.birth,c.active.volume,c.active.blocks,c.active.floor,c.active.guarantee]{
             p.extend_from_slice(&field.to_le_bytes());
         }
-        p.extend_from_slice(&c.map.encode().map_err(|_|Error::Authentication)?);
+        match c.map{
+            PoolSelector::Canonical(pin)=>p.extend_from_slice(&pin.encode().map_err(|_|Error::Authentication)?),
+            PoolSelector::Primary(pin)=>p.extend_from_slice(&pin.encode().map_err(|_|Error::Authentication)?),
+        }
         p.extend_from_slice(&tombstone.payload);
-        if p.len()!=INTENT_BYTES{return Err(Error::Authentication);}
+        if p.len()!=len{return Err(Error::Authentication);}
         Ok(Checkpoint{revision:1,payload:p})
     }
     fn decode(config:Config,transaction:[u8;32],binding:[u8;32],c:&Checkpoint)->Result<Self,Error>{
         let p=&c.payload;
-        if c.revision!=1 || p.len()!=INTENT_BYTES || !p.starts_with(INTENT_MAGIC) ||
-            p[8..40]!=binding{return Err(Error::Authentication);}
+        if c.revision!=1{return Err(Error::Authentication);}
+        let (prefix,map)=if p.starts_with(INTENT_MAGIC) && p.len()==INTENT_PREFIX+RETIRED_BYTES{
+            (INTENT_PREFIX,PoolSelector::Canonical(MapPin::decode(&p[INTENT_FIXED..INTENT_PREFIX])
+                .map_err(|_|Error::Authentication)?))
+        }else if p.starts_with(PRIMARY_INTENT_MAGIC) && p.len()==PRIMARY_INTENT_PREFIX+RETIRED_BYTES{
+            (PRIMARY_INTENT_PREFIX,PoolSelector::Primary(PrimaryPin::decode(&p[INTENT_FIXED..PRIMARY_INTENT_PREFIX])
+                .map_err(|_|Error::Authentication)?))
+        }else{return Err(Error::Authentication);};
+        if p[8..40]!=binding{return Err(Error::Authentication);}
         let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
         let retention_binding=p[40..72].try_into().unwrap();
         let retired=RetiredRoot::decode(config,transaction,retention_binding,
-            &Checkpoint{revision:2,payload:p[INTENT_PREFIX..].to_vec()})?;
+            &Checkpoint{revision:2,payload:p[prefix..].to_vec()})?;
         let candidate=ReclaimCandidate{retired,retention_binding,location_binding:p[72..104].try_into().unwrap(),
             active:EncryptedAllocation{pool:p[104..136].try_into().unwrap(),owner:p[136..168].try_into().unwrap(),
                 birth:field(168),volume:field(176),blocks:field(184),floor:field(192),guarantee:field(200)},
-            map:MapPin::decode(&p[208..INTENT_PREFIX]).map_err(|_|Error::Authentication)?};
+            map};
         let intent=Self{candidate,binding};
         if intent.checkpoint(config)?!=*c{return Err(Error::Authentication);}Ok(intent)
     }
@@ -228,8 +250,8 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let active=selection.allocation.ok_or(Error::Authentication)?;
             self.config.check_allocation(active)?;
             let retained=retired.retained.allocation;
-            let map=pool.pin().map_err(|_|Error::Authentication)?;
-            if map.binding!=self.config.pool || digest(&location.payload)!=retired.retained.anchor.location ||
+            let map=pool.selector().map_err(|_|Error::Authentication)?;
+            if map.binding()!=self.config.pool || digest(&location.payload)!=retired.retained.anchor.location ||
                 active.volume==retained.volume || active.owner==retained.owner ||
                 pool.encrypted_allocation(active.owner).map_err(|_|Error::Authentication)?!=active ||
                 pool.encrypted_allocation(retained.owner).map_err(|_|Error::Authentication)?!=retained{
@@ -243,7 +265,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             }
             self.verify_copy(pool,key,retired.retained)?;
             if self.retired(grant)?!=retired || reloc.selected()?.0!=location ||
-                authority.current()?!=retired.live || pool.pin().map_err(|_|Error::Authentication)?!=map{
+                authority.current()?!=retired.live || pool.selector().map_err(|_|Error::Authentication)?!=map{
                 return Err(Error::Authentication);
             }
             Ok(ReclaimCandidate{retired,active,map,retention_binding:self.journal.binding(),

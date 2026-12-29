@@ -606,7 +606,7 @@ mod tests{
                 }
                 let retired=retention.retired(&mut grant).unwrap();
                 assert_eq!(retired.retained,retained);assert_eq!(retired.live,current);
-                let before_candidate=pool.pin().unwrap();
+                let before_candidate=pool.selector().unwrap();
                 let candidate=retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap();
                 assert_eq!(candidate.retired(),retired);
                 assert_eq!(candidate.retained(),retained.allocation);
@@ -614,7 +614,7 @@ mod tests{
                 assert_ne!(candidate.active().volume,candidate.retained().volume);
                 assert_ne!(candidate.active().owner,candidate.retained().owner);
                 assert_eq!(pool.encrypted_allocation(candidate.active().owner).unwrap(),candidate.active());
-                assert_eq!(pool.pin().unwrap(),before_candidate);
+                assert_eq!(pool.selector().unwrap(),before_candidate);
                 assert_eq!(retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap(),candidate);
                 assert!(candidate.reclamation_commitment(config,[17;32]).is_err());
                 assert!(candidate.reclamation_commitment(config,[26;32]).is_err());
@@ -625,7 +625,7 @@ mod tests{
                 let recorded=retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
                     INITIAL,intent_authorized);
                 assert_eq!(recorded.is_ok(),cut==0);
-                assert_eq!(pool.pin().unwrap(),before_candidate);
+                assert_eq!(pool.selector().unwrap(),before_candidate);
             }
             assert_eq!(intent_nv.value==INITIAL,cut==1);
             intent_nv.fail=0;
