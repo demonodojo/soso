@@ -214,6 +214,7 @@ ls -lh target/usb-live/
 ```bash
 lsblk   # identificar el stick, p. ej. /dev/sde — NO /dev/nvme0n1
 sudo dd if=target/usb-live/soso-live.img of=/dev/sdX bs=4M status=progress conv=fsync
+sudo sgdisk -e /dev/sdX   # sin esto el kernel v12 no monta la raíz (V12_GPT_GEOMETRY_REJECTED)
 ```
 
 ### Placa — arranque

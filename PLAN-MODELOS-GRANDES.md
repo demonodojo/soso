@@ -527,7 +527,7 @@ Ver guía completa: [`docs/L5c-on-box.md`](docs/L5c-on-box.md).
 | Paso | Acción |
 |------|--------|
 | Host | `cargo xtask package-usb-live` → `target/usb-live/soso-live.img` |
-| Host | `sudo dd if=soso-live.img of=/dev/sdX …` (solo el pendrive; ver `FLASH-LIVE.txt`) |
+| Host | `sudo dd if=soso-live.img of=/dev/sdX …` y `sudo sgdisk -e /dev/sdX` (solo el pendrive; ver `FLASH-LIVE.txt`) |
 | Placa | UEFI boot once desde USB — **no toca el NVMe con Linux** |
 | Placa | Log: `live: GPT`, `fs: sosofs live`, `fs: sosomfs live`, DHCP, SSH |
 | Placa | `soso-llm run …`; apagar y arrancar Linux habitual → intacto |
