@@ -10,6 +10,7 @@
 //! El TLB shootdown se agrupa por lote para no saturar el IPI en cada página.
 
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::task::addrspace::{AddrSpace, WeakAddrSpace};
 use spin::Mutex;
 use x86_64::structures::paging::FrameDeallocator;
@@ -58,6 +59,20 @@ struct RetiredFrame {
 }
 static RETIRED:Mutex<VecDeque<RetiredFrame>>=Mutex::new(VecDeque::new());
 
+// Physical 4 KiB units, not number of queue entries. Count the batch
+// staging slots too, and never subtract a permanently quarantined frame.
+static RETIRED_FRAMES:AtomicUsize=AtomicUsize::new(0);
+static QUARANTINED_FRAMES:AtomicUsize=AtomicUsize::new(0);
+
+fn frame_units(huge:bool)->usize{if huge{512}else{1}}
+
+/// Diagnostic counters. The first includes queued, staged and permanently
+/// quarantined frames. Independent loads are not an atomic joint snapshot.
+/// Neither counter grants allocation capacity or substitutes for a TLB ack.
+pub(crate) fn retirement_counts()->(usize,usize){
+    (RETIRED_FRAMES.load(Ordering::Acquire),QUARANTINED_FRAMES.load(Ordering::Acquire))
+}
+
 // Disposable pressure fixture: observe the exact victim's return to the
 // allocator, after the retirement ticket has completed on every target CPU.
 #[cfg(feature = "v12-test-model-pressure")]
@@ -84,12 +99,18 @@ fn retire_frames(frames: impl Iterator<Item=DetachedFrame>, count: usize) {
             for (frame, huge) in frames {
                 queue.push_back(RetiredFrame { frame, huge, ticket });
             }
+            return;
         }
-        // On allocation failure intentionally leak rather than recycle.
+    }
+    // A missing ticket or queue capacity deliberately quarantines these
+    // frames forever. The physical allocator never gets them back.
+    for (_,huge) in frames{
+        QUARANTINED_FRAMES.fetch_add(frame_units(huge),Ordering::Release);
     }
 }
 
 pub(crate) fn retire_frame(frame:x86_64::structures::paging::PhysFrame,huge:bool){
+    RETIRED_FRAMES.fetch_add(frame_units(huge),Ordering::Release);
     retire_frames(core::iter::once((frame, huge)), 1);
 }
 
@@ -107,6 +128,7 @@ impl RetirementBatch {
     }
 
     pub(crate) fn push(&mut self, frame: x86_64::structures::paging::PhysFrame, huge: bool) {
+        RETIRED_FRAMES.fetch_add(frame_units(huge),Ordering::Release);
         self.entries[self.count] = Some((frame, huge));
         self.count += 1;
         if self.count == self.entries.len() { self.flush(); }
@@ -142,10 +164,18 @@ pub(crate) fn drain_retired(){
             queue.push_back(entry);
             continue;
         }
+        let units=frame_units(entry.huge);
+        if !alloc.reserve_retired_return(units){
+            // Even an acknowledged frame is still owned by this queue
+            // until the allocator can actually accept the whole return.
+            queue.push_back(entry);
+            continue;
+        }
         unsafe{
             if entry.huge{alloc.deallocate_2m(entry.frame);}
             else{alloc.deallocate_frame(entry.frame);}
         }
+        RETIRED_FRAMES.fetch_sub(units,Ordering::Release);
         #[cfg(feature = "v12-test-model-pressure")]
         if !entry.huge && PRESSURE_WATCH.compare_exchange(
             entry.frame.start_address().as_u64(), 0,
