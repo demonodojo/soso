@@ -412,6 +412,47 @@ mod tests{
         fn binding(&self)->[u8;32]{[21;32]}
     }
     #[test]
+    fn coordinated_retirement_requires_exact_terminal_pair_and_distinct_authorities(){
+        let config=Config{source:[1;32],pool:[2;32],request:GenesisRequest{
+            device:[3;16],binding:[4;32],key_epoch:1,layout:Layout::Pairs,physical_blocks:64},
+            guarantee:64,floor:0};
+        let old=RootPin{device:[3;16],binding:[4;32],key_epoch:1,generation:7,digest:[5;32]};
+        let next=RootPin{generation:8,digest:[6;32],..old};
+        let intent=Progress::initial(Intent{transaction:[8;32],kernel:[9;32],receipt:[10;32],
+            authorization:[12;32],predecessor:old});
+        let published=intent.observe(Recovery::RestoreKernel{root:next}).unwrap();
+        let measured=published.observe(Recovery::FinishJournal{root:next}).unwrap();
+        let pair=measured.observe(Recovery::OldPairVerified{root:next}).unwrap();
+        let commit=|p,c,r,l,g,e|retirement_decision(config,p,c,r,l,g,e);
+        let c=[21;32];let r=[22;32];let l=[23;32];let g=[24;32];let e=[25;32];
+        for p in [intent,published,measured]{
+            assert!(commit(p,c,r,l,g,e).is_err());
+        }
+        let decision=commit(pair,c,r,l,g,e).unwrap();
+        assert_ne!(decision,[0;32]);
+        assert!(commit(pair,c,r,l,g,[0;32]).is_err());
+        assert_ne!(decision,commit(pair,c,r,l,g,[26;32]).unwrap());
+        for other in [c,r,l,[10;32],config.source,config.pool,config.request.binding,
+            config.binding().unwrap(),[0;32]]{
+            assert!(commit(pair,c,r,l,other,e).is_err());
+        }
+        assert_ne!(decision,commit(pair,[27;32],r,l,g,e).unwrap());
+        assert_ne!(decision,commit(pair,c,[27;32],l,g,e).unwrap());
+        assert_ne!(decision,commit(pair,c,r,[27;32],g,e).unwrap());
+        assert_ne!(decision,commit(pair,c,r,l,[27;32],e).unwrap());
+        // Even equal generation and different digest, or another valid
+        // monotonic journal history, cannot reuse the same grant.
+        let foreign=RootPin{digest:[11;32],..next};
+        let changed=intent.observe(Recovery::OldPairVerified{root:foreign}).unwrap();
+        assert_ne!(decision,commit(changed,c,r,l,g,e).unwrap());
+        let jumped=intent.observe(Recovery::OldPairVerified{root:next}).unwrap();
+        assert_ne!(decision,commit(jumped,c,r,l,g,e).unwrap());
+        let different=Progress::initial(Intent{kernel:[28;32],..intent.intent})
+            .observe(Recovery::OldPairVerified{root:next}).unwrap();
+        assert_ne!(decision,commit(different,c,r,l,g,e).unwrap());
+    }
+
+    #[test]
     fn coordinator_nv_cut_preserves_intent_or_exact_published_successor(){
         let config=Config{source:[1;32],pool:[2;32],request:GenesisRequest{
             device:[3;16],binding:[4;32],key_epoch:1,layout:Layout::Pairs,physical_blocks:64},
