@@ -1076,6 +1076,36 @@ impl Drop for PoolNamespaceLease{
 }
 
 
+// Re-read Identify under the controller mutex immediately before
+// admission. The boot-time fingerprint alone cannot detect namespace
+// reconfiguration while the controller remains online. Reuse its
+// synchronous 4 KiB DMA bounce page; no second raw device lease.
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn revalidate_offline_identity(ctrl:&mut NvmeCtrl)->Result<(),soso_secrets::Error>{
+    use soso_secrets::Error;
+    use soso_update_core::txn::nvme_atomic::{AtomicEvidence,namespace_fingerprint};
+    let result=(||{
+        if ctrl.rebote_virt.is_null(){return Err(Error::Authentication);}
+        let phys=ctrl.rebote_phys;
+        admin_identify_ctrl(ctrl,phys).map_err(|_|Error::Authentication)?;
+        // Synchronous completion + coherent x86 DMA, same buffer as
+        // normal I/O. Copy before the next admin command reuses it.
+        let controller=unsafe{core::ptr::read_volatile(ctrl.rebote_virt as *const [u8;4096])};
+        admin_identify_ns(ctrl,phys).map_err(|_|Error::Authentication)?;
+        let namespace=unsafe{core::ptr::read_volatile(ctrl.rebote_virt as *const [u8;4096])};
+        let identity=namespace_fingerprint(&controller,&namespace,ctrl.nsid)
+            .ok_or(Error::Authentication)?;
+        let evidence=AtomicEvidence::from_identify(&controller,&namespace)
+            .ok_or(Error::Authentication)?;
+        if Some(identity)!=ctrl.pool_identity || Some(evidence)!=ctrl.pool_evidence{
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    })();
+    if result.is_err(){ctrl.averiado=true;}
+    result
+}
+
 // No automatic profile discovery. The offline provisioner must quiesce
 // all filesystem/firmware consumers (including pre-existing cached
 // handles), independently authenticate the physical namespace and TPM,
@@ -1106,6 +1136,7 @@ fn acquire_offline_primary(slot:usize,profile:&soso_secrets::encrypted_storage::
     if !valid(pool) || profile.authorities.iter().any(|p|!valid((p.slot_start,2))){
         return Err(Error::Authentication);
     }
+    revalidate_offline_identity(&mut ctrl)?;
     // The same mutex protects every ordinary I/O path and OTA admission.
     ctrl.pool_exclusive=true;
     Ok((PoolNamespaceLease{slot},per_page))
