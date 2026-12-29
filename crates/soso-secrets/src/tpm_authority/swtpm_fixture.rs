@@ -142,6 +142,120 @@ impl block_dev::BlockDevice for Image{
     }
 }
 
+// Shared disposable catalog genesis. The complete custody fixture
+// calls this with recovered credentials, never a raw imported key.
+fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount::Profile,
+    disk:&mut Image,clients:&mut [Client<Channel<'_,Socket>>;7],key:&crate::block::DataKey){
+    use crate::{block::{RootPin,RootCommitment,journal::RootAuthority},
+        encrypted_storage::{self,Storage,Geometry,GenesisRequest,GenesisAuthority,
+            pooled::{primary_mount::DOMAINS,relocation::{Relocation,retention::Retention}}}};
+    use block_dev::MemBlockDevice;
+    use soso_storage_pool::{Allocator,device::lease::DeviceLease,
+        commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
+    use sosofs::layout::InodePermissions;
+    let config=profile.config;let request=config.request;let device=profile.device;
+    let start=profile.geometry.data_start();let blocks=profile.geometry.data_blocks();
+    let pages=profile.geometry.device_blocks();
+    let slots=Geometry::with_layout(request.physical_blocks,request.layout).unwrap().slots();
+    let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+    // Only the raw scratch genesis in this fixture uses a zero floor.
+    // The returned pooled mount obtains its floor from the authenticated
+    // physical allocation and delegates root CAS to the real TPM.
+    struct ScratchRoot<A>(A);
+    impl<A:RootAuthority> RootAuthority for ScratchRoot<A>{
+        fn current(&mut self)->Result<RootPin,Error>{self.0.current()}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            self.0.compare_exchange(old,next)
+        }
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+    }
+    impl<A:GenesisAuthority> GenesisAuthority for ScratchRoot<A>{
+        fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{self.0.authorize_empty(r)}
+        fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+        fn initialize(&mut self,r:GenesisRequest,p:RootPin)->Result<(),Error>{self.0.initialize(r,p)}
+    }
+    {
+        {
+            let mut lease=DeviceLease::new(disk,pages).unwrap();
+            let (mut region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
+                (8,2),(10,2),(12,2)]).unwrap();
+            let [mut rs,mut ls,mut ts,_,_,_]=regions.try_into().ok().unwrap();
+            let [map_nv,root_nv,location_nv,retention_nv,_,_,_]=clients;
+            let mut map_slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(map_nv,&mut map_slots,DOMAINS[0],
+                profile.authorities[0].definition.binding().unwrap()).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,config.pool,start,blocks).unwrap();
+            let allocator=Allocator::new(start,blocks).unwrap();
+            let first=dynamic::initial_pin(&auth,device,config.pool,&allocator).unwrap();
+            auth.initialize_on_device(&mut region,profile.authorities[0].initial,
+                digest(&first.encode().unwrap()),first,&allocator).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,config.pool,pages,start,blocks).unwrap();
+            let mut root_slots=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
+            let j=nv_checkpoint::Journal::new(root_nv,&mut root_slots,DOMAINS[1],
+                profile.authorities[1].definition.binding().unwrap()).unwrap();
+            let mut root=ScratchRoot(crate::nv_root::Authority::new(j,
+                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap());
+            let mut raw=MemBlockDevice::new(request.physical_blocks);
+            encrypted_storage::provision_empty_catalog(&mut raw,&mut root,key,request,slots,permissions).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut raw,&mut root).unwrap();
+                s.create_catalog_file(&mut root,key,1,"persistent",permissions,1,b"before restart",slots,0).unwrap();
+            }
+            let pin=root.current().unwrap();
+            let mut location_slots=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(location_nv,&mut location_slots,DOMAINS[2],
+                profile.authorities[2].definition.binding().unwrap()).unwrap();
+            let mut relocation=Relocation::new(j,config).unwrap();
+            let prepared=Relocation::<Client<Channel<'_,Socket>>,
+                nv_checkpoint::BlockSlots<'_,soso_storage_pool::device::lease::Region<'_,'_,Image>>>
+                ::prepare_raw(config,pin).unwrap();
+            relocation.initialize_raw(profile.authorities[2].initial,prepared,pin).unwrap();
+            relocation.migrate_batched(&mut pool,&mut raw,config.source,&mut root,key,8*BLOCK_SIZE).unwrap();
+            let mut retention_slots=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
+            let j=nv_checkpoint::Journal::new(retention_nv,&mut retention_slots,DOMAINS[3],
+                profile.authorities[3].definition.binding().unwrap()).unwrap();
+            let mut retention=Retention::new(j,config,profile.transaction).unwrap();
+            let anchor=relocation.ota_anchor(&mut pool,&mut root,key,profile.transaction,pin).unwrap();
+            retention.capture(&mut relocation,&mut pool,&mut root,key,profile.authorities[3].initial,
+                anchor,anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            let next=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&next.encode().unwrap())).unwrap();
+        }
+        // Complete the independently journaled legacy-role migration
+        // before any guarded writer is allowed. All slots share the
+        // same namespace lease and use actual swtpm-selected journals.
+        {
+            let mut lease=DeviceLease::new(disk,pages).unwrap();
+            let (region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
+                (8,2),(10,2),(12,2)]).unwrap();
+            let [mut rs,mut ls,mut ts,_,_,mut js]=regions.try_into().ok().unwrap();
+            let [map_nv,root_nv,location_nv,retention_nv,_,_,role_nv]=clients;
+            macro_rules! journal{
+                ($nv:ident,$slots:ident,$i:expr)=>{
+                    nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                        profile.authorities[$i].definition.binding().unwrap()).unwrap()
+                }
+            }
+            let mut ms=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+            let mut rs=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
+            let mut ls=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
+            let mut ts=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
+            let mut js=nv_checkpoint::BlockSlots::new(&mut js).unwrap();
+            let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),device,config.pool,start,blocks).unwrap();
+            let mut pool=Primary::open_leased(region,map,device,config.pool,pages,start,blocks).unwrap();
+            let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap();
+            let mut relocation=Relocation::new(journal!(location_nv,ls,2),config).unwrap();
+            let mut retention=Retention::new(journal!(retention_nv,ts,3),config,profile.transaction).unwrap();
+            let mut role=journal!(role_nv,js,6);
+            let plan=retention.preview_legacy_role(&mut relocation,&mut pool,&mut root,key,role.binding()).unwrap();
+            retention.record_legacy_role(&mut relocation,&mut pool,&mut root,key,&mut role,
+                profile.authorities[6].initial,plan.commitment(config).unwrap()).unwrap();
+            assert_eq!(retention.finish_legacy_role(&mut relocation,&mut pool,&mut root,key,&mut role).unwrap(),plan);
+        }
+    }
+}
+
 #[test]
 #[ignore="requires isolated swtpm restart fixture; use scripts/test-swtpm-pool.sh"]
 fn swtpm_primary_guarded_catalog_survives_restart(){
@@ -181,103 +295,7 @@ fn swtpm_primary_guarded_catalog_survives_restart(){
         Client::new(channel,def,Zeroizing::new(bytes32(&dir,&std::format!("auth-p{i}")))).unwrap()
     });
     let mut disk=Image::open(&dir.join("primary.img"),PAGES,create);
-    let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
-    // Only the raw scratch genesis in this fixture uses a zero floor.
-    // The returned pooled mount obtains its floor from the authenticated
-    // physical allocation and delegates root CAS to the real TPM.
-    struct ScratchRoot<A>(A);
-    impl<A:RootAuthority> RootAuthority for ScratchRoot<A>{
-        fn current(&mut self)->Result<RootPin,Error>{self.0.current()}
-        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
-            self.0.compare_exchange(old,next)
-        }
-        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
-    }
-    impl<A:GenesisAuthority> GenesisAuthority for ScratchRoot<A>{
-        fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{self.0.authorize_empty(r)}
-        fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
-        fn initialize(&mut self,r:GenesisRequest,p:RootPin)->Result<(),Error>{self.0.initialize(r,p)}
-    }
-    if create{
-        {
-            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
-            let (mut region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
-                (8,2),(10,2),(12,2)]).unwrap();
-            let [mut rs,mut ls,mut ts,_,_,_]=regions.try_into().ok().unwrap();
-            let [map_nv,root_nv,location_nv,retention_nv,_,_,_]=&mut clients;
-            let mut map_slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
-            let j=nv_checkpoint::Journal::new(map_nv,&mut map_slots,DOMAINS[0],
-                profile.authorities[0].definition.binding().unwrap()).unwrap();
-            let mut auth=crate::nv_dynamic::Authority::new(j,device,config.pool,START,BLOCKS).unwrap();
-            let allocator=Allocator::new(START,BLOCKS).unwrap();
-            let first=dynamic::initial_pin(&auth,device,config.pool,&allocator).unwrap();
-            auth.initialize_on_device(&mut region,profile.authorities[0].initial,
-                digest(&first.encode().unwrap()),first,&allocator).unwrap();
-            let mut pool=Dynamic::open_leased(region,auth,device,config.pool,PAGES,START,BLOCKS).unwrap();
-            let mut root_slots=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
-            let j=nv_checkpoint::Journal::new(root_nv,&mut root_slots,DOMAINS[1],
-                profile.authorities[1].definition.binding().unwrap()).unwrap();
-            let mut root=ScratchRoot(crate::nv_root::Authority::new(j,
-                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap());
-            let mut raw=MemBlockDevice::new(request.physical_blocks);
-            encrypted_storage::provision_empty_catalog(&mut raw,&mut root,&key,request,64,permissions).unwrap();
-            {
-                let mut s=Storage::attach_current(&mut raw,&mut root).unwrap();
-                s.create_catalog_file(&mut root,&key,1,"persistent",permissions,1,b"before restart",64,0).unwrap();
-            }
-            let pin=root.current().unwrap();
-            let mut location_slots=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
-            let j=nv_checkpoint::Journal::new(location_nv,&mut location_slots,DOMAINS[2],
-                profile.authorities[2].definition.binding().unwrap()).unwrap();
-            let mut relocation=Relocation::new(j,config).unwrap();
-            let prepared=Relocation::<Client<Channel<'_,Socket>>,
-                nv_checkpoint::BlockSlots<'_,soso_storage_pool::device::lease::Region<'_,'_,Image>>>
-                ::prepare_raw(config,pin).unwrap();
-            relocation.initialize_raw(profile.authorities[2].initial,prepared,pin).unwrap();
-            relocation.migrate_batched(&mut pool,&mut raw,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
-            let mut retention_slots=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
-            let j=nv_checkpoint::Journal::new(retention_nv,&mut retention_slots,DOMAINS[3],
-                profile.authorities[3].definition.binding().unwrap()).unwrap();
-            let mut retention=Retention::new(j,config,profile.transaction).unwrap();
-            let anchor=relocation.ota_anchor(&mut pool,&mut root,&key,profile.transaction,pin).unwrap();
-            retention.capture(&mut relocation,&mut pool,&mut root,&key,profile.authorities[3].initial,
-                anchor,anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
-            let next=pool.preview_primary_migration().unwrap();
-            pool.migrate_primary(digest(&next.encode().unwrap())).unwrap();
-        }
-        // Complete the independently journaled legacy-role migration
-        // before any guarded writer is allowed. All slots share the
-        // same namespace lease and use actual swtpm-selected journals.
-        {
-            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
-            let (region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
-                (8,2),(10,2),(12,2)]).unwrap();
-            let [mut rs,mut ls,mut ts,_,_,mut js]=regions.try_into().ok().unwrap();
-            let [map_nv,root_nv,location_nv,retention_nv,_,_,role_nv]=&mut clients;
-            macro_rules! journal{
-                ($nv:ident,$slots:ident,$i:expr)=>{
-                    nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
-                        profile.authorities[$i].definition.binding().unwrap()).unwrap()
-                }
-            }
-            let mut ms=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
-            let mut rs=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
-            let mut ls=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
-            let mut ts=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
-            let mut js=nv_checkpoint::BlockSlots::new(&mut js).unwrap();
-            let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),device,config.pool,START,BLOCKS).unwrap();
-            let mut pool=Primary::open_leased(region,map,device,config.pool,PAGES,START,BLOCKS).unwrap();
-            let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
-                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap();
-            let mut relocation=Relocation::new(journal!(location_nv,ls,2),config).unwrap();
-            let mut retention=Retention::new(journal!(retention_nv,ts,3),config,profile.transaction).unwrap();
-            let mut role=journal!(role_nv,js,6);
-            let plan=retention.preview_legacy_role(&mut relocation,&mut pool,&mut root,&key,role.binding()).unwrap();
-            retention.record_legacy_role(&mut relocation,&mut pool,&mut root,&key,&mut role,
-                profile.authorities[6].initial,plan.commitment(config).unwrap()).unwrap();
-            assert_eq!(retention.finish_legacy_role(&mut relocation,&mut pool,&mut root,&key,&mut role).unwrap(),plan);
-        }
-    }
+    if create{seed_primary_catalog(&profile,&mut disk,&mut clients,&key);}
     struct Mounted{create:bool}
     impl Consumer for Mounted{
         type Output=RootPin;
