@@ -140,13 +140,13 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
 
 
 #[cfg(test)]
-mod tests{
+pub(super) mod tests{
     use super::*;
     use soso_update_core::txn::{bootrec::{BootRecord,NATIVE_BOOTREC_SIZE,NATIVE_SLOT_SIZE},
         journal::{Accion,Entrada,Progreso},metadata::{NativeMetadata,FileMetadata}};
     use alloc::collections::BTreeMap;
 
-    fn fixture()->(Vec<u8>,A2Journal,Vec<u8>,Vec<u8>){
+    pub(super) fn fixture()->(Vec<u8>,A2Journal,Vec<u8>,Vec<u8>){
         let id=TxnId::from_manifest(b"A2 manifest");
         let mut j=A2Journal::nuevo(id,"1.1.0","1.0.0");
         j.estado=TxnState::Revirtiendo;j.seq=8;
@@ -178,7 +178,7 @@ mod tests{
         (boot,j,raw,inventory)
     }
 
-    fn bind(boot:&[u8],j:&A2Journal,pair:&[u8],inventory:&[u8],esp:[u8;32],kernel:&[u8])
+    pub(super) fn bind(boot:&[u8],j:&A2Journal,pair:&[u8],inventory:&[u8],esp:[u8;32],kernel:&[u8])
         ->Result<Binding,Error>{
         let journal=j.format();
         let mut copies=[None,None];copies[(j.seq%2) as usize]=Some(journal.as_slice());

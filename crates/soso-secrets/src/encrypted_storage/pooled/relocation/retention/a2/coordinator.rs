@@ -396,7 +396,12 @@ mod tests{
     use super::*;
     use block_dev::MemBlockDevice;
     use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
-    struct Nv{value:[u8;32],cut:u8}
+    struct Nv{value:[u8;32],cut:u8,domain:Domain,binding:[u8;32]}
+    impl Nv{
+        fn new(domain:Domain,binding:[u8;32],initial:[u8;32])->Self{
+            Self{value:initial,cut:0,domain,binding}
+        }
+    }
     impl WireNvDigest for Nv{
         fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
         fn extend_once(&mut self,old:[u8;32],commitment:[u8;32])->Result<[u8;32],sosofs::FsError>{
@@ -408,8 +413,8 @@ mod tests{
         }
     }
     impl NvDigest for Nv{
-        fn domain(&self)->Domain{Domain::OtaCoordinator}
-        fn binding(&self)->[u8;32]{[21;32]}
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
     fn coordinated_retirement_requires_exact_terminal_pair_and_distinct_authorities(){
@@ -453,6 +458,195 @@ mod tests{
     }
 
     #[test]
+    fn coordinated_primary_reclaim_recovers_after_receipt_nv_cut(){
+        use crate::encrypted_storage::{self,GenesisAuthority};
+        use soso_storage_pool::{Allocator,device::lease::DeviceLease,
+            commit::authenticated::{classified::{RegistryPool,EncryptedPool,PoolSelector},
+                dynamic::{self,Dynamic,primary::Primary}}};
+        use sosofs::layout::InodePermissions;
+        use soso_update_core::txn::journal::Progreso;
+        use super::super::tests::{fixture,bind};
+        const INITIAL:[u8;32]=[7;32];
+        const START:u64=2;const BLOCKS:u64=512;const PAGES:u64=514;
+        const POOL:[u8;32]=[2;32];
+        const DEVICE:[u8;32]=[32;32];
+        const MAP:[u8;32]=[31;32];
+
+        struct Root{request:GenesisRequest,pin:Option<RootPin>}
+        impl RootAuthority for Root{
+            fn current(&mut self)->Result<RootPin,Error>{self.pin.ok_or(Error::Authentication)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=Some(old) || old.generation.checked_add(1)!=Some(next.generation){
+                    return Err(Error::Authentication);
+                }
+                self.pin=Some(next);Ok(())
+            }
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        }
+        impl GenesisAuthority for Root{
+            fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{
+                if r!=self.request || self.pin.is_some(){return Err(Error::Authentication);}Ok(())
+            }
+            fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+            fn initialize(&mut self,r:GenesisRequest,p:RootPin)->Result<(),Error>{
+                self.authorize_empty(r)?;self.pin=Some(p);Ok(())
+            }
+        }
+        fn installed(offset:u64,out:&mut [u8])->Result<(),Error>{
+            let at=usize::try_from(offset).map_err(|_|Error::Authentication)?;
+            let end=at.checked_add(out.len()).ok_or(Error::Authentication)?;
+            out.copy_from_slice(b"old kernel".get(at..end).ok_or(Error::Authentication)?);Ok(())
+        }
+        macro_rules! open{
+            ($nv:ident,$disk:ident,$slots:ident,$journal:ident,$domain:ident,$id:expr)=>{
+                let mut $slots=nv_checkpoint::BlockSlots::new(&mut $disk).unwrap();
+                let mut $journal=nv_checkpoint::Journal::new(&mut $nv,&mut $slots,Domain::$domain,[$id;32]).unwrap();
+            }
+        }
+        for cut in [0,1,2]{
+            let mut disk=MemBlockDevice::new(PAGES);
+            let mut map=Nv::new(Domain::DynamicPool,MAP,INITIAL);
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut ms=extra.into_iter().next().unwrap();
+                let mut slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+                let a=Allocator::new(START,BLOCKS).unwrap();
+                let first=dynamic::initial_pin(&auth,DEVICE,POOL,&a).unwrap();
+                auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&a).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+                let preview=pool.preview_primary_migration().unwrap();
+                pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+            }
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut ms=extra.into_iter().next().unwrap();
+            let mut slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+
+            let request=GenesisRequest{device:[3;16],binding:[4;32],key_epoch:1,
+                layout:Layout::Pairs,physical_blocks:64};
+            let config=Config{source:[1;32],pool:POOL,request,guarantee:64,floor:0};
+            let key=DataKey::generate(request.device,request.binding,1).unwrap();
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let mut root=Root{request,pin:None};
+            let mut raw=MemBlockDevice::new(64);
+            encrypted_storage::provision_empty_catalog(&mut raw,&mut root,&key,request,64,permissions).unwrap();
+            let inode={
+                let mut storage=Storage::attach_current(&mut raw,&mut root).unwrap();
+                storage.create_catalog_file(&mut root,&key,1,"original",permissions,1,b"old root",64,0).unwrap().0
+            };
+            let old=root.current().unwrap();
+            let (boot,mut a2,mut pair,inventory)=fixture();
+            let binding=bind(&boot,&a2,&pair,&inventory,[8;32],b"old kernel").unwrap();
+            let transaction=binding.id.0;
+            let mut location_nv=Nv::new(Domain::VolumeLocation,[21;32],INITIAL);
+            let mut retention_nv=Nv::new(Domain::OtaRetention,[22;32],INITIAL);
+            let mut receipt_nv=Nv::new(Domain::OtaRestore,[23;32],INITIAL);
+            let mut coordinator_nv=Nv::new(Domain::OtaCoordinator,[24;32],INITIAL);
+            let mut grant_nv=Nv::new(Domain::OtaRetire,[25;32],INITIAL);
+            let mut reclaim_nv=Nv::new(Domain::OtaReclaim,[26;32],INITIAL);
+            let mut ld=MemBlockDevice::new(2);let mut td=MemBlockDevice::new(2);
+            let mut rd=MemBlockDevice::new(2);let mut cd=MemBlockDevice::new(2);
+            let mut gd=MemBlockDevice::new(2);let mut qd=MemBlockDevice::new(2);
+            let exclusion=[27;32];
+            let (retained,expected,authorized,terminal,planned,live);
+            {
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                reloc.initialize_raw(INITIAL,Relocation::<Nv,nv_checkpoint::BlockSlots<'_,MemBlockDevice>>::prepare_raw(config,old).unwrap(),old).unwrap();
+                reloc.migrate_batched(&mut pool,&mut raw,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                let anchor=reloc.ota_anchor(&mut pool,&mut root,&key,transaction,old).unwrap();
+                retained=retention.capture(&mut reloc,&mut pool,&mut root,&key,INITIAL,
+                    anchor,anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+                expected={
+                    let (mut device,mut authority)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                    storage.replace_catalog_file(&mut authority,&key,inode,2,b"new root",64,0).unwrap()
+                };
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                open!(coordinator_nv,cd,cs,coordinator,OtaCoordinator,24);
+                authorized=binding.authorize(retained,config,expected,receipt.binding()).unwrap();
+                retention.begin_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,&mut receipt,INITIAL,
+                    &mut coordinator,INITIAL,expected,&binding,authorized).unwrap();
+                let restored=retention.restore_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,&mut coordinator,expected,&binding,authorized).unwrap();
+                live=restored.successor;
+                let next=kernel_pair::pick(&pair).unwrap().advance(Phase::Restored).unwrap();
+                let at=soso_update_core::record::ranura(next.seq,kernel_pair::SLOTS)*kernel_pair::SLOT_SIZE;
+                pair[at..at+kernel_pair::SLOT_SIZE].copy_from_slice(&next.format_slot().unwrap());
+                a2.estado=TxnState::Revertido;a2.seq+=1;a2.entradas[0].progreso=Progreso::Restaurado;
+                terminal=bind(&boot,&a2,&pair,&inventory,[8;32],b"old kernel").unwrap();
+                assert_eq!(retention.recover_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&terminal,authorized,installed).unwrap(),
+                    (Stage::PairVerified,Recovery::OldPairVerified{root:live}));
+                open!(grant_nv,gd,gs,grant,OtaRetire,25);
+                let approval=retention.preview_a2_retirement_grant(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&terminal,authorized,grant.binding(),exclusion,installed).unwrap();
+                grant.initialize(INITIAL,&approval).unwrap();
+                let retired=retention.retire_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,&mut grant,expected,&terminal,authorized,exclusion,installed).unwrap();
+                assert_eq!(retired.retained,retained);
+                assert_eq!(retention.recover_a2_retirement(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,&mut grant,expected,&terminal,authorized,exclusion,installed).unwrap(),retired);
+                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
+                let candidate=retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap();
+                let commit=candidate.reclamation_commitment(config,reclaim.binding()).unwrap();
+                retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut reclaim,INITIAL,commit).unwrap();
+                planned=retention.preview_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut reclaim).unwrap();
+                retention.record_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut reclaim,
+                    planned.commitment(config).unwrap()).unwrap();
+            }
+            reclaim_nv.cut=cut;
+            {
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                open!(coordinator_nv,cd,cs,coordinator,OtaCoordinator,24);
+                open!(grant_nv,gd,gs,grant,OtaRetire,25);
+                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
+                assert_eq!(retention.finish_a2_reclaim(&mut reloc,&mut pool,&mut root,&key,&mut receipt,
+                    &mut coordinator,&mut grant,&mut reclaim,expected,&terminal,authorized,exclusion,installed).is_ok(),cut==0);
+            }
+            assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(planned.successor()));
+            assert!(pool.encrypted_allocation(retained.allocation.owner).is_err());
+            assert_eq!(root.current().unwrap(),live);
+            reclaim_nv.cut=0;
+            {
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                open!(coordinator_nv,cd,cs,coordinator,OtaCoordinator,24);
+                open!(grant_nv,gd,gs,grant,OtaRetire,25);
+                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
+                assert_eq!(reclaim.current().unwrap().revision,if cut==1{2}else{3});
+                for _ in 0..2{
+                    assert_eq!(retention.finish_a2_reclaim(&mut reloc,&mut pool,&mut root,&key,&mut receipt,
+                        &mut coordinator,&mut grant,&mut reclaim,expected,&terminal,authorized,exclusion,installed).unwrap(),planned);
+                }
+                assert_eq!(reclaim.current().unwrap().revision,3);
+                let (mut dev,mut authority)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut dev,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=encrypted_storage::read_view::ReadView::open(&mut storage,&mut authority,&key,identity,1,64).unwrap();
+                let mut out=[0;8];assert_eq!(view.read("/original",0,&mut out).unwrap(),8);
+                assert_eq!(&out,b"old root");
+            }
+            assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(planned.successor()));
+        }
+    }
+
+    #[test]
     fn coordinator_nv_cut_preserves_intent_or_exact_published_successor(){
         let config=Config{source:[1;32],pool:[2;32],request:GenesisRequest{
             device:[3;16],binding:[4;32],key_epoch:1,layout:Layout::Pairs,physical_blocks:64},
@@ -471,7 +665,7 @@ mod tests{
         assert_eq!(pair.stage,Stage::PairVerified);
         assert!(pair.observe(Recovery::FinishJournal{root:next}).is_err());
         for cut in [0,1,2]{
-            let mut nv=Nv{value:initial,cut:0};let mut disk=MemBlockDevice::new(2);
+            let mut nv=Nv::new(Domain::OtaCoordinator,[21;32],initial);let mut disk=MemBlockDevice::new(2);
             let first=intent.checkpoint(config).unwrap();
             let second=published.checkpoint(config).unwrap();
             {
