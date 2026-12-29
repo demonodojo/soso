@@ -7381,6 +7381,9 @@ pub fn run_storage_pool_nvme() {
         dynamic[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-DYNAMIC-v1"));
         std::fs::write(&image, &dynamic).unwrap();
         launch("dynamic", "soso-pool-test-only", 33, &format!("POOL_NVME_DYNAMIC_OK sector={bytes}"));
+        let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-dynamic.log"))).unwrap();
+        assert!(serial.contains(&format!("POOL_NVME_AUX_INDEX_OK sector={bytes}")),
+            "missing authenticated auxiliary index publication/reopen marker");
         let after = std::fs::read(&image).unwrap();
         assert_eq!(&after[..PAGE], &dynamic[..PAGE]);
         assert_eq!(&after[POOL_END*PAGE..], &dynamic[POOL_END*PAGE..]);
