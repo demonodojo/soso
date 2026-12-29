@@ -6,6 +6,7 @@
 //! consumer needs this copy and approve an exact terminal decision.
 //! PairVerified, absence of an EFI file, or age alone are not grants.
 use super::*;
+use soso_storage_pool::commit::MapPin;
 
 const GRANT_MAGIC:&[u8;8]=b"SOSOTG01";
 const GRANT_BYTES:usize=208;
@@ -69,6 +70,23 @@ impl RetiredRoot{
     }
 }
 
+/// Read-only, authenticated identity evidence for a future reclamation
+/// transaction. Fields are private; this is deliberately not a generic
+/// deletion token, a persisted role tag, or proof of a completed free.
+/// Reacquire and reauthenticate all authorities under exclusive leases
+/// before any future mutation, rather than replaying this value.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReclaimCandidate{
+    retired:RetiredRoot,active:EncryptedAllocation,map:MapPin,
+    retention_binding:[u8;32],location_binding:[u8;32],
+}
+impl ReclaimCandidate{
+    pub fn retained(&self)->EncryptedAllocation{self.retired.retained.allocation}
+    pub fn active(&self)->EncryptedAllocation{self.active}
+    pub fn map(&self)->MapPin{self.map}
+    pub fn retired(&self)->RetiredRoot{self.retired}
+}
+
 impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
     fn check_grant<R:NvDigest,U:Slots>(&self,grant:&nv_checkpoint::Journal<'_,R,U>)->Result<(),Error>{
         if self.fenced || grant.domain()!=Domain::OtaRetire ||
@@ -102,6 +120,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let live=selection.allocation.ok_or(Error::Authentication)?;
             self.config.check_allocation(live)?;
             if live==retained.allocation || live.owner==retained.allocation.owner ||
+                live.volume==retained.allocation.volume ||
                 digest(&location.payload)!=retained.anchor.location{return Err(Error::Authentication);}
             {
                 let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
@@ -122,6 +141,48 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
                 return Err(Error::Authentication);
             }
             Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Resolve the distinct active and retained incarnations from their
+    /// respective selected authorities, never from a caller-selected
+    /// volume ID. The retirement owner is domain-separated and checked
+    /// by RetiredRoot::decode; the actual classified map must agree with
+    /// both complete allocations (owner, birth, volume, policy).
+    /// The current grant binds an exact live generation, not later ones.
+    /// No map, root, allocation or NV state is mutated.
+    pub fn inspect_reclamation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        grant:&mut nv_checkpoint::Journal<'_,R,U>)->Result<ReclaimCandidate,Error>{
+        let result=(||{
+            self.check_relocation(reloc)?;self.check_grant(grant)?;
+            if grant.binding()==reloc.journal.binding(){return Err(Error::Authentication);}
+            let retired=self.retired(grant)?;
+            if authority.current()?!=retired.live{return Err(Error::Authentication);}
+            let (location,selection)=reloc.selected()?;
+            let active=selection.allocation.ok_or(Error::Authentication)?;
+            self.config.check_allocation(active)?;
+            let retained=retired.retained.allocation;
+            let map=pool.pin().map_err(|_|Error::Authentication)?;
+            if map.binding!=self.config.pool || digest(&location.payload)!=retired.retained.anchor.location ||
+                active.volume==retained.volume || active.owner==retained.owner ||
+                pool.encrypted_allocation(active.owner).map_err(|_|Error::Authentication)?!=active ||
+                pool.encrypted_allocation(retained.owner).map_err(|_|Error::Authentication)?!=retained{
+                return Err(Error::Authentication);
+            }
+            {
+                let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+                let mut storage=Storage::attach_current(&mut device,&mut root)?;
+                let geometry=validate_floor(self.config.request,self.config.floor)?;
+                storage.verify_current(key,geometry.slots())?;
+            }
+            self.verify_copy(pool,key,retired.retained)?;
+            if self.retired(grant)?!=retired || reloc.selected()?.0!=location ||
+                authority.current()?!=retired.live || pool.pin().map_err(|_|Error::Authentication)?!=map{
+                return Err(Error::Authentication);
+            }
+            Ok(ReclaimCandidate{retired,active,map,retention_binding:self.journal.binding(),
+                location_binding:reloc.journal.binding()})
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
