@@ -539,6 +539,73 @@ mod tests{
                     &mut receipt,INITIAL,advanced,kernel,authorized).is_err());
                 assert_eq!(root.current().unwrap(),current);
             }
+
+            // Independently authorize retirement after all consumers
+            // have been excluded by the fixture's offline policy. The
+            // decision is deliberately separate from the restore receipt.
+            use crate::encrypted_storage::pooled::relocation::retention::retirement;
+            let decision=[25;32];
+            let mut grant_nv=Nv::new(Domain::OtaRetire,[26;32]);
+            let mut grant_disk=MemBlockDevice::new(2);
+            let approval=retirement::prepare_grant(config,retained,[17;32],current,decision).unwrap();
+            assert!(retirement::prepare_grant(config,retained,[17;32],pin,decision).is_err());
+            {
+                let mut slots=BlockSlots::new(&mut grant_disk).unwrap();
+                let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut slots,Domain::OtaRetire,[26;32]).unwrap();
+                grant.initialize(INITIAL,&approval).unwrap();
+            }
+            let before_retire=pool.snapshot().unwrap();
+            let nv_before=retain_nv.value;
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                assert!(retention.retire(&mut reloc,&mut pool,&mut root,&key,&mut grant,current,[27;32]).is_err());
+            }
+            assert_eq!(retain_nv.value,nv_before);
+            assert_eq!(pool.snapshot().unwrap(),before_retire);
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            retain_nv.fail=cut;
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                assert_eq!(retention.retire(&mut reloc,&mut pool,&mut root,&key,&mut grant,current,decision).is_ok(),cut==0);
+            }
+            retain_nv.fail=0;
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                if cut==1{
+                    assert_eq!(retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap(),retained);
+                    retention.retire(&mut reloc,&mut pool,&mut root,&key,&mut grant,current,decision).unwrap();
+                }
+                let retired=retention.retired(&mut grant).unwrap();
+                assert_eq!(retired.retained,retained);assert_eq!(retired.live,current);
+                assert!(retention.open(&mut reloc,&mut pool,&mut root,&key).is_err());
+            }
+            assert_eq!(pool.snapshot().unwrap(),before_retire);
+            assert_eq!(root.current().unwrap(),current);
+            // Old physical allocation is NOT released by the tombstone.
+            assert_eq!(pool.encrypted_allocation(retained.allocation.owner).unwrap(),retained.allocation);
             assert_eq!(source.data(),source_bytes.as_slice());
         }
 
