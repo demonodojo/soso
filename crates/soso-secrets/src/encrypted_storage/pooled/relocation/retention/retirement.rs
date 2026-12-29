@@ -578,7 +578,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         key:&DataKey,grant:&'p mut nv_checkpoint::Journal<'_,R,U>,grant_initial:[u8;32],
         reclaim:&'p mut nv_checkpoint::Journal<'_,Q,V>,reclaim_initial:[u8;32])
         ->Result<(P::Device<'p>,PooledAuthority<'p,A>),Error>{
-        let result=(||{
+        let prepared=(||{
             self.check_relocation(reloc)?;
             let external=[self.journal.binding(),reloc.journal.binding(),grant.binding(),reclaim.binding()];
             let reserved=[self.config.binding()?,self.config.pool,self.config.request.binding,
@@ -588,11 +588,21 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let before=self.reclaim_consumer_gate(grant,grant_initial,reclaim,reclaim_initial)?;
             let PoolSelector::Primary(map)=pool.selector().map_err(|_|Error::Authentication)?
                 else{return Err(Error::Authentication);};
-            if map.binding!=self.config.pool{return Err(Error::Authentication);}
+            if map.pool!=self.config.pool{return Err(Error::Authentication);}
             pool.verify_reclaim_context(map,&external).map_err(|_|Error::Authentication)?;
             let (location,_)=reloc.selected()?;
             let geometry=validate_floor(self.config.request,self.config.floor)?;
-            let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+            Ok((before,location,geometry))
+        })();
+        let (before,location,geometry)=match prepared{
+            Ok(v)=>v,Err(e)=>{self.fenced=true;reloc.fenced=true;return Err(e);}
+        };
+        // Borrow the caller-owned devices directly, not through an
+        // escaping closure capture. Any later error drops both handles.
+        let (mut device,mut root)=match reloc.attach_pooled(pool,authority){
+            Ok(v)=>v,Err(e)=>{self.fenced=true;reloc.fenced=true;return Err(e);}
+        };
+        let verified=(||{
             {
                 let mut storage=Storage::attach_current(&mut device,&mut root)?;
                 if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog{
@@ -602,8 +612,10 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             }
             if self.reclaim_consumer_gate(grant,grant_initial,reclaim,reclaim_initial)?!=before ||
                 reloc.selected()?.0!=location{return Err(Error::Authentication);}
-            Ok((device,root))
-        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+            Ok(())
+        })();
+        if let Err(e)=verified{self.fenced=true;reloc.fenced=true;return Err(e);}
+        Ok((device,root))
     }
 
     /// Read the selected tombstone after a fresh open and reauthenticate
