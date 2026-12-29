@@ -111,6 +111,7 @@ impl<'a,N:NvDigest,S:Slots> Provider<'a,N,S>{
     }
 }
 impl<N:NvDigest,S:Slots> RootProvider for Provider<'_,N,S>{
+    fn checkpoint_binding(&self)->Option<[u8;32]>{Some(self.config.provider_binding)}
     fn current(&mut self)->Result<Option<(Root,BootstrapPin)>,Error>{
         let result=self.selected().map(|selected|selected.map(|(_,root,pin)|(root,pin)));
         if result.is_err(){self.fenced=true;}

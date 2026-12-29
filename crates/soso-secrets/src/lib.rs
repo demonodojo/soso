@@ -500,6 +500,10 @@ pub mod custody {
         /// maintenance lease until the transaction ends. Ordinary files
         /// on the target disk cannot implement this contract.
         pub trait RootProvider {
+            /// Optional independently provisioned selector identity.
+            /// Generic offline providers without this evidence cannot
+            /// participate in the installed Primary provisioner.
+            fn checkpoint_binding(&self)->Option<[u8;32]>{None}
             fn current(&mut self) -> Result<Option<(Root, BootstrapPin)>, Error>;
             /// Commit atomically and durably. On error the result may be
             /// ambiguous; the next operation must recover, not retry.
@@ -574,6 +578,10 @@ pub mod custody {
                     return Err(Error::InvalidContext);
                 }
                 Ok(Self { provider, slots, device, provisioning, fenced: false })
+            }
+
+            pub fn checkpoint_binding(&self)->Option<[u8;32]>{
+                self.provider.checkpoint_binding()
             }
 
             fn check(&self, pin: BootstrapPin) -> Result<(),Error> {
