@@ -759,6 +759,22 @@ mod tests{
                     assert!(retention.open(&mut reloc,&mut pool,&mut root,&key).is_err());
                 }
                 assert_eq!(pool.snapshot().unwrap(),after);
+                // The durable receipt remains historical evidence even
+                // after an unrelated map commit. No deletion is retried.
+                pool.stage_registry([29;32],b"post-reclaim registry").unwrap();
+                let later=pool.selector().unwrap();
+                assert_ne!(later,PoolSelector::Primary(planned.successor()));
+                {
+                    let mut rs=BlockSlots::new(&mut rs).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut rs,Domain::OtaRetention,[17;32]).unwrap();
+                    let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                    let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                    let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                    let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                    let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                    assert_eq!(retention.completed_reclaim_receipt(&mut grant,&mut intent).unwrap(),planned);
+                }
+                assert_eq!(pool.selector().unwrap(),later);
             }else{
                 assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Unclassified);
                 // Old formats remain retained, never silently acquire
@@ -1114,6 +1130,10 @@ mod tests{
             pool.borrow_encrypted(live).unwrap().write_block(0,&[7;BLOCK_SIZE]).unwrap();
             pool.borrow_encrypted(retained).unwrap().write_block_batch(&[(0,&[8;BLOCK_SIZE]),(2,&[9;BLOCK_SIZE])]).unwrap();
             old=pool.pin().unwrap();before=pool.snapshot().unwrap();
+            assert!(pool.verify_reclaim_context(old,&[owner]).is_err());
+            assert!(pool.verify_reclaim_context(old,&[[75;32],[75;32]]).is_err());
+            assert!(pool.verify_reclaim_context(old,&[[0;32]]).is_err());
+            pool.verify_reclaim_context(old,&[[75;32],[76;32]]).unwrap();
             let a=Allocator::restore(START,BLOCKS,&before).unwrap();
             assert!(soso_storage_pool::image::encode(&a,old.generation).is_err());
             assert!(pool.preview_retention_reclaim(old,retained,live).is_err());
