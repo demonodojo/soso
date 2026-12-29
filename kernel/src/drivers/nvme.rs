@@ -1182,26 +1182,16 @@ impl block_dev::BlockDevice for OfflinePrimaryDisk<'_>{
 /// conservatively fences further namespace I/O until reset/recovery.
 #[cfg(feature = "storage-pool-nvme-offline")]
 fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
-    slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    lease:&PoolNamespaceLease,per_page:u64,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
     authorized:[u8;32],clients:&mut [soso_secrets::tpm_authority::Client<
         soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>;7],
     key:&soso_secrets::block::DataKey,consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
     use soso_secrets::Error;
-    // Profile and client identities must match the independent policy
-    // even before taking the controller lease. Actual observed identity
-    // is checked under its mutex by acquire_offline_primary.
-    profile.check(profile.device,authorized,clients)?;
-    let (lease,per_page)=acquire_offline_primary(slot,profile)?;
-    let result=(||{
-        let mut disk=OfflinePrimaryDisk{lease:&lease,profile,per_page};
-        let output=profile.with_mount(&mut disk,profile.device,authorized,clients,key,consumer)?;
-        lease.flush().map_err(|_|Error::Authentication)?;
-        Ok(output)
-    })();
-    if result.is_err(){
-        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
-    }
-    result
+    let mut disk=OfflinePrimaryDisk{lease,profile,per_page};
+    let output=profile.with_mount(&mut disk,profile.device,authorized,clients,key,consumer)?;
+    lease.flush().map_err(|_|Error::Authentication)?;
+    Ok(output)
 }
 
 /// The only kernel-facing offline mount entry. The signed, independently
@@ -1232,14 +1222,27 @@ pub(crate) fn with_provisioned_primary_mount<
     use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
         encrypted_storage::pooled::primary_mount::{Profile,Consumer,provision::{self,AuthorizedConsumer}}};
     type T=super::tpm::StorageTransport;
-    struct Mount<'a,C>{slot:usize,consumer:&'a mut C}
+    struct Mount<'a,C>{slot:usize,consumer:&'a mut C,lease:Option<PoolNamespaceLease>}
     impl<C:Consumer> AuthorizedConsumer<T> for Mount<'_,C>{
         type Output=C::Output;
         fn consume(&mut self,profile:&Profile,authorized:[u8;32],
             clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
-            with_offline_primary_mount(self.slot,profile,authorized,clients,key,self.consumer)
+            if self.lease.is_some(){return Err(Error::Authentication);}
+            profile.check(profile.device,authorized,clients)?;
+            let (lease,per_page)=acquire_offline_primary(self.slot,profile)?;
+            self.lease=Some(lease);
+            with_offline_primary_mount(self.lease.as_ref().ok_or(Error::Authentication)?,
+                per_page,profile,authorized,clients,key,self.consumer)
         }
     }
-    provision::with_authorized(profile,selector,custody,journal,signature,keys,trusted_keyring,
-        bundles,managers,transport,&mut Mount{slot,consumer})
+    // Keep the physical fence through the final policy re-read, not
+    // just through the catalog callback. If it is ambiguous after the
+    // mount has started, poison the namespace before dropping the lease.
+    let mut mount=Mount{slot,consumer,lease:None};
+    let result=provision::with_authorized(profile,selector,custody,journal,signature,keys,trusted_keyring,
+        bundles,managers,transport,&mut mount);
+    if result.is_err() && mount.lease.is_some(){
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
 }
