@@ -20,6 +20,8 @@ const RECOVER: &[u8] = b"SOSO-POOL-QEMU-RECOVER-v1";
 const VERIFY: &[u8] = b"SOSO-POOL-QEMU-VERIFY-v1";
 const DYNAMIC: &[u8] = b"SOSO-POOL-QEMU-DYNAMIC-v1";
 const END: &[u8] = b"SOSO-POOL-QEMU-END-v1";
+const GUARDED: &[u8] = b"SOSO-POOL-QEMU-GUARDED-v1";
+mod guarded;
 
 struct TestNvme<'a> {
     lease:&'a super::nvme::PoolNamespaceLease,
@@ -332,11 +334,13 @@ fn probe() -> Result<(), &'static str> {
     let seed = tagged(&first, SEED);
     let recover = tagged(&first, RECOVER);
     let dynamic=tagged(&first,DYNAMIC);
-    if !seed && !recover && !dynamic && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
+    let guarded=tagged(&first,GUARDED);
+    if !seed && !recover && !dynamic && !guarded && !tagged(&first, VERIFY) { return Err("missing phase guard"); }
     // The raw path must not race the exclusive fixture.
     if super::nvme::read_lba_slot(0,0,&mut first).is_ok() ||
         super::nvme::flush_slot(0).is_ok(){return Err("missing namespace fence");}
     if dynamic{return probe_dynamic(&lease,bytes);}
+    if guarded{return guarded::probe(&lease,bytes);}
     let legacy_generation = if recover { None } else { Some(verify_legacy_source(&lease,per_page)?) };
     let g = Geometry::from_native_sectors(per_page, (POOL_END - 1) * per_page,
         evidence.namespace_lbas, bytes).map_err(|_| "pool geometry")?;
