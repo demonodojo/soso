@@ -323,7 +323,7 @@ impl WeakAddrSpace {
 
 // x86_64's mapper requests only intermediate page-table frames through
 // this allocator. Count even tables left behind by a failed leaf install;
-// they remain linked and are freed only with the address space.
+// they remain charged until detached by pruning or address-space teardown.
 struct TableFrames<'a,A>{allocator:&'a mut A,pages:&'a AtomicU64}
 unsafe impl<A:FrameAllocator<Size4KiB>> FrameAllocator<Size4KiB> for TableFrames<'_,A>{
     fn allocate_frame(&mut self)->Option<PhysFrame>{
@@ -367,32 +367,43 @@ fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) -> u64 {
 }
 
 fn free_user_tree(pml4: PhysFrame) {
-    let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-    let l4 = table_mut(pml4);
-    for l4e in l4.iter().take(1).filter(|e| !e.is_unused()) {
-        let l3 = table_mut(PhysFrame::containing_address(l4e.addr()));
-        for l3e in l3.iter().filter(|e| !e.is_unused()) {
-            let l2 = table_mut(PhysFrame::containing_address(l3e.addr()));
-            for l2e in l2.iter().filter(|e| !e.is_unused()) {
-                if l2e.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    unsafe {
-                        fa.deallocate_2m(PhysFrame::containing_address(l2e.addr()));
-                    }
+    // The last Arc guarantees no CPU still executes this CR3. However,
+    // a completed context switch is not an allocator reuse permission:
+    // use the same SMP retirement barrier for every detached private
+    // table and payload, including the root. Shared kernel entries and
+    // shared payload already detached by the SHM path are not retired.
+    let mut batch=mm::reclaim::RetirementBatch::new();
+    let l4=table_mut(pml4);
+    for l4e in l4.iter_mut().take(1).filter(|e|!e.is_unused()){
+        let f3=PhysFrame::containing_address(l4e.addr());
+        let l3=table_mut(f3);
+        for l3e in l3.iter_mut().filter(|e|!e.is_unused()){
+            let f2=PhysFrame::containing_address(l3e.addr());
+            let l2=table_mut(f2);
+            for l2e in l2.iter_mut().filter(|e|!e.is_unused()){
+                let frame=PhysFrame::containing_address(l2e.addr());
+                if l2e.flags().contains(PageTableFlags::HUGE_PAGE){
+                    l2e.set_unused();
+                    batch.push(frame,true);
                     continue;
                 }
-                let l1 = table_mut(PhysFrame::containing_address(l2e.addr()));
-                for l1e in l1.iter().filter(|e| !e.is_unused()) {
-                    unsafe {
-                        fa.deallocate_frame(PhysFrame::containing_address(l1e.addr()));
-                    }
+                let l1=table_mut(frame);
+                for l1e in l1.iter_mut().filter(|e|!e.is_unused()){
+                    let leaf=PhysFrame::containing_address(l1e.addr());
+                    l1e.set_unused();
+                    batch.push(leaf,false);
                 }
-                unsafe { fa.deallocate_frame(PhysFrame::containing_address(l2e.addr())) };
+                l2e.set_unused();
+                batch.push(frame,false);
             }
-            unsafe { fa.deallocate_frame(PhysFrame::containing_address(l3e.addr())) };
+            l3e.set_unused();
+            batch.push(f2,false);
         }
-        unsafe { fa.deallocate_frame(PhysFrame::containing_address(l4e.addr())) };
+        l4e.set_unused();
+        batch.push(f3,false);
     }
-    unsafe { fa.deallocate_frame(pml4) };
+    // No access to this tree after the final retirement batch.
+    batch.push(pml4,false);
 }
 
 impl AddrSpace {
