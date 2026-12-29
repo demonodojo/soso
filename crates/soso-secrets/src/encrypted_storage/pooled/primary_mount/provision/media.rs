@@ -176,7 +176,7 @@ fn bundle_at<'a,'b>(bundles:&'a [SignedEnvelope<'b>;8],bootstrap:&'a SignedEnvel
 impl GenesisPlan{
     fn check(&self,media:&Media,profile:&Profile,placement:[u8;32],
         secrets:&[BootstrapSecrets;9],bundles:&[SignedEnvelope<'_>;8],
-        bootstrap:&SignedEnvelope<'_>)->Result<(),Error>{
+        bootstrap:&SignedEnvelope<'_>)->Result<Vec<Zeroizing<[u8;32]>>,Error>{
         if self.authorized!=genesis_commitment(placement,self.policy_initial)?{
             return Err(Error::Authentication);
         }
@@ -209,7 +209,7 @@ impl GenesisPlan{
                 return Err(Error::Authentication);
             }
         }
-        Ok(())
+        Ok(recovered)
     }
 }
 
@@ -264,8 +264,21 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     genesis:Option<GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
     media.check(profile,observed,authorized,keys,trusted_keyring,bundles,bootstrap,signature)?;
     distinct_secrets(&secrets)?;
-    if let Some(plan)=&genesis{plan.check(media,profile,authorized,&secrets,bundles,bootstrap)?;}
+    let recovered=genesis.as_ref().map(|plan|
+        plan.check(media,profile,authorized,&secrets,bundles,bootstrap)).transpose()?;
     let transport=TransportSet::new(transport,media.definitions(profile)?)?;
+    let policy_observed=if let Some(recovered)=recovered{
+        for (i,p) in profile.authorities.iter().enumerate(){
+            // The mount indices may already select a catalog. Prove
+            // credentials against them; never reset or advance them.
+            if transport.probe_genesis(&p.definition,&recovered[i])?==[0;32]{
+                return Err(Error::Authentication);
+            }
+        }
+        let value=transport.probe_genesis(&media.selector,&recovered[8])?;
+        if value==[0;32]{return Err(Error::Authentication);}
+        Some(value)
+    }else{None};
     let mut lease=DeviceLease::new(device,media.blocks).map_err(|_|Error::Authentication)?;
     let mut regions=lease.split_local(&media.ranges()).map_err(|_|Error::Authentication)?;
     let (policy_region,others)=regions.split_at_mut(1);
@@ -309,6 +322,14 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         for i in 0..9{
             selected[i]=managers[i].genesis_selected(&plan.custodians[i],
                 bundle_at(bundles,bootstrap,i))?;
+        }
+        let policy_observed=policy_observed.ok_or(Error::Authentication)?;
+        // Before writing even the bootstrap root, reject impossible
+        // partial states. A selected policy requires all nine providers;
+        // the bootstrap is always the first provider selected.
+        if (policy_observed!=plan.policy_initial && selected.iter().any(|&v|!v)) ||
+            (!selected[8] && selected[..8].iter().any(|&v|v)){
+            return Err(Error::Authentication);
         }
         let mut records=plan.custodians.map(Some);
         managers[8].resume_genesis(records[8].take().ok_or(Error::Authentication)?,bootstrap)?;

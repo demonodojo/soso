@@ -100,6 +100,22 @@ impl<T:Transport> TransportSet<T>{
         let entry=definitions.iter_mut().find(|d|d.as_ref()==Some(definition)).ok_or(Error::Authentication)?;
         Ok((Channel{set:self},entry.take().ok_or(Error::Authentication)?))
     }
+    /// Internal read-only preflight for explicit, independently signed
+    /// genesis. No raw-auth client escapes, no index is claimed or
+    /// extended. The definition must still be unused in this exclusive
+    /// transport set. The caller has already authenticated the envelope.
+    pub(crate) fn probe_genesis(&self,definition:&Definition,auth:&[u8;32])
+        ->Result<[u8;32],Error>{
+        if self.fenced.get() || definition.domain==Domain::Custody{
+            return Err(Error::Authentication);
+        }
+        let definitions=self.definitions.try_borrow().map_err(|_|Error::Authentication)?;
+        if !definitions.iter().any(|d|d.as_ref()==Some(definition)){
+            return Err(Error::Authentication);
+        }
+        let mut client=Client::new(Channel{set:self},definition.clone(),Zeroizing::new(*auth))?;
+        client.read_authenticated().map_err(|_|Error::Authentication)
+    }
     pub fn independent_custodian(&self,definition:&Definition,auth:Zeroizing<[u8;32]>)
         ->Result<Client<Channel<'_,T>>,Error>{
         let (channel,definition)=self.take(definition)?;
