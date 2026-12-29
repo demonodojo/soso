@@ -312,6 +312,29 @@ pub(in crate::commit::authenticated) fn verify_reachable(
     if count!=root.count{return Err(CommitError::Corrupt);}Ok((count,seen))
 }
 
+/// Walk only reachable RAM-staged pages. An immutable selected page
+/// cannot reference a newly staged address. The caller must guarantee
+/// that staging addresses are disjoint from ALL selected physical pages.
+pub(in crate::commit::authenticated) fn staged_reachable(
+    root:Option<PageRef>,staged:&[(u64,Block)],hash:impl Fn(&Block)->[u8;32])
+    ->Result<alloc::collections::BTreeSet<u64>,CommitError>{
+    let mut seen=alloc::collections::BTreeSet::new();
+    let mut todo=Vec::new();
+    if let Some(root)=root{todo.try_reserve(1).map_err(|_|ImageError::TooLarge)?;todo.push(root);}
+    while let Some(r)=todo.pop(){
+        let Ok(i)=staged.binary_search_by_key(&r.address,|p|p.0) else{continue;};
+        let page=&staged[i].1;
+        if !seen.insert(r.address) || hash(page)!=r.digest{return Err(CommitError::Corrupt);}
+        let node=Node::decode(page)?;
+        if node.summary()?!=(r.level,r.count,r.first,r.last){return Err(CommitError::Corrupt);}
+        if let Node::Branch{children,..}=node{
+            todo.try_reserve(children.len()).map_err(|_|ImageError::TooLarge)?;
+            todo.extend(children);
+        }
+    }
+    Ok(seen)
+}
+
 /// Exact number of immutable pages required by the dense constructor.
 /// Reserve both the policy and extent trees before starting migration.
 pub(in crate::commit::authenticated) fn dense_layout(a:&Allocator)->Result<(usize,u64),CommitError>{
@@ -329,7 +352,7 @@ pub(in crate::commit::authenticated) fn dense_layout(a:&Allocator)->Result<(usiz
 }
 
 // No temporary snapshot or extent array of the complete allocator.
-fn allocator_entries(a:&Allocator)->impl Iterator<Item=Entry>+'_{
+pub(in crate::commit::authenticated) fn allocator_entries(a:&Allocator)->impl Iterator<Item=Entry>+'_{
     a.volumes.iter().flat_map(|(&volume,v)|v.extents.values().map(move |e|
         Entry{key:Key{volume,logical:e.logical},physical:e.physical,blocks:e.blocks}))
 }
