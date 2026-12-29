@@ -1081,6 +1081,106 @@ mod tests{
     }
 
     #[test]
+    fn primary_index_retention_role_and_reclaim_map_cuts(){
+        use soso_storage_pool::{EncryptedRole,device::lease::DeviceLease,
+            commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
+        const START:u64=2;const BLOCKS:u64=128;const PAGES:u64=130;
+        let device=[71;32];let owner=[72;32];
+        let mut disk=MemBlockDevice::new(PAGES);let mut map=Nv::new(Domain::DynamicPool,owner);
+        let (live,retained,old,successor,released,before);
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let a=Allocator::new(START,BLOCKS).unwrap();
+            let first=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&a).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            let preview=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+        }
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            live=pool.create_encrypted([73;32],32,8,0).unwrap();
+            retained=pool.create_retained([74;32],32,8,0).unwrap();
+            assert!(pool.create_retained(live.owner,32,8,0).is_err());
+            pool.borrow_encrypted(live).unwrap().write_block(0,&[7;BLOCK_SIZE]).unwrap();
+            pool.borrow_encrypted(retained).unwrap().write_block_batch(&[(0,&[8;BLOCK_SIZE]),(2,&[9;BLOCK_SIZE])]).unwrap();
+            old=pool.pin().unwrap();before=pool.snapshot().unwrap();
+            let a=Allocator::restore(START,BLOCKS,&before).unwrap();
+            assert!(soso_storage_pool::image::encode(&a,old.generation).is_err());
+            assert!(pool.preview_retention_reclaim(old,retained,live).is_err());
+            assert!(pool.preview_retention_reclaim(old,live,live).is_err());
+            let mut wrong=retained;wrong.birth+=1;
+            assert!(pool.preview_retention_reclaim(old,live,wrong).is_err());
+            (successor,released)=pool.preview_retention_reclaim(old,live,retained).unwrap();
+            assert_eq!(released,2);
+            assert!(pool.publish_retention_reclaim(old,live,retained,successor,released+1).is_err());
+            assert_eq!(pool.pin().unwrap(),old);assert_eq!(pool.snapshot().unwrap(),before);
+        }
+        let baseline=disk.data().to_vec();let old_nv=map.value;
+        for (physical_cut,nv_cut) in [(0usize,0u8),(1,0),(2,0),(3,0),(0,1),(0,2)]{
+            disk.data_mut().copy_from_slice(&baseline);map.value=old_nv;map.fail=nv_cut;
+            {
+                let mut dev=DynamicCut{disk:&mut disk,step:0,cut:physical_cut};
+                let mut lease=DeviceLease::new(&mut dev,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                assert_eq!(pool.encrypted_role(live).unwrap(),EncryptedRole::Unclassified);
+                assert_eq!(pool.encrypted_role(retained).unwrap(),EncryptedRole::Retention);
+                assert_eq!(pool.preview_retention_reclaim(old,live,retained).unwrap(),(successor,released));
+                let r=pool.publish_retention_reclaim(old,live,retained,successor,released);
+                assert_eq!(r.is_ok(),physical_cut==0 && nv_cut==0);
+            }
+            map.fail=0;
+            let committed=physical_cut==0 && nv_cut!=1;
+            // Reclaim must not overwrite any selected old physical block,
+            // even those whose ownership is removed by the new selector.
+            for v in &before.volumes{
+                for e in &v.extents{
+                    let a=e.physical as usize*BLOCK_SIZE;let b=(e.physical+e.blocks) as usize*BLOCK_SIZE;
+                    assert_eq!(&disk.data()[a..b],&baseline[a..b]);
+                }
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                assert_eq!(pool.pin().unwrap(),if committed{successor}else{old});pool.audit().unwrap();
+                let mut out=[0;BLOCK_SIZE];
+                pool.borrow_encrypted(live).unwrap().read_block(0,&mut out).unwrap();assert_eq!(out,[7;BLOCK_SIZE]);
+                if committed{
+                    assert!(pool.borrow_encrypted(retained).is_err());
+                    assert!(pool.preview_retention_reclaim(successor,live,retained).is_err());
+                    let snapshot=pool.snapshot().unwrap();
+                    assert!(!snapshot.volumes.iter().any(|v|v.id==retained.volume));
+                    let a=Allocator::restore(START,BLOCKS,&snapshot).unwrap();
+                    let b=Allocator::restore(START,BLOCKS,&before).unwrap();
+                    // This fixture has one policy and one extent page
+                    // before and after; physical free grows by payload.
+                    assert_eq!(a.free_blocks(),b.free_blocks()+released);
+                }else{
+                    assert_eq!(pool.snapshot().unwrap(),before);
+                    pool.borrow_encrypted(retained).unwrap().read_block(2,&mut out).unwrap();assert_eq!(out,[9;BLOCK_SIZE]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn primary_index_incremental_publication_and_power_cuts(){
         use soso_storage_pool::{device::lease::DeviceLease,commit::{CommitError,authenticated::dynamic::{
             self,Dynamic,primary::Primary
