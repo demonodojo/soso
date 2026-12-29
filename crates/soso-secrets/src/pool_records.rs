@@ -625,6 +625,15 @@ mod tests{
                 let recorded=retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
                     INITIAL,intent_authorized);
                 assert_eq!(recorded.is_ok(),cut==0);
+                if cut==0{
+                    use soso_storage_pool::commit::authenticated::classified::PoolSelector;
+                    let checkpoint=intent.current().unwrap();
+                    let magic=match before_candidate{
+                        PoolSelector::Canonical(_)=>b"SOSORI01",
+                        PoolSelector::Primary(_)=>b"SOSORI02",
+                    };
+                    assert!(checkpoint.payload.starts_with(magic));
+                }
                 assert_eq!(pool.selector().unwrap(),before_candidate);
             }
             assert_eq!(intent_nv.value==INITIAL,cut==1);
@@ -696,6 +705,53 @@ mod tests{
             let auth=crate::nv_dynamic::Authority::new(j,device,POOL,0,512).unwrap();
             let pool=Dynamic::open(Borrowed(&mut disk),auth,device,POOL,0,512).unwrap();
             exercise(pool,cut);
+        }
+        // Repeat the full independently anchored catalog, relocation,
+        // retention, restore, retirement and intent sequence on the
+        // new selected primary format, with an exclusive physical lease.
+        use soso_storage_pool::{device::lease::DeviceLease,
+            commit::authenticated::{classified::{RegistryPool,PoolSelector},dynamic::primary::Primary}};
+        for cut in [0,1,2]{
+            const START:u64=2;const BLOCKS:u64=512;const PAGES:u64=514;
+            let device=[22;32];let owner=[23;32];
+            let mut disk=MemBlockDevice::new(PAGES);
+            let mut map=Nv::new(Domain::DynamicPool,owner);
+            let a=Allocator::new(START,BLOCKS).unwrap();
+            let selected;
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let pin=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+                auth.initialize_on_device(&mut region,INITIAL,digest(&pin.encode().unwrap()),pin,&a).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                let preview=pool.preview_primary_migration().unwrap();
+                selected=pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(selected));
+                assert!(RegistryPool::pin(&pool).is_err());
+                exercise(pool,cut);
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                assert!(pool.pin().unwrap().generation>selected.generation);
+                assert_eq!(pool.pin().unwrap().migration,selected.migration);
+                pool.audit().unwrap();
+            }
         }
     }
 
