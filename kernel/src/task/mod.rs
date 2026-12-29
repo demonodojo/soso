@@ -2090,8 +2090,9 @@ fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
     // RECLAIM -> page tables -> allocator/retirement state.
     let free = crate::mm::FRAME_ALLOC.get().map(|a| a.lock().free_frames()).unwrap_or(0);
     let evict = crate::mm::reclaim::reclaimable_frames();
+    let (retired, quarantined) = crate::mm::reclaim::retirement_counts();
     crate::println!(
-        "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict})",
+        "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict} retired={retired} quarantined={quarantined})",
         is_write as u8
     );
 }
