@@ -18,7 +18,7 @@ stop() {
 cleanup() { stop; rm -rf -- "$dir"; }
 trap cleanup EXIT
 mkdir "$dir/state"
-for name in identity auth-a auth-b init-a init-b; do
+for name in identity auth-a auth-b init-a init-b pool-device data-key; do
     head -c 32 /dev/urandom > "$dir/$name"
 done
 start() {
@@ -36,6 +36,9 @@ start() {
     cat "$dir/swtpm.log" >&2
     exit 1
 }
+for i in {0..6}; do
+    for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-p$i"; done
+done
 start
 # Every command explicitly addresses the private emulator; never default
 # to a resource-manager device or discover hardware from the host.
@@ -47,10 +50,17 @@ for role in a b; do
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-$role" "$index"
 done
+for i in {0..6}; do
+    index=$(printf '0x%08x' "$((0x01501240+i))")
+    auth="hex:$(od -An -v -tx1 "$dir/auth-p$i" | tr -d ' \n')"
+    tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
+        -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
+    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-p$i" "$index"
+done
 export SOSO_SWTPM_FIXTURE_DIR="$dir"
 SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm \
-    swtpm_independent_nv_journals_survive_restart -- --ignored --test-threads=1
+    swtpm_ -- --ignored --test-threads=1
 stop
 start
 SOSO_SWTPM_FIXTURE_PHASE=recover cargo test --locked -p soso-secrets --features host-tpm \
-    swtpm_independent_nv_journals_survive_restart -- --ignored --test-threads=1
+    swtpm_ -- --ignored --test-threads=1

@@ -813,6 +813,18 @@ pub mod block {
             Ok(Self { device, binding, epoch, secret })
         }
 
+        // Only the isolated emulator test runner may use a raw random
+        // fixture key across two separate test processes. No production
+        // key import or custody bypass is exposed.
+        #[cfg(all(test,feature="host-tpm"))]
+        pub(crate) fn swtpm_fixture_key(device:[u8;16],binding:[u8;32],epoch:u64,
+            secret:Zeroizing<[u8;SECRET_BYTES]>)->Result<Self,Error>{
+            if device==[0;16] || binding==[0;32] || epoch==0 || secret[..]==[0;SECRET_BYTES]{
+                return Err(Error::InvalidContext);
+            }
+            Ok(Self{device,binding,epoch,secret})
+        }
+
         pub(crate) fn matches_root(&self,root:RootCommitment)->bool {
             self.device==root.device && self.binding==root.binding && self.epoch==root.key_epoch
         }

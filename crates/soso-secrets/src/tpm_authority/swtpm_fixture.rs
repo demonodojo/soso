@@ -109,3 +109,204 @@ fn swtpm_independent_nv_journals_survive_restart(){
     assert!(set.take(&a).is_err());
     assert!(set.take(&b).is_err());
 }
+
+/// File-backed disposable block namespace. All regions, including NV
+/// checkpoints, are in this same image; the TPM state is separate.
+struct Image{file:File,blocks:u64}
+impl Image{
+    fn open(path:&Path,blocks:u64,create:bool)->Self{
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        if create{options.create_new(true);}
+        let file=options.open(path).unwrap();
+        if create{file.set_len(blocks*BLOCK_SIZE as u64).unwrap();file.sync_all().unwrap();}
+        assert!(file.metadata().unwrap().is_file());
+        assert_eq!(file.metadata().unwrap().len(),blocks*BLOCK_SIZE as u64);
+        Self{file,blocks}
+    }
+}
+impl block_dev::BlockDevice for Image{
+    fn block_count(&self)->u64{self.blocks}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        if n>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+        self.file.seek(SeekFrom::Start(n*BLOCK_SIZE as u64)).and_then(|_|self.file.read_exact(out))
+            .map_err(|_|block_dev::BlockError::Io)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        if n>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+        self.file.seek(SeekFrom::Start(n*BLOCK_SIZE as u64)).and_then(|_|self.file.write_all(bytes))
+            .map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        self.file.sync_all().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+#[test]
+#[ignore="requires isolated swtpm restart fixture; use scripts/test-swtpm-pool.sh"]
+fn swtpm_primary_guarded_catalog_survives_restart(){
+    use crate::{block::{DataKey,Layout,RootPin,RootCommitment,journal::RootAuthority},
+        encrypted_storage::{self,Storage,GenesisRequest,GenesisAuthority,
+            pooled::{primary_mount::{Profile,AuthorityPlacement,Consumer,DOMAINS},
+                relocation::{Config,Relocation,retention::Retention}}}};
+    use block_dev::{BlockDevice,MemBlockDevice};
+    use soso_storage_pool::{Allocator,device::lease::{DeviceLease,DynamicGeometry},
+        commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
+    use sosofs::{layout::InodePermissions,permissions::Identity};
+    const START:u64=16;const BLOCKS:u64=512;const PAGES:u64=528;
+    let dir=PathBuf::from(env::var_os("SOSO_SWTPM_FIXTURE_DIR").expect("isolated fixture directory"));
+    let phase=env::var("SOSO_SWTPM_FIXTURE_PHASE").unwrap();
+    let create=match phase.as_str(){"write"=>true,"recover"=>false,_=>panic!("invalid fixture phase")};
+    let identity=bytes32(&dir,"identity");
+    let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
+        layout:Layout::Pairs,physical_blocks:64};
+    let config=Config{source:[4;32],pool:[5;32],request,guarantee:64,floor:0};
+    let device=bytes32(&dir,"pool-device");
+    let authorities=core::array::from_fn(|i|AuthorityPlacement{
+        definition:definition(0x01501240+i as u32,DOMAINS[i],identity),
+        slot_start:2*i as u64,initial:initial(&dir,&std::format!("init-p{i}"))});
+    let profile=Profile{device,geometry:DynamicGeometry::new(PAGES,(START,BLOCKS),(0,2)).unwrap(),
+        config,transaction:[6;32],authorities};
+    // In the disposable fixture, independent random test provisioning
+    // material is a separate file. Production must use hybrid custody.
+    let key=DataKey::swtpm_fixture_key(request.device,request.binding,1,
+        Zeroizing::new(bytes32(&dir,"data-key"))).unwrap();
+    let commitment=profile.commitment().unwrap();
+    if create{fs::write(dir.join("profile-pin"),commitment).unwrap();}
+    let authorized=bytes32(&dir,"profile-pin");
+    let set=TransportSet::new(Socket{path:dir.join("tpm.sock"),fenced:false},
+        profile.authorities.iter().map(|p|p.definition.clone()).collect()).unwrap();
+    let mut clients=core::array::from_fn(|i|{
+        let (channel,def)=set.take(&profile.authorities[i].definition).unwrap();
+        Client::new(channel,def,Zeroizing::new(bytes32(&dir,&std::format!("auth-p{i}")))).unwrap()
+    });
+    let mut disk=Image::open(&dir.join("primary.img"),PAGES,create);
+    let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+    // Only the raw scratch genesis in this fixture uses a zero floor.
+    // The returned pooled mount obtains its floor from the authenticated
+    // physical allocation and delegates root CAS to the real TPM.
+    struct ScratchRoot<A>(A);
+    impl<A:RootAuthority> RootAuthority for ScratchRoot<A>{
+        fn current(&mut self)->Result<RootPin,Error>{self.0.current()}
+        fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+            self.0.compare_exchange(old,next)
+        }
+        fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+    }
+    impl<A:GenesisAuthority> GenesisAuthority for ScratchRoot<A>{
+        fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{self.0.authorize_empty(r)}
+        fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+        fn initialize(&mut self,r:GenesisRequest,p:RootPin)->Result<(),Error>{self.0.initialize(r,p)}
+    }
+    if create{
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (mut region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
+                (8,2),(10,2),(12,2)]).unwrap();
+            let [mut rs,mut ls,mut ts,_,_,_]=regions.try_into().ok().unwrap();
+            let [map_nv,root_nv,location_nv,retention_nv,_,_,_]=&mut clients;
+            let mut map_slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(map_nv,&mut map_slots,DOMAINS[0],
+                profile.authorities[0].definition.binding().unwrap()).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,config.pool,START,BLOCKS).unwrap();
+            let allocator=Allocator::new(START,BLOCKS).unwrap();
+            let first=dynamic::initial_pin(&auth,device,config.pool,&allocator).unwrap();
+            auth.initialize_on_device(&mut region,profile.authorities[0].initial,
+                digest(&first.encode().unwrap()),first,&allocator).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,config.pool,PAGES,START,BLOCKS).unwrap();
+            let mut root_slots=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
+            let j=nv_checkpoint::Journal::new(root_nv,&mut root_slots,DOMAINS[1],
+                profile.authorities[1].definition.binding().unwrap()).unwrap();
+            let mut root=ScratchRoot(crate::nv_root::Authority::new(j,
+                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap());
+            let mut raw=MemBlockDevice::new(request.physical_blocks);
+            encrypted_storage::provision_empty_catalog(&mut raw,&mut root,&key,request,64,permissions).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut raw,&mut root).unwrap();
+                s.create_catalog_file(&mut root,&key,1,"persistent",permissions,1,b"before restart",64,0).unwrap();
+            }
+            let pin=root.current().unwrap();
+            let mut location_slots=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(location_nv,&mut location_slots,DOMAINS[2],
+                profile.authorities[2].definition.binding().unwrap()).unwrap();
+            let mut relocation=Relocation::new(j,config).unwrap();
+            let prepared=Relocation::<Client<Channel<'_,Socket>>,
+                nv_checkpoint::BlockSlots<'_,soso_storage_pool::device::lease::Region<'_,'_,Image>>>
+                ::prepare_raw(config,pin).unwrap();
+            relocation.initialize_raw(profile.authorities[2].initial,prepared,pin).unwrap();
+            relocation.migrate_batched(&mut pool,&mut raw,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
+            let mut retention_slots=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
+            let j=nv_checkpoint::Journal::new(retention_nv,&mut retention_slots,DOMAINS[3],
+                profile.authorities[3].definition.binding().unwrap()).unwrap();
+            let mut retention=Retention::new(j,config,profile.transaction).unwrap();
+            let anchor=relocation.ota_anchor(&mut pool,&mut root,&key,profile.transaction,pin).unwrap();
+            retention.capture(&mut relocation,&mut pool,&mut root,&key,profile.authorities[3].initial,
+                anchor,anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            let next=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&next.encode().unwrap())).unwrap();
+        }
+        // Complete the independently journaled legacy-role migration
+        // before any guarded writer is allowed. All slots share the
+        // same namespace lease and use actual swtpm-selected journals.
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
+                (8,2),(10,2),(12,2)]).unwrap();
+            let [mut rs,mut ls,mut ts,_,_,mut js]=regions.try_into().ok().unwrap();
+            let [map_nv,root_nv,location_nv,retention_nv,_,_,role_nv]=&mut clients;
+            macro_rules! journal{
+                ($nv:ident,$slots:ident,$i:expr)=>{
+                    nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                        profile.authorities[$i].definition.binding().unwrap()).unwrap()
+                }
+            }
+            let mut ms=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
+            let mut rs=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
+            let mut ls=nv_checkpoint::BlockSlots::new(&mut ls).unwrap();
+            let mut ts=nv_checkpoint::BlockSlots::new(&mut ts).unwrap();
+            let mut js=nv_checkpoint::BlockSlots::new(&mut js).unwrap();
+            let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),device,config.pool,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,map,device,config.pool,PAGES,START,BLOCKS).unwrap();
+            let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+                crate::nv_root::Config{request,initial:profile.authorities[1].initial}).unwrap();
+            let mut relocation=Relocation::new(journal!(location_nv,ls,2),config).unwrap();
+            let mut retention=Retention::new(journal!(retention_nv,ts,3),config,profile.transaction).unwrap();
+            let mut role=journal!(role_nv,js,6);
+            let plan=retention.preview_legacy_role(&mut relocation,&mut pool,&mut root,&key,role.binding()).unwrap();
+            retention.record_legacy_role(&mut relocation,&mut pool,&mut root,&key,&mut role,
+                profile.authorities[6].initial,plan.commitment(config).unwrap()).unwrap();
+            assert_eq!(retention.finish_legacy_role(&mut relocation,&mut pool,&mut root,&key,&mut role).unwrap(),plan);
+        }
+    }
+    struct Mounted{create:bool}
+    impl Consumer for Mounted{
+        type Output=RootPin;
+        fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
+            key:&DataKey,slots:u64)->Result<RootPin,Error>{
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let identity=Identity{uid:0,gid:0,groups:&[]};
+            {
+                let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)?;
+                let mut out=[0;14];
+                assert_eq!(view.read("/persistent",0,&mut out)?,14);
+                assert_eq!(&out,b"before restart");
+                if !self.create{
+                    let mut out=[0;11];
+                    assert_eq!(view.read("/second",0,&mut out)?,11);
+                    assert_eq!(&out,b"durable COW");
+                }
+            }
+            if self.create{s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;}
+            root.current()
+        }
+    }
+    // A changed physical identity or placement cannot reach the callback.
+    assert!(profile.with_mount(&mut disk,[0;32],authorized,&mut clients,&key,&mut Mounted{create:false}).is_err());
+    let mut wrong=profile.clone();wrong.authorities.swap(1,2);
+    assert!(wrong.with_mount(&mut disk,device,authorized,&mut clients,&key,&mut Mounted{create:false}).is_err());
+    let pin=profile.with_mount(&mut disk,device,authorized,&mut clients,&key,&mut Mounted{create}).unwrap();
+    let mut pin_bytes=[0;40];pin_bytes[..8].copy_from_slice(&pin.generation.to_le_bytes());
+    pin_bytes[8..].copy_from_slice(&pin.digest);
+    if create{fs::write(dir.join("catalog-pin"),pin_bytes).unwrap();}
+    else{assert_eq!(fs::read(dir.join("catalog-pin")).unwrap(),pin_bytes.as_slice());}
+    disk.flush().unwrap();
+}
