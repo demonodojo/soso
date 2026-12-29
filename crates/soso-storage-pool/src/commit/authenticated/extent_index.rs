@@ -281,9 +281,18 @@ pub fn edit(store:&mut impl PageStore,root:Option<PageRef>,key:Key,value:Option<
 /// audit; no trusting just the parent summary as ownership evidence.
 /// The visitor must validate volume policies and physical disjointness
 /// against trusted geometry before allowing any allocator publication.
-pub fn verify(store:&mut impl PageStore,root:Option<PageRef>,mut visit:impl FnMut(Entry)->Result<(),CommitError>)
+pub fn verify(store:&mut impl PageStore,root:Option<PageRef>,visit:impl FnMut(Entry)->Result<(),CommitError>)
     ->Result<u64,CommitError>{
-    let Some(root)=root else{return Ok(0);};
+    Ok(verify_reachable(store,root,visit)?.0)
+}
+
+/// Return the exact authenticated physical page set, not just the
+/// number of extents. A caller reconstructing a primary allocator must
+/// charge these pages as metadata and reject overlaps with payload.
+pub(in crate::commit::authenticated) fn verify_reachable(
+    store:&mut impl PageStore,root:Option<PageRef>,mut visit:impl FnMut(Entry)->Result<(),CommitError>)
+    ->Result<(u64,alloc::collections::BTreeSet<u64>),CommitError>{
+    let Some(root)=root else{return Ok((0,alloc::collections::BTreeSet::new()));};
     let mut todo=Vec::new();todo.try_reserve(1).map_err(|_|ImageError::TooLarge)?;todo.push(root);
     let mut seen=alloc::collections::BTreeSet::new();
     let mut count=0u64;let mut last=None;
@@ -300,7 +309,23 @@ pub fn verify(store:&mut impl PageStore,root:Option<PageRef>,mut visit:impl FnMu
             }
         }
     }
-    if count!=root.count{return Err(CommitError::Corrupt);}Ok(count)
+    if count!=root.count{return Err(CommitError::Corrupt);}Ok((count,seen))
+}
+
+/// Exact number of immutable pages required by the dense constructor.
+/// Reserve both the policy and extent trees before starting migration.
+pub(in crate::commit::authenticated) fn dense_layout(a:&Allocator)->Result<(usize,u64),CommitError>{
+    let count=a.volumes.values().try_fold(0usize,|sum,v|
+        sum.checked_add(v.extents.len()).ok_or(CommitError::Geometry))?;
+    let leaves=count.div_ceil(LEAF_MAX);
+    let mut width=leaves;
+    let mut pages=u64::try_from(width).map_err(|_|CommitError::Geometry)?;
+    while width>1{
+        width=width.div_ceil(BRANCH_MAX);
+        pages=pages.checked_add(u64::try_from(width).map_err(|_|CommitError::Geometry)?)
+            .ok_or(CommitError::Geometry)?;
+    }
+    Ok((leaves,pages))
 }
 
 // No temporary snapshot or extent array of the complete allocator.
@@ -315,17 +340,8 @@ fn allocator_entries(a:&Allocator)->impl Iterator<Item=Entry>+'_{
 /// staging allocator must account for its own new metadata pages outside
 /// this snapshot; this function alone is NOT a complete pool publication.
 pub fn build_from_allocator(store:&mut impl PageStore,a:&Allocator)->Result<Option<PageRef>,CommitError>{
-    let count=a.volumes.values().try_fold(0usize,|sum,v|
-        sum.checked_add(v.extents.len()).ok_or(CommitError::Geometry))?;
-    if count==0{return Ok(None);}
-    let leaves=count.div_ceil(LEAF_MAX);
-    let mut width=leaves;
-    let mut pages=u64::try_from(width).map_err(|_|CommitError::Geometry)?;
-    while width>1{
-        width=width.div_ceil(BRANCH_MAX);
-        pages=pages.checked_add(u64::try_from(width).map_err(|_|CommitError::Geometry)?)
-            .ok_or(CommitError::Geometry)?;
-    }
+    let (leaves,pages)=dense_layout(a)?;
+    if leaves==0{return Ok(None);}
     let mut refs=Vec::new();refs.try_reserve_exact(leaves).map_err(|_|ImageError::TooLarge)?;
     store.reserve_new(pages)?;
     let mut entries=allocator_entries(a);
