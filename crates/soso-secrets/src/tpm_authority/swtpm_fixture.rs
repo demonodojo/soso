@@ -285,13 +285,14 @@ fn swtpm_primary_guarded_catalog_survives_restart(){
             let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
             let identity=Identity{uid:0,gid:0,groups:&[]};
             {
-                let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)?;
+                let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
                 let mut out=[0;14];
-                assert_eq!(view.read("/persistent",0,&mut out)?,14);
+                assert_eq!(view.read("/persistent",0,&mut out).map_err(|_|Error::Authentication)?,14);
                 assert_eq!(&out,b"before restart");
                 if !self.create{
                     let mut out=[0;11];
-                    assert_eq!(view.read("/second",0,&mut out)?,11);
+                    assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
                     assert_eq!(&out,b"durable COW");
                 }
             }
