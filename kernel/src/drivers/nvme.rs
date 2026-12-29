@@ -1209,19 +1209,24 @@ fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary
 /// envelopes before the namespace is admitted. No boot caller yet.
 /// Call on the privileged maintenance stack sized for hybrid signatures;
 /// all providers, TPM transport and separate custody media are leased by
-/// the provisioner. No firmware or userspace consumer is started here.
+/// the provisioner. The policy selector itself is authenticated through
+/// a separately bootstrapped custody chain, outside the eight envelopes.
+/// No firmware or userspace consumer is started here.
 #[cfg(feature = "storage-pool-nvme-offline")]
 pub(crate) fn with_provisioned_primary_mount<
-    N:soso_secrets::nv_checkpoint::NvDigest,U:soso_secrets::nv_checkpoint::Slots,
-    P:soso_secrets::custody::publication::RootProvider,S:soso_secrets::custody::publication::CustodySlots,
+    U:soso_secrets::nv_checkpoint::Slots,Q:soso_secrets::nv_checkpoint::Slots,
+    S:soso_secrets::custody::publication::CustodySlots,
     C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
     slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
     selector:&soso_secrets::tpm_authority::Definition,
     custody:&[soso_secrets::tpm_authority::Definition;8],
-    journal:&mut soso_secrets::nv_checkpoint::Journal<'_,N,U>,
+    journal:&mut soso_secrets::nv_checkpoint::Journal<'_,
+        soso_secrets::tpm_authority::Client<soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>,U>,
     signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
-    managers:&mut [soso_secrets::custody::publication::Manager<'_,P,S>;8],
+    managers:&mut [soso_secrets::custody::publication::Manager<'_,
+        soso_secrets::independent_custody::Provider<'_,
+            soso_secrets::tpm_authority::Client<soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>,Q>,S>;8],
     transport:&soso_secrets::tpm_authority::TransportSet<super::tpm::StorageTransport>,
     consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
     use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
