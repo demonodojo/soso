@@ -610,6 +610,9 @@ Archivo: soso-live.img ({:.1} GiB)
 1) Escribir SOLO en el pendrive (identifica con lsblk, ej. /dev/sdX):
 
    sudo dd if=soso-live.img of=/dev/sdX bs=4M status=progress conv=fsync
+   sudo sgdisk -e /dev/sdX      # imprescindible: lleva la copia de la GPT al final
+
+   Sin el segundo paso el kernel v12 no monta la raíz (V12_GPT_GEOMETRY_REJECTED).
 
    O con instalador y modelo según tamaño del stick:
 
