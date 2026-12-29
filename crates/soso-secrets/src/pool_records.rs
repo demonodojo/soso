@@ -590,6 +590,10 @@ mod tests{
             let mut slots=BlockSlots::new(&mut ls).unwrap();
             let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
             let mut reloc=Relocation::new(j,config).unwrap();
+            let mut intent_nv=Nv::new(Domain::OtaReclaim,[28;32]);
+            let mut intent_disk=MemBlockDevice::new(2);
+            let intent_candidate;let intent_authorized;
+            intent_nv.fail=cut;
             {
                 let mut slots=BlockSlots::new(&mut rs).unwrap();
                 let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
@@ -612,6 +616,42 @@ mod tests{
                 assert_eq!(pool.encrypted_allocation(candidate.active().owner).unwrap(),candidate.active());
                 assert_eq!(pool.pin().unwrap(),before_candidate);
                 assert_eq!(retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap(),candidate);
+                assert!(candidate.reclamation_commitment(config,[17;32]).is_err());
+                assert!(candidate.reclamation_commitment(config,[26;32]).is_err());
+                intent_candidate=candidate;
+                intent_authorized=candidate.reclamation_commitment(config,[28;32]).unwrap();
+                let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                let recorded=retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
+                    INITIAL,intent_authorized);
+                assert_eq!(recorded.is_ok(),cut==0);
+                assert_eq!(pool.pin().unwrap(),before_candidate);
+            }
+            assert_eq!(intent_nv.value==INITIAL,cut==1);
+            intent_nv.fail=0;
+            drop(reloc);
+            let mut slots=BlockSlots::new(&mut ls).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut location,&mut slots,Domain::VolumeLocation,[14;32]).unwrap();
+            let mut reloc=Relocation::new(j,config).unwrap();
+            {
+                let mut slots=BlockSlots::new(&mut rs).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,Domain::OtaRetention,[17;32]).unwrap();
+                let mut retention=Retention::new(j,config,anchor.transaction).unwrap();
+                let mut gs=BlockSlots::new(&mut grant_disk).unwrap();
+                let mut grant=nv_checkpoint::Journal::new(&mut grant_nv,&mut gs,Domain::OtaRetire,[26;32]).unwrap();
+                let mut is=BlockSlots::new(&mut intent_disk).unwrap();
+                let mut intent=nv_checkpoint::Journal::new(&mut intent_nv,&mut is,Domain::OtaReclaim,[28;32]).unwrap();
+                if cut==1{
+                    // NV still selects unused genesis: authorize only the
+                    // same exact intent, never a new candidate or map.
+                    intent.check_unused(INITIAL).unwrap();
+                    retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent,
+                        INITIAL,intent_authorized).unwrap();
+                }
+                let recovered=retention.recover_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).unwrap();
+                assert_eq!(recovered.candidate(),intent_candidate);
+                assert_eq!(recovered.binding(),[28;32]);
+                assert_eq!(retention.recover_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut intent).unwrap(),recovered);
                 assert!(retention.open(&mut reloc,&mut pool,&mut root,&key).is_err());
             }
             assert_eq!(pool.snapshot().unwrap(),before_retire);
