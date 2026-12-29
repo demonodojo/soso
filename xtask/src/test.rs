@@ -7392,6 +7392,21 @@ pub fn run_storage_pool_nvme() {
         assert_eq!(&after[..PAGE], &dynamic[..PAGE]);
         assert_eq!(&after[POOL_END*PAGE..], &dynamic[POOL_END*PAGE..]);
         assert_ne!(&after[PAGE..POOL_END*PAGE], &dynamic[PAGE..POOL_END*PAGE]);
+
+        // New isolated namespace for the guarded catalog, not a second
+        // interpretation or rewrite of a previously selected Primary.
+        // The guest uses actual NVMe + simulated NV, never host TPM.
+        let mut guarded=raw.clone();
+        guarded[..PAGE].copy_from_slice(&guard(b"SOSO-POOL-QEMU-GUARDED-v1"));
+        std::fs::write(&image,&guarded).unwrap();
+        launch("guarded","soso-pool-test-only",33,&format!("POOL_NVME_GUARDED_SIM_NV_OK sector={bytes}"));
+        let after=std::fs::read(&image).unwrap();
+        assert_eq!(&after[..PAGE],&guarded[..PAGE]);
+        assert_eq!(&after[POOL_END*PAGE..],&guarded[POOL_END*PAGE..]);
+        // All seven journals occupy [1,15); pages 15/16 are not lent.
+        assert_eq!(&after[15*PAGE..17*PAGE],&guarded[15*PAGE..17*PAGE]);
+        assert_ne!(&after[PAGE..15*PAGE],&guarded[PAGE..15*PAGE]);
+        assert_ne!(&after[17*PAGE..POOL_END*PAGE],&guarded[17*PAGE..POOL_END*PAGE]);
     }
     println!("Storage pool NVMe 512/4096 smoke matrix OK; logs: {}", dir.display());
 }
