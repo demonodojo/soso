@@ -47,6 +47,55 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         Ok(PrimaryEncryptedDevice{pool:self,loc,failed:false,sequence:None})
     }
 
+    // Narrow removal path. A caller must hold all external OTA authority
+    // leases and authenticate retirement, exclusion of consumers, and
+    // the exact selected publication intent before calling publish.
+    // Generic candidate publication cannot remove either incarnation.
+    fn retention_candidate(&self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation)
+        ->Result<(Allocator,u64),CommitError>{
+        if self.pin()?!=expected || active.owner==retained.owner || active.volume==retained.volume ||
+            self.encrypted_role(active)?!=crate::EncryptedRole::Unclassified ||
+            self.encrypted_role(retained)?!=crate::EncryptedRole::Retention{
+            return Err(CommitError::Conflict);
+        }
+        let mut candidate=clone_map(&self.active)?;
+        let v=candidate.volumes.remove(&retained.volume).ok_or(CommitError::Corrupt)?;
+        if v.used==0{return Err(CommitError::Conflict);}
+        let released=v.used;
+        for e in v.extents.values(){candidate.return_run(e.physical,e.blocks);}
+        validate_transition(&self.active,&candidate)?;
+        Ok((candidate,released))
+    }
+    /// Read-only deterministic successor preview, no disk write or NV
+    /// advance. The count is released payload blocks, not net pool free
+    /// space or a promise of physical sanitization.
+    pub fn preview_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation)
+        ->Result<(PrimaryPin,u64),CommitError>{
+        self.audit()?;
+        let (candidate,released)=self.retention_candidate(expected,active,retained)?;
+        let plan=super::update::successor_plan(&mut self.dev,&self.authority,expected,&self.active,candidate,None)?;
+        if self.authority.current_primary()?!=expected{self.fenced=true;return Err(CommitError::Conflict);}
+        Ok((plan.pin,released))
+    }
+    /// Publish only the previously authorized exact retained successor.
+    /// No generic delete, no promotion of an old unclassified volume.
+    /// Trusted caller MUST have durably selected the intent containing
+    /// this exact transition using an independent OTA authority.
+    pub fn publish_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,
+        retained:EncryptedAllocation,next:PrimaryPin,released:u64)->Result<(),CommitError>{
+        let (candidate,count)=self.retention_candidate(expected,active,retained)?;
+        if count!=released || self.preview_retention_reclaim(expected,active,retained)?!=(next,released){
+            return Err(CommitError::Conflict);
+        }
+        let actual=self.publish_inner(expected,candidate,&[],None,Some(next))?;
+        if actual!=next || self.encrypted_allocation(active.owner)?!=active ||
+            self.active.volumes.contains_key(&retained.volume) ||
+            self.active.volumes.values().any(|v|v.encrypted.is_some_and(|t|t.owner==retained.owner)){
+            self.fenced=true;return Err(CommitError::Corrupt);
+        }
+        Ok(())
+    }
+
     pub fn stage_registry(&mut self,owner:[u8;32],bytes:&[u8])->Result<RegistryAllocation,CommitError>{
         let pin=self.pin()?;
         if owner==[0;32] || owner==pin.device || bytes.is_empty(){return Err(CommitError::InvalidDataWrite);}

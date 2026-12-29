@@ -94,6 +94,14 @@ pub trait EncryptedPool:RegistryPool{
     fn encrypted_allocation(&self,owner:[u8;32])->Result<EncryptedAllocation,CommitError>;
     fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>;
 
+    /// Only the primary format can physically reclaim typed retention.
+    /// The caller authenticates independent OTA retirement and a durable
+    /// exact publication intent; these methods are trusted offline APIs.
+    fn preview_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation)
+        ->Result<(PrimaryPin,u64),CommitError>{Err(CommitError::Conflict)}
+    fn publish_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation,
+        _:PrimaryPin,_:u64)->Result<(),CommitError>{Err(CommitError::Conflict)}
+
     /// Optional admission across short classified device loans. Caller
     /// holds the entire pool exclusively for the whole sequence and may
     /// interleave authenticated reads of a distinct historical volume.
@@ -193,6 +201,14 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
     }
     fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
         Primary::borrow_encrypted(self,loc)
+    }
+    fn preview_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation)
+        ->Result<(PrimaryPin,u64),CommitError>{
+        Primary::preview_retention_reclaim(self,expected,active,retained)
+    }
+    fn publish_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation,
+        next:PrimaryPin,released:u64)->Result<(),CommitError>{
+        Primary::publish_retention_reclaim(self,expected,active,retained,next,released)
     }
     fn plan_encrypted_sequence(&mut self,loc:EncryptedAllocation,batches:&[&[u64]])
         ->Result<Option<ClassifiedSequence>,CommitError>{
