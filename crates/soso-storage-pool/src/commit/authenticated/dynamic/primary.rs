@@ -3,12 +3,13 @@
 //! record. Their physical pages are the implicit private metadata
 //! allocation, reconstructed from authenticated reachability, not from
 //! self-referential extents or an auxiliary fixed region.
-//! This first profile is read-only after migration. No installed/VFS
-//! caller may select it until writable publication has been validated.
+//! Experimental offline publication only. No installed/VFS caller may
+//! select this profile until migration and publication are validated.
 use super::*;
 use super::super::extent_index::{self,PageRef,PageStore,REF_BYTES};
 use alloc::collections::BTreeSet;
 use crate::Volume;
+mod update;
 
 const MAGIC:&[u8;8]=b"SOSPXP01";
 const POLICY_MAGIC:&[u8;8]=b"SOSPVL01";
@@ -313,7 +314,7 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Regio
         Ok(self.primary_plan()?.pin)
     }
 
-    /// Experimental irreversible migration to a READ-ONLY backend.
+    /// Experimental irreversible migration to the offline primary backend.
     /// No installed callers. An independently authorized digest of the
     /// exact new pin is required. Do not invoke on a production pool.
     /// Both formats use the same NV journal; errors after staging fence
@@ -337,8 +338,8 @@ impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Dynamic<crate::device::lease::Regio
     }
 }
 
-/// Read-only audit of a selected SOSPXP01 pool. No legacy fallback,
-/// generic classified writes, or raw metadata exposure.
+/// Exclusive offline primary session. No legacy fallback, generic
+/// classified writes, or raw metadata exposure.
 pub struct Primary<D:BlockDevice,A:PrimaryAuthority>{dev:D,authority:A,pin:PrimaryPin,active:Allocator,fenced:bool}
 impl<'a,'d,D:BlockDevice,A:PrimaryAuthority> Primary<crate::device::lease::Region<'a,'d,D>,A>{
     pub fn open_leased(mut dev:crate::device::lease::Region<'a,'d,D>,mut authority:A,
