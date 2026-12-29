@@ -1,0 +1,158 @@
+//! Experimental installed-primary mount boundary. Provisioned physical
+//! identity, geometry, seven independent TPM definitions and unused
+//! digests are authenticated by the caller before opening any region.
+//! No GPT discovery, provisioning, legacy fallback or EFI permission.
+//! This is an offline/maintenance integration entry, not yet a kernel
+//! VFS dispatcher. All handles are scoped to one exclusive device lease.
+use super::*;
+use crate::{nv_checkpoint::{self,Domain,NvDigest,BlockSlots},
+    tpm_authority::{Definition,validate_independent_definitions}};
+use soso_storage_pool::{device::lease::{DeviceLease,DynamicGeometry},
+    commit::authenticated::dynamic::primary::Primary};
+use relocation::{Config,Relocation,retention::Retention};
+
+/// Ordered slots: map, root, location, retention, retirement grant,
+/// reclaim journal, legacy role migration journal. Every slot pair is
+/// on the same independently identified namespace, outside the pool.
+pub const DOMAINS:[Domain;7]=[Domain::DynamicPool,Domain::Root,Domain::VolumeLocation,
+    Domain::OtaRetention,Domain::OtaRetire,Domain::OtaReclaim,Domain::OtaRetentionRole];
+
+#[derive(Clone,Debug)]
+pub struct AuthorityPlacement{
+    pub definition:Definition,
+    pub slot_start:u64,
+    pub initial:[u8;32],
+}
+#[derive(Clone,Debug)]
+pub struct Profile{
+    pub device:[u8;32],
+    pub geometry:DynamicGeometry,
+    pub config:Config,
+    pub transaction:[u8;32],
+    pub authorities:[AuthorityPlacement;7],
+}
+impl Profile{
+    /// Canonical commitment for independent provisioning. The expected
+    /// value must be selected by the trusted boot/maintenance policy,
+    /// never read from this disk or computed from untrusted discovery.
+    pub fn commitment(&self)->Result<[u8;32],Error>{
+        let config=self.config.binding()?;
+        if self.device==[0;32] || self.device==self.config.pool || self.transaction==[0;32]{
+            return Err(Error::InvalidContext);
+        }
+        let [pool,journal]=self.geometry.ranges();
+        if self.authorities[0].slot_start!=journal.0{return Err(Error::InvalidContext);}
+        let mut definitions=Vec::new();
+        definitions.try_reserve_exact(DOMAINS.len()).map_err(|_|Error::InvalidContext)?;
+        let mut bindings=[[0;32];7];
+        let reserved=[self.device,config,self.config.pool,self.config.source,
+            self.config.request.binding,[0;32]];
+        for (i,p) in self.authorities.iter().enumerate(){
+            let end=p.slot_start.checked_add(2).ok_or(Error::InvalidContext)?;
+            if p.definition.domain!=DOMAINS[i] || p.initial==[0;32] ||
+                end>self.geometry.device_blocks() ||
+                (p.slot_start<pool.0+pool.1 && pool.0<end) ||
+                self.authorities[..i].iter().any(|q|p.slot_start<q.slot_start+2 && q.slot_start<end){
+                return Err(Error::InvalidContext);
+            }
+            let binding=p.definition.binding()?;
+            if reserved.contains(&binding) || bindings[..i].contains(&binding) ||
+                p.definition.tpm_identity!=self.authorities[0].definition.tpm_identity{
+                return Err(Error::InvalidContext);
+            }
+            bindings[i]=binding;definitions.push(p.definition.clone());
+        }
+        validate_independent_definitions(&definitions)?;
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"soso installed primary role-guarded mount v1\0");
+        h.update(self.device);h.update(config);h.update(self.transaction);
+        for n in [self.geometry.device_blocks(),pool.0,pool.1,journal.0,journal.1]{
+            h.update(n.to_le_bytes());
+        }
+        for (i,p) in self.authorities.iter().enumerate(){
+            h.update([DOMAINS[i] as u8]);h.update(bindings[i]);
+            h.update(p.slot_start.to_le_bytes());h.update(p.initial);
+        }
+        Ok(h.finalize().into())
+    }
+
+    /// The actual driver/custodian verifies the physical identity and
+    /// constructs the authenticated clients; neither capacity nor NV
+    /// bindings supplied by an untrusted adapter establish hardware
+    /// identity. Validate the entire profile before the first I/O.
+    pub fn check<N:NvDigest>(&self,observed_device:[u8;32],authorized:[u8;32],
+        clients:&[N;7])->Result<(),Error>{
+        if authorized==[0;32] || observed_device!=self.device || self.commitment()?!=authorized{
+            return Err(Error::Authentication);
+        }
+        for (p,nv) in self.authorities.iter().zip(clients){
+            if nv.domain()!=p.definition.domain || nv.binding()!=p.definition.binding()?{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reopen only an already selected primary catalog, with mandatory
+    /// role/reclaim gates. No direct raw or unguarded mount handle is
+    /// issued. The callback receives verified Storage and its exact
+    /// independently selected root authority; it cannot outlive this
+    /// lease. Trusted filesystem consumer only, not a user-facing API.
+    pub fn with_mount<D:BlockDevice,N:NvDigest,C:Consumer>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,consumer:&mut C)->Result<C::Output,Error>{
+        self.check(observed_device,authorized,clients)?;
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut root_region,mut location_region,mut retention_region,mut grant_region,
+            mut reclaim_region,mut role_region]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let [map_nv,root_nv,location_nv,retention_nv,grant_nv,reclaim_nv,role_nv]=clients;
+        let mut map_slots=BlockSlots::new(&mut map_region)?;
+        let mut root_slots=BlockSlots::new(&mut root_region)?;
+        let mut location_slots=BlockSlots::new(&mut location_region)?;
+        let mut retention_slots=BlockSlots::new(&mut retention_region)?;
+        let mut grant_slots=BlockSlots::new(&mut grant_region)?;
+        let mut reclaim_slots=BlockSlots::new(&mut reclaim_region)?;
+        let mut role_slots=BlockSlots::new(&mut role_region)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let map=crate::nv_dynamic::Authority::new(journal!(map_nv,map_slots,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut pool=Primary::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,root_slots,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,location_slots,2),self.config)?;
+        let mut retention=Retention::new(journal!(retention_nv,retention_slots,3),self.config,self.transaction)?;
+        let mut grant=journal!(grant_nv,grant_slots,4);
+        let mut reclaim=journal!(reclaim_nv,reclaim_slots,5);
+        let mut role=journal!(role_nv,role_slots,6);
+        let (mut device,mut root)=retention.open_primary_role_guarded(&mut location,&mut pool,
+            &mut root,key,&mut grant,self.authorities[4].initial,&mut reclaim,self.authorities[5].initial,
+            &mut role,self.authorities[6].initial)?;
+        let mut storage=Storage::attach_current(&mut device,&mut root)?;
+        let slots=validate_floor(self.config.request,self.config.floor)?.slots();
+        storage.verify_current(key,slots)?;
+        let output=consumer.consume(&mut storage,&mut root,key,slots)?;
+        storage.verify_current(key,slots)?;
+        Ok(output)
+    }
+}
+
+/// Scoped trusted consumer, with an independently authenticated current
+/// catalog. Implementations must not grant raw user writes or bypass DAC.
+/// The generic method prevents returning a borrowed device/root handle.
+pub trait Consumer{
+    type Output;
+    fn consume<D:BlockDevice,A:RootAuthority>(&mut self,storage:&mut Storage<'_,D>,
+        root:&mut A,key:&DataKey,slots:u64)->Result<Self::Output,Error>;
+}

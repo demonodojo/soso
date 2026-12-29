@@ -4,6 +4,7 @@
 //! catalog. Never recycle it automatically after a partial genesis.
 use super::*;
 pub mod relocation;
+pub mod primary_mount;
 use soso_storage_pool::commit::authenticated::{classified::EncryptedPool,encrypted::EncryptedAllocation};
 
 fn owner(pool:[u8;32],request:GenesisRequest)->[u8;32]{
