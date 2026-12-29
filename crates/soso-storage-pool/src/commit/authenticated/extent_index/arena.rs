@@ -390,6 +390,64 @@ mod tests{
                 slot:((generation-1)&1) as u8,digest:[generation as u8;32]},head_digest:[6;32]}
     }
     #[test]
+    fn auxiliary_index_multi_edit_keeps_unchanged_subtrees(){
+        let mut map=Allocator::new(0,2048).unwrap();
+        map.create_volume(1,2048).unwrap();
+        for n in 0..1000u64{map.allocate(1,n*2,1,1).unwrap();}
+        let geometry=Geometry{device_blocks:2080,start:2048,blocks:32};
+        let mut disk=MemBlockDevice::new(32);
+        let mut authority=Authority{pin:None,fenced:false};
+        let first_source=LocationPin{blocks:2048,..source(1)};
+        let first=refresh(&mut disk,&mut authority,geometry,first_source,&map,Some([1;32])).unwrap();
+        let old_children={
+            let mut arena=Arena{dev:&mut disk,authority:&authority,occupied:BTreeSet::new(),reserved:Vec::new(),staged:None};
+            let Node::Branch{children,..}=load(&mut arena,first.root.unwrap()).unwrap() else{panic!("branch");};
+            children
+        };
+        let before=disk.data().to_vec();
+        for n in 1000..1002u64{map.allocate(1,n*2,1,1).unwrap();}
+        let second_source=LocationPin{blocks:2048,..source(2)};
+        let second=refresh(&mut disk,&mut authority,geometry,second_source,&map,None).unwrap();
+        assert_eq!(second.root.unwrap().count,1002);
+        // Both inserts hit the last leaf; only the final leaf and root
+        // should be physically written, not intermediate copies.
+        let changed=before.chunks_exact(BLOCK_SIZE).zip(disk.data().chunks_exact(BLOCK_SIZE))
+            .filter(|(a,b)|a!=b).count();
+        assert_eq!(changed,2);
+        let mut arena=Arena{dev:&mut disk,authority:&authority,occupied:BTreeSet::new(),reserved:Vec::new(),staged:None};
+        let Node::Branch{children,..}=load(&mut arena,second.root.unwrap()).unwrap() else{panic!("branch");};
+        assert_eq!(&children[..children.len()-1],&old_children[..old_children.len()-1]);
+        assert_eq!(verify(&mut arena,first.root,|_|Ok(())).unwrap(),1000);
+        verify_against_allocator(&mut arena,second.root,&map).unwrap();
+    }
+    #[test]
+    fn auxiliary_index_multi_edit_enospc_has_no_physical_prefix(){
+        for blocks in [5,6]{
+            let mut map=Allocator::new(0,512).unwrap();
+            map.create_volume(1,512).unwrap();
+            for n in 0..130u64{map.allocate(1,n*2,1,1).unwrap();}
+            let geometry=Geometry{device_blocks:512+blocks,start:512,blocks};
+            let mut disk=MemBlockDevice::new(blocks);
+            let mut authority=Authority{pin:None,fenced:false};
+            let first=refresh(&mut disk,&mut authority,geometry,LocationPin{blocks:512,..source(1)},&map,Some([1;32])).unwrap();
+            let before=disk.data().to_vec();
+            for n in 130..132u64{map.allocate(1,n*2,1,1).unwrap();}
+            let next=refresh(&mut disk,&mut authority,geometry,LocationPin{blocks:512,..source(2)},&map,None);
+            if blocks==5{
+                assert_eq!(next,Err(CommitError::Allocation(crate::Error::NoSpace)));
+                assert_eq!(disk.data(),before.as_slice());
+                assert_eq!(authority.pin,Some(first));
+            }else{
+                // Three free pages fit a dense rebuild but not both
+                // sequential copies. Fallback happens before any I/O.
+                let next=next.unwrap();
+                assert_eq!(next.root.unwrap().count,132);
+                verify_selected(&mut disk,&mut authority,geometry,LocationPin{blocks:512,..source(2)},&map).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn auxiliary_index_enospc_never_reuses_current_page(){
         let mut map=Allocator::new(0,64).unwrap();
         map.create_volume(1,64).unwrap();map.allocate(1,0,1,1).unwrap();
