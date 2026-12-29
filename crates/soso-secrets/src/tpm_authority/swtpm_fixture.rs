@@ -1,6 +1,7 @@
 //! Run only through scripts/test-swtpm-pool.sh on an isolated emulator.
 //! The provisioning process pins the NV definition and random test auth.
-//! Tests raw transport persistence, not hybrid-custody provisioning or QEMU.
+//! Tests host transport, independent custody provisioning and persistence;
+//! not a QEMU/physical namespace accreditation.
 extern crate std;
 use super::*;
 use crate::nv_checkpoint::{self,Checkpoint,Slots};
@@ -456,10 +457,14 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             let ctx=BlockContext{device:r.device,key_epoch:r.key_epoch,generation:1,
                 physical:2,owner:1,logical:0,kind:Kind::Data};
             let path=self.dir.join("media-encrypted-record");
-            if self.create{fs::write(&path,block::seal_block(key,ctx,&[0x5a;PLAINTEXT_BYTES])?).unwrap();}
+            if self.create{
+                let bytes=block::seal_block(key,ctx,&[0x5a;PLAINTEXT_BYTES])?;
+                fs::write(&path,bytes).unwrap();
+                fs::write(self.dir.join("media-record-pin"),digest(&bytes)).unwrap();
+            }
             let bytes=fs::read(path).unwrap();
-            assert_eq!(&block::open_block(key,ctx,digest(&bytes),&bytes.try_into().map_err(|_|Error::InvalidEnvelope)?)?[..],
-                &[0x5a;PLAINTEXT_BYTES]);
+            let expected=bytes32(self.dir,"media-record-pin");
+            assert_eq!(&block::open_block(key,ctx,expected,&bytes)?[..],&[0x5a;PLAINTEXT_BYTES]);
             self.calls+=1;Ok(())
         }
     }
