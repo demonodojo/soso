@@ -2,7 +2,8 @@
 //! shadow-map profile. Not interchangeable with PoolMap or PoolLog.
 extern crate alloc;
 use crate::{digest,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
-use soso_storage_pool::commit::{CommitError,authenticated::dynamic::{LocationAuthority,LocationPin}};
+use soso_storage_pool::commit::{CommitError,authenticated::dynamic::{LocationAuthority,LocationPin,
+    primary::{PrimaryAuthority,PrimaryPin}}};
 
 pub struct Authority<'a,N,S>{
     journal:nv_checkpoint::Journal<'a,N,S>,device:[u8;32],pool:[u8;32],
@@ -28,6 +29,18 @@ impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
         let c=self.journal.current().map_err(|_|CommitError::Io)?;
         let pin=LocationPin::decode(&c.payload)?;
         if self.checkpoint(pin)?!=c{return Err(CommitError::Corrupt);}Ok(pin)
+    }
+    fn primary_checkpoint(&self,pin:PrimaryPin)->Result<Checkpoint,CommitError>{
+        if pin.device!=self.device || pin.pool!=self.pool || pin.start!=self.start || pin.blocks!=self.blocks{
+            return Err(CommitError::Conflict);
+        }
+        Ok(Checkpoint{revision:pin.generation,payload:pin.encode()?.to_vec()})
+    }
+    fn selected_primary(&mut self)->Result<PrimaryPin,CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let c=self.journal.current().map_err(|_|CommitError::Io)?;
+        let pin=PrimaryPin::decode(&c.payload)?;
+        if self.primary_checkpoint(pin)?!=c{return Err(CommitError::Corrupt);}Ok(pin)
     }
     /// Explicit genesis. The caller first verifies the independent
     /// unused digest and stages the exact authorized map under its lease.
@@ -87,5 +100,24 @@ impl<N:NvDigest,S:Slots> LocationAuthority for Authority<'_,N,S>{
         let mut h=Sha256::new();
         soso_storage_pool::image::encode_to(a,generation,capacity,|part|h.update(part))?;
         Ok(h.finalize().into())
+    }
+}
+
+
+// One irreversible, explicit format transition under the SAME journal.
+// LocationAuthority::current continues to reject SOSPXP01; no fallback
+// to the retained old disk pages after the new NV revision is selected.
+impl<N:NvDigest,S:Slots> PrimaryAuthority for Authority<'_,N,S>{
+    fn current_primary(&mut self)->Result<PrimaryPin,CommitError>{
+        let r=self.selected_primary();if r.is_err(){self.fenced=true;}r
+    }
+    fn compare_exchange_primary(&mut self,old:LocationPin,next:PrimaryPin)->Result<(),CommitError>{
+        let r=(||{
+            next.check_migration(old,self)?;
+            if self.selected()?!=old{return Err(CommitError::Conflict);}
+            let a=self.checkpoint(old)?;let b=self.primary_checkpoint(next)?;
+            self.journal.compare_exchange(&a,&b).map_err(|_|CommitError::Io)?;
+            if self.selected_primary()?!=next{return Err(CommitError::Conflict);}Ok(())
+        })();if r.is_err(){self.fenced=true;}r
     }
 }
