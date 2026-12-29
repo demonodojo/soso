@@ -1097,6 +1097,203 @@ mod tests{
     }
 
     #[test]
+    fn legacy_retention_role_migration_recovers_exact_map_and_receipt_cuts(){
+        use crate::{encrypted_storage::{self,GenesisRequest,GenesisAuthority,Storage,
+            pooled::relocation::{Config,Relocation,retention::Retention}},
+            block::{DataKey,RootPin,RootCommitment,journal::RootAuthority}};
+        use soso_storage_pool::{EncryptedRole,device::lease::DeviceLease,
+            commit::authenticated::{classified::{RegistryPool,EncryptedPool},
+                dynamic::{self,Dynamic,primary::Primary}}};
+        use sosofs::layout::InodePermissions;
+        const START:u64=2;const BLOCKS:u64=512;const PAGES:u64=514;
+        const DEVICE:[u8;32]=[61;32];const MAP_OWNER:[u8;32]=[62;32];
+        struct Root{request:GenesisRequest,pin:Option<RootPin>}
+        impl RootAuthority for Root{
+            fn current(&mut self)->Result<RootPin,Error>{self.pin.ok_or(Error::Authentication)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=Some(old) || old.generation.checked_add(1)!=Some(next.generation){
+                    return Err(Error::Authentication);
+                }
+                self.pin=Some(next);Ok(())
+            }
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+        }
+        impl GenesisAuthority for Root{
+            fn authorize_empty(&mut self,r:GenesisRequest)->Result<(),Error>{
+                if r!=self.request || self.pin.is_some(){return Err(Error::Authentication);}Ok(())
+            }
+            fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
+            fn initialize(&mut self,r:GenesisRequest,p:RootPin)->Result<(),Error>{
+                self.authorize_empty(r)?;self.pin=Some(p);Ok(())
+            }
+        }
+        macro_rules! open{
+            ($nv:ident,$disk:ident,$slots:ident,$journal:ident,$domain:ident,$id:expr)=>{
+                let mut $slots=BlockSlots::new(&mut $disk).unwrap();
+                let mut $journal=nv_checkpoint::Journal::new(&mut $nv,&mut $slots,Domain::$domain,[$id;32]).unwrap();
+            }
+        }
+        let request=GenesisRequest{device:[11;16],binding:[12;32],key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:64};
+        let config=Config{source:[13;32],pool:POOL,request,guarantee:64,floor:0};
+        let transaction=[15;32];
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+        let mut raw=MemBlockDevice::new(64);
+        let mut root=Root{request,pin:None};
+        encrypted_storage::provision_empty_catalog(&mut raw,&mut root,&key,request,64,permissions).unwrap();
+        let inode={
+            let mut s=Storage::attach_current(&mut raw,&mut root).unwrap();
+            s.create_catalog_file(&mut root,&key,1,"original",permissions,1,b"old root",64,0).unwrap().0
+        };
+        let old_root=root.current().unwrap();
+        let mut disk=MemBlockDevice::new(PAGES);
+        let mut map=Nv::new(Domain::DynamicPool,MAP_OWNER);
+        let mut location_nv=Nv::new(Domain::VolumeLocation,[14;32]);
+        let mut retention_nv=Nv::new(Domain::OtaRetention,[17;32]);
+        let mut role_nv=Nv::new(Domain::OtaRetentionRole,[18;32]);
+        let mut ld=MemBlockDevice::new(2);let mut td=MemBlockDevice::new(2);
+        let mut rd=MemBlockDevice::new(2);
+        let retained;
+        let live;
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP_OWNER).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+            let a=Allocator::new(START,BLOCKS).unwrap();
+            let first=dynamic::initial_pin(&auth,DEVICE,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&a).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+            open!(location_nv,ld,ls,location,VolumeLocation,14);
+            let mut reloc=Relocation::new(location,config).unwrap();
+            reloc.initialize_raw(INITIAL,Relocation::<Nv,BlockSlots<'_,MemBlockDevice>>::prepare_raw(config,old_root).unwrap(),old_root).unwrap();
+            reloc.migrate_batched(&mut pool,&mut raw,config.source,&mut root,&key,8*BLOCK_SIZE).unwrap();
+            open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+            let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+            let anchor=reloc.ota_anchor(&mut pool,&mut root,&key,transaction,old_root).unwrap();
+            retained=retention.capture(&mut reloc,&mut pool,&mut root,&key,INITIAL,
+                anchor,anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Unclassified);
+            {
+                let (mut device,mut authority)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                live=storage.replace_catalog_file(&mut authority,&key,inode,2,b"new root",64,0).unwrap();
+            }
+            let preview=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+        }
+        let before;
+        let plan;
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP_OWNER).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+            before=pool.snapshot().unwrap();
+            assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Unclassified);
+            assert!(pool.preview_legacy_retention_role(pool.pin().unwrap(),retained.allocation,retained.allocation).is_err());
+            // Ordinary candidates cannot promote arbitrary classified IDs.
+            let mut changed=before.clone();
+            changed.volumes.iter_mut().find(|v|v.id==retained.allocation.volume)
+                .unwrap().encrypted.as_mut().unwrap().role=EncryptedRole::Retention;
+            let candidate=Allocator::restore(START,BLOCKS,&changed).unwrap();
+            assert!(pool.publish(pool.pin().unwrap(),candidate,&[]).is_err());
+            open!(location_nv,ld,ls,location,VolumeLocation,14);
+            let mut reloc=Relocation::new(location,config).unwrap();
+            open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+            let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+            plan=retention.preview_legacy_role(&mut reloc,&mut pool,&mut root,&key,[18;32]).unwrap();
+            assert_eq!(plan.historical(),retained);
+            assert_eq!(plan.live(),live);
+            assert_eq!(plan.predecessor().extents,plan.successor().extents);
+            assert_eq!(pool.snapshot().unwrap(),before);
+            open!(role_nv,rd,rs,role,OtaRetentionRole,18);
+            assert_eq!(retention.record_legacy_role(&mut reloc,&mut pool,&mut root,&key,&mut role,
+                INITIAL,plan.commitment(config).unwrap()).unwrap(),plan);
+        }
+        let baseline=disk.data().to_vec();let map_before=map.value;
+        let journal_before=rd.data().to_vec();let role_before=role_nv.value;
+        let retention_before=retention_nv.value;
+        let retention_bytes=td.data().to_vec();
+        let location_before=location_nv.value;
+        for (physical_cut,map_cut,receipt_cut) in [(0usize,0u8,0u8),(1,0,0),(2,0,0),
+            (0,1,0),(0,2,0),(0,0,1),(0,0,2)]{
+            disk.data_mut().copy_from_slice(&baseline);map.value=map_before;map.fail=map_cut;
+            rd.data_mut().copy_from_slice(&journal_before);role_nv.value=role_before;role_nv.fail=receipt_cut;
+            {
+                let mut device=DynamicCut{disk:&mut disk,step:0,cut:physical_cut};
+                let mut lease=DeviceLease::new(&mut device,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP_OWNER).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+                open!(location_nv,ld,ls,location,VolumeLocation,14);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(role_nv,rd,rs,role,OtaRetentionRole,18);
+                assert_eq!(retention.finish_legacy_role(&mut reloc,&mut pool,&mut root,&key,&mut role).is_ok(),
+                    physical_cut==0 && map_cut==0 && receipt_cut==0);
+            }
+            map.fail=0;role_nv.fail=0;
+            let advanced=physical_cut==0 && map_cut!=1;
+            // All predecessor extents, including metadata, remain intact
+            // until the exact map CAS; role migration writes no payload.
+            for v in &before.volumes{
+                for e in &v.extents{
+                    let start=e.physical as usize*BLOCK_SIZE;
+                    let end=(e.physical+e.blocks) as usize*BLOCK_SIZE;
+                    assert_eq!(&disk.data()[start..end],&baseline[start..end]);
+                }
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut ms=extra.into_iter().next().unwrap();let mut slots=BlockSlots::new(&mut ms).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut slots,Domain::DynamicPool,MAP_OWNER).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,DEVICE,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,DEVICE,POOL,PAGES,START,BLOCKS).unwrap();
+                assert_eq!(pool.pin().unwrap(),if advanced{plan.successor()}else{plan.predecessor()});
+                open!(location_nv,ld,ls,location,VolumeLocation,14);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(role_nv,rd,rs,role,OtaRetentionRole,18);
+                for _ in 0..2{
+                    assert_eq!(retention.finish_legacy_role(&mut reloc,&mut pool,&mut root,&key,&mut role).unwrap(),plan);
+                }
+                assert_eq!(role.current().unwrap().revision,2);
+                assert_eq!(pool.pin().unwrap(),plan.successor());
+                assert_eq!(pool.encrypted_role(retained.allocation).unwrap(),EncryptedRole::Retention);
+                assert_eq!(root.current().unwrap(),live);
+                assert_eq!(retention.recover(&mut reloc,&mut pool,&mut root,&key).unwrap(),retained);
+                let after=pool.snapshot().unwrap();
+                for v in before.volumes.iter().filter(|v|v.id!=plan.predecessor().metadata_volume){
+                    let mut expected=v.clone();
+                    if v.id==retained.allocation.volume{expected.encrypted.as_mut().unwrap().role=EncryptedRole::Retention;}
+                    assert_eq!(after.volumes.iter().find(|w|w.id==v.id),Some(&expected));
+                }
+                {
+                    let (mut dev,mut hist)=retention.open(&mut reloc,&mut pool,&mut root,&key).unwrap();
+                    let mut s=Storage::attach_current(&mut dev,&mut hist).unwrap();
+                    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                    let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut hist,&key,identity,1,64).unwrap();
+                    let mut out=[0;8];assert_eq!(view.read("/original",0,&mut out).unwrap(),8);
+                    assert_eq!(&out,b"old root");
+                }
+            }
+            assert_eq!(retention_nv.value,retention_before);
+            assert_eq!(td.data(),retention_bytes.as_slice());
+            assert_eq!(location_nv.value,location_before);
+        }
+    }
+
+    #[test]
     fn primary_index_retention_role_and_reclaim_map_cuts(){
         use soso_storage_pool::{EncryptedRole,device::lease::DeviceLease,
             commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
