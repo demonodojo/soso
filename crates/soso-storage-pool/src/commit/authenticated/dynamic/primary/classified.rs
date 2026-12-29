@@ -60,15 +60,20 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         self.publish_inner(pin,a,&writes,None,None)?;
         Ok(RegistryAllocation{pool:pin.pool,owner,birth,volume:id,blocks})
     }
-    pub fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+    fn check_registry(&self,loc:RegistryAllocation)->Result<(),CommitError>{
         let pin=self.pin()?;
-        if loc.pool!=pin.pool || loc.owner==pin.device || loc.volume==pin.metadata_volume ||
-            loc.birth>pin.generation || len==0 || u64::try_from(len.div_ceil(BLOCK_SIZE)).ok()!=Some(loc.blocks){
-            return Err(CommitError::Conflict);
-        }
+        if loc.pool!=pin.pool || loc.owner==[0;32] || loc.owner==pin.device ||
+            loc.volume==pin.metadata_volume || loc.birth>pin.generation{return Err(CommitError::Conflict);}
         let v=self.active.volumes.get(&loc.volume).ok_or(CommitError::Conflict)?;
         if v.registry!=Some(crate::RegistryTag{owner:loc.owner,birth:loc.birth}) ||
             v.capacity!=loc.blocks || v.used!=loc.blocks{return Err(CommitError::Conflict);}
+        Ok(())
+    }
+    pub fn read_registry(&mut self,loc:RegistryAllocation,len:usize)->Result<Vec<u8>,CommitError>{
+        self.check_registry(loc)?;
+        if len==0 || u64::try_from(len.div_ceil(BLOCK_SIZE)).ok()!=Some(loc.blocks){
+            return Err(CommitError::Conflict);
+        }
         let mut out=Vec::new();out.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
         let mut page=[0;BLOCK_SIZE];
         for i in 0..loc.blocks{
@@ -77,6 +82,37 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
             if page[n..].iter().any(|b|*b!=0){return Err(CommitError::Corrupt);}
         }
         Ok(out)
+    }
+
+    /// Same trusted offline registry reclamation contract as Dynamic:
+    /// the caller holds and authenticates the independent registry
+    /// selector, its exact selected allocation and contents, or proves
+    /// unused genesis for keep=None. Never invoke after ambiguous NV.
+    /// No encrypted or primary-metadata allocation can be removed here.
+    pub fn reclaim_registries(&mut self,owner:[u8;32],keep:Option<RegistryAllocation>)
+        ->Result<u64,CommitError>{
+        let pin=self.pin()?;
+        if owner==[0;32] || owner==pin.device{return Err(CommitError::InvalidDataWrite);}
+        if let Some(loc)=keep{
+            if loc.owner!=owner{return Err(CommitError::Conflict);}
+            self.check_registry(loc)?;
+        }
+        let mut a=clone_map(&self.active)?;
+        let mut dead=Vec::new();
+        for (&id,v) in &a.volumes{
+            if id!=pin.metadata_volume && v.registry.is_some_and(|t|t.owner==owner) &&
+                !keep.is_some_and(|k|k.volume==id){
+                dead.try_reserve(1).map_err(|_|ImageError::TooLarge)?;dead.push(id);
+            }
+        }
+        if dead.is_empty(){return Ok(0);}
+        let mut blocks=0u64;
+        for id in dead{
+            blocks=blocks.checked_add(a.used_blocks(id).map_err(CommitError::Allocation)?).ok_or(CommitError::Geometry)?;
+            a.remove_registry(id).map_err(CommitError::Allocation)?;
+        }
+        self.publish_inner(pin,a,&[],None,None)?;
+        Ok(blocks)
     }
 }
 
