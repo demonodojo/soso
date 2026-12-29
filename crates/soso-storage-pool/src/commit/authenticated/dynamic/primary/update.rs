@@ -156,7 +156,7 @@ fn policies<D:BlockDevice,A:PrimaryAuthority>(store:&mut Overlay<'_,D,A>,
     if records.next().is_some(){return Err(CommitError::Corrupt);}
     next.policy_address=tail;next.policy_digest=hash;Ok(())
 }
-fn successor_plan<D:BlockDevice,A:PrimaryAuthority>(dev:&mut D,authority:&A,
+pub(super) fn successor_plan<D:BlockDevice,A:PrimaryAuthority>(dev:&mut D,authority:&A,
     old_pin:PrimaryPin,old:&Allocator,mut candidate:Allocator,lender:Option<VolumeId>)
     ->Result<Plan,CommitError>{
     let headroom=metadata_headroom(old,&candidate,lender)?;
@@ -213,10 +213,10 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
             let v=candidate.volumes.get(&w.volume).ok_or(CommitError::InvalidDataWrite)?;
             if v.registry.is_some() || v.encrypted.is_some(){return Err(CommitError::InvalidDataWrite);}
         }
-        self.publish_inner(expected,candidate,writes,None)
+        self.publish_inner(expected,candidate,writes,None,None)
     }
     pub(super) fn publish_inner(&mut self,expected:PrimaryPin,candidate:Allocator,writes:&[NewBlock<'_>],
-        lender:Option<VolumeId>)->Result<PrimaryPin,CommitError>{
+        lender:Option<VolumeId>,admitted:Option<PrimaryPin>)->Result<PrimaryPin,CommitError>{
         if self.pin()?!=expected{return Err(CommitError::StaleGeneration);}
         validate_transition(&self.active,&candidate)?;
         if let Some(id)=lender{
@@ -240,6 +240,7 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
                 CommitError::Image(ImageError::TooLarge)))=>return Err(e),
             Err(e)=>{self.fenced=true;return Err(e);}
         };
+        if admitted.is_some_and(|p|p!=pin){self.fenced=true;return Err(CommitError::Conflict);}
         self.fenced=true;
         if self.authority.current_primary()?!=expected{return Err(CommitError::Conflict);}
         let zero=[0;BLOCK_SIZE];let mut actual=[0;BLOCK_SIZE];
