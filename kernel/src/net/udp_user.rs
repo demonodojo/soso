@@ -60,17 +60,24 @@ pub struct UserUdp {
 }
 
 impl UserUdp {
-    fn enqueue(&mut self, origen: soso_abi::SockAddr, datos: &[u8]) {
-        if self.cola.len() >= PAQUETES { return; }
-        let used: usize = self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
-        if datos.len()>LOCAL_QUEUE_BYTES.saturating_sub(used){return;}
-        let Ok(mut charge)=super::memory::Charge::new(self.contenedor,datos.len()) else{return;};
+    // Drop on a genuine queue/budget limit as UDP permits, but a busy
+    // accounting lock must not consume the datagram.
+    fn enqueue(&mut self, origen:soso_abi::SockAddr, datos:&[u8])->Result<(),i64>{
+        use super::memory::{Charge,Refusal,BUSY};
+        if self.cola.len()>=PAQUETES{return Ok(());}
+        let used:usize=self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
+        if datos.len()>LOCAL_QUEUE_BYTES.saturating_sub(used){return Ok(());}
+        let mut charge=match Charge::new(self.contenedor,datos.len()){
+            Ok(c)=>c,Err(Refusal::Busy)=>return Err(BUSY),Err(Refusal::NoMemory)=>return Ok(()),
+        };
         let mut copy=Vec::new();
         if copy.try_reserve_exact(datos.len()).is_err() ||
-            copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used) ||
-            charge.cover(copy.capacity()).is_err(){return;}
+            copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used){return Ok(());}
+        match charge.cover(copy.capacity()){
+            Ok(())=>{},Err(Refusal::Busy)=>return Err(BUSY),Err(Refusal::NoMemory)=>return Ok(()),
+        }
         copy.extend_from_slice(datos);
-        self.cola.push_back((origen,copy,charge));
+        self.cola.push_back((origen,copy,charge));Ok(())
     }
 }
 
@@ -87,7 +94,7 @@ pub(super) fn socket_with_buffers(owner:u64)
         .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
         .and_then(|n|n.checked_add(RX_BYTES))
         .and_then(|n|n.checked_add(TX_BYTES)).ok_or(-soso_abi::ENOMEM)?;
-    let mut charge=super::memory::Charge::new(owner,requested).map_err(|_|-soso_abi::ENOMEM)?;
+    let mut charge=super::memory::Charge::new(owner,requested).map_err(|e|e.code())?;
     let rx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let tx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let rx=alloc(RX_BYTES,0u8)?;let tx=alloc(TX_BYTES,0u8)?;
@@ -95,7 +102,7 @@ pub(super) fn socket_with_buffers(owner:u64)
         .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
         .and_then(|n|n.checked_add(rx.capacity()))
         .and_then(|n|n.checked_add(tx.capacity())).ok_or(-soso_abi::ENOMEM)?;
-    charge.cover(bytes).map_err(|_|-soso_abi::ENOMEM)?;
+    charge.cover(bytes).map_err(|e|e.code())?;
     Ok((udp::Socket::new(udp::PacketBuffer::new(rx_meta,rx),
         udp::PacketBuffer::new(tx_meta,tx)),charge))
 }
@@ -182,11 +189,11 @@ impl UdpTable {
         };
         let slot_size=core::mem::size_of::<(soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>();
         let mut queue_slots=super::memory::Charge::new(contenedor,
-            PAQUETES.checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?).map_err(|_|-soso_abi::ENOMEM)?;
+            PAQUETES.checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?).map_err(|e|e.code())?;
         let mut cola=VecDeque::new();
         cola.try_reserve_exact(PAQUETES).map_err(|_|-soso_abi::ENOMEM)?;
         let slot_bytes=cola.capacity().checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?;
-        queue_slots.cover(slot_bytes).map_err(|_|-soso_abi::ENOMEM)?;
+        queue_slots.cover(slot_bytes).map_err(|e|e.code())?;
         let (handle,handle_charge) = if ip[0] == 127 || solo_local {
             (None,None)
         } else {
@@ -269,22 +276,24 @@ impl UdpTable {
         for e in self.entries.iter_mut().flatten() {
             if let Some((h, _, _)) = e.publicado {
                 let s = sockets.get_mut::<udp::Socket>(h);
-                while let Ok((datos, meta)) = s.recv() {
+                // Taken from smoltcp only once queued: if accounting is
+                // busy it waits there for the next poll.
+                while let Ok((datos, meta)) = s.peek() {
+                    let meta = *meta;
                     if let Some((_, _, peer)) = e.publicado.as_mut() { *peer = Some(meta.endpoint); }
                     let origen = soso_abi::SockAddr {
                         addr: match meta.endpoint.addr { IpAddress::Ipv4(v4) => v4.octets() },
                         port: meta.endpoint.port,
                         _pad: 0,
                     };
-                    e.enqueue(origen, datos);
+                    if e.enqueue(origen, datos).is_err() { break; }
+                    let _ = s.recv();
                 }
             }
             let Some((h, _)) = e.nat else { continue };
             let s = sockets.get_mut::<udp::Socket>(h);
-            while let Ok((datos, meta)) = s.recv() {
-                if e.cola.len() >= PAQUETES {
-                    continue;
-                }
+            while let Ok((datos, meta)) = s.peek() {
+                let meta = *meta;
                 let origen = soso_abi::SockAddr {
                     addr: match meta.endpoint.addr {
                         IpAddress::Ipv4(v4) => v4.octets(),
@@ -292,27 +301,29 @@ impl UdpTable {
                     port: meta.endpoint.port,
                     _pad: 0,
                 };
-                e.enqueue(origen, datos);
+                if e.enqueue(origen, datos).is_err() { break; }
+                let _ = s.recv();
             }
         }
     }
 
     /// Entrega al primer socket que acepte el puerto y la identidad del
-    /// destino. Devuelve `false` si nadie escucha.
+    /// destino. Devuelve `false` si nadie escucha. Con `BUSY` no se ha
+    /// entregado nada y quien envía lo repite.
     pub fn entregar(
         &mut self,
         puerto: u16,
         origen: soso_abi::SockAddr,
         datos: &[u8],
         acepta: impl Fn(u64, [u8; 4], bool) -> bool,
-    ) -> bool {
+    ) -> Result<bool, i64> {
         let Some(e) = self.entries.iter_mut().flatten().find(|e| {
             e.puerto == puerto && acepta(e.contenedor, e.ip, e.red_propia)
         }) else {
-            return false;
+            return Ok(false);
         };
-        e.enqueue(origen, datos);
-        true
+        e.enqueue(origen, datos)?;
+        Ok(true)
     }
 }
 

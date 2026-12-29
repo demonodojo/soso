@@ -165,7 +165,7 @@ impl TcpTable {
         port: u16,
         remote: Option<IpEndpoint>,
         contenedor: u64,
-    ) -> Result<usize, ()> {
+    ) -> Result<usize, i64> {
         self.alloc_ip(sockets, role, port, remote, contenedor, [0; 4])
     }
 
@@ -177,10 +177,10 @@ impl TcpTable {
         remote: Option<IpEndpoint>,
         contenedor: u64,
         bind_ip: [u8; 4],
-    ) -> Result<usize, ()> {
+    ) -> Result<usize, i64> {
         let large = role != TcpRole::Listening;
-        if !self.can_allocate(contenedor, 1) || (large && !self.can_allocate_large()) { return Err(()); }
-        let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
+        if !self.can_allocate(contenedor, 1) || (large && !self.can_allocate_large()) { return Err(-soso_abi::EMFILE); }
+        let slot = self.entries.iter().position(|e| e.is_none()).ok_or(-soso_abi::EMFILE)?;
         crate::mm::heap::punto("tcp-buf");
         let (socket,buffer_charge)=nuevo_socket(large,contenedor)?;
         let handle = sockets.add(socket);
@@ -219,9 +219,9 @@ impl TcpTable {
         pair_id: usize,
         side: super::loopback::LoopSide,
         contenedor: u64,
-    ) -> Result<usize, ()> {
-        if !self.can_allocate(contenedor, 1) { return Err(()); }
-        let slot = self.entries.iter().position(|e| e.is_none()).ok_or(())?;
+    ) -> Result<usize, i64> {
+        if !self.can_allocate(contenedor, 1) { return Err(-soso_abi::EMFILE); }
+        let slot = self.entries.iter().position(|e| e.is_none()).ok_or(-soso_abi::EMFILE)?;
         let (socket,buffer_charge)=socket_with_buffers(TCP_BUF_LOOPBACK,TCP_BUF_LOOPBACK,contenedor)?;
         let handle = sockets.add(socket);
         primera_referencia(slot);
@@ -511,7 +511,7 @@ pub fn ceder_establecida(
 
     // Trasladar el socket conserva tanto el handshake como los buffers.
     // El relevo se arma sólo cuando el backlog tiene sitio.
-    let (replacement,charge)=nuevo_socket(false,contenedor).map_err(|_| -soso_abi::ENOMEM)?;
+    let (replacement,charge)=nuevo_socket(false,contenedor)?;
     let relevo = sockets.add(replacement);
     let buffer_charge=core::mem::replace(&mut table.entries[listener_slot].as_mut().unwrap().buffer_charge,charge);
 
@@ -714,20 +714,20 @@ pub fn try_write(
 
 /// Socket TCP para una conexión hacia fuera (o su listener).
 fn socket_with_buffers(rx:usize,tx:usize,owner:u64)
-    ->Result<(tcp::Socket<'static>,super::memory::Charge),()>{
-    fn buffer(size: usize) -> Result<Vec<u8>, ()> {
+    ->Result<(tcp::Socket<'static>,super::memory::Charge),i64>{
+    fn buffer(size: usize) -> Result<Vec<u8>, i64> {
         let mut data = Vec::new();
-        data.try_reserve_exact(size).map_err(|_| ())?;
+        data.try_reserve_exact(size).map_err(|_| -soso_abi::ENOMEM)?;
         data.resize(size, 0);
         Ok(data)
     }
-    let mut charge=super::memory::Charge::new(owner,rx.checked_add(tx).ok_or(())?)?;
+    let mut charge=super::memory::Charge::new(owner,rx.checked_add(tx).ok_or(-soso_abi::ENOMEM)?).map_err(|e|e.code())?;
     let rx=buffer(rx)?;let tx=buffer(tx)?;
-    let bytes=rx.capacity().checked_add(tx.capacity()).ok_or(())?;
-    charge.cover(bytes)?;
+    let bytes=rx.capacity().checked_add(tx.capacity()).ok_or(-soso_abi::ENOMEM)?;
+    charge.cover(bytes).map_err(|e|e.code())?;
     Ok((tcp::Socket::new(tcp::SocketBuffer::new(rx),tcp::SocketBuffer::new(tx)),charge))
 }
-fn nuevo_socket(large:bool,owner:u64)->Result<(tcp::Socket<'static>,super::memory::Charge),()>{
+fn nuevo_socket(large:bool,owner:u64)->Result<(tcp::Socket<'static>,super::memory::Charge),i64>{
     let (rx,tx)=if large{(TCP_BUF_RX,TCP_BUF_TX)}else{(TCP_SERVER_RX,TCP_SERVER_TX)};
     socket_with_buffers(rx,tx,owner)
 }
