@@ -81,12 +81,17 @@ pub trait IndexAuthority{
 // Every selected page is reserved before any new allocation. New pages
 // remain excluded until the entire session is closed. No reclamation
 // on a failed CAS, and no parsing unselected/abandoned pages for free space.
-struct Arena<'a,D,A>{dev:&'a mut D,authority:&'a A,occupied:BTreeSet<u64>,reserved:Vec<u64>}
+struct Arena<'a,D,A>{dev:&'a mut D,authority:&'a A,occupied:BTreeSet<u64>,reserved:Vec<u64>,staged:Option<Vec<(u64,Block)>>}
 impl<D:BlockDevice,A:IndexAuthority> PageStore for Arena<'_,D,A>{
     fn block_count(&self)->u64{self.dev.block_count()}
     fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>{
         out.fill(0);
         if address>=self.block_count(){return Err(CommitError::Geometry);}
+        if let Some(staged)=&self.staged{
+            if let Ok(i)=staged.binary_search_by_key(&address,|p|p.0){
+                *out=staged[i].1;return Ok(());
+            }
+        }
         self.dev.invalidate_block(address);
         if self.dev.read_block(address,out).is_err() || self.dev.last_read_cached(){
             out.fill(0);return Err(CommitError::Io);
@@ -100,6 +105,9 @@ impl<D:BlockDevice,A:IndexAuthority> PageStore for Arena<'_,D,A>{
             return Err(CommitError::Allocation(crate::Error::NoSpace));
         }
         let count=usize::try_from(pages).map_err(|_|ImageError::TooLarge)?;
+        if let Some(staged)=&mut self.staged{
+            staged.try_reserve(count).map_err(|_|ImageError::TooLarge)?;
+        }
         let mut selected=Vec::new();
         selected.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
         let mut at=0u64;
@@ -118,27 +126,81 @@ impl<D:BlockDevice,A:IndexAuthority> PageStore for Arena<'_,D,A>{
     }
     fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
         let at=self.reserved.pop().ok_or(CommitError::Conflict)?;
-        self.dev.write_block(at,page).map_err(|_|CommitError::Io)?;
-        self.dev.invalidate_block(at);Ok(at)
+        if let Some(staged)=&mut self.staged{
+            // The allocator always takes the lowest still-free address.
+            // Keep the overlay ordered so path loads need no linear scan.
+            if staged.last().is_some_and(|p|p.0>=at){return Err(CommitError::Corrupt);}
+            staged.push((at,*page));
+        }else{
+            self.dev.write_block(at,page).map_err(|_|CommitError::Io)?;
+            self.dev.invalidate_block(at);
+        }
+        Ok(at)
     }
     fn sha256(&self,page:&Block)->[u8;32]{self.authority.sha256(page)}
+}
+
+impl<D:BlockDevice,A:IndexAuthority> Arena<'_,D,A>{
+    // Planning pages are never on disk and cannot be reachable from the
+    // selected old root. Only physical ENOSPC permits dense replanning.
+    fn discard_plan(&mut self){
+        if let Some(staged)=self.staged.take(){
+            for (at,_) in staged{self.occupied.remove(&at);}
+        }
+        for at in self.reserved.drain(..){self.occupied.remove(&at);}
+    }
+
+    fn write_plan(&mut self,root:Option<PageRef>)->Result<(),CommitError>{
+        if !self.reserved.is_empty(){return Err(CommitError::Corrupt);}
+        let staged=self.staged.take().ok_or(CommitError::Conflict)?;
+        let mut needed=Vec::new();
+        needed.try_reserve_exact(staged.len()).map_err(|_|ImageError::TooLarge)?;
+        needed.resize(staged.len(),false);
+        let mut todo=Vec::new();
+        if let Some(root)=root{todo.try_reserve(1).map_err(|_|ImageError::TooLarge)?;todo.push(root);}
+        while let Some(r)=todo.pop(){
+            // An unchanged immutable page cannot reference a newly staged
+            // page. No need to traverse its descendants in this pass.
+            let Ok(i)=staged.binary_search_by_key(&r.address,|p|p.0) else{continue;};
+            if needed[i] || self.authority.sha256(&staged[i].1)!=r.digest{
+                return Err(CommitError::Corrupt);
+            }
+            needed[i]=true;
+            if let Node::Branch{children,..}=Node::decode(&staged[i].1)?{
+                todo.try_reserve(children.len()).map_err(|_|ImageError::TooLarge)?;
+                todo.extend(children);
+            }
+        }
+        // All reservations and the complete plan precede the first write.
+        // Intermediate path copies not reachable from the final root do
+        // not reach the device. Never overwrite an old selected page.
+        for ((at,page),needed) in staged.into_iter().zip(needed){
+            if needed{
+                self.dev.write_block(at,&page).map_err(|_|CommitError::Io)?;
+                self.dev.invalidate_block(at);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn same_source_geometry(a:LocationPin,b:LocationPin)->bool{
     a.device==b.device && a.start==b.start && a.blocks==b.blocks && a.map.binding==b.map.binding
 }
 
-// Authenticate every page before marking it occupied. Also compute a
-// bounded summary of changes relative to the independently verified map.
-// Zero or one change is handled locally; multiple changes rebuild densely.
-// We do not allocate a Vec of all extents or all edits.
+// Authenticate every selected page before marking it occupied. Merge
+// the ordered entries against the independently verified map, retaining
+// only changed keys, not a second copy of all extents.
 fn inspect<D:BlockDevice,A:IndexAuthority>(arena:&mut Arena<'_,D,A>,root:Option<PageRef>,map:&Allocator)
-    ->Result<(usize,Option<(Key,Option<Entry>)>),CommitError>{
+    ->Result<Vec<(Key,Option<Entry>)>,CommitError>{
     let mut pending=Vec::new();
     if let Some(root)=root{pending.try_reserve(1).map_err(|_|ImageError::TooLarge)?;pending.push(root);}
     let mut expected=allocator_entries(map).peekable();
-    let mut changed=0usize;let mut single=None;
-    let mut note=|key,value|{changed=changed.saturating_add(1).min(2);single=Some((key,value));};
+    let mut changes=Vec::new();
+    let mut note=|key,value|->Result<(),CommitError>{
+        changes.try_reserve(1).map_err(|_|ImageError::TooLarge)?;
+        changes.push((key,value));Ok(())
+    };
     let mut count=0u64;let mut prior=None;
     while let Some(r)=pending.pop(){
         if !arena.occupied.insert(r.address){return Err(CommitError::Corrupt);}
@@ -151,18 +213,18 @@ fn inspect<D:BlockDevice,A:IndexAuthority>(arena:&mut Arena<'_,D,A>,root:Option<
                 if prior.is_some_and(|p|e.key<=p){return Err(CommitError::Corrupt);}
                 prior=Some(e.key);count=count.checked_add(1).ok_or(CommitError::Corrupt)?;
                 while expected.peek().is_some_and(|p|p.key<e.key){
-                    let p=expected.next().unwrap();note(p.key,Some(p));
+                    let p=expected.next().unwrap();note(p.key,Some(p))?;
                 }
                 if expected.peek().is_some_and(|p|p.key==e.key){
-                    let p=expected.next().unwrap();if p!=e{note(p.key,Some(p));}
-                }else{note(e.key,None);}
+                    let p=expected.next().unwrap();if p!=e{note(p.key,Some(p))?;}
+                }else{note(e.key,None)?;}
             }
         }
     }
     if count!=root.map_or(0,|r|r.count){return Err(CommitError::Corrupt);}
-    for p in expected{note(p.key,Some(p));}
+    for p in expected{note(p.key,Some(p))?;}
     drop(note);
-    Ok((changed,single))
+    Ok(changes)
 }
 
 fn checked_pin(pin:IndexPin,geometry:Geometry,source:LocationPin)->Result<(),CommitError>{
@@ -193,7 +255,7 @@ pub(in crate::commit::authenticated) fn refresh<D:BlockDevice,A:IndexAuthority>(
         };
         let revision=match old{Some(pin)=>pin.revision.checked_add(1).ok_or(CommitError::GenerationOverflow)?,None=>1};
         let root={
-            let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new()};
+            let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new(),staged:None};
             if old.is_none(){
                 // Explicit provisioning only. An unused NV digest alone
                 // is not permission to overwrite an existing arena.
@@ -204,21 +266,42 @@ pub(in crate::commit::authenticated) fn refresh<D:BlockDevice,A:IndexAuthority>(
                 }
             }
             let previous=old.and_then(|p|p.root);
-            let (changed,single)=inspect(&mut arena,previous,map)?;
-            if old.is_some_and(|p|p.source==source) && changed!=0{
-                // A selected index for this exact map must agree with
-                // it. Do not turn inconsistency into an implicit repair.
-                return Err(CommitError::Corrupt);
-            }
             let root=if old.is_none(){
                 build_from_allocator(&mut arena,map)?
-            }else if changed==0{
-                previous
-            }else if changed==1{
-                let (key,value)=single.ok_or(CommitError::Corrupt)?;
-                edit(&mut arena,previous,key,value)?.0
             }else{
-                build_from_allocator(&mut arena,map)?
+                let changes=inspect(&mut arena,previous,map)?;
+                if old.is_some_and(|p|p.source==source) && !changes.is_empty(){
+                    // A selected index for this exact map must agree with
+                    // it. Do not turn inconsistency into an implicit repair.
+                    return Err(CommitError::Corrupt);
+                }
+                match changes.as_slice(){
+                    []=>previous,
+                    &[(key,value)]=>edit(&mut arena,previous,key,value)?.0,
+                    _=>{
+                        arena.staged=Some(Vec::new());
+                        let planned=(||{
+                            let mut root=previous;
+                            for (key,value) in changes{
+                                root=edit(&mut arena,root,key,value)?.0;
+                            }
+                            verify_against_allocator(&mut arena,root,map)?;
+                            Ok::<_,CommitError>(root)
+                        })();
+                        match planned{
+                            Ok(root)=>{arena.write_plan(root)?;root},
+                            Err(CommitError::Allocation(crate::Error::NoSpace))=>{
+                                // Dense compaction can require fewer free
+                                // pages than sequential path copies. No I/O
+                                // has occurred, and only old pages remain
+                                // occupied after discarding the plan.
+                                arena.discard_plan();
+                                build_from_allocator(&mut arena,map)?
+                            },
+                            Err(error)=>return Err(error),
+                        }
+                    }
+                }
             };
             if !arena.reserved.is_empty(){return Err(CommitError::Corrupt);}
             arena.dev.flush().map_err(|_|CommitError::Io)?;
@@ -257,7 +340,7 @@ pub(in crate::commit::authenticated) fn verify_selected<D:BlockDevice,A:IndexAut
         let pin=authority.current()?;
         checked_pin(pin,geometry,source)?;
         if pin.source!=source{return Err(CommitError::Conflict);}
-        let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new()};
+        let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new(),staged:None};
         verify_against_allocator(&mut arena,pin.root,map)?;
         drop(arena);
         if authority.current()?!=pin{return Err(CommitError::Conflict);}
