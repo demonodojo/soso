@@ -602,6 +602,16 @@ mod tests{
                 }
                 let retired=retention.retired(&mut grant).unwrap();
                 assert_eq!(retired.retained,retained);assert_eq!(retired.live,current);
+                let before_candidate=pool.pin().unwrap();
+                let candidate=retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap();
+                assert_eq!(candidate.retired(),retired);
+                assert_eq!(candidate.retained(),retained.allocation);
+                assert_eq!(candidate.map(),before_candidate);
+                assert_ne!(candidate.active().volume,candidate.retained().volume);
+                assert_ne!(candidate.active().owner,candidate.retained().owner);
+                assert_eq!(pool.encrypted_allocation(candidate.active().owner).unwrap(),candidate.active());
+                assert_eq!(pool.pin().unwrap(),before_candidate);
+                assert_eq!(retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap(),candidate);
                 assert!(retention.open(&mut reloc,&mut pool,&mut root,&key).is_err());
             }
             assert_eq!(pool.snapshot().unwrap(),before_retire);
