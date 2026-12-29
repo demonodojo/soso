@@ -888,6 +888,178 @@ mod tests{
     }
 
     #[test]
+    fn primary_index_migration_single_nv_and_physical_cuts(){
+        use soso_storage_pool::{device::lease::DeviceLease,commit::{CommitError,authenticated::dynamic::{
+            self,Dynamic,LocationPin,primary::{Primary,PrimaryPin}
+        }}};
+        const START:u64=4;const BLOCKS:u64=512;const PAGES:u64=520;
+        let device=[41;32];let binding=[42;32];
+        for (io_cut,nv_cut) in [(0usize,0u8),(1,0),(3,0),(6,0),(0,1),(0,2)]{
+            let mut disk=MemBlockDevice::new(PAGES);
+            disk.data_mut()[2*BLOCK_SIZE..4*BLOCK_SIZE].fill(0xa5);
+            disk.data_mut()[516*BLOCK_SIZE..].fill(0x5a);
+            let mut nv=Nv::new(Domain::DynamicPool,binding);
+            let mut base=Allocator::new(START,BLOCKS).unwrap();
+            // Multiple policy pages, multiple extent leaves and a branch.
+            for id in 1..=48{base.create_volume(id,512).unwrap();}
+            let (old,old_snapshot);
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+                let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+                auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                let mut a=Allocator::restore(START,BLOCKS,&pool.snapshot().unwrap()).unwrap();
+                for i in 0..130u64{a.allocate(1,i*2,1,1).unwrap();}
+                a.set_policy(1,soso_storage_pool::Policy{limit:512,guarantee:150}).unwrap();
+                pool.publish(first,a,&[NewBlock{volume:1,logical:0,data:&[7;BLOCK_SIZE]}]).unwrap();
+                pool.stage_registry([43;32],b"registry").unwrap();
+                let encrypted=pool.create_encrypted([44;32],32,12,2).unwrap();
+                {
+                    let mut loan=pool.borrow_encrypted(encrypted).unwrap();
+                    loan.write_block(3,&[9;BLOCK_SIZE]).unwrap();loan.flush().unwrap();
+                }
+                old=pool.pin().unwrap();old_snapshot=pool.snapshot().unwrap();
+            }
+            let before=disk.data().to_vec();let before_nv=nv.value;
+            nv.fail=nv_cut;
+            let preview;
+            {
+                let mut physical=DynamicCut{disk:&mut disk,step:0,cut:io_cut};
+                let mut lease=DeviceLease::new(&mut physical,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                preview=pool.preview_primary_migration().unwrap();
+                assert_eq!(preview.generation,old.map.generation+1);
+                assert_eq!(preview.migration,digest(&old.encode().unwrap()));
+                assert_eq!(PrimaryPin::decode(&preview.encode().unwrap()).unwrap(),preview);
+                assert!(LocationPin::decode(&preview.encode().unwrap()).is_err());
+                assert!(PrimaryPin::decode(&old.encode().unwrap()).is_err());
+                assert_eq!(pool.migrate_primary([0;32]),Err(CommitError::Conflict));
+                assert_eq!(pool.pin().unwrap(),old);
+                let result=pool.migrate_primary(digest(&preview.encode().unwrap()));
+                assert_eq!(result.is_ok(),io_cut==0 && nv_cut==0);
+                assert_eq!(pool.pin(),Err(CommitError::Poisoned));
+            }
+            nv.fail=0;
+            let committed=io_cut==0 && nv_cut!=1;
+            assert_eq!(nv.value==before_nv,!committed);
+            // Every physical block belonging to the selected predecessor
+            // (including the old metadata bank) remains byte-for-byte.
+            for v in &old_snapshot.volumes{
+                for e in &v.extents{
+                    let start=e.physical as usize*BLOCK_SIZE;
+                    let end=(e.physical+e.blocks) as usize*BLOCK_SIZE;
+                    assert_eq!(&disk.data()[start..end],&before[start..end]);
+                }
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let reopened=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS);
+                if committed{assert!(reopened.is_err());}
+                else{
+                    let mut pool=reopened.unwrap();
+                    assert_eq!(pool.pin().unwrap(),old);
+                    assert_eq!(pool.snapshot().unwrap(),old_snapshot);
+                    let mut out=[0;BLOCK_SIZE];pool.read(1,0,&mut out).unwrap();assert_eq!(out,[7;BLOCK_SIZE]);
+                }
+            }
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();
+                let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let reopened=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS);
+                if !committed{assert!(reopened.is_err());}
+                else{
+                    let mut pool=reopened.unwrap();
+                    assert_eq!(pool.pin().unwrap(),preview);pool.audit().unwrap();
+                    let new=pool.snapshot().unwrap();
+                    let ordinary=|snapshot:&soso_storage_pool::Snapshot|snapshot.volumes.iter()
+                        .filter(|v|v.id!=old.bank_volume).cloned().collect::<Vec<_>>();
+                    assert_eq!(ordinary(&new),ordinary(&old_snapshot));
+                    let metadata=new.volumes.iter().find(|v|v.id==old.bank_volume).unwrap();
+                    assert_eq!(metadata.capacity,5);
+                    let old_map=Allocator::restore(START,BLOCKS,&old_snapshot).unwrap();
+                    // Restoring both snapshots validates all ownership;
+                    // metadata is inside the pool and is newly allocated.
+                    assert!(Allocator::restore(START,BLOCKS,&new).is_ok());
+                    assert!(old_map.free_blocks()>=metadata.capacity);
+                }
+            }
+            if committed{
+                let at=(START+preview.policy_address) as usize*BLOCK_SIZE;
+                disk.data_mut()[at+8]^=1;
+                // Corrupt new selected policy page: neither profile may
+                // reopen the old image even though its bytes are intact.
+                for primary in [false,true]{
+                    let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                    let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                    let mut slots=extra.into_iter().next().unwrap();
+                    let mut s=BlockSlots::new(&mut slots).unwrap();
+                    let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+                    let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                    assert!(if primary{Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).is_err()}
+                        else{Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).is_err()});
+                }
+            }
+            assert_eq!(&disk.data()[2*BLOCK_SIZE..4*BLOCK_SIZE],&before[2*BLOCK_SIZE..4*BLOCK_SIZE]);
+            assert_eq!(&disk.data()[516*BLOCK_SIZE..],&before[516*BLOCK_SIZE..]);
+        }
+    }
+
+    #[test]
+    fn primary_index_migration_preserves_guarantees_on_enospc(){
+        use soso_storage_pool::{device::lease::DeviceLease,commit::{CommitError,authenticated::dynamic::{self,Dynamic}}};
+        let device=[45;32];let binding=[46;32];
+        let mut disk=MemBlockDevice::new(10);let mut nv=Nv::new(Domain::DynamicPool,binding);
+        let mut base=Allocator::new(2,8).unwrap();base.create_volume(1,8).unwrap();
+        let old;
+        {
+            let mut lease=DeviceLease::new(&mut disk,10).unwrap();
+            let (mut region,extra)=lease.split_dynamic(2,8,&[(0,2)]).unwrap();
+            let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,2,8).unwrap();
+            let first=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,POOL,10,2,8).unwrap();
+            let mut a=Allocator::restore(2,8,&pool.snapshot().unwrap()).unwrap();
+            a.allocate(1,0,1,1).unwrap();a.set_policy(1,soso_storage_pool::Policy{limit:8,guarantee:6}).unwrap();
+            old=pool.publish(first,a,&[]).unwrap();
+            assert_eq!(Allocator::restore(2,8,&pool.snapshot().unwrap()).unwrap().shared_free_blocks(),1);
+        }
+        let bytes=disk.data().to_vec();let selected=nv.value;
+        {
+            let mut lease=DeviceLease::new(&mut disk,10).unwrap();
+            let (region,extra)=lease.split_dynamic(2,8,&[(0,2)]).unwrap();
+            let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,2,8).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,POOL,10,2,8).unwrap();
+            assert_eq!(pool.preview_primary_migration(),Err(CommitError::Allocation(soso_storage_pool::Error::ReservedSpace)));
+            assert_eq!(pool.migrate_primary([7;32]),Err(CommitError::Allocation(soso_storage_pool::Error::ReservedSpace)));
+            assert_eq!(pool.pin().unwrap(),old);
+        }
+        assert_eq!(disk.data(),bytes.as_slice());assert_eq!(nv.value,selected);
+    }
+
+    #[test]
     fn auxiliary_extent_index_nv_cuts_and_reclaims_only_unselected_pages(){
         use soso_storage_pool::{device::lease::DeviceLease,commit::authenticated::{
             dynamic::{self,Dynamic},extent_index::arena::{Geometry as IndexGeometry,IndexPin,IndexAuthority}
