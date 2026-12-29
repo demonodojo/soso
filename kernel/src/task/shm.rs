@@ -229,11 +229,14 @@ pub fn drop_ref(id: u64) {
 }
 
 fn free_frames(frames: &mut Vec<PhysFrame<Size4KiB>>) {
-    let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-    for f in frames.drain(..) {
-        unsafe {
-            fa.deallocate_frame(f);
-        }
+    // All mapping references are gone, but a remote CPU can still have
+    // a translation from an earlier detach. Issue retirement AFTER the
+    // last reference, covering every earlier unmap as well. Never wait
+    // for a remote acknowledgement while SEGMENTS or PROCS is held.
+    // The unpublished create rollback above can still return directly.
+    let mut batch=mm::reclaim::RetirementBatch::new();
+    for frame in frames.drain(..){
+        batch.push(frame,false);
     }
 }
 
