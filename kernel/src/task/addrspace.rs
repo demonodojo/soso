@@ -226,8 +226,22 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
         space.accounted_pages()!=before+2{
         return Err("eager range must not adopt existing leaves");
     }
-    // Never switch CR3 to this disposable tree. Its last Arc tears down
-    // all private tables and frames, including empty intermediates.
+    // Detach one path across the 1 GiB boundary. Its sibling must
+    // remain mapped and charged. Then remove the remaining leaves and
+    // their private tables, preserving the root for reuse.
+    space.unmap_range(va,4096);
+    if space.is_mapped(va) || !space.is_mapped(va+4096) ||
+        space.paginas()!=4 || space.accounted_pages()!=8{
+        return Err("page table prune sibling");
+    }
+    space.unmap_range(va+4096,4*4096);
+    if space.paginas()!=0 || space.accounted_pages()!=1 ||
+        space.range_table_pages(va,8192)!=Some(5){
+        return Err("page table prune empty tree");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table remap after prune")?;
+    if space.accounted_pages()!=5{return Err("page table prune remap accounting");}
+    // Never switch CR3 to this disposable tree.
     drop(space);
     super::elf::tls::retirement_diagnostic()?;
     Ok(())
@@ -570,6 +584,57 @@ impl AddrSpace {
             .saturating_add(self.inner.tls_metadata_pages.load(Ordering::Acquire))
     }
 
+    /// Detach only empty, private intermediate tables on a user path.
+    /// Caller holds page_tables and has dropped every mutable mapper.
+    /// Parent entries are cleared before issuing the retirement ticket.
+    /// Never free a table merely because it has no PRESENT leaf: a
+    /// nonzero non-present entry is also considered occupied.
+    fn prune_empty_path_locked(&self,va:u64,batch:&mut mm::reclaim::RetirementBatch){
+        if va>=USER_MAX{return;}
+        fn private_table(e:&x86_64::structures::paging::page_table::PageTableEntry)->Option<PhysFrame>{
+            let flags=e.flags();
+            if e.is_unused() || !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) ||
+                flags.intersects(PageTableFlags::HUGE_PAGE | PageTableFlags::GLOBAL){
+                return None;
+            }
+            Some(PhysFrame::containing_address(e.addr()))
+        }
+        let l4=&mut table_mut(self.pml4())[0];
+        let Some(f3)=private_table(l4) else{return;};
+        let t3=table_mut(f3);
+        let l3=&mut t3[((va>>30)&511) as usize];
+        if let Some(f2)=private_table(l3){
+            let t2=table_mut(f2);
+            let l2=&mut t2[((va>>21)&511) as usize];
+            if let Some(f1)=private_table(l2){
+                if table_mut(f1).iter().all(|e|e.is_unused()){
+                    l2.set_unused();
+                    batch.push(f1,false);
+                    self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+                }
+            }
+            if t2.iter().all(|e|e.is_unused()){
+                l3.set_unused();
+                batch.push(f2,false);
+                self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+            }
+        }
+        if t3.iter().all(|e|e.is_unused()){
+            l4.set_unused();
+            batch.push(f3,false);
+            self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+        }
+    }
+
+    fn prune_empty_range_locked(&self,start:u64,end:u64,batch:&mut mm::reclaim::RetirementBatch){
+        // Visit each affected L1 table at most once, even for large unmaps.
+        let mut va=start;
+        while va<end{
+            self.prune_empty_path_locked(va,batch);
+            va=((va>>21)+1)<<21;
+        }
+    }
+
     /// Exact additional frames for a missing leaf, under page_tables lock.
     /// No table walk beyond an unused or huge parent. User addresses
     /// occupy L4[0]; a shared kernel entry is never admitted here.
@@ -687,8 +752,8 @@ impl AddrSpace {
     /// Admit and materialize an entirely fresh contiguous range. Caller
     /// serializes address-space mutations (PROCS or a private unpublished
     /// space). No existing leaf can be adopted or retired by this helper.
-    /// On failure detach only the prefix installed here; intermediate
-    /// tables remain charged until the address space is destroyed.
+    /// On failure detach only the prefix installed here and prune empty
+    /// private tables, including those allocated by the failed install.
     pub(super) fn map_fresh_range_budgeted(&self,start:u64,len:u64,prot:UserProt,available:u64)->Option<()>{
         if start==0 || start%4096!=0 || len%4096!=0{return None;}
         let end=start.checked_add(len)?;
@@ -704,6 +769,9 @@ impl AddrSpace {
             let before=self.inner.table_pages.load(Ordering::Acquire);
             if self.ensure_mapped_budgeted(va,prot,room).is_none(){
                 self.unmap_range(start,va-start);
+                let _tables=self.inner.page_tables.lock();
+                let mut batch=mm::reclaim::RetirementBatch::new();
+                self.prune_empty_path_locked(va,&mut batch);
                 return None;
             }
             let growth=self.inner.table_pages.load(Ordering::Acquire).saturating_sub(before);
@@ -965,8 +1033,12 @@ impl AddrSpace {
 
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
         let _tables = self.inner.page_tables.lock();
+        let Some(end)=start.checked_add(len) else{return;};
+        if len==0 || end>USER_MAX{return;}
         let n = unmap_keep_frames(self.inner.pml4, start, len);
         self.paginas_suma(n, true);
+        let mut batch=mm::reclaim::RetirementBatch::new();
+        self.prune_empty_range_locked(start,end,&mut batch);
     }
 
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
@@ -975,7 +1047,7 @@ impl AddrSpace {
         const HUGE: u64 = 2 * 1024 * 1024;
         let mut mapper = self.mapper();
         let Some(end) = start.checked_add(len) else { return; };
-        if len == 0 { return; }
+        if len == 0 || end>USER_MAX { return; }
         let mut batch = crate::mm::reclaim::RetirementBatch::new();
         let mut va = start & !0xfff;
         while va < end {
@@ -997,6 +1069,8 @@ impl AddrSpace {
             }
             va += 4096;
         }
+        drop(mapper);
+        self.prune_empty_range_locked(start,end,&mut batch);
     }
 
     /// ¿Está mapeada la página que contiene `va`?
