@@ -97,6 +97,9 @@ pub trait EncryptedPool:RegistryPool{
     /// Only the primary format can physically reclaim typed retention.
     /// The caller authenticates independent OTA retirement and a durable
     /// exact publication intent; these methods are trusted offline APIs.
+    fn verify_reclaim_context(&mut self,_:PrimaryPin,_:&[[u8;32]])->Result<(),CommitError>{
+        Err(CommitError::Conflict)
+    }
     fn preview_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation)
         ->Result<(PrimaryPin,u64),CommitError>{Err(CommitError::Conflict)}
     fn publish_retention_reclaim(&mut self,_:PrimaryPin,_:EncryptedAllocation,_:EncryptedAllocation,
@@ -201,6 +204,9 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
     }
     fn borrow_encrypted(&mut self,loc:EncryptedAllocation)->Result<Self::Device<'_>,CommitError>{
         Primary::borrow_encrypted(self,loc)
+    }
+    fn verify_reclaim_context(&mut self,expected:PrimaryPin,external:&[[u8;32]])->Result<(),CommitError>{
+        Primary::verify_reclaim_context(self,expected,external)
     }
     fn preview_retention_reclaim(&mut self,expected:PrimaryPin,active:EncryptedAllocation,retained:EncryptedAllocation)
         ->Result<(PrimaryPin,u64),CommitError>{

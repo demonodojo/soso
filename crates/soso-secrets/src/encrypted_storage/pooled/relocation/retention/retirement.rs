@@ -189,6 +189,10 @@ impl ReclaimPublication{
     pub fn intent(&self)->ReclaimIntent{self.intent}
     pub fn successor(&self)->PrimaryPin{self.next}
     pub fn released_blocks(&self)->u64{self.released}
+    fn external_bindings(&self)->[[u8;32];4]{
+        let c=self.intent.candidate;
+        [self.intent.binding,c.retention_binding,c.location_binding,c.retired.grant_binding]
+    }
     fn prior(&self)->Result<PrimaryPin,Error>{
         match self.intent.candidate.map{
             PoolSelector::Primary(pin)=>Ok(pin),
@@ -398,6 +402,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
                 .map_err(|_|Error::Authentication)?;
             let record=ReclaimPublication{intent,next,released};
             record.checkpoint(self.config,false)?;
+            pool.verify_reclaim_context(prior,&record.external_bindings()).map_err(|_|Error::Authentication)?;
             if self.recover_reclaim_intent(reloc,pool,authority,key,grant,journal)?!=intent{
                 return Err(Error::Authentication);
             }
@@ -436,6 +441,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         grant:&mut nv_checkpoint::Journal<'_,R,U>,record:ReclaimPublication)->Result<(),Error>{
         self.check_relocation(reloc)?;self.check_grant(grant)?;
         let c=record.intent.candidate;let retained=c.retained();
+        pool.verify_reclaim_context(record.next,&record.external_bindings()).map_err(|_|Error::Authentication)?;
         if self.journal.binding()!=c.retention_binding || reloc.journal.binding()!=c.location_binding ||
             self.retired(grant)?!=c.retired || authority.current()?!=c.retired.live ||
             pool.selector().map_err(|_|Error::Authentication)?!=PoolSelector::Primary(record.next){
@@ -453,6 +459,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let mut storage=Storage::attach_current(&mut device,&mut root)?;
             storage.verify_current(key,validate_floor(self.config.request,self.config.floor)?.slots())?;
         }
+        pool.verify_reclaim_context(record.next,&record.external_bindings()).map_err(|_|Error::Authentication)?;
         if self.retired(grant)?!=c.retired || reloc.selected()?.0!=location ||
             authority.current()?!=c.retired.live ||
             pool.selector().map_err(|_|Error::Authentication)?!=PoolSelector::Primary(record.next){
@@ -479,6 +486,7 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let prior=record.prior()?;
             let selected=pool.selector().map_err(|_|Error::Authentication)?;
             if !completed && selected==c.map{
+                pool.verify_reclaim_context(prior,&record.external_bindings()).map_err(|_|Error::Authentication)?;
                 if self.inspect_reclamation(reloc,pool,authority,key,grant)?!=c ||
                     pool.preview_retention_reclaim(prior,c.active,c.retained()).map_err(|_|Error::Authentication)?
                         !=(record.next,record.released) ||

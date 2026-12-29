@@ -47,6 +47,23 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         Ok(PrimaryEncryptedDevice{pool:self,loc,failed:false,sequence:None})
     }
 
+    /// Reauthenticate the entire selected primary graph and require the
+    /// separately provisioned map journal binding to differ from every
+    /// external authority participating in reclamation. Physical NV
+    /// handle/slot independence is also a provisioner responsibility.
+    pub fn verify_reclaim_context(&mut self,expected:PrimaryPin,external:&[[u8;32]])
+        ->Result<(),CommitError>{
+        if self.pin()?!=expected{return Err(CommitError::Conflict);}
+        let map=self.authority.checkpoint_binding().ok_or(CommitError::Conflict)?;
+        if map==[0;32] || external.contains(&map){return Err(CommitError::Conflict);}
+        for (i,binding) in external.iter().enumerate(){
+            if *binding==[0;32] || external[..i].contains(binding){return Err(CommitError::Conflict);}
+        }
+        self.audit()?;
+        if self.pin()?!=expected{return Err(CommitError::Conflict);}
+        Ok(())
+    }
+
     // Narrow removal path. A caller must hold all external OTA authority
     // leases and authenticate retirement, exclusion of consumers, and
     // the exact selected publication intent before calling publish.
