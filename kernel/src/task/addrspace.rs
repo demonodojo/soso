@@ -241,6 +241,13 @@ pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
     }
     space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table remap after prune")?;
     if space.accounted_pages()!=5{return Err("page table prune remap accounting");}
+    let phys=space.reclaim_identity(va,false).ok_or("eviction physical identity")?;
+    if !space.evict_page_if_identity(va,false,phys) || space.is_mapped(va) ||
+        space.paginas()!=0 || space.accounted_pages()!=1{
+        return Err("eviction must prune empty private tables");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("refault after table eviction")?;
+    if space.accounted_pages()!=5{return Err("refault table accounting");}
     // Never switch CR3 to this disposable tree.
     drop(space);
     super::elf::tls::retirement_diagnostic()?;
@@ -1019,27 +1026,29 @@ impl AddrSpace {
     }
 
     fn evict_page_locked(&self, va: u64, is_2m: bool) -> bool {
-        // Detach first, then quarantine until all target CPUs acknowledge.
-        // Never hold the allocator lock across IPI delivery.
+        // Retire the payload and newly empty private tables in one batch
+        // after detaching all links. Never hold the allocator lock across
+        // IPI delivery or a mutable mapper across the pruning walk.
         let mut mapper=self.mapper();
-        if is_2m {
+        let detached=if is_2m{
             let page=Page::<Size2MiB>::containing_address(VirtAddr::new(va));
-            if let Ok((frame,flush))=mapper.unmap(page){
-                flush.flush();
-                self.paginas_suma(512,true);
-                crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()),true);
-                return true;
+            match mapper.unmap(page){
+                Ok((frame,flush))=>{flush.flush();PhysFrame::containing_address(frame.start_address())},
+                Err(_)=>return false,
             }
         }else{
             let page=Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-            if let Ok((frame,flush))=mapper.unmap(page){
-                flush.flush();
-                self.paginas_suma(1,true);
-                crate::mm::reclaim::retire_frame(frame,false);
-                return true;
+            match mapper.unmap(page){
+                Ok((frame,flush))=>{flush.flush();frame},
+                Err(_)=>return false,
             }
-        }
-        false
+        };
+        drop(mapper);
+        let mut batch=mm::reclaim::RetirementBatch::new();
+        batch.push(detached,is_2m);
+        self.paginas_suma(if is_2m{512}else{1},true);
+        self.prune_empty_path_locked(va,&mut batch);
+        true
     }
 
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
