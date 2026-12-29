@@ -1194,54 +1194,117 @@ fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary
     Ok(output)
 }
 
-/// The only kernel-facing offline mount entry. The signed, independently
-/// selected policy must authenticate the profile and all eight custody
-/// envelopes before the namespace is admitted. No boot caller yet.
-/// Call on the privileged maintenance stack sized for hybrid signatures;
-/// all providers, TPM transport and separate custody media are leased by
-/// the provisioner. The policy selector itself is authenticated through
-/// a separately bootstrapped custody chain, outside the eight envelopes.
-/// No firmware or userspace consumer is started here.
+/// Acquire the separately identified custody namespace. Its ranges
+/// never include the payload namespace, even if a caller supplies a
+/// superficially valid geometry. The same driver fence excludes all
+/// normal R/W/flush and OTA consumers. Identify is refreshed before use.
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn acquire_custody_media(slot:usize,media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media)
+    ->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
+    use soso_secrets::Error;
+    let mut ctrl=slot_ctrl(slot).ok_or(Error::Authentication)?.lock();
+    let evidence=ctrl.pool_evidence.ok_or(Error::Authentication)?;
+    let per_page=4096u64.checked_div(evidence.lba_bytes).ok_or(Error::InvalidContext)?;
+    if ctrl.pool_exclusive || ctrl.averiado || ctrl.nsid!=1 ||
+        ctrl.pool_identity!=Some(media.device) ||
+        evidence.namespace_lbas!=ctrl.n_lba ||
+        Some(evidence.lba_bytes)!=1u64.checked_shl(ctrl.lba_shift as u32) ||
+        !matches!(evidence.lba_bytes,512|4096) ||
+        media.blocks.checked_mul(per_page)!=Some(ctrl.n_lba) ||
+        ctrl.max_req_bytes<4096{
+        return Err(Error::Authentication);
+    }
+    #[cfg(feature = "v12-ota")]
+    if ctrl.ota_exclusive || ctrl.ota_uncertain{return Err(Error::Authentication);}
+    if media.ranges().iter().any(|&(start,len)|{
+        !start.checked_mul(4096).zip(len.checked_mul(4096)).is_some_and(|(first,bytes)|
+            evidence.permits_ordered_region(first,bytes))
+    }){return Err(Error::Authentication);}
+    revalidate_offline_identity(&mut ctrl)?;
+    ctrl.pool_exclusive=true;
+    Ok((PoolNamespaceLease{slot},per_page))
+}
+
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct OfflineCustodyDisk<'a>{
+    lease:&'a PoolNamespaceLease,
+    media:&'a soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    per_page:u64,
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl OfflineCustodyDisk<'_>{
+    fn lba(&self,n:u64)->Result<u64,block_dev::BlockError>{
+        if n>=self.media.blocks || !self.media.ranges().iter().any(|&(s,len)|n>=s && n-s<len){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        n.checked_mul(self.per_page).ok_or(block_dev::BlockError::OutOfRange)
+    }
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for OfflineCustodyDisk<'_>{
+    fn block_count(&self)->u64{self.media.blocks}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        self.lease.read(self.lba(n)?,out).map_err(|_|block_dev::BlockError::Io)
+    }
+    // This is recovery of a previously selected profile. Physical
+    // custody provisioning/rotation is a distinct privileged operation.
+    fn write_block(&mut self,_:u64,_:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        Err(block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{Err(block_dev::BlockError::Io)}
+}
+
+/// The only kernel-facing offline mount entry. Requires two distinct
+/// NVMe namespace leases, independently pinned placement, hybrid policy
+/// and exact custody envelopes. No default boot caller, no discovery of
+/// trust from Identify or disk, no plaintext credential import.
+/// Trusted maintenance code must authenticate the TPM physical identity,
+/// supply the independently protected bootstrap material and quiesce
+/// external consumers and cached handles. Use the hybrid verification
+/// stack budget; no firmware/userspace consumer is started here.
 #[cfg(feature = "storage-pool-nvme-offline")]
 pub(crate) fn with_provisioned_primary_mount<
-    U:soso_secrets::nv_checkpoint::Slots,Q:soso_secrets::nv_checkpoint::Slots,
-    S:soso_secrets::custody::publication::CustodySlots,
     C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
-    slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
-    selector:&soso_secrets::tpm_authority::Definition,
-    custody:&[soso_secrets::tpm_authority::Definition;8],
-    journal:&mut soso_secrets::nv_checkpoint::Journal<'_,
-        soso_secrets::tpm_authority::Client<soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>,U>,
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
     signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
-    managers:&mut [soso_secrets::custody::publication::Manager<'_,
-        soso_secrets::independent_custody::Provider<'_,
-            soso_secrets::tpm_authority::Client<soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>,Q>,S>;8],
-    transport:&soso_secrets::tpm_authority::TransportSet<super::tpm::StorageTransport>,
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
     consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
     use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
-        encrypted_storage::pooled::primary_mount::{Profile,Consumer,provision::{self,AuthorizedConsumer}}};
+        encrypted_storage::pooled::primary_mount::{Profile,Consumer,
+            provision::{AuthorizedConsumer,media::with_media}}};
     type T=super::tpm::StorageTransport;
-    struct Mount<'a,C>{slot:usize,consumer:&'a mut C,lease:Option<PoolNamespaceLease>}
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    // Acquire payload first, then custody, without holding either
+    // controller mutex across TPM or catalog work. Both fences survive
+    // through the last policy re-read. No ordinary IO between recovery
+    // of credentials and acquisition of the protected target.
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    struct Mount<'a,C>{lease:&'a PoolNamespaceLease,per_page:u64,consumer:&'a mut C,started:bool}
     impl<C:Consumer> AuthorizedConsumer<T> for Mount<'_,C>{
         type Output=C::Output;
         fn consume(&mut self,profile:&Profile,authorized:[u8;32],
             clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
-            if self.lease.is_some(){return Err(Error::Authentication);}
+            if self.started{return Err(Error::Authentication);}
+            self.started=true;
             profile.check(profile.device,authorized,clients)?;
-            let (lease,per_page)=acquire_offline_primary(self.slot,profile)?;
-            self.lease=Some(lease);
-            with_offline_primary_mount(self.lease.as_ref().ok_or(Error::Authentication)?,
-                per_page,profile,authorized,clients,key,self.consumer)
+            with_offline_primary_mount(self.lease,self.per_page,profile,authorized,clients,key,self.consumer)
         }
     }
-    // Keep the physical fence through the final policy re-read, not
-    // just through the catalog callback. If it is ambiguous after the
-    // mount has started, poison the namespace before dropping the lease.
-    let mut mount=Mount{slot,consumer,lease:None};
-    let result=provision::with_authorized(profile,selector,custody,journal,signature,keys,trusted_keyring,
-        bundles,managers,transport,&mut mount);
-    if result.is_err() && mount.lease.is_some(){
+    let mut mount=Mount{lease:&payload,per_page,consumer,started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut mount);
+    if result.is_err() && mount.started{
         if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
     }
     result
