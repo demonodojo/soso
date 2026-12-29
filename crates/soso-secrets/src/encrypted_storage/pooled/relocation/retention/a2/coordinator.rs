@@ -587,6 +587,14 @@ mod tests{
                     &mut receipt,&mut coordinator,expected,&terminal,authorized,installed).unwrap(),
                     (Stage::PairVerified,Recovery::OldPairVerified{root:live}));
                 open!(grant_nv,gd,gs,grant,OtaRetire,25);
+                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
+                // Both independently provisioned authorities are unused:
+                // the guarded mount can open the authenticated live root.
+                {
+                    let (_dev,mut live_root)=retention.open_primary_reclaim_guarded(
+                        &mut reloc,&mut pool,&mut root,&key,&mut grant,INITIAL,&mut reclaim,INITIAL).unwrap();
+                    assert_eq!(live_root.current().unwrap(),live);
+                }
                 let approval=retention.preview_a2_retirement_grant(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,&mut coordinator,expected,&terminal,authorized,grant.binding(),exclusion,installed).unwrap();
                 grant.initialize(INITIAL,&approval).unwrap();
@@ -595,7 +603,6 @@ mod tests{
                 assert_eq!(retired.retained,retained);
                 assert_eq!(retention.recover_a2_retirement(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,&mut coordinator,&mut grant,expected,&terminal,authorized,exclusion,installed).unwrap(),retired);
-                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
                 let candidate=retention.inspect_reclamation(&mut reloc,&mut pool,&mut root,&key,&mut grant).unwrap();
                 let commit=candidate.reclamation_commitment(config,reclaim.binding()).unwrap();
                 retention.record_reclaim_intent(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut reclaim,INITIAL,commit).unwrap();
@@ -603,6 +610,21 @@ mod tests{
                 retention.record_reclaim_publication(&mut reloc,&mut pool,&mut root,&key,&mut grant,&mut reclaim,
                     planned.commitment(config).unwrap()).unwrap();
             }
+            let before_gate=pool.snapshot().unwrap();
+            let prior_gate=pool.pin().unwrap();
+            {
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(grant_nv,gd,gs,grant,OtaRetire,25);
+                open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
+                assert_eq!(reclaim.current().unwrap().revision,2);
+                assert!(retention.open_primary_reclaim_guarded(
+                    &mut reloc,&mut pool,&mut root,&key,&mut grant,INITIAL,&mut reclaim,INITIAL).is_err());
+            }
+            assert_eq!(pool.pin().unwrap(),prior_gate);
+            assert_eq!(pool.snapshot().unwrap(),before_gate);
             reclaim_nv.cut=cut;
             {
                 open!(location_nv,ld,ls,location,VolumeLocation,21);
@@ -635,7 +657,8 @@ mod tests{
                         &mut coordinator,&mut grant,&mut reclaim,expected,&terminal,authorized,exclusion,installed).unwrap(),planned);
                 }
                 assert_eq!(reclaim.current().unwrap().revision,3);
-                let (mut dev,mut authority)=reloc.attach_pooled(&mut pool,&mut root).unwrap();
+                let (mut dev,mut authority)=retention.open_primary_reclaim_guarded(
+                    &mut reloc,&mut pool,&mut root,&key,&mut grant,INITIAL,&mut reclaim,INITIAL).unwrap();
                 let mut storage=Storage::attach_current(&mut dev,&mut authority).unwrap();
                 let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
                 let mut view=encrypted_storage::read_view::ReadView::open(&mut storage,&mut authority,&key,identity,1,64).unwrap();
