@@ -10,6 +10,7 @@
 //! a fresh base. Migration from the fixed-bank selector is future work.
 use super::*;
 use block_dev::{Block,BlockDevice,BLOCK_SIZE};
+pub mod primary;
 
 // v2 authenticates each fragment before following its next pointer.
 // v1 was an experimental contiguous bank and is not implicitly opened.
