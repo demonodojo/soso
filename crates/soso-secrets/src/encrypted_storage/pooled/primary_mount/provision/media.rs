@@ -208,3 +208,29 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
         trusted_keyring,bundles,mount,&transport,consumer)
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn secrets()->[BootstrapSecrets;9]{
+        core::array::from_fn(|i|BootstrapSecrets{
+            auth:Zeroizing::new([i as u8+1;32]),
+            protector:Zeroizing::new([i as u8+32;32])})
+    }
+    #[test]
+    fn bootstrap_rejects_all_cross_role_secret_reuse(){
+        assert!(distinct_secrets(&secrets()).is_ok());
+        let mut s=secrets();s[0].auth=Zeroizing::new([0;32]);
+        assert!(distinct_secrets(&s).is_err());
+        let mut s=secrets();s[0].protector=Zeroizing::new([1;32]);
+        assert!(distinct_secrets(&s).is_err());
+        let mut s=secrets();s[8].auth=Zeroizing::new([1;32]);
+        assert!(distinct_secrets(&s).is_err());
+        let mut s=secrets();s[8].auth=Zeroizing::new([32;32]);
+        assert!(distinct_secrets(&s).is_err());
+        let mut s=secrets();s[8].protector=Zeroizing::new([1;32]);
+        assert!(distinct_secrets(&s).is_err());
+        let mut s=secrets();s[8].protector=Zeroizing::new([32;32]);
+        assert!(distinct_secrets(&s).is_err());
+    }
+}

@@ -291,6 +291,57 @@ mod tests{
         let sig=sign(&soso_firma::primary_mount_policy_message(&record).unwrap());
         assert!(!soso_firma::verify_primary_mount_policy(&record,&sig[..64],&keys));
         assert!(!soso_firma::verify_primary_mount_policy(&record,&material[0].1,&keys));
+        // Independent, ninth custody: the selector's authValue is
+        // itself a hybrid envelope and is not unlocked by its policy.
+        let seed=[0x79;crate::SEED_BYTES];
+        let public=crate::public_key(&seed).unwrap();
+        let context=Context{device:selector.device,recipient:digest(&public),
+            revision:1,purpose:Purpose::TpmNvAuth};
+        let envelope=crate::seal(&public,context,&[0x7a;32]).unwrap();
+        let manifest=Manifest::for_envelope(context,selector.binding().unwrap(),&envelope)
+            .unwrap().encode().unwrap();
+        let bootstrap_sig=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+        let bootstrap=SignedEnvelope{manifest:&manifest,signature:&bootstrap_sig,envelope:&envelope,keys:&keys};
+        use super::media::{Media,CustodyPlacement,BootstrapSecrets,with_media};
+        let media=Media{device:[0x70;32],blocks:64,policy_slot:1,selector:selector.clone(),
+            custody:core::array::from_fn(|i|CustodyPlacement{
+                definition:if i<8{custody[i].clone()}else{definition(16,Domain::Custody,selector.device)},
+                provider_slot:3+2*i as u64,seed_slot:23+2*i as u64,
+                initial:[0x80+i as u8;32],genesis_pin_digest:[0x90+i as u8;32]})};
+        let media_pin=media.commitment(&p,&keys,&bundles,&bootstrap).unwrap();
+        media.check(&p,media.device,media_pin,&keys,trusted,&bundles,&bootstrap,&sig).unwrap();
+        let mut other=media.clone();other.device=p.device;
+        assert!(other.commitment(&p,&keys,&bundles,&bootstrap).is_err());
+        let mut other=media.clone();other.custody[8].definition=other.custody[7].definition.clone();
+        assert!(other.commitment(&p,&keys,&bundles,&bootstrap).is_err());
+        let mut other=media.clone();other.custody[8].seed_slot=other.custody[0].provider_slot;
+        assert!(other.commitment(&p,&keys,&bundles,&bootstrap).is_err());
+        let mut other=media.clone();other.policy_slot=u64::MAX;
+        assert!(other.commitment(&p,&keys,&bundles,&bootstrap).is_err());
+        let mut other=media.clone();other.custody[0].seed_slot=63;
+        assert!(other.commitment(&p,&keys,&bundles,&bootstrap).is_err());
+        let mut other=media.clone();other.custody[0].seed_slot=43;
+        assert_ne!(other.commitment(&p,&keys,&bundles,&bootstrap).unwrap(),media_pin);
+        assert!(other.check(&p,media.device,media_pin,&keys,trusted,&bundles,&bootstrap,&sig).is_err());
+        let mut other=media.clone();other.custody[0].initial=[0x77;32];
+        assert_ne!(other.commitment(&p,&keys,&bundles,&bootstrap).unwrap(),media_pin);
+        assert!(other.check(&p,media.device,media_pin,&keys,trusted,&bundles,&bootstrap,&sig).is_err());
+        assert!(media.check(&p,[0x71;32],media_pin,&keys,trusted,&bundles,&bootstrap,&sig).is_err());
+        assert!(media.commitment(&p,&keys,&bundles,&bundles[0]).is_err());
+        let bad_bootstrap=SignedEnvelope{manifest:&manifest,signature:&bootstrap_sig[..64],envelope:&envelope,keys:&keys};
+        assert!(media.check(&p,media.device,media_pin,&keys,trusted,&bundles,&bad_bootstrap,&sig).is_err());
+        // Valid public metadata but reused independent protector must
+        // fail before TPM or disk IO (NoWire panics on any exchange).
+        let mut media_disk=MemBlockDevice::new(media.blocks);
+        media_disk.data_mut().fill(0xa5);
+        let mut secrets=core::array::from_fn(|i|BootstrapSecrets{
+            auth:Zeroizing::new([0x10+i as u8;32]),protector:Zeroizing::new([0x20+i as u8;32])});
+        secrets[8].protector=Zeroizing::new([0x20;32]);
+        let mut refused=Check{calls:0};
+        assert!(with_media(&media,&p,&mut media_disk,media.device,media_pin,NoWire,secrets,
+            &keys,trusted,&bundles,&bootstrap,&sig,&mut refused).is_err());
+        assert_eq!(refused.calls,0);assert!(media_disk.data().iter().all(|&b|b==0xa5));
+
         let mut swapped=core::array::from_fn(|i|custody[i].clone());
         swapped[0]=swapped[1].clone();
         assert!(Policy::prepare(&p,&selector,&swapped,&keys,&bundles).is_err());
