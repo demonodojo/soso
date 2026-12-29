@@ -62,10 +62,12 @@ struct NvmeCtrl {
     n_lba: u64,
     #[cfg(feature = "storage-pool-nvme-test")]
     pool_fixture: bool,
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     pool_exclusive: bool,
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     pool_evidence: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
+    #[cfg(feature = "storage-pool-nvme-offline")]
+    pool_identity: Option<[u8;32]>,
     #[cfg(feature = "v12-ota")]
     ota_atomic: Option<soso_update_core::txn::nvme_atomic::AtomicEvidence>,
     #[cfg(feature = "v12-ota")]
@@ -272,10 +274,12 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         n_lba: 0,
         #[cfg(feature = "storage-pool-nvme-test")]
         pool_fixture: false,
-        #[cfg(feature = "storage-pool-nvme-test")]
+        #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
         pool_exclusive: false,
-        #[cfg(feature = "storage-pool-nvme-test")]
+        #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
         pool_evidence: None,
+        #[cfg(feature = "storage-pool-nvme-offline")]
+        pool_identity: None,
         #[cfg(feature = "v12-ota")]
         ota_atomic: None,
         #[cfg(feature = "v12-ota")]
@@ -314,7 +318,7 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
         4096usize.saturating_mul(1 << mdts)
     };
     ctrl.max_req_bytes = tope_ctrl.min(REBOTE_PAGINAS * dma::PAGE_SIZE);
-    #[cfg(any(feature = "v12-ota", feature = "storage-pool-nvme-test"))]
+    #[cfg(any(feature = "v12-ota", feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     let identify_controller = unsafe {
         // DMA completed synchronously; copy while the allocation is live.
         core::ptr::read(idc_v.as_ptr() as *const [u8;4096])
@@ -405,11 +409,16 @@ fn init_controller(dev: &pci::PciDevice, slot: usize) -> Result<(), ()> {
             &identify_controller, &identify_namespace);
         klogln!("nvme[{slot}]: OTA atomic evidence {:?}", ctrl.ota_atomic);
     }
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     {
         let ns = unsafe { core::ptr::read(id_ptr.as_ptr() as *const [u8;4096]) };
         ctrl.pool_evidence = soso_update_core::txn::nvme_atomic::AtomicEvidence::from_identify(
             &identify_controller, &ns);
+        #[cfg(feature = "storage-pool-nvme-offline")]
+        {
+            ctrl.pool_identity=soso_update_core::txn::nvme_atomic::namespace_fingerprint(
+                &identify_controller,&ns,ctrl.nsid);
+        }
     }
     dma::free_pages(id_phys, 1);
 
@@ -619,7 +628,7 @@ pub fn read_lba(lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
 pub fn read_lba_slot(slot: usize, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
     let ctrl_m = slot_ctrl(slot).ok_or("nvme no init")?;
     let mut ctrl = ctrl_m.lock();
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     if ctrl.pool_exclusive {return Err("NVMe pool read fence");}
     read_lba_locked(&mut ctrl,lba,buf)
 }
@@ -699,7 +708,7 @@ pub fn write_lba_slot(slot: usize, lba: u64, buf: &[u8]) -> Result<(), &'static 
     let mut ctrl = ctrl_m.lock();
     #[cfg(feature = "v12-ota")]
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA write fence"); }
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     if ctrl.pool_exclusive {return Err("NVMe pool write fence");}
     write_lba_locked(&mut ctrl,lba,buf)
 }
@@ -777,7 +786,7 @@ pub(super) struct OtaNamespaceLease { slot: usize }
 pub(super) fn acquire_ota_namespace(slot: usize) -> Result<OtaNamespaceLease, &'static str> {
     let mut ctrl = slot_ctrl(slot).ok_or("nvme no init")?.lock();
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     if ctrl.pool_exclusive {return Err("NVMe pool lease active");}
     ctrl.ota_exclusive = true;
     Ok(OtaNamespaceLease { slot })
@@ -934,7 +943,7 @@ pub fn flush_slot(slot: usize) -> Result<(), &'static str> {
     let mut ctrl = ctrl_m.lock();
     #[cfg(feature = "v12-ota")]
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA flush fence"); }
-    #[cfg(feature = "storage-pool-nvme-test")]
+    #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
     if ctrl.pool_exclusive {return Err("NVMe pool flush fence");}
     let mut sqe = [0u8; SQE_SIZE];
     sqe[0] = OPC_IO_FLUSH;
@@ -1012,11 +1021,12 @@ pub(super) fn pool_test_evidence() -> Option<soso_update_core::txn::nvme_atomic:
 
 
 /// Exclusive synchronous namespace transport for the isolated pool
-/// fixture. Ordinary read/write/flush and OTA acquisition cannot race
-/// it. The controller mutex is taken only for one command, never held
-/// across allocator/NV work. Failed I/O poisons the namespace until reset.
-/// This feature does NOT admit a normal installed disk.
-#[cfg(feature = "storage-pool-nvme-test")]
+/// fixture or explicit privileged offline profile. Ordinary read/write/
+/// flush and OTA acquisition cannot race it. The controller mutex is
+/// taken only for one command, never held across allocator/NV work.
+/// Failed I/O poisons the namespace until reset. Neither feature changes
+/// the normal installed boot dispatcher.
+#[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
 pub(super) struct PoolNamespaceLease { slot:usize }
 
 #[cfg(feature = "storage-pool-nvme-test")]
@@ -1032,7 +1042,7 @@ pub(super) fn acquire_pool_test_namespace()->Result<PoolNamespaceLease,&'static 
     if ctrl.ota_exclusive || ctrl.ota_uncertain{return Err("NVMe OTA lease active");}
     ctrl.pool_exclusive=true;Ok(PoolNamespaceLease{slot:0})
 }
-#[cfg(feature = "storage-pool-nvme-test")]
+#[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
 impl PoolNamespaceLease{
     fn with<T>(&self,f:impl FnOnce(&mut NvmeCtrl)->Result<T,&'static str>)->Result<T,&'static str>{
         let mut c=slot_ctrl(self.slot).ok_or("nvme no init")?.lock();
@@ -1056,11 +1066,109 @@ impl PoolNamespaceLease{
         })
     }
 }
-#[cfg(feature = "storage-pool-nvme-test")]
+#[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
 impl Drop for PoolNamespaceLease{
     fn drop(&mut self){
         if let Some(ctrl)=slot_ctrl(self.slot){
             ctrl.lock().pool_exclusive=false;
         }
     }
+}
+
+
+// No automatic profile discovery. The offline provisioner must quiesce
+// all filesystem/firmware consumers (including pre-existing cached
+// handles), independently authenticate the physical namespace and TPM,
+// and pin the trusted profile before requesting this exclusive lease.
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn acquire_offline_primary(slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile)
+    ->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
+    use soso_secrets::Error;
+    let mut ctrl=slot_ctrl(slot).ok_or(Error::Authentication)?.lock();
+    let evidence=ctrl.pool_evidence.ok_or(Error::Authentication)?;
+    let per_page=4096u64.checked_div(evidence.lba_bytes).ok_or(Error::InvalidContext)?;
+    if ctrl.pool_exclusive || ctrl.averiado || ctrl.nsid!=1 ||
+        ctrl.pool_identity!=Some(profile.device) ||
+        evidence.namespace_lbas!=ctrl.n_lba ||
+        Some(evidence.lba_bytes)!=1u64.checked_shl(ctrl.lba_shift as u32) ||
+        !matches!(evidence.lba_bytes,512|4096) ||
+        profile.geometry.device_blocks().checked_mul(per_page)!=Some(ctrl.n_lba) ||
+        ctrl.max_req_bytes<4096{
+        return Err(Error::Authentication);
+    }
+    #[cfg(feature = "v12-ota")]
+    if ctrl.ota_exclusive || ctrl.ota_uncertain{return Err(Error::Authentication);}
+    let [pool,_]=profile.geometry.ranges();
+    let valid=|(start,len):(u64,u64)|{
+        start.checked_mul(4096).zip(len.checked_mul(4096)).is_some_and(|(first,bytes)|
+            evidence.permits_ordered_region(first,bytes))
+    };
+    if !valid(pool) || profile.authorities.iter().any(|p|!valid((p.slot_start,2))){
+        return Err(Error::Authentication);
+    }
+    // The same mutex protects every ordinary I/O path and OTA admission.
+    ctrl.pool_exclusive=true;
+    Ok((PoolNamespaceLease{slot},per_page))
+}
+
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct OfflinePrimaryDisk<'a>{
+    lease:&'a PoolNamespaceLease,
+    profile:&'a soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    per_page:u64,
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl OfflinePrimaryDisk<'_>{
+    fn lba(&self,n:u64)->Result<u64,block_dev::BlockError>{
+        let [pool,_]=self.profile.geometry.ranges();
+        let contains=|(start,len):(u64,u64)|n>=start && n-start<len;
+        if n>=self.profile.geometry.device_blocks() ||
+            !(contains(pool) || self.profile.authorities.iter().any(|p|contains((p.slot_start,2)))){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        n.checked_mul(self.per_page).ok_or(block_dev::BlockError::OutOfRange)
+    }
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for OfflinePrimaryDisk<'_>{
+    fn block_count(&self)->u64{self.profile.geometry.device_blocks()}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        self.lease.read(self.lba(n)?,out).map_err(|_|block_dev::BlockError::Io)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        self.lease.write(self.lba(n)?,bytes).map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        self.lease.flush().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+/// Explicit offline integration for a future trusted kernel provisioner.
+/// Only custody-backed authenticated TPM clients are accepted. No raw
+/// key import, NV initialization, EFI operation or legacy fallback.
+/// No ordinary boot caller is added. A failed operation after admission
+/// conservatively fences further namespace I/O until reset/recovery.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
+    slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    authorized:[u8;32],clients:&mut [soso_secrets::tpm_authority::Client<
+        soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>;7],
+    key:&soso_secrets::block::DataKey,consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
+    use soso_secrets::Error;
+    // Profile and client identities must match the independent policy
+    // even before taking the controller lease. Actual observed identity
+    // is checked under its mutex by acquire_offline_primary.
+    profile.check(profile.device,authorized,clients)?;
+    let (lease,per_page)=acquire_offline_primary(slot,profile)?;
+    let result=(||{
+        let mut disk=OfflinePrimaryDisk{lease:&lease,profile,per_page};
+        let output=profile.with_mount(&mut disk,profile.device,authorized,clients,key,consumer)?;
+        lease.flush().map_err(|_|Error::Authentication)?;
+        Ok(output)
+    })();
+    if result.is_err(){
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
 }
