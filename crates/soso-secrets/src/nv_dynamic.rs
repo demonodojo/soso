@@ -120,4 +120,13 @@ impl<N:NvDigest,S:Slots> PrimaryAuthority for Authority<'_,N,S>{
             if self.selected_primary()?!=next{return Err(CommitError::Conflict);}Ok(())
         })();if r.is_err(){self.fenced=true;}r
     }
+    fn advance_primary(&mut self,old:PrimaryPin,next:PrimaryPin)->Result<(),CommitError>{
+        let r=(||{
+            old.successor(next)?;
+            if self.selected_primary()?!=old{return Err(CommitError::Conflict);}
+            let a=self.primary_checkpoint(old)?;let b=self.primary_checkpoint(next)?;
+            self.journal.compare_exchange(&a,&b).map_err(|_|CommitError::Io)?;
+            if self.selected_primary()?!=next{return Err(CommitError::Conflict);}Ok(())
+        })();if r.is_err(){self.fenced=true;}r
+    }
 }
