@@ -354,7 +354,7 @@ fn swtpm_primary_guarded_catalog_survives_restart(){
 #[test]
 #[ignore="requires isolated swtpm restart fixture; use scripts/test-swtpm-pool.sh"]
 fn swtpm_custody_media_genesis_resumes_and_recovers(){
-    use crate::{Context,block::{self,DataKey,Layout,BlockContext,Kind,PLAINTEXT_BYTES},
+    use crate::{Context,block::{DataKey,Layout},
         authority::Manifest,custody::{self,Root,Binding,BootstrapPin,RECORD_BYTES,
             publication::{Genesis,SignedEnvelope}},
         encrypted_storage::{GenesisRequest,pooled::{relocation::Config,
@@ -467,22 +467,55 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         type Output=();
         fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,Socket>>;7],
             key:&DataKey)->Result<(),Error>{
+            use crate::{block::{RootPin,journal::RootAuthority},
+                encrypted_storage::{self,Storage,pooled::primary_mount::Consumer}};
+            use sosofs::{layout::InodePermissions,permissions::Identity};
             p.check(p.device,pin,clients)?;
-            for (i,c) in clients.iter_mut().enumerate(){
-                assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
+            struct Mounted{create:bool}
+            impl Consumer for Mounted{
+                type Output=RootPin;
+                fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
+                    key:&DataKey,slots:u64)->Result<RootPin,Error>{
+                    let identity=Identity{uid:0,gid:0,groups:&[]};
+                    {
+                        let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)
+                            .map_err(|_|Error::Authentication)?;
+                        let mut out=[0;14];
+                        assert_eq!(view.read("/persistent",0,&mut out).map_err(|_|Error::Authentication)?,14);
+                        assert_eq!(&out,b"before restart");
+                        if !self.create{
+                            let mut out=[0;11];
+                            assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
+                            assert_eq!(&out,b"durable COW");
+                        }
+                    }
+                    if self.create{
+                        let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
+                        s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                    }
+                    root.current()
+                }
             }
-            let r=p.config.request;
-            let ctx=BlockContext{device:r.device,key_epoch:r.key_epoch,generation:1,
-                physical:2,owner:1,logical:0,kind:Kind::Data};
-            let path=self.dir.join("media-encrypted-record");
+            let pages=p.geometry.device_blocks();
+            let path=self.dir.join("media-primary.img");
+            let mut disk=Image::open(&path,pages,self.create);
             if self.create{
-                let bytes=block::seal_block(key,ctx,&[0x5a;PLAINTEXT_BYTES])?;
-                fs::write(&path,bytes).unwrap();
-                fs::write(self.dir.join("media-record-pin"),digest(&bytes)).unwrap();
+                for (i,c) in clients.iter_mut().enumerate(){
+                    assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
+                }
+                // Independent custody is already selected. Scratch payload
+                // genesis is test-only and uses only recovered credentials.
+                seed_primary_catalog(p,&mut disk,clients,key);
+                disk.flush().unwrap();
+                fs::copy(&path,self.dir.join("media-primary-before-write.img")).unwrap();
             }
-            let bytes=fs::read(path).unwrap();
-            let expected=bytes32(self.dir,"media-record-pin");
-            assert_eq!(&block::open_block(key,ctx,expected,&bytes)?[..],&[0x5a;PLAINTEXT_BYTES]);
+            let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create})?;
+            let mut bytes=[0;40];bytes[..8].copy_from_slice(&root.generation.to_le_bytes());
+            bytes[8..].copy_from_slice(&root.digest);
+            let root_path=self.dir.join("media-primary-root-pin");
+            if self.create{fs::write(root_path,bytes).unwrap();}
+            else{assert_eq!(fs::read(root_path).unwrap(),bytes.as_slice());}
+            disk.flush().unwrap();
             self.calls+=1;Ok(())
         }
     }
@@ -535,6 +568,28 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
     disk.flush().unwrap();
     assert_eq!(fs::read(&path).unwrap(),image);
+    // Roll back only the payload namespace, leaving custody and TPM
+    // current. Keep this failure in a fresh transport session.
+    struct Rollback<'a>{dir:&'a Path}
+    impl AuthorizedConsumer<Socket> for Rollback<'_>{
+        type Output=();
+        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,Socket>>;7],
+            key:&DataKey)->Result<(),Error>{
+            use crate::{block::journal::RootAuthority,
+                encrypted_storage::{Storage,pooled::primary_mount::Consumer}};
+            struct NeverMount;
+            impl Consumer for NeverMount{
+                type Output=();
+                fn consume<D:BlockDevice,A:RootAuthority>(&mut self,_:&mut Storage<'_,D>,_:&mut A,
+                    _:&DataKey,_:u64)->Result<(),Error>{panic!("rollback payload reached mount consumer")}
+            }
+            let mut old=Image::open(&self.dir.join("media-primary-before-write.img"),
+                p.geometry.device_blocks(),false);
+            p.with_mount(&mut old,p.device,pin,clients,key,&mut NeverMount)
+        }
+    }
+    assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Rollback{dir:&dir}).is_err());
     let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
     assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
