@@ -2669,8 +2669,10 @@ impl<'a, 'id, D: BlockDevice> AuthorizedV12<'a, 'id, D> {
         Ok(out)
     }
 
+    /// First `max` bytes of a file. The bound leaves room for the authorized
+    /// ML-DSA-65 keys (eight of 1952 bytes), the largest thing read this way.
     pub fn read_prefix(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
-        if max > 4096 { return Err(AuthorizationError::InvalidPath); }
+        if max > 16 * 1024 { return Err(AuthorizationError::InvalidPath); }
         let ino = self.resolve(path)?;
         self.check(ino, Access::READ)?;
         let st = self.fs.stat_inode(ino)?;

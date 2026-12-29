@@ -315,6 +315,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("V12_OTA_ROOT_QUARANTINED");
     }
     if pareja_coherente && task::v12_io::root_candidate() { drivers::logfs::init(); }
+    // Antes de lxdde: mientras espera al firmware de la WiFi sondea la red, y
+    // eso arranca ya el servidor SSH. Sin las claves leídas se inventaba una
+    // identidad y no autorizaba a nadie en todo el arranque.
+    net::ssh::set_v12_boot_allowed(pareja_coherente || cfg!(feature = "v12-ssh-rescue"));
+    net::ssh::load_v12_boot_credentials();
     #[cfg(feature="v12-installed-root")]
     if pareja_coherente { fs::mount_candidate_models(); }
     #[cfg(feature="lxdde")]
@@ -361,8 +366,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "drv-rtl8169")]
     let _ = drivers::rtl8169::init();
     println!("boot: red");
-    net::ssh::set_v12_boot_allowed(pareja_coherente || cfg!(feature = "v12-ssh-rescue"));
-    net::ssh::load_v12_boot_credentials();
     net::init();
     #[cfg(feature = "drv-live-disk")]
     drivers::fatlog::flush_checkpoint();
