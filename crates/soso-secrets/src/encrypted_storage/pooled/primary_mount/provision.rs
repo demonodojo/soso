@@ -5,6 +5,7 @@
 //! physical identity, pins the provisioning keyring, and quiesces all
 //! other consumers. This module does not claim hardware attestation.
 use super::*;
+pub mod media;
 use crate::{Purpose,digest,authority::Manifest,
     custody::publication::{Manager,RootProvider,CustodySlots,SignedEnvelope},
     nv_checkpoint::{Checkpoint,Journal,Slots},
