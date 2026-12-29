@@ -1,0 +1,262 @@
+//! Explicit auxiliary index profile on a dedicated physical region.
+//! It authenticates an index for an EXACT independently selected dynamic
+//! map. It is not a replacement MapPin or a cross-journal atomic commit.
+//! An obsolete or corrupt index never authorizes allocator access.
+//! No historical index readers are admitted while the exclusive lease
+//! is held; only the selected index root is retained across publications.
+use super::*;
+use super::super::dynamic::{LocationPin,PIN_SIZE as SOURCE_BYTES};
+use alloc::collections::BTreeSet;
+
+const MAGIC:&[u8;8]=b"SOSPXA01";
+pub const PIN_BYTES:usize=48+SOURCE_BYTES+REF_BYTES;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Geometry{pub device_blocks:u64,pub start:u64,pub blocks:u64}
+impl Geometry{
+    pub fn check(self,source:LocationPin)->Result<(),CommitError>{
+        source.encode()?;
+        let end=self.start.checked_add(self.blocks).ok_or(CommitError::Geometry)?;
+        let pool_end=source.start.checked_add(source.blocks).ok_or(CommitError::Geometry)?;
+        if self.blocks==0 || end>self.device_blocks || pool_end>self.device_blocks ||
+            (self.start<pool_end && source.start<end){return Err(CommitError::Geometry);}
+        Ok(())
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct IndexPin{
+    pub revision:u64,pub geometry:Geometry,pub source:LocationPin,pub root:Option<PageRef>,
+}
+impl IndexPin{
+    pub fn encode(self)->Result<[u8;PIN_BYTES],CommitError>{
+        self.geometry.check(self.source)?;
+        if self.revision==0 || self.root.is_some_and(|r|r.address>=self.geometry.blocks ||
+            u64::from(r.level)>=self.geometry.blocks){return Err(CommitError::Geometry);}
+        let mut bytes=[0;PIN_BYTES];bytes[..8].copy_from_slice(MAGIC);
+        for (i,n) in [self.revision,self.geometry.device_blocks,self.geometry.start,self.geometry.blocks].into_iter().enumerate(){
+            put64(&mut bytes,8+i*8,n);
+        }
+        bytes[48..48+SOURCE_BYTES].copy_from_slice(&self.source.encode()?);
+        if let Some(root)=self.root{
+            bytes[40]=1;bytes[48+SOURCE_BYTES..].copy_from_slice(&root.encode()?);
+        }
+        Ok(bytes)
+    }
+    pub fn decode(bytes:&[u8])->Result<Self,CommitError>{
+        if bytes.len()!=PIN_BYTES || &bytes[..8]!=MAGIC{return Err(CommitError::Corrupt);}
+        let n=|at:usize|read_u64(&bytes[at..at+8]);
+        let source=LocationPin::decode(&bytes[48..48+SOURCE_BYTES])?;
+        let root=match bytes[40]{
+            0=>None,1=>Some(PageRef::decode(&bytes[48+SOURCE_BYTES..])?),
+            _=>return Err(CommitError::Corrupt)
+        };
+        let pin=Self{revision:n(8),geometry:Geometry{device_blocks:n(16),start:n(24),blocks:n(32)},source,root};
+        if pin.encode()?.as_slice()!=bytes{return Err(CommitError::Corrupt);}Ok(pin)
+    }
+    pub fn successor(self,next:Self)->Result<(),CommitError>{
+        self.encode()?;next.encode()?;
+        if self.revision.checked_add(1)!=Some(next.revision) || self.geometry!=next.geometry ||
+            self.source.device!=next.source.device || self.source.start!=next.source.start ||
+            self.source.blocks!=next.source.blocks || self.source.map.binding!=next.source.map.binding ||
+            next.source.map.generation<self.source.map.generation ||
+            (next.source.map.generation==self.source.map.generation && next.source!=self.source){
+            return Err(CommitError::Conflict);
+        }
+        Ok(())
+    }
+}
+
+/// Separate monotonic selector. A failed operation may have committed.
+/// Never retry against the old in-memory pin. The real adapter must
+/// authenticate its own independent NV definition and use SHA-256.
+pub trait IndexAuthority{
+    fn current(&mut self)->Result<IndexPin,CommitError>;
+    fn check_unused(&mut self,initial:[u8;32])->Result<(),CommitError>;
+    fn initialize(&mut self,initial:[u8;32],pin:IndexPin)->Result<(),CommitError>;
+    fn compare_exchange(&mut self,old:IndexPin,next:IndexPin)->Result<(),CommitError>;
+    fn sha256(&self,page:&Block)->[u8;32];
+    fn fence(&mut self);
+}
+
+// Every selected page is reserved before any new allocation. New pages
+// remain excluded until the entire session is closed. No reclamation
+// on a failed CAS, and no parsing unselected/abandoned pages for free space.
+struct Arena<'a,D,A>{dev:&'a mut D,authority:&'a A,occupied:BTreeSet<u64>,reserved:Vec<u64>}
+impl<D:BlockDevice,A:IndexAuthority> PageStore for Arena<'_,D,A>{
+    fn block_count(&self)->u64{self.dev.block_count()}
+    fn read_fresh(&mut self,address:u64,out:&mut Block)->Result<(),CommitError>{
+        out.fill(0);
+        if address>=self.block_count(){return Err(CommitError::Geometry);}
+        self.dev.invalidate_block(address);
+        if self.dev.read_block(address,out).is_err() || self.dev.last_read_cached(){
+            out.fill(0);return Err(CommitError::Io);
+        }
+        Ok(())
+    }
+    fn reserve_new(&mut self,pages:u64)->Result<(),CommitError>{
+        if !self.reserved.is_empty(){return Err(CommitError::Conflict);}
+        let occupied=u64::try_from(self.occupied.len()).map_err(|_|CommitError::Geometry)?;
+        if pages>self.block_count().checked_sub(occupied).ok_or(CommitError::Corrupt)?{
+            return Err(CommitError::Allocation(crate::Error::NoSpace));
+        }
+        let count=usize::try_from(pages).map_err(|_|ImageError::TooLarge)?;
+        let mut selected=Vec::new();
+        selected.try_reserve_exact(count).map_err(|_|ImageError::TooLarge)?;
+        let mut at=0u64;
+        for &used in &self.occupied{
+            if used>=self.block_count(){return Err(CommitError::Corrupt);}
+            while at<used && selected.len()<count{selected.push(at);at+=1;}
+            if selected.len()==count{break;}
+            at=used+1;
+        }
+        while selected.len()<count && at<self.block_count(){selected.push(at);at+=1;}
+        if selected.len()!=count{return Err(CommitError::Corrupt);}
+        for &p in &selected{
+            if !self.occupied.insert(p){return Err(CommitError::Corrupt);}
+        }
+        selected.reverse();self.reserved=selected;Ok(())
+    }
+    fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
+        let at=self.reserved.pop().ok_or(CommitError::Conflict)?;
+        self.dev.write_block(at,page).map_err(|_|CommitError::Io)?;
+        self.dev.invalidate_block(at);Ok(at)
+    }
+    fn sha256(&self,page:&Block)->[u8;32]{self.authority.sha256(page)}
+}
+
+fn same_source_geometry(a:LocationPin,b:LocationPin)->bool{
+    a.device==b.device && a.start==b.start && a.blocks==b.blocks && a.map.binding==b.map.binding
+}
+
+// Authenticate every page before marking it occupied. Also compute a
+// bounded summary of changes relative to the independently verified map.
+// Zero or one change is handled locally; multiple changes rebuild densely.
+// We do not allocate a Vec of all extents or all edits.
+fn inspect<D:BlockDevice,A:IndexAuthority>(arena:&mut Arena<'_,D,A>,root:Option<PageRef>,map:&Allocator)
+    ->Result<(usize,Option<(Key,Option<Entry>)>),CommitError>{
+    let mut pending=Vec::new();
+    if let Some(root)=root{pending.try_reserve(1).map_err(|_|ImageError::TooLarge)?;pending.push(root);}
+    let mut expected=allocator_entries(map).peekable();
+    let mut changed=0usize;let mut single=None;
+    let mut note=|key,value|{changed=changed.saturating_add(1).min(2);single=Some((key,value));};
+    let mut count=0u64;let mut prior=None;
+    while let Some(r)=pending.pop(){
+        if !arena.occupied.insert(r.address){return Err(CommitError::Corrupt);}
+        match load(arena,r)?{
+            Node::Branch{children,..}=>{
+                pending.try_reserve(children.len()).map_err(|_|ImageError::TooLarge)?;
+                pending.extend(children.into_iter().rev());
+            },
+            Node::Leaf(entries)=>for e in entries{
+                if prior.is_some_and(|p|e.key<=p){return Err(CommitError::Corrupt);}
+                prior=Some(e.key);count=count.checked_add(1).ok_or(CommitError::Corrupt)?;
+                while expected.peek().is_some_and(|p|p.key<e.key){
+                    let p=expected.next().unwrap();note(p.key,Some(p));
+                }
+                if expected.peek().is_some_and(|p|p.key==e.key){
+                    let p=expected.next().unwrap();if p!=e{note(p.key,Some(p));}
+                }else{note(e.key,None);}
+            }
+        }
+    }
+    if count!=root.map_or(0,|r|r.count){return Err(CommitError::Corrupt);}
+    for p in expected{note(p.key,Some(p));}
+    drop(note);
+    Ok((changed,single))
+}
+
+fn checked_pin(pin:IndexPin,geometry:Geometry,source:LocationPin)->Result<(),CommitError>{
+    pin.encode()?;
+    if pin.geometry!=geometry || !same_source_geometry(pin.source,source) ||
+        pin.source.map.generation>source.map.generation ||
+        (pin.source.map.generation==source.map.generation && pin.source!=source){
+        return Err(CommitError::Conflict);
+    }
+    Ok(())
+}
+
+// Internal only: the Dynamic leased entrypoint supplies the already
+// authenticated allocator and exact source pin under the common lease.
+pub(in crate::commit::authenticated) fn refresh<D:BlockDevice,A:IndexAuthority>(
+    dev:&mut D,authority:&mut A,geometry:Geometry,source:LocationPin,map:&Allocator,
+    initial:Option<[u8;32]>)->Result<IndexPin,CommitError>{
+    let result=(||{
+        geometry.check(source)?;
+        if dev.block_count()!=geometry.blocks || map.start!=source.start || map.total!=source.blocks{
+            return Err(CommitError::Geometry);
+        }
+        let old=if let Some(initial)=initial{
+            authority.check_unused(initial)?;
+            None
+        }else{
+            let pin=authority.current()?;checked_pin(pin,geometry,source)?;Some(pin)
+        };
+        let revision=match old{Some(pin)=>pin.revision.checked_add(1).ok_or(CommitError::GenerationOverflow)?,None=>1};
+        let root={
+            let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new()};
+            if old.is_none(){
+                // Explicit provisioning only. An unused NV digest alone
+                // is not permission to overwrite an existing arena.
+                let mut page=[0;BLOCK_SIZE];
+                for at in 0..geometry.blocks{
+                    arena.read_fresh(at,&mut page)?;
+                    if page.iter().any(|&b|b!=0){return Err(CommitError::NotBlank);}
+                }
+            }
+            let previous=old.and_then(|p|p.root);
+            let (changed,single)=inspect(&mut arena,previous,map)?;
+            let root=if old.is_none(){
+                build_from_allocator(&mut arena,map)?
+            }else if changed==0{
+                previous
+            }else if changed==1{
+                let (key,value)=single.ok_or(CommitError::Corrupt)?;
+                edit(&mut arena,previous,key,value)?.0
+            }else{
+                build_from_allocator(&mut arena,map)?
+            };
+            if !arena.reserved.is_empty(){return Err(CommitError::Corrupt);}
+            arena.dev.flush().map_err(|_|CommitError::Io)?;
+            verify_against_allocator(&mut arena,root,map)?;
+            root
+        };
+        let next=IndexPin{revision,geometry,source,root};
+        next.encode()?;
+        if let Some(old)=old{
+            // Same exact source may be audited without another NV extend.
+            if old.source==source && old.root==root{
+                if authority.current()?!=old{return Err(CommitError::Conflict);}
+                return Ok(old);
+            }
+            old.successor(next)?;
+            if authority.current()?!=old{return Err(CommitError::Conflict);}
+            authority.compare_exchange(old,next)?;
+        }else{
+            authority.initialize(initial.ok_or(CommitError::Conflict)?,next)?;
+        }
+        if authority.current()?!=next{return Err(CommitError::Conflict);}
+        Ok(next)
+    })();
+    if result.is_err(){authority.fence();}
+    result
+}
+
+pub(in crate::commit::authenticated) fn verify_selected<D:BlockDevice,A:IndexAuthority>(
+    dev:&mut D,authority:&mut A,geometry:Geometry,source:LocationPin,map:&Allocator)
+    ->Result<IndexPin,CommitError>{
+    let result=(||{
+        geometry.check(source)?;
+        if dev.block_count()!=geometry.blocks || map.start!=source.start || map.total!=source.blocks{
+            return Err(CommitError::Geometry);
+        }
+        let pin=authority.current()?;
+        checked_pin(pin,geometry,source)?;
+        if pin.source!=source{return Err(CommitError::Conflict);}
+        let mut arena=Arena{dev,authority:&*authority,occupied:BTreeSet::new(),reserved:Vec::new()};
+        verify_against_allocator(&mut arena,pin.root,map)?;
+        drop(arena);
+        if authority.current()?!=pin{return Err(CommitError::Conflict);}
+        Ok(pin)
+    })();
+    if result.is_err(){authority.fence();}
+    result
+}

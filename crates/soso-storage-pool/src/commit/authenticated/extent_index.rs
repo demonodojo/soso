@@ -6,6 +6,7 @@
 //! staging, and flushes and verifies before publishing an external pin.
 //! Stage must NEVER allocate an address reachable from the selected root.
 use super::*;
+pub mod arena;
 use block_dev::{Block,BLOCK_SIZE};
 
 const MAGIC:&[u8;8]=b"SOSPXT01";
