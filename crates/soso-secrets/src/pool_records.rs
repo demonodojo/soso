@@ -1508,6 +1508,92 @@ mod tests{
     }
 
     #[test]
+    fn primary_index_capacity_registry_excludes_pool_and_checkpoint(){
+        use soso_storage_pool::{device::lease::{DeviceLease,DynamicGeometry},
+            commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
+        const PAGES:u64=512;const START:u64=4;const BLOCKS:u64=128;
+        let device=[66;32];let owner=[67;32];
+        let geometry=DynamicGeometry::new(PAGES,(START,BLOCKS),(0,2)).unwrap();
+        let raw=Pool{identity:[68;32],device_blocks:PAGES,start:256,blocks:128};
+        let first=Reservation{start:256,..entry(1)};
+        let second=Reservation{start:262,..entry(2)};
+        let registry=Registry::new(raw,alloc::vec![first]).unwrap();
+        let mut disk=MemBlockDevice::new(PAGES);
+        disk.data_mut()[256*BLOCK_SIZE..384*BLOCK_SIZE].fill(0xa5);
+        let mut nv=Nv::new(Domain::DynamicPool,owner);
+        let mut cap=Nv::new(Domain::Capacity,CAP);let mut cap_slots=MemBlockDevice::new(2);
+        // Reject even a raw pool overlapping only the map journal.
+        for bad in [Pool{start:0,blocks:2,..raw},Pool{start:128,blocks:8,..raw}]{
+            let mut s=BlockSlots::new(&mut cap_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut cap,&mut s,Domain::Capacity,CAP).unwrap();
+            assert!(PoolLedger::new_primary(j,POOL,bad,geometry).is_err());
+        }
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (mut region,mut ms,_)=lease.split_primary(geometry,&[]).unwrap();
+            let mut s=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let base=Allocator::new(START,BLOCKS).unwrap();
+            let pin=dynamic::initial_pin(&auth,device,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&pin.encode().unwrap()),pin,&base).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            {
+                let mut s=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut s,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new_primary(j,POOL,raw,geometry).unwrap();
+                let authorized=ledger.prepare_initial(&registry).unwrap();
+                assert!(ledger.initialize(&mut pool,INITIAL,authorized,&registry).is_err());
+            }
+            let preview=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+        }
+        assert_eq!(cap.value,INITIAL);
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,mut ms,_)=lease.split_primary(geometry,&[]).unwrap();
+            let mut s=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            {
+                // A plausible but wrong independently provisioned pool
+                // start/length must not initialize a capacity selector.
+                let wrong=DynamicGeometry::new(PAGES,(START,BLOCKS-1),(0,2)).unwrap();
+                let mut s=BlockSlots::new(&mut cap_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut cap,&mut s,Domain::Capacity,CAP).unwrap();
+                let mut ledger=PoolLedger::new_primary(j,POOL,raw,wrong).unwrap();
+                let authorized=ledger.prepare_initial(&registry).unwrap();
+                assert!(ledger.initialize(&mut pool,INITIAL,authorized,&registry).is_err());
+            }
+            assert_eq!(cap.value,INITIAL);
+            let mut s=BlockSlots::new(&mut cap_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut cap,&mut s,Domain::Capacity,CAP).unwrap();
+            let mut ledger=PoolLedger::new_primary(j,POOL,raw,geometry).unwrap();
+            let authorized=ledger.prepare_initial(&registry).unwrap();
+            ledger.initialize(&mut pool,INITIAL,authorized,&registry).unwrap();
+            assert_eq!(ledger.register(&mut pool,1,second).unwrap().revision(),2);
+            assert_eq!(ledger.reclaim(&mut pool).unwrap(),1);
+            pool.audit().unwrap();
+        }
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (region,mut ms,_)=lease.split_primary(geometry,&[]).unwrap();
+            let mut s=BlockSlots::new(&mut ms).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,owner).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            let mut s=BlockSlots::new(&mut cap_slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut cap,&mut s,Domain::Capacity,CAP).unwrap();
+            let mut ledger=PoolLedger::new_primary(j,POOL,raw,geometry).unwrap();
+            assert_eq!(ledger.recover(&mut pool).unwrap(),(2,Registry::new(raw,alloc::vec![first,second]).unwrap()));
+            assert_eq!(ledger.reclaim(&mut pool).unwrap(),0);
+            assert_eq!(ledger.grant(&mut pool,second.device).unwrap().reservation(),second);
+        }
+        assert!(disk.data()[256*BLOCK_SIZE..384*BLOCK_SIZE].iter().all(|b|*b==0xa5));
+    }
+
+    #[test]
     fn primary_index_migrates_existing_packed_catalog_and_signed_quota(){
         use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
             block::{DataKey,journal::RootAuthority}};
