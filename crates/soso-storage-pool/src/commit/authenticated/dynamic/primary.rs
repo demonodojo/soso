@@ -75,6 +75,19 @@ impl PrimaryPin{
         }
         Ok(())
     }
+
+    /// The original migration commitment and metadata identity are
+    /// immutable. Only the generation and authenticated roots advance.
+    pub fn successor(self,next:Self)->Result<(),CommitError>{
+        self.encode()?;next.encode()?;
+        if self.device!=next.device || self.pool!=next.pool || self.start!=next.start ||
+            self.blocks!=next.blocks || self.metadata_volume!=next.metadata_volume ||
+            self.migration!=next.migration ||
+            self.generation.checked_add(1)!=Some(next.generation){
+            return Err(CommitError::Conflict);
+        }
+        Ok(())
+    }
 }
 
 /// Same physical monotonic selector as the old dynamic locator. A second
@@ -83,6 +96,11 @@ impl PrimaryPin{
 pub trait PrimaryAuthority:LocationAuthority{
     fn current_primary(&mut self)->Result<PrimaryPin,CommitError>;
     fn compare_exchange_primary(&mut self,old:LocationPin,next:PrimaryPin)->Result<(),CommitError>;
+    /// Same-format publication, not migration or a second authority.
+    /// Old adapters fail closed until explicitly implementing it.
+    fn advance_primary(&mut self,_old:PrimaryPin,_next:PrimaryPin)->Result<(),CommitError>{
+        Err(CommitError::Conflict)
+    }
 }
 
 #[derive(Clone,Copy)]
