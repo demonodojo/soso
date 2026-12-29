@@ -1152,6 +1152,9 @@ mod tests{
         let mut location_nv=Nv::new(Domain::VolumeLocation,[14;32]);
         let mut retention_nv=Nv::new(Domain::OtaRetention,[17;32]);
         let mut role_nv=Nv::new(Domain::OtaRetentionRole,[18;32]);
+        let mut grant_nv=Nv::new(Domain::OtaRetire,[19;32]);
+        let mut reclaim_nv=Nv::new(Domain::OtaReclaim,[20;32]);
+        let mut gd=MemBlockDevice::new(2);let mut qd=MemBlockDevice::new(2);
         let mut ld=MemBlockDevice::new(2);let mut td=MemBlockDevice::new(2);
         let mut rd=MemBlockDevice::new(2);
         let retained;
@@ -1264,6 +1267,28 @@ mod tests{
                 open!(retention_nv,td,ts,retention_j,OtaRetention,17);
                 let mut retention=Retention::new(retention_j,config,transaction).unwrap();
                 open!(role_nv,rd,rs,role,OtaRetentionRole,18);
+                // The selected role intent blocks writable mount even
+                // if the map CAS has already made the typed tag visible.
+                if role.current().unwrap().revision==1{
+                    open!(grant_nv,gd,gs,grant,OtaRetire,19);
+                    open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,20);
+                    assert!(retention.open_primary_role_guarded(&mut reloc,&mut pool,&mut root,&key,
+                        &mut grant,INITIAL,&mut reclaim,INITIAL,&mut role,INITIAL).is_err());
+                    // Reopen fenced retention/relocation before recovery.
+                    drop(retention);drop(reloc);
+                    open!(location_nv,ld,ls,location,VolumeLocation,14);
+                    let mut reopened_reloc=Relocation::new(location,config).unwrap();
+                    open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+                    let mut reopened_retention=Retention::new(retention_j,config,transaction).unwrap();
+                    assert_eq!(reopened_retention.finish_legacy_role(
+                        &mut reopened_reloc,&mut pool,&mut root,&key,&mut role).unwrap(),plan);
+                }else{
+                    drop(retention);drop(reloc);
+                }
+                open!(location_nv,ld,ls,location,VolumeLocation,14);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,17);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
                 for _ in 0..2{
                     assert_eq!(retention.finish_legacy_role(&mut reloc,&mut pool,&mut root,&key,&mut role).unwrap(),plan);
                 }
@@ -1285,6 +1310,20 @@ mod tests{
                     let mut view=encrypted_storage::read_view::ReadView::open(&mut s,&mut hist,&key,identity,1,64).unwrap();
                     let mut out=[0;8];assert_eq!(view.read("/original",0,&mut out).unwrap(),8);
                     assert_eq!(&out,b"old root");
+                }
+                {
+                    open!(grant_nv,gd,gs,grant,OtaRetire,19);
+                    open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,20);
+                    let (mut dev,mut authority)=retention.open_primary_role_guarded(
+                        &mut reloc,&mut pool,&mut root,&key,&mut grant,INITIAL,
+                        &mut reclaim,INITIAL,&mut role,INITIAL).unwrap();
+                    assert_eq!(authority.current().unwrap(),live);
+                    let mut storage=Storage::attach_current(&mut dev,&mut authority).unwrap();
+                    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                    let mut view=encrypted_storage::read_view::ReadView::open(
+                        &mut storage,&mut authority,&key,identity,1,64).unwrap();
+                    let mut out=[0;8];assert_eq!(view.read("/original",0,&mut out).unwrap(),8);
+                    assert_eq!(&out,b"new root");
                 }
             }
             assert_eq!(retention_nv.value,retention_before);
