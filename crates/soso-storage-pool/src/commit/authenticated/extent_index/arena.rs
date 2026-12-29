@@ -127,10 +127,12 @@ impl<D:BlockDevice,A:IndexAuthority> PageStore for Arena<'_,D,A>{
     fn stage_new(&mut self,page:&Block)->Result<u64,CommitError>{
         let at=self.reserved.pop().ok_or(CommitError::Conflict)?;
         if let Some(staged)=&mut self.staged{
-            // The allocator always takes the lowest still-free address.
-            // Keep the overlay ordered so path loads need no linear scan.
-            if staged.last().is_some_and(|p|p.0>=at){return Err(CommitError::Corrupt);}
-            staged.push((at,*page));
+            // A later edit may reuse an abandoned RAM-only page. Keep
+            // the overlay ordered even when those addresses are recycled.
+            let i=match staged.binary_search_by_key(&at,|p|p.0){
+                Ok(_)=>return Err(CommitError::Corrupt),Err(i)=>i,
+            };
+            staged.insert(i,(at,*page));
         }else{
             self.dev.write_block(at,page).map_err(|_|CommitError::Io)?;
             self.dev.invalidate_block(at);
@@ -150,9 +152,9 @@ impl<D:BlockDevice,A:IndexAuthority> Arena<'_,D,A>{
         for at in self.reserved.drain(..){self.occupied.remove(&at);}
     }
 
-    fn write_plan(&mut self,root:Option<PageRef>)->Result<(),CommitError>{
+    fn needed_pages(&self,root:Option<PageRef>)->Result<Vec<bool>,CommitError>{
         if !self.reserved.is_empty(){return Err(CommitError::Corrupt);}
-        let staged=self.staged.take().ok_or(CommitError::Conflict)?;
+        let staged=self.staged.as_ref().ok_or(CommitError::Conflict)?;
         let mut needed=Vec::new();
         needed.try_reserve_exact(staged.len()).map_err(|_|ImageError::TooLarge)?;
         needed.resize(staged.len(),false);
@@ -171,6 +173,28 @@ impl<D:BlockDevice,A:IndexAuthority> Arena<'_,D,A>{
                 todo.extend(children);
             }
         }
+        Ok(needed)
+    }
+
+    fn prune_plan(&mut self,root:Option<PageRef>)->Result<(),CommitError>{
+        let needed=self.needed_pages(root)?;
+        let staged=self.staged.as_mut().ok_or(CommitError::Conflict)?;
+        // Only RAM-only intermediate pages may return to the planner.
+        // The entire old authenticated root remains occupied regardless
+        // of its reachability from the candidate. No device I/O occurred.
+        let occupied=&mut self.occupied;
+        let mut i=0;
+        staged.retain(|(at,_)|{
+            let keep=needed[i];i+=1;
+            if !keep{occupied.remove(at);}
+            keep
+        });
+        Ok(())
+    }
+
+    fn write_plan(&mut self,root:Option<PageRef>)->Result<(),CommitError>{
+        let needed=self.needed_pages(root)?;
+        let staged=self.staged.take().ok_or(CommitError::Conflict)?;
         // All reservations and the complete plan precede the first write.
         // Intermediate path copies not reachable from the final root do
         // not reach the device. Never overwrite an old selected page.
@@ -284,6 +308,7 @@ pub(in crate::commit::authenticated) fn refresh<D:BlockDevice,A:IndexAuthority>(
                             let mut root=previous;
                             for (key,value) in changes{
                                 root=edit(&mut arena,root,key,value)?.0;
+                                arena.prune_plan(root)?;
                             }
                             verify_against_allocator(&mut arena,root,map)?;
                             Ok::<_,CommitError>(root)
@@ -419,6 +444,30 @@ mod tests{
         assert_eq!(&children[..children.len()-1],&old_children[..old_children.len()-1]);
         assert_eq!(verify(&mut arena,first.root,|_|Ok(())).unwrap(),1000);
         verify_against_allocator(&mut arena,second.root,&map).unwrap();
+    }
+    #[test]
+    fn auxiliary_index_multi_edit_recycles_only_ram_pages(){
+        let mut map=Allocator::new(0,512).unwrap();
+        map.create_volume(1,512).unwrap();
+        for n in 0..130u64{map.allocate(1,n*2,1,1).unwrap();}
+        // Three selected pages and four pages of CoW workspace suffice
+        // for many edits of the same leaf, without a dense rebuild.
+        let geometry=Geometry{device_blocks:519,start:512,blocks:7};
+        let mut disk=MemBlockDevice::new(7);
+        let mut authority=Authority{pin:None,fenced:false};
+        let first=refresh(&mut disk,&mut authority,geometry,LocationPin{blocks:512,..source(1)},&map,Some([1;32])).unwrap();
+        let before=disk.data().to_vec();
+        for n in 130..160u64{map.allocate(1,n*2,1,1).unwrap();}
+        let next=refresh(&mut disk,&mut authority,geometry,LocationPin{blocks:512,..source(2)},&map,None).unwrap();
+        let changed=before.chunks_exact(BLOCK_SIZE).zip(disk.data().chunks_exact(BLOCK_SIZE))
+            .filter(|(a,b)|a!=b).count();
+        assert_eq!(changed,2);
+        let mut arena=Arena{dev:&mut disk,authority:&authority,occupied:BTreeSet::new(),reserved:Vec::new(),staged:None};
+        let Node::Branch{children:old,..}=load(&mut arena,first.root.unwrap()).unwrap() else{panic!("old branch");};
+        let Node::Branch{children:new,..}=load(&mut arena,next.root.unwrap()).unwrap() else{panic!("new branch");};
+        assert_eq!(old[0],new[0]);
+        assert_eq!(verify(&mut arena,first.root,|_|Ok(())).unwrap(),130);
+        verify_against_allocator(&mut arena,next.root,&map).unwrap();
     }
     #[test]
     fn auxiliary_index_multi_edit_enospc_has_no_physical_prefix(){
