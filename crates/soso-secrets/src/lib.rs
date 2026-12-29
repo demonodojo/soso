@@ -579,6 +579,9 @@ pub mod custody {
             pub(crate) fn root_matches(&self,secret:&[u8;32])->bool{
                 &*self.root.0==secret
             }
+            pub(crate) fn same_root(&self,other:&Self)->bool{
+                self.root_matches(&other.root.0)
+            }
         }
 
         /// All callers must exclusively own the provider and both slots.

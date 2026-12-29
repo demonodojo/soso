@@ -148,6 +148,71 @@ fn distinct_secrets(secrets:&[BootstrapSecrets;9])->Result<(),Error>{
     Ok(())
 }
 
+use crate::custody::publication::Genesis;
+
+/// External one-time authorization for provisioning. The independently
+/// pinned media commitment includes all nine exact genesis pins. This
+/// additional commitment binds the policy's initial NV digest too.
+/// Never derive the expected authorization from the target medium.
+pub fn genesis_commitment(placement:[u8;32],policy_initial:[u8;32])->Result<[u8;32],Error>{
+    if placement==[0;32] || policy_initial==[0;32]{return Err(Error::InvalidContext);}
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso independent primary custody genesis v1\0");
+    h.update(placement);h.update(policy_initial);Ok(h.finalize().into())
+}
+
+pub struct GenesisPlan{
+    pub policy_initial:[u8;32],
+    pub authorized:[u8;32],
+    pub custodians:[Genesis;9],
+}
+
+fn bundle_at<'a,'b>(bundles:&'a [SignedEnvelope<'b>;8],bootstrap:&'a SignedEnvelope<'b>,i:usize)
+    ->&'a SignedEnvelope<'b>{
+    if i<8{&bundles[i]}else{bootstrap}
+}
+
+impl GenesisPlan{
+    fn check(&self,media:&Media,profile:&Profile,placement:[u8;32],
+        secrets:&[BootstrapSecrets;9],bundles:&[SignedEnvelope<'_>;8],
+        bootstrap:&SignedEnvelope<'_>)->Result<(),Error>{
+        if self.authorized!=genesis_commitment(placement,self.policy_initial)?{
+            return Err(Error::Authentication);
+        }
+        // Verify all wrapped seeds and hybrid envelopes before any NV
+        // change. Retain plaintext only in zeroizing local objects; reject
+        // cross-role reuse between recovered credentials and bootstrap
+        // material or symmetric custody roots.
+        let mut recovered:Vec<Zeroizing<[u8;32]>>=Vec::new();
+        recovered.try_reserve_exact(9).map_err(|_|Error::InvalidContext)?;
+        for (i,g) in self.custodians.iter().enumerate(){
+            let cfg=media.config(profile,i)?;
+            if digest(&g.pin.encode()?)!=cfg.genesis_pin_digest ||
+                g.pin.binding.context.device!=cfg.device ||
+                g.pin.binding.context.purpose!=cfg.purpose ||
+                g.pin.binding.provisioning!=cfg.provisioning ||
+                secrets.iter().any(|s|g.root_matches(&s.auth)||g.root_matches(&s.protector)){
+                return Err(Error::Authentication);
+            }
+            let secret=g.verify(bundle_at(bundles,bootstrap,i))?;
+            if secrets.iter().any(|s|*secret==*s.auth || *secret==*s.protector) ||
+                self.custodians.iter().any(|other|other.root_matches(&secret)) ||
+                recovered.iter().any(|other|**other==*secret){
+                return Err(Error::Authentication);
+            }
+            recovered.push(secret);
+        }
+        // Roots themselves are independent even between providers.
+        for (i,g) in self.custodians.iter().enumerate(){
+            if self.custodians[..i].iter().any(|other|g.same_root(other)){
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Recover an already provisioned profile from the separately identified
 /// custody medium. All nineteen regions share one exclusive device lease;
 /// no selected root is initialized/rotated and no raw parent handle is
@@ -161,8 +226,45 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     consumer:&mut C)->Result<C::Output,Error>{
+    with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
+        bundles,bootstrap,signature,None,consumer)
+}
+
+/// Explicit initialization/resume of the external custody medium only.
+/// All TPM indices must already be independently provisioned with the
+/// exact definitions, authValues and initial digests. Never define,
+/// clear or reset an NV index. No target data/pool mutation is needed.
+/// The policy is selected LAST, after nine confirmed genesis records.
+/// After an ambiguous failure discard the leases, reopen and present
+/// the SAME authorized plan. An already selected exact plan is a no-op;
+/// rotated, substituted or corrupt records are rejected, not repaired.
+/// The caller keeps all roots/records in independent protected custody
+/// until completion. Recovery with with_media never invokes this path.
+pub fn provision_media<D:BlockDevice,T:Transport>(
+    media:&Media,profile:&Profile,device:&mut D,observed:[u8;32],authorized:[u8;32],
+    transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
+    genesis:GenesisPlan)->Result<(),Error>{
+    struct Confirm;
+    impl<T:Transport> AuthorizedConsumer<T> for Confirm{
+        type Output=();
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey)->Result<(),Error>{
+            profile.check(profile.device,authorized,clients)
+        }
+    }
+    with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
+        bundles,bootstrap,signature,Some(genesis),&mut Confirm)
+}
+
+fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
+    media:&Media,profile:&Profile,device:&mut D,observed:[u8;32],authorized:[u8;32],
+    transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
+    genesis:Option<GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
     media.check(profile,observed,authorized,keys,trusted_keyring,bundles,bootstrap,signature)?;
     distinct_secrets(&secrets)?;
+    if let Some(plan)=&genesis{plan.check(media,profile,authorized,&secrets,bundles,bootstrap)?;}
     let transport=TransportSet::new(transport,media.definitions(profile)?)?;
     let mut lease=DeviceLease::new(device,media.blocks).map_err(|_|Error::Authentication)?;
     let mut regions=lease.split_local(&media.ranges()).map_err(|_|Error::Authentication)?;
@@ -198,12 +300,45 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         let cfg=media.config(profile,i)?;
         managers.push(Manager::new(provider,slots,cfg.device,cfg.provisioning)?);
     }
+    // Preflight every independent selector before making any change.
+    // The policy credential is itself recoverable only after its
+    // bootstrap provider is selected, so confirm that provider first.
+    let mut pending=None;
+    if let Some(plan)=genesis{
+        let mut selected=[false;9];
+        for i in 0..9{
+            selected[i]=managers[i].genesis_selected(&plan.custodians[i],
+                bundle_at(bundles,bootstrap,i))?;
+        }
+        let mut records=plan.custodians.map(Some);
+        managers[8].resume_genesis(records[8].take().ok_or(Error::Authentication)?,bootstrap)?;
+        pending=Some((plan.policy_initial,selected,records));
+    }
     let (mount,boot)=managers.split_at_mut(8);
     let mut policy_nv=transport.from_custody(&media.selector,&mut boot[0],bootstrap)?;
     let mut policy_slots=BlockSlots::new(&mut policy_region[0])?;
     let mut journal=Journal::new(&mut policy_nv,&mut policy_slots,Domain::PrimaryMountPolicy,
         media.selector.binding()?)?;
     let custody=core::array::from_fn(|i|media.custody[i].definition.clone());
+    if let Some((initial,selected,mut records))=pending{
+        let policy=Policy::prepare(profile,&media.selector,&custody,keys,bundles)?;
+        let checkpoint=policy.checkpoint()?;
+        match journal.current_or_unused(initial)?{
+            Some(c)=>{
+                // A selected policy cannot coexist with an incomplete
+                // genesis. Do not initialize any remaining providers.
+                if c!=checkpoint || selected.iter().any(|&v|!v){
+                    return Err(Error::Authentication);
+                }
+            },
+            None=>{
+                for i in 0..8{
+                    mount[i].resume_genesis(records[i].take().ok_or(Error::Authentication)?,&bundles[i])?;
+                }
+                policy.provision(&mut journal,initial,digest(&checkpoint.payload),signature,keys,trusted_keyring)?;
+            },
+        }
+    }
     let mount=mount.try_into().map_err(|_|Error::InvalidContext)?;
     with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
         trusted_keyring,bundles,mount,&transport,consumer)
