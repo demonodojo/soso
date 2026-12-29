@@ -1126,11 +1126,26 @@ mod tests{
             let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,binding).unwrap();
             let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
             let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
-            assert_eq!(pool.read_registry(reg,16).unwrap(),b"primary registry");
+            assert_eq!(pool.read_registry(reg,16).unwrap().as_slice(),b"primary registry");
             let mut loan=pool.borrow_encrypted(loc).unwrap();let mut out=[0;BLOCK_SIZE];
             for (i,b) in [9u8,2,3,4,0].into_iter().enumerate(){
                 loan.read_block(i as u64,&mut out).unwrap();assert_eq!(out,[b;BLOCK_SIZE]);
             }
+            drop(loan);
+            let keep=pool.stage_registry(reg.owner,b"new registry").unwrap();
+            let foreign=pool.stage_registry([57;32],b"foreign").unwrap();
+            let prior=pool.pin().unwrap();
+            assert!(pool.reclaim_registries(reg.owner,Some(foreign)).is_err());
+            assert!(pool.reclaim_registries(device,None).is_err());
+            assert_eq!(pool.reclaim_registries(owner,None).unwrap(),0);
+            assert_eq!(pool.pin().unwrap(),prior);
+            assert_eq!(pool.reclaim_registries(reg.owner,Some(keep)).unwrap(),reg.blocks);
+            assert_eq!(pool.reclaim_registries(reg.owner,Some(keep)).unwrap(),0);
+            assert!(pool.read_registry(reg,16).is_err());
+            assert_eq!(pool.read_registry(keep,12).unwrap().as_slice(),b"new registry");
+            assert_eq!(pool.read_registry(foreign,7).unwrap().as_slice(),b"foreign");
+            assert_eq!(pool.encrypted_allocation(owner).unwrap(),loc);
+            pool.audit().unwrap();
         }
     }
 
