@@ -1508,6 +1508,138 @@ mod tests{
     }
 
     #[test]
+    fn primary_index_migrates_existing_packed_catalog_and_signed_quota(){
+        use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
+            block::{DataKey,journal::RootAuthority}};
+        use soso_storage_pool::{device::lease::DeviceLease,
+            commit::authenticated::{dynamic::{self,Dynamic,primary::Primary},classified::{RegistryPool,PoolSelector}}};
+        use sosofs::layout::InodePermissions;
+        const START:u64=4;const BLOCKS:u64=768;const PAGES:u64=776;
+        let device=[61;32];let owner=[62;32];let root_binding=[63;32];
+        let request=GenesisRequest{device:[64;16],binding:[65;32],key_epoch:1,
+            layout:Layout::Packed,physical_blocks:242};
+        let geometry=encrypted_storage::Geometry::with_layout(request.physical_blocks,request.layout).unwrap();
+        let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+        let key=DataKey::generate(request.device,request.binding,1).unwrap();
+        let mut disk=MemBlockDevice::new(PAGES);let mut map=Nv::new(Domain::DynamicPool,owner);
+        let mut root_nv=Nv::new(Domain::Root,root_binding);let mut root_slots=MemBlockDevice::new(2);
+        let mut quota_nv=Nv::new(Domain::Quota,QUOTA);let mut quota_slots=MemBlockDevice::new(2);
+        disk.data_mut()[2*BLOCK_SIZE..4*BLOCK_SIZE].fill(0xa5);
+        disk.data_mut()[772*BLOCK_SIZE..].fill(0x5a);
+        let (migrated,old_root,allocation,old_registry,old_root_nv,old_quota_nv);
+        {
+            let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+            let (mut region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+            let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+            let a=Allocator::new(START,BLOCKS).unwrap();
+            let first=dynamic::initial_pin(&auth,device,POOL,&a).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&a).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+            {
+                let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+                let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+                allocation=encrypted_storage::pooled::provision(&mut pool,&mut root,&key,
+                    request,60,30,permissions).unwrap().0;
+                let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+                storage.create_catalog_file(&mut root,&key,1,"original",permissions,1,b"before migration",
+                    geometry.slots(),30).unwrap();
+                old_root=root.current().unwrap();
+            }
+            {
+                let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota_nv,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut quota=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                let p=policy(1,101);let sig=signed(&p);
+                quota.initialize(&mut pool,INITIAL,quota.prepare_initial(&sig,&p).unwrap(),&sig,&p).unwrap();
+                old_registry=locator(&pool.snapshot().unwrap(),QUOTA);
+            }
+            old_root_nv=root_nv.value;old_quota_nv=quota_nv.value;
+            let preview=pool.preview_primary_migration().unwrap();
+            migrated=pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+        }
+        // The independently selected catalog and signed quota require no
+        // new genesis, revision, or authorization after map migration.
+        assert_eq!(root_nv.value,old_root_nv);assert_eq!(quota_nv.value,old_quota_nv);
+        let baseline=disk.data().to_vec();let baseline_root=root_slots.data().to_vec();
+        let baseline_quota=quota_slots.data().to_vec();let baseline_nv=map.value;
+        let content:Vec<u8>=(0..40*BLOCK_SIZE).map(|i|(i%251) as u8).collect();
+        for (physical_cut,root_cut) in [(0usize,0u8),(1,0),(31,0),(40,0),(0,1),(0,2)]{
+            disk.data_mut().copy_from_slice(&baseline);map.value=baseline_nv;map.fail=0;
+            root_slots.data_mut().copy_from_slice(&baseline_root);root_nv.value=old_root_nv;root_nv.fail=root_cut;
+            quota_slots.data_mut().copy_from_slice(&baseline_quota);quota_nv.value=old_quota_nv;
+            {
+                let mut physical=DynamicCut{disk:&mut disk,step:0,cut:physical_cut};
+                let mut lease=DeviceLease::new(&mut physical,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                assert_eq!(RegistryPool::selector(&pool).unwrap(),PoolSelector::Primary(migrated));
+                assert_eq!(pool.encrypted_allocation(allocation.owner).unwrap(),allocation);
+                assert_eq!(locator(&pool.snapshot().unwrap(),QUOTA),old_registry);
+                let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+                let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+                assert_eq!(root.current().unwrap(),old_root);
+                let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+                storage.verify_current(&key,geometry.slots()).unwrap();
+                let result=storage.create_catalog_file(&mut root,&key,1,"large",permissions,2,
+                    &content,geometry.slots(),30);
+                assert_eq!(result.is_ok(),physical_cut==0 && root_cut==0);
+            }
+            root_nv.fail=0;
+            let committed=physical_cut==0 && root_cut!=1;
+            {
+                let mut lease=DeviceLease::new(&mut disk,PAGES).unwrap();
+                let (region,extra)=lease.split_dynamic(START,BLOCKS,&[(0,2)]).unwrap();
+                let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut map,&mut s,Domain::DynamicPool,owner).unwrap();
+                let auth=crate::nv_dynamic::Authority::new(j,device,POOL,START,BLOCKS).unwrap();
+                let mut pool=Primary::open_leased(region,auth,device,POOL,PAGES,START,BLOCKS).unwrap();
+                pool.audit().unwrap();
+                assert_eq!(pool.encrypted_allocation(allocation.owner).unwrap(),allocation);
+                let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,root_binding).unwrap();
+                let mut root=nv_root::Authority::new(j,nv_root::Config{request,initial:INITIAL}).unwrap();
+                let pin=root.current().unwrap();
+                assert_eq!(pin.generation,old_root.generation+u64::from(committed));
+                if !committed{assert_eq!(pin,old_root);}
+                {
+                    let (mut dev,mut root)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                    let mut storage=Storage::attach_current(&mut dev,&mut root).unwrap();
+                    storage.verify_current(&key,geometry.slots()).unwrap();
+                    let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                    let mut view=encrypted_storage::read_view::ReadView::open(&mut storage,&mut root,&key,id,1,geometry.slots()).unwrap();
+                    let mut original=[0;16];
+                    assert_eq!(view.read("/original",0,&mut original).unwrap(),16);
+                    assert_eq!(&original,b"before migration");
+                    let mut out=alloc::vec![0;content.len()];let read=view.read("/large",0,&mut out);
+                    if committed{assert_eq!(read.unwrap(),content.len());assert_eq!(out,content);}
+                    else{assert!(read.is_err());}
+                }
+                let mut qs=BlockSlots::new(&mut quota_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut quota_nv,&mut qs,Domain::Quota,QUOTA).unwrap();
+                let mut quota=PoolQuota::new(j,POOL,ID,verify).unwrap();
+                assert_eq!(quota.recover(&mut pool).unwrap(),(1,policy(1,101)));
+                let p=policy(2,102);
+                assert_eq!(quota.publish(&mut pool,1,&signed(&p),&p,|_|Ok(())).unwrap(),2);
+                assert_eq!(quota.reclaim(&mut pool).unwrap(),old_registry.blocks);
+                assert_eq!(quota.recover(&mut pool).unwrap(),(2,p));
+                assert_eq!(root.current().unwrap(),pin);
+                pool.audit().unwrap();
+            }
+            assert_eq!(&disk.data()[2*BLOCK_SIZE..4*BLOCK_SIZE],&baseline[2*BLOCK_SIZE..4*BLOCK_SIZE]);
+            assert_eq!(&disk.data()[772*BLOCK_SIZE..],&baseline[772*BLOCK_SIZE..]);
+        }
+    }
+
+    #[test]
     fn dynamic_packed_catalog_multigroup_admission_and_power_cuts(){
         use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
             block::{DataKey,journal::RootAuthority}};
