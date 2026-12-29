@@ -1108,3 +1108,21 @@ cargo test --locked -p soso-storage-pool
 cargo xtask test-storage-pool-nvme
 ```
 Mantener [skip ci].
+
+## Checkpoint 2026-12-29 — vigesimosegunda iteración de integración #261
+
+Entrada 61bdeffc7d058b37070c8a8d8ee51357f05c4b21 (195 commits, 70 ficheros). Mantener PR #261 draft y todos los commits [skip ci]; no dispatch, merge, release, despliegue ROG ni OTA de producción.
+
+- **Fixture conjunto custodia/catálogo:** abb8828 extrae seed_primary_catalog del fixture host de swtpm y usa la geometría y número de slots del perfil. c4e41fb amplía swtpm_custody_media_genesis_resumes_and_recovers: después de recuperar los siete clientes y DataKey exclusivamente mediante with_media, inicializa el catálogo desechable, migra raw a SOSPDY04 y Primary, captura retención legacy y confirma el rol. Montaje Profile escribe segundo fichero mediante CoW y confirma root pin. Tras reinicio de swtpm/proceso, vuelve a recuperar credenciales desde la custodia y reabre ambos ficheros, comparando el root pin persistido por fixture independiente. Dos imágenes físicas de fichero distintas, estado TPM separado. Rechaza rollback de sólo el payload con custodia y NV actuales, y de sólo la custodia con NV actual. La inicialización del payload es helper de test, no una API de provisionado instalada; no hay importación raw de DataKey en este escenario. El fixture anterior de catálogo aislado permanece.
+- **Matriz de interrupciones de custodia:** c3b1775 extiende la prueba a 48 fallos inyectados previstos: 9 proveedores x (escritura y flush de semilla, escritura y flush de checkpoint, pérdida de respuesta de NV_Extend exitoso) + política (escritura, flush y pérdida de respuesta de NV_Extend exitoso). LostExtend deja que el emulador confirme el comando de extensión del índice exacto, descarta su respuesta y cerca el transporte. Se reabren los leases en cada intento con el mismo plan autorizado, sin reset/redefinición de índices. Compara los bloques previamente seleccionados durante reanudaciones, guarda la imagen anterior a publicar política y exige que recuperación ordinaria rechace antes de selección; después exige confirmación idempotente, guardas/slots no seleccionados intactos y rechazo de replay. Los fallos de flush se simulan sobre fichero; no prueban una pérdida real de alimentación ni la matriz de cortes del catálogo/OTA. Estas pruebas están escritas, NO ejecutadas.
+- **Pendientes:** unir esta ruta de recuperación al fixture guest QEMU con dos dispositivos NVMe y swtpm persistente (512/4096), no sustituirlos por fichero/TPM simulado ni afirmar validación hardware. Provisioner privilegiado y canal seguro de material de génesis/protectores, más recuperación coordinada de la inicialización de payload. VFS cifrado escribible con DAC/montajes multicapa SosoFS/SosoMFS/Socker/Compose, índice persistente de políticas/reservas, inventario de múltiples transacciones y contabilidad SMP por contenedor. No se modifican rutas productivas. Estabilizar compilación acumulada.
+
+**Validación:** se comprobó localmente ausencia de cargo, rustc, qemu-system-x86_64, swtpm y gh en PATH; getent hosts github.com no resolvió. Revisión estática parcial, consulta del último checkpoint, publicación mediante conector GitHub. No compilación, ejecución de pruebas ni CI. Se verificaron los 198 asuntos del patch completo hasta c3b1775: todos contienen [skip ci]. No se ha revisado íntegramente línea a línea la totalidad histórica del roadmap ni todos los consumidores. Reproducir:
+```sh
+cargo test --locked -p soso-secrets --features a2-rollback,host-tpm
+bash scripts/test-swtpm-pool.sh
+cargo test --locked -p soso-storage-pool
+(cd kernel && cargo check --locked --features v12-test-root,storage-pool-nvme-test,tpm-storage-pool,storage-pool-nvme-offline)
+cargo xtask test-storage-pool-nvme
+```
+Mantener [skip ci].
