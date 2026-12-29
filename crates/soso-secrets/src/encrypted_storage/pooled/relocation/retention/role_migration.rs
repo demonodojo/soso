@@ -164,6 +164,84 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Guarded mount entry for a profile whose provisioner has pinned
+    /// the independent role-migration journal in addition to the reclaim
+    /// authorities. Reject a selected but unfinished migration, including
+    /// a map CAS that committed before its role receipt. A completed
+    /// receipt is historical evidence; later legitimate maps and roots
+    /// may be current. This does not discover or provision authorities.
+    ///
+    /// The caller must enforce this entry on ALL mounts for this profile
+    /// and keep the leases exclusive for the entire returned borrow.
+    /// The simpler reclaim-only entry is not sufficient for this profile.
+    pub fn open_primary_role_guarded<'p,P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,J:NvDigest,W:Slots>(
+        &'p mut self,reloc:&'p mut Relocation<'_,M,T>,pool:&'p mut P,authority:&'p mut A,key:&DataKey,
+        grant:&'p mut nv_checkpoint::Journal<'_,R,U>,grant_initial:[u8;32],
+        reclaim:&'p mut nv_checkpoint::Journal<'_,Q,V>,reclaim_initial:[u8;32],
+        role:&'p mut nv_checkpoint::Journal<'_,J,W>,role_initial:[u8;32])
+        ->Result<(P::Device<'p>,PooledAuthority<'p,A>),Error>{
+        let prepared=(||{
+            self.check_relocation(reloc)?;
+            if role.domain()!=Domain::OtaRetentionRole{return Err(Error::Authentication);}
+            let external=[self.journal.binding(),reloc.journal.binding(),grant.binding(),
+                reclaim.binding(),role.binding()];
+            let reserved=[self.config.binding()?,self.config.pool,self.config.request.binding,
+                self.config.source,[0;32]];
+            if external.iter().enumerate().any(|(i,id)|reserved.contains(id)||external[..i].contains(id)){
+                return Err(Error::Authentication);
+            }
+            let PoolSelector::Primary(map)=pool.selector().map_err(|_|Error::Authentication)?
+                else{return Err(Error::Authentication);};
+            if map.pool!=self.config.pool{return Err(Error::Authentication);}
+            pool.verify_reclaim_context(map,&external).map_err(|_|Error::Authentication)?;
+            let before=role.current_or_unused(role_initial)?;
+            if let Some(c)=&before{
+                let (record,completed)=RoleMigration::decode(self.config,self.transaction,role.binding(),c)?;
+                if !completed || record.retention!=self.journal.binding() ||
+                    record.location!=reloc.journal.binding() || map.device!=record.next.device ||
+                    map.pool!=record.next.pool || map.start!=record.next.start || map.blocks!=record.next.blocks ||
+                    map.metadata_volume!=record.next.metadata_volume || map.migration!=record.next.migration ||
+                    map.generation<record.next.generation ||
+                    (map.generation==record.next.generation && map!=record.next){
+                    return Err(Error::Authentication);
+                }
+                let live=authority.current()?;
+                self.config.check_root(live)?;
+                if live.generation<record.live.generation ||
+                    (live.generation==record.live.generation && live!=record.live){return Err(Error::Authentication);}
+                let (location,selection)=reloc.selected()?;
+                if selection.allocation!=Some(record.active) ||
+                    digest(&location.payload)!=record.historical.anchor.location{return Err(Error::Authentication);}
+                let retention=self.journal.current()?;
+                match retention.revision{
+                    1=>{
+                        if RetainedRoot::decode(self.config,self.transaction,&retention)?!=record.historical ||
+                            pool.encrypted_role(record.historical.allocation).map_err(|_|Error::Authentication)?
+                                !=EncryptedRole::Retention{return Err(Error::Authentication);}
+                    },
+                    2=>{
+                        if self.retired(grant)?.retained!=record.historical{return Err(Error::Authentication);}
+                    },
+                    _=>return Err(Error::Authentication),
+                }
+                if self.journal.current()?!=retention || authority.current()?!=live ||
+                    reloc.selected()?.0!=location{return Err(Error::Authentication);}
+            }
+            if role.current_or_unused(role_initial)?!=before{return Err(Error::Authentication);}
+            Ok(before)
+        })();
+        let before=match prepared{
+            Ok(v)=>v,Err(e)=>{self.fenced=true;reloc.fenced=true;return Err(e);}
+        };
+        let mounted=self.open_primary_reclaim_guarded(reloc,pool,authority,key,
+            grant,grant_initial,reclaim,reclaim_initial)?;
+        // The lease on role is also held for 'p by the signature.
+        // On ambiguity drop both handles, never return a writable view.
+        if role.current_or_unused(role_initial)?!=before{return Err(Error::Authentication);}
+        Ok(mounted)
+    }
+
     /// Recover either exact predecessor or successor under the selected
     /// independent intent. No other map, no later root, no recapture,
     /// no retirement. The retained graph remains readable throughout.
