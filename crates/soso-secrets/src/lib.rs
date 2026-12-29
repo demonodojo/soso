@@ -560,6 +560,27 @@ pub mod custody {
                 bundle.envelope, bundle.keys, &mut custody)
         }
 
+        /// Independently authorized genesis material, retained outside
+        /// the target medium until all selectors are confirmed. The root
+        /// is zeroized when this object is dropped. Not a recovery fallback.
+        pub struct Genesis{
+            pub root:Root,
+            pub pin:BootstrapPin,
+            pub record:[u8;RECORD_BYTES],
+        }
+        impl Genesis{
+            pub(crate) fn verify(&self,bundle:&SignedEnvelope<'_>)
+                ->Result<Zeroizing<[u8;SECRET_BYTES]>,Error>{
+                if self.pin.binding.root_epoch!=1 || digest(&self.record)!=self.pin.custody_digest{
+                    return Err(Error::Authentication);
+                }
+                verify(&self.root,self.pin,&self.record,bundle)
+            }
+            pub(crate) fn root_matches(&self,secret:&[u8;32])->bool{
+                &*self.root.0==secret
+            }
+        }
+
         /// All callers must exclusively own the provider and both slots.
         /// Recovery never learns the expected device/binding from disk.
         pub struct Manager<'a, P, S> {
@@ -659,6 +680,34 @@ pub mod custody {
                 })();
                 if result.is_err() { self.fenced = true; }
                 result
+            }
+
+            /// Read-only preflight for explicit genesis/resume. A selected
+            /// provider must be the exact original pin and root, with the
+            /// selected seed record authenticated. A rotated or corrupt
+            /// provider is never treated as unused.
+            pub fn genesis_selected(&mut self,genesis:&Genesis,bundle:&SignedEnvelope<'_>)
+                ->Result<bool,Error>{
+                let result=(||{
+                    self.check(genesis.pin)?;
+                    if genesis.pin.binding.root_epoch!=1{return Err(Error::Authentication);}
+                    let Some((root,pin))=self.provider.current()? else{return Ok(false);};
+                    if pin!=genesis.pin || !genesis.root_matches(&root.0) ||
+                        self.selected(pin)?!=genesis.record{return Err(Error::Authentication);}
+                    drop(verify(&root,pin,&genesis.record,bundle)?);
+                    Ok(true)
+                })();
+                if result.is_err(){self.fenced=true;}
+                result
+            }
+
+            /// Explicit idempotent genesis only, under an independently
+            /// authorized plan. Reopen after any ambiguous I/O or NV
+            /// result. Never rewrite a selected provider or its seed.
+            pub fn resume_genesis(&mut self,genesis:Genesis,bundle:&SignedEnvelope<'_>)
+                ->Result<(),Error>{
+                if self.genesis_selected(&genesis,bundle)?{return Ok(());}
+                self.provision(genesis.root,genesis.pin,&genesis.record,bundle)
             }
 
             /// Root-only rotation: the recipient, envelope, authValue,
