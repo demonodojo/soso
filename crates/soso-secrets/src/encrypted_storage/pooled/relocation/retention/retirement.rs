@@ -530,6 +530,82 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
         })();if result.is_err(){self.fenced=true;}result
     }
 
+    // Admit consumers only before the independent retirement grant is
+    // selected or after the exact completed reclaim receipt. A grant
+    // without an intent also closes admission: do not leave a window
+    // between retirement authorization and reclaim journal revision 1.
+    // Unused means the independently provisioned initial NV digest,
+    // never a missing, blank or unreadable disk slot.
+    fn reclaim_consumer_gate<R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,grant:&mut nv_checkpoint::Journal<'_,R,U>,grant_initial:[u8;32],
+        reclaim:&mut nv_checkpoint::Journal<'_,Q,V>,reclaim_initial:[u8;32])
+        ->Result<(Option<Checkpoint>,Option<Checkpoint>),Error>{
+        self.check_grant(grant)?;
+        if reclaim.domain()!=Domain::OtaReclaim ||
+            [grant.binding(),self.journal.binding(),self.config.binding()?,self.config.pool,
+                self.config.request.binding,self.config.source,[0;32]].contains(&reclaim.binding()){
+            return Err(Error::Authentication);
+        }
+        let g=grant.current_or_unused(grant_initial)?;
+        let q=reclaim.current_or_unused(reclaim_initial)?;
+        match (&g,&q){
+            (None,None)=>{},
+            (Some(_),Some(c)) if c.revision==3=>{
+                self.completed_reclaim_receipt(grant,reclaim)?;
+            },
+            _=>return Err(Error::Authentication),
+        }
+        if grant.current_or_unused(grant_initial)?!=g ||
+            reclaim.current_or_unused(reclaim_initial)?!=q{return Err(Error::Authentication);}
+        Ok((g,q))
+    }
+
+    /// Experimental primary-only writable mount admission for a
+    /// configured retirement transaction. Keep the map, root, location,
+    /// retention, grant and reclaim leases for the entire returned
+    /// device/root borrow. Neither grant selection alone nor a rev1/2
+    /// reclaim record permits a new consumer. A verified historical rev3
+    /// receipt permits later root/map generations; the current live
+    /// graph is independently authenticated before returning.
+    ///
+    /// The caller must enforce this entry at ALL relevant boot/mount
+    /// paths and supply the trusted initial NV digests and physical
+    /// identities. This API does not exclude external firmware or
+    /// already-running consumers; do not enable installed mounts yet.
+    pub fn open_primary_reclaim_guarded<'p,P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &'p mut self,reloc:&'p mut Relocation<'_,M,T>,pool:&'p mut P,authority:&'p mut A,
+        key:&DataKey,grant:&'p mut nv_checkpoint::Journal<'_,R,U>,grant_initial:[u8;32],
+        reclaim:&'p mut nv_checkpoint::Journal<'_,Q,V>,reclaim_initial:[u8;32])
+        ->Result<(P::Device<'p>,PooledAuthority<'p,A>),Error>{
+        let result=(||{
+            self.check_relocation(reloc)?;
+            let external=[self.journal.binding(),reloc.journal.binding(),grant.binding(),reclaim.binding()];
+            let reserved=[self.config.binding()?,self.config.pool,self.config.request.binding,
+                self.config.source,[0;32]];
+            if external.iter().enumerate().any(|(i,id)|
+                reserved.contains(id) || external[..i].contains(id)){return Err(Error::Authentication);}
+            let before=self.reclaim_consumer_gate(grant,grant_initial,reclaim,reclaim_initial)?;
+            let PoolSelector::Primary(map)=pool.selector().map_err(|_|Error::Authentication)?
+                else{return Err(Error::Authentication);};
+            if map.binding!=self.config.pool{return Err(Error::Authentication);}
+            pool.verify_reclaim_context(map,&external).map_err(|_|Error::Authentication)?;
+            let (location,_)=reloc.selected()?;
+            let geometry=validate_floor(self.config.request,self.config.floor)?;
+            let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+            {
+                let mut storage=Storage::attach_current(&mut device,&mut root)?;
+                if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog{
+                    return Err(Error::Authentication);
+                }
+                storage.verify_current(key,geometry.slots())?;
+            }
+            if self.reclaim_consumer_gate(grant,grant_initial,reclaim,reclaim_initial)?!=before ||
+                reloc.selected()?.0!=location{return Err(Error::Authentication);}
+            Ok((device,root))
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Read the selected tombstone after a fresh open and reauthenticate
     /// the independent grant. This returns evidence, not a deletion
     /// capability. Physical retention is determined separately by the
