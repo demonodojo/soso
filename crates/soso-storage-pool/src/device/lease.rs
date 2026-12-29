@@ -104,6 +104,32 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
         dev.invalidate_all();
         Ok(Self{dev:RefCell::new(dev),blocks:expected_blocks,failed:Cell::new(false)})
     }
+    /// Exclusive split of a non-pool medium, e.g. independent custody.
+    /// No implicit allocation or raw parent view. Coordinates are local
+    /// to each region, all disjoint and sharing a single failure fence.
+    pub fn split_local(&mut self,regions:&[(u64,u64)])
+        ->Result<Vec<Region<'_,'d,D>>,CommitError>{
+        if self.failed.get(){return Err(CommitError::Poisoned);}
+        if regions.is_empty(){return Err(CommitError::Geometry);}
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(regions.len())
+            .map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for &(start,blocks) in regions{
+            let end=start.checked_add(blocks).ok_or(CommitError::Geometry)?;
+            if blocks==0 || end>self.blocks ||
+                ranges.iter().any(|&(p,q)|start<q && p<end){
+                return Err(CommitError::Geometry);
+            }
+            ranges.push((start,end));
+        }
+        let mut views=Vec::new();
+        views.try_reserve_exact(ranges.len())
+            .map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        for (start,end) in ranges{
+            views.push(Region{lease:self,start,end,absolute:false});
+        }
+        Ok(views)
+    }
     /// One exclusive split for both metadata banks, local-coordinate
     /// data, checkpoint slots and optional migration source regions.
     /// No raw parent handle is returned. Every region shares fencing.
@@ -238,6 +264,27 @@ impl<D:BlockDevice> BlockDevice for Region<'_,'_,D>{
 mod tests{
     use super::*;
     use block_dev::MemBlockDevice;
+    #[test]
+    fn custody_split_rejects_aliases_and_preserves_unlent_blocks(){
+        let mut disk=MemBlockDevice::new(12);
+        disk.data_mut().fill(0xa5);
+        {
+            let mut lease=DeviceLease::new(&mut disk,12).unwrap();
+            assert!(lease.split_local(&[]).is_err());
+            assert!(lease.split_local(&[(1,2),(2,2)]).is_err());
+            assert!(lease.split_local(&[(u64::MAX,2)]).is_err());
+            assert!(lease.split_local(&[(11,2)]).is_err());
+            let mut regions=lease.split_local(&[(1,2),(6,2)]).unwrap();
+            assert_eq!(regions[0].write_block(2,&[0;BLOCK_SIZE]),Err(BlockError::OutOfRange));
+            regions[0].write_block(1,&[0x11;BLOCK_SIZE]).unwrap();
+            regions[1].write_block(0,&[0x22;BLOCK_SIZE]).unwrap();
+            regions[1].flush().unwrap();
+        }
+        for n in 0..12{
+            let value=match n{2=>0x11,6=>0x22,_=>0xa5};
+            assert_eq!(&disk.data()[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&[value;BLOCK_SIZE]);
+        }
+    }
     #[test]
     fn primary_geometry_excludes_whole_pool_and_map_journal(){
         assert!(DynamicGeometry::new(32,(4,20),(3,2)).is_err());
