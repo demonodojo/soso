@@ -7384,6 +7384,8 @@ pub fn run_storage_pool_nvme() {
         let serial = std::fs::read_to_string(dir.join(format!("pool-{bytes}-dynamic.log"))).unwrap();
         assert!(serial.contains(&format!("POOL_NVME_AUX_INDEX_OK sector={bytes}")),
             "missing authenticated auxiliary index publication/reopen marker");
+        assert!(serial.contains(&format!("POOL_NVME_PRIMARY_INDEX_OK sector={bytes}")),
+            "missing single-selector primary index migration/reopen marker");
         let after = std::fs::read(&image).unwrap();
         assert_eq!(&after[..PAGE], &dynamic[..PAGE]);
         assert_eq!(&after[POOL_END*PAGE..], &dynamic[POOL_END*PAGE..]);
