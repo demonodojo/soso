@@ -71,6 +71,31 @@ impl IncrementalGeometry{
             core::ptr::from_ref(r.lease).cast::<()>()==lease_address
     }
 }
+/// Provisioned full geometry for the single-selector dynamic/primary
+/// profile. The map journal remains outside the entire data/metadata
+/// region. Extra independently provisioned authority regions must also
+/// be excluded by the caller's common physical lease.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DynamicGeometry{device_blocks:u64,pool:(u64,u64),journal:(u64,u64)}
+impl DynamicGeometry{
+    pub fn new(device_blocks:u64,pool:(u64,u64),journal:(u64,u64))->Result<Self,CommitError>{
+        let pe=pool.0.checked_add(pool.1).ok_or(CommitError::Geometry)?;
+        let je=journal.0.checked_add(journal.1).ok_or(CommitError::Geometry)?;
+        if pool.1==0 || journal.1!=2 || pe>device_blocks || je>device_blocks ||
+            (pool.0<je && journal.0<pe){return Err(CommitError::Geometry);}
+        Ok(Self{device_blocks,pool,journal})
+    }
+    pub fn data_start(self)->u64{self.pool.0}
+    pub fn data_blocks(self)->u64{self.pool.1}
+    pub fn device_blocks(self)->u64{self.device_blocks}
+    pub fn ranges(self)->[(u64,u64);2]{[self.pool,self.journal]}
+    pub fn check_primary(self,pin:crate::commit::authenticated::dynamic::primary::PrimaryPin)
+        ->Result<(),CommitError>{
+        pin.encode()?;
+        if pin.start!=self.pool.0 || pin.blocks!=self.pool.1{return Err(CommitError::Geometry);}
+        Ok(())
+    }
+}
 pub struct DeviceLease<'d,D>{dev:RefCell<&'d mut D>,blocks:u64,failed:Cell<bool>}
 pub struct Region<'a,'d,D>{lease:&'a DeviceLease<'d,D>,start:u64,end:u64,absolute:bool}
 impl<'d,D:BlockDevice> DeviceLease<'d,D>{
@@ -104,6 +129,19 @@ impl<'d,D:BlockDevice> DeviceLease<'d,D>{
         views.try_reserve_exact(ranges.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
         for (s,e) in ranges{views.push(local(s,e));}
         Ok(([bank(0),bank(1)],local(fixed[2].0,fixed[2].0+fixed[2].1),views))
+    }
+    /// Typed single-selector split: returns the map checkpoint separately
+    /// from any additional sibling ranges. Geometry is trusted setup, not
+    /// discovered from a disk header. All views share the same fence.
+    pub fn split_primary(&mut self,geometry:DynamicGeometry,extra:&[(u64,u64)])
+        ->Result<(Region<'_,'d,D>,Region<'_,'d,D>,Vec<Region<'_,'d,D>>),CommitError>{
+        if geometry.device_blocks!=self.blocks{return Err(CommitError::Geometry);}
+        let mut ranges=Vec::new();
+        ranges.try_reserve_exact(extra.len().checked_add(1).ok_or(CommitError::Geometry)?)
+            .map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
+        ranges.push(geometry.journal);ranges.extend_from_slice(extra);
+        let (pool,mut regions)=self.split_dynamic(geometry.pool.0,geometry.pool.1,&ranges)?;
+        let journal=regions.remove(0);Ok((pool,journal,regions))
     }
     /// One local-coordinate region for the dynamic shadow profile.
     /// Its bank locations are authenticated within that region; no
@@ -200,6 +238,21 @@ impl<D:BlockDevice> BlockDevice for Region<'_,'_,D>{
 mod tests{
     use super::*;
     use block_dev::MemBlockDevice;
+    #[test]
+    fn primary_geometry_excludes_whole_pool_and_map_journal(){
+        assert!(DynamicGeometry::new(32,(4,20),(3,2)).is_err());
+        assert!(DynamicGeometry::new(32,(4,20),(0,1)).is_err());
+        assert!(DynamicGeometry::new(32,(4,20),(31,2)).is_err());
+        let g=DynamicGeometry::new(32,(4,20),(0,2)).unwrap();
+        let mut dev=MemBlockDevice::new(32);let mut lease=DeviceLease::new(&mut dev,32).unwrap();
+        assert!(lease.split_primary(g,&[(1,2)]).is_err());
+        assert!(lease.split_primary(g,&[(23,2)]).is_err());
+        let (pool,journal,other)=lease.split_primary(g,&[(24,2)]).unwrap();
+        assert!(pool.matches_local(32,4,20));
+        assert!(journal.matches_local(32,0,2));
+        assert!(other[0].matches_local(32,24,2));
+        assert!(pool.shares_local_lease(&journal));
+    }
     #[test]
     fn installed_dynamic_lease_excludes_checkpoint_and_other_regions(){
         let mut dev=MemBlockDevice::new(32);
