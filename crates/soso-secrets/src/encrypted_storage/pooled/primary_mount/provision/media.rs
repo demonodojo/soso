@@ -324,11 +324,10 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
                 bundle_at(bundles,bootstrap,i))?;
         }
         let policy_observed=policy_observed.ok_or(Error::Authentication)?;
-        // Before writing even the bootstrap root, reject impossible
-        // partial states. A selected policy requires all nine providers;
-        // the bootstrap is always the first provider selected.
-        if (policy_observed!=plan.policy_initial && selected.iter().any(|&v|!v)) ||
-            (!selected[8] && selected[..8].iter().any(|&v|v)){
+        // Reject unreachable publication histories before writing even
+        // the bootstrap root. A lost response may leave the current
+        // provider selected, but no subsequent provider can be selected.
+        if !reachable_genesis_selection(&selected,policy_observed!=plan.policy_initial){
             return Err(Error::Authentication);
         }
         let mut records=plan.custodians.map(Some);
@@ -365,6 +364,17 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         trusted_keyring,bundles,mount,&transport,consumer)
 }
 
+// Genesis publishes bootstrap (8), then mount providers (0..8),
+// then the policy. Only a prefix of that sequence is recoverable.
+fn reachable_genesis_selection(selected:&[bool;9],policy_selected:bool)->bool{
+    let mut missing=false;
+    for present in core::iter::once(selected[8]).chain(selected[..8].iter().copied()){
+        if present && missing{return false;}
+        missing|=!present;
+    }
+    !policy_selected || !missing
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -372,6 +382,22 @@ mod tests{
         core::array::from_fn(|i|BootstrapSecrets{
             auth:Zeroizing::new([i as u8+1;32]),
             protector:Zeroizing::new([i as u8+32;32])})
+    }
+    #[test]
+    fn only_genesis_publication_prefixes_can_resume(){
+        for mask in 0u16..(1<<9){
+            let selected=core::array::from_fn(|i|mask&(1<<i)!=0);
+            let is_prefix=(0usize..=9).any(|n|{
+                let mut expected=[false;9];
+                if n>0{
+                    expected[8]=true;
+                    expected[..n-1].fill(true);
+                }
+                selected==expected
+            });
+            assert_eq!(reachable_genesis_selection(&selected,false),is_prefix);
+            assert_eq!(reachable_genesis_selection(&selected,true),mask==511);
+        }
     }
     #[test]
     fn bootstrap_rejects_all_cross_role_secret_reuse(){
