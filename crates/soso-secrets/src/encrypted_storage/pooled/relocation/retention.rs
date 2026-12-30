@@ -17,7 +17,7 @@ pub struct RetainedRoot{
     pub anchor:OtaAnchor,
     pub allocation:EncryptedAllocation,
 }
-fn retention_owner(config:Config,anchor:OtaAnchor)->Result<[u8;32],Error>{
+pub(super) fn retention_owner(config:Config,anchor:OtaAnchor)->Result<[u8;32],Error>{
     use sha2::{Digest,Sha256};
     let mut h=Sha256::new();
     h.update(b"soso encrypted ota retention owner v1\0");

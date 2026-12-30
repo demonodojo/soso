@@ -5,14 +5,16 @@
 //! The caller independently authenticates terminal pair/exclusion
 //! evidence and provisions fresh transaction authorities.
 use super::*;
+use super::retention::{Retention,RetainedRoot};
 use super::super::primary_mount::Profile as MountProfile;
 use crate::pool_records::Records;
 use alloc::collections::BTreeSet;
 use soso_storage_pool::commit::authenticated::classified::{PoolSelector,RegistryPool};
 
-const MAGIC:&[u8;8]=b"SOSOTI01";
+const MAGIC:&[u8;8]=b"SOSOTI02";
 const HEADER:usize=56;
-const ENTRY:usize=376;
+const RETAINED_BYTES:usize=248;
+const ENTRY:usize=376+RETAINED_BYTES;
 
 /// Ordered independent bindings for retention, restore receipt,
 /// rollback coordinator, retirement grant and reclaim receipt.
@@ -36,6 +38,7 @@ pub struct Terminal{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Entry{
     pub transaction:Transaction,
+    pub retained:Option<RetainedRoot>,
     pub terminal:Option<Terminal>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -51,6 +54,7 @@ impl History{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Transition{
     Begin(Transaction),
+    BindRetention(RetainedRoot),
     Close{transaction:[u8;32],terminal:Terminal},
 }
 
@@ -122,6 +126,11 @@ impl Context{
                 }
             }
             revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            if let Some(record)=e.retained{
+                if record.anchor!=t.anchor{return Err(Error::Authentication);}
+                record.checkpoint(self.config,t.anchor.transaction)?;
+                revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            }else if e.terminal.is_some(){return Err(Error::Authentication);}
             match e.terminal{
                 None if i+1==h.entries.len()=>{},
                 Some(end)=>{
@@ -157,6 +166,9 @@ impl Context{
                 b.extend_from_slice(&end.root.generation.to_le_bytes());
                 b.extend_from_slice(&end.root.digest);b.extend_from_slice(&end.evidence);
             }else{b.extend_from_slice(&[0;80]);}
+            if let Some(record)=e.retained{
+                b.extend_from_slice(&record.checkpoint(self.config,t.anchor.transaction)?.payload);
+            }else{b.extend_from_slice(&[0;RETAINED_BYTES]);}
         }
         if b.len()!=len{return Err(Error::InvalidContext);}
         Ok(b)
@@ -182,7 +194,11 @@ impl Context{
                     evidence:p[344..376].try_into().unwrap()}),
                 _=>return Err(Error::Authentication),
             };
-            entries.push(Entry{transaction:t,terminal});
+            let retained=if p[376..].iter().all(|&x|x==0){None}else{
+                Some(RetainedRoot::decode(self.config,t.anchor.transaction,
+                    &Checkpoint{revision:1,payload:p[376..].to_vec()})?)
+            };
+            entries.push(Entry{transaction:t,retained,terminal});
         }
         let h=History{revision:n(b,40),entries};
         if self.encode(&h)?.as_slice()!=b{return Err(Error::Authentication);}
@@ -198,11 +214,17 @@ impl Context{
         match transition{
             Transition::Begin(t)=>{
                 if old.pending().is_some(){return Err(Error::Authentication);}
-                entries.push(Entry{transaction:t,terminal:None});
+                entries.push(Entry{transaction:t,retained:None,terminal:None});
+            },
+            Transition::BindRetention(record)=>{
+                let e=entries.last_mut().ok_or(Error::Authentication)?;
+                if e.retained.is_some() || e.terminal.is_some() ||
+                    e.transaction.anchor!=record.anchor{return Err(Error::Authentication);}
+                e.retained=Some(record);
             },
             Transition::Close{transaction,terminal}=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
-                if e.transaction.anchor.transaction!=transaction || e.terminal.is_some(){
+                if e.transaction.anchor.transaction!=transaction || e.terminal.is_some() || e.retained.is_none(){
                     return Err(Error::Authentication);
                 }
                 e.terminal=Some(terminal);
@@ -215,7 +237,7 @@ impl Context{
     fn authorization(&self,plan:TransitionPlan)->[u8;32]{
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
-        h.update(b"soso OTA inventory transition v1\0");
+        h.update(b"soso OTA inventory transition v2\0");
         h.update(self.owner);h.update(self.profile);h.update(plan.prior);h.update(plan.next);
         h.finalize().into()
     }
@@ -265,11 +287,109 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             next:digest(&self.context.encode(&next)?)};
         Ok((plan,self.context.authorization(plan)))
     }
+    /// Capture only the transaction already selected in inventory.
+    /// The caller independently approves the exact capture anchor.
+    pub fn capture_pending<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,initial:[u8;32],transaction:[u8;32],
+        authorized:[u8;32],copy_memory_bytes:usize)->Result<RetainedRoot,Error>{
+        let result=(||{
+            let before=self.current(pool)?;
+            let e=before.pending().ok_or(Error::Authentication)?;
+            self.check_retention(reloc,retention,e,transaction)?;
+            if e.transaction.anchor.commitment()?!=authorized{return Err(Error::Authentication);}
+            let record=if let Some(expected)=e.retained{
+                self.verify_retention(reloc,pool,root,key,retention,e,expected)?
+            }else{
+                retention.resume_direct_capture(reloc,pool,root,key,initial,
+                    e.transaction.anchor,authorized,copy_memory_bytes)?
+            };
+            if self.current(pool)?!=before{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    fn check_retention<M:NvDigest,T:Slots,R:NvDigest,U:Slots>(&self,
+        reloc:&Relocation<'_,M,T>,retention:&Retention<'_,R,U>,e:&Entry,
+        transaction:[u8;32])->Result<(),Error>{
+        if reloc.config!=self.context.config || reloc.journal.binding()!=self.context.location_binding ||
+            retention.config!=self.context.config || retention.transaction!=transaction ||
+            e.transaction.anchor.transaction!=transaction ||
+            retention.journal.binding()!=e.transaction.authorities[0]{
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+
+    fn verify_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,e:&Entry,expected:RetainedRoot)->Result<RetainedRoot,Error>{
+        self.check_retention(reloc,retention,e,expected.anchor.transaction)?;
+        if expected.anchor!=e.transaction.anchor || retention.recover(reloc,pool,root,key)?!=expected ||
+            pool.encrypted_role(expected.allocation).map_err(|_|Error::Authentication)?
+                !=soso_storage_pool::EncryptedRole::Retention{
+            return Err(Error::Authentication);
+        }
+        Ok(expected)
+    }
+
+    /// The candidate record alone is insufficient; verify the actual
+    /// selected historical copy even if the inventory CAS succeeded.
+    pub fn bind_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,record:RetainedRoot,plan:TransitionPlan,
+        authorized:[u8;32])->Result<History,Error>{
+        let result=(||{
+            let h=self.current(pool)?;
+            let e=h.pending().ok_or(Error::Authentication)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,record)?;
+            self.publish_inner(reloc,pool,root,key,Transition::BindRetention(record),plan,authorized)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Admission evidence, not permission to write root or EFI.
+    pub fn verify_ready<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,transaction:[u8;32],release:[u8;32])
+        ->Result<RetainedRoot,Error>{
+        let result=(||{
+            let h=self.current(pool)?;
+            let e=h.pending().ok_or(Error::Authentication)?;
+            if e.transaction.anchor.transaction!=transaction || e.transaction.release!=release{
+                return Err(Error::Authentication);
+            }
+            let record=e.retained.ok_or(Error::Authentication)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,record)?;
+            let anchor=e.transaction.anchor;
+            reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
+            if self.current(pool)?!=h{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Only Begin is accepted without the retention authority.
+    /// Terminal paths must independently verify their evidence.
+    pub fn publish<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        transition:Transition,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        if !matches!(transition,Transition::Begin(_)){return Err(Error::Authentication);}
+        self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
+    }
+
+    /// Only integration tests may simulate a terminal pair decision.
+    #[cfg(test)]
+    pub(crate) fn simulated_close<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        transition:Transition,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        if !matches!(transition,Transition::Close{..}){return Err(Error::Authentication);}
+        self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
+    }
+
     /// Verify the actual live catalog and location before publication,
     /// under the same exclusive pool lease. Terminal evidence must be
     /// authenticated by the external coordinator before approval. No
     /// operation in this module changes the root or EFI, or frees data.
-    pub fn publish<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+    fn publish_inner<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         transition:Transition,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
         if self.fenced{return Err(Error::Authentication);}
@@ -292,7 +412,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             if actual_digest==plan.next{
                 let e=old.entries.last().ok_or(Error::Authentication)?;
                 let anchor=match transition{
-                    Transition::Begin(t) if e.transaction==t && e.terminal.is_none()=>t.anchor,
+                    Transition::Begin(t) if e.transaction==t && e.terminal.is_none() && e.retained.is_none()=>t.anchor,
+                    Transition::BindRetention(record) if e.retained==Some(record) && e.terminal.is_none()=>record.anchor,
                     Transition::Close{transaction,terminal} if e.transaction.anchor.transaction==transaction &&
                         e.terminal==Some(terminal)=>OtaAnchor{root:terminal.root,..e.transaction.anchor},
                     _=>return Err(Error::Authentication),
@@ -307,6 +428,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             if digest(&encoded)!=plan.next{return Err(Error::Authentication);}
             let anchor=match transition{
                 Transition::Begin(t)=>t.anchor,
+                Transition::BindRetention(record)=>record.anchor,
                 Transition::Close{terminal,..}=>{
                     let t=old.pending().ok_or(Error::Authentication)?.transaction;
                     OtaAnchor{root:terminal.root,..t.anchor}
@@ -337,6 +459,12 @@ mod tests{
             release:[11;32],authorities:core::array::from_fn(|i|[id+1+i as u8;32])}
     }
     fn empty()->History{History{revision:1,entries:Vec::new()}}
+    fn retained(c:&Context,t:Transaction)->RetainedRoot{
+        RetainedRoot{anchor:t.anchor,allocation:EncryptedAllocation{
+            pool:c.config.pool,owner:super::super::retention::retention_owner(c.config,t.anchor).unwrap(),
+            birth:t.anchor.root.generation,volume:t.anchor.root.generation+1,
+            blocks:c.config.request.physical_blocks,floor:c.config.floor,guarantee:c.config.guarantee}}
+    }
     #[test]
     fn inventory_sequences_confirm_and_revert_without_reusing_authorities(){
         let c=context();let h=empty();
@@ -347,8 +475,10 @@ mod tests{
         assert!(c.successor(&h,Transition::Begin(b)).is_err());
         let end=Terminal{outcome:Outcome::Confirmed,root:c.root(3,[3;32]),evidence:[12;32]};
         assert!(c.successor(&h,Transition::Close{transaction:b.anchor.transaction,terminal:end}).is_err());
+        assert!(c.successor(&h,Transition::Close{transaction:a.anchor.transaction,terminal:end}).is_err());
+        let h=c.successor(&h,Transition::BindRetention(retained(&c,a))).unwrap();
         let h=c.successor(&h,Transition::Close{transaction:a.anchor.transaction,terminal:end}).unwrap();
-        assert!(h.pending().is_none());assert_eq!(h.revision(),3);
+        assert!(h.pending().is_none());assert_eq!(h.revision(),4);
         assert!(c.successor(&h,Transition::Begin(a)).is_err());
         let mut bad=b;bad.authorities[0]=a.authorities[2];
         assert!(c.successor(&h,Transition::Begin(bad)).is_err());
@@ -361,9 +491,10 @@ mod tests{
         bad=b;bad.anchor.location=[99;32];
         assert!(c.successor(&h,Transition::Begin(bad)).is_err());
         let next=c.successor(&h,Transition::Begin(b)).unwrap();
+        let next=c.successor(&next,Transition::BindRetention(retained(&c,b))).unwrap();
         let end=Terminal{outcome:Outcome::Reverted,root:c.root(5,[5;32]),evidence:[13;32]};
         let final_h=c.successor(&next,Transition::Close{transaction:b.anchor.transaction,terminal:end}).unwrap();
-        assert_eq!(final_h.revision(),5);assert_eq!(final_h.entries.len(),2);
+        assert_eq!(final_h.revision(),7);assert_eq!(final_h.entries.len(),2);
         let bytes=c.encode(&final_h).unwrap();
         assert_eq!(c.decode(&bytes).unwrap(),final_h);
         assert!(c.decode(&bytes[..bytes.len()-1]).is_err());
@@ -391,13 +522,14 @@ mod tests{
                 location:[10;32],root:c.root(i+1,[1;32])},release:[11;32],
                 authorities:core::array::from_fn(|j|id(6*i+2+j as u64))};
             h=c.successor(&h,Transition::Begin(transaction)).unwrap();
+            h=c.successor(&h,Transition::BindRetention(retained(&c,transaction))).unwrap();
             let terminal=Terminal{outcome:Outcome::Confirmed,root:c.root(i+2,[1;32]),evidence:[12;32]};
             h=c.successor(&h,Transition::Close{transaction:transaction.anchor.transaction,terminal}).unwrap();
         }
         let bytes=c.encode(&h).unwrap();
         assert!(bytes.len()>nv_checkpoint::MAX_PAYLOAD);
         assert_eq!(c.decode(&bytes).unwrap(),h);
-        assert_eq!(h.revision(),49);
+        assert_eq!(h.revision(),73);
         h.entries[0].terminal=None;
         assert!(c.encode(&h).is_err());
     }

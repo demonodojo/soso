@@ -836,6 +836,44 @@ mod tests{
                 assert_eq!(selected.pending().unwrap().transaction.anchor.transaction,id);
             });
             assert_eq!(nv.writes,before+1);
+            // Bind an independently selected ciphertext copy before
+            // permitting the simulated application.
+            let Transition::Begin(transaction)=transition else{panic!("begin expected");};
+            let mut retain_nv=GenesisNv{domain:Domain::OtaRetention,binding:transaction.authorities[0],
+                value:[82;32],fail:0,writes:0};
+            let mut retain_disk=MemBlockDevice::new(2);
+            let record=open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap()
+            });
+            let bind=Transition::BindRetention(record);
+            let (bind_plan,bind_approval)=open!(inventory,pool,root,location,{
+                inventory.preview(&mut pool,bind).unwrap()
+            });
+            nv.fail=2;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                assert!(inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,bind_plan,bind_approval).is_err());
+            });
+            nv.fail=0;
+            let before=nv.writes;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                let h=inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,bind_plan,bind_approval).unwrap();
+                assert_eq!(h.pending().unwrap().retained,Some(record));
+                assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id,transaction.release).unwrap(),record);
+            });
+            assert_eq!(nv.writes,before);
             // Simulate a catalog update, not an actual firmware commit.
             let (close,publication,approval)=open!(inventory,pool,root,location,{
                 let final_root={
@@ -853,14 +891,14 @@ mod tests{
             });
             nv.fail=2;
             open!(inventory,pool,root,location,{
-                assert!(inventory.publish(&mut location,&mut pool,&mut root,&key,
+                assert!(inventory.simulated_close(&mut location,&mut pool,&mut root,&key,
                     close,publication,approval).is_err());
             });
             nv.fail=0;
             let before=nv.writes;
             open!(inventory,pool,root,location,{
                 let map_before=pool.pin().unwrap();
-                let h=inventory.publish(&mut location,&mut pool,&mut root,&key,
+                let h=inventory.simulated_close(&mut location,&mut pool,&mut root,&key,
                     close,publication,approval).unwrap();
                 assert!(h.pending().is_none());assert_eq!(h.entries().len(),usize::from(i)+1);
                 assert_eq!(pool.pin().unwrap(),map_before);
@@ -869,7 +907,7 @@ mod tests{
         }
         open!(inventory,pool,root,location,{
             let h=inventory.current(&mut pool).unwrap();
-            assert_eq!(h.revision(),5);
+            assert_eq!(h.revision(),7);
             assert_eq!(h.entries()[0].terminal.unwrap().outcome,Outcome::Confirmed);
             assert_eq!(h.entries()[1].terminal.unwrap().outcome,Outcome::Reverted);
             assert_eq!(root.current().unwrap(),h.entries()[1].terminal.unwrap().root);
