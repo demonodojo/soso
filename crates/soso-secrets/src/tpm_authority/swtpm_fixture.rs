@@ -142,8 +142,8 @@ impl block_dev::BlockDevice for Image{
     }
 }
 
-// Shared disposable catalog genesis. The complete custody fixture
-// calls this with recovered credentials, never a raw imported key.
+// Legacy disposable catalog genesis, retained for the separate
+// seven-index raw-relocation compatibility fixture.
 fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount::Profile,
     disk:&mut Image,clients:&mut [Client<Channel<'_,Socket>>;7],key:&crate::block::DataKey){
     use crate::{block::{RootPin,RootCommitment,journal::RootAuthority},
@@ -487,6 +487,94 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         }
         fn fence(&mut self){self.inner.fence();}
     }
+    // Persist candidates in the private fixture directory; never
+    // manufacture an authorization from a rollback of the payload.
+    fn persist(dir:&Path,name:&str,bytes:&[u8])->Result<(),Error>{
+        let mut f=OpenOptions::new().create_new(true).write(true)
+            .open(dir.join(name)).map_err(|_|Error::Authentication)?;
+        f.write_all(bytes).map_err(|_|Error::Authentication)?;
+        f.sync_all().map_err(|_|Error::Authentication)?;
+        File::open(dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
+        Ok(())
+    }
+    #[derive(Clone,Copy)]
+    enum PayloadStep{Map,Prepare,Reserve,Placement,Select,PreviewMigration,Migrate,Retain}
+    struct Payload<'a>{dir:&'a Path,step:PayloadStep}
+    impl<T:Transport> AuthorizedConsumer<T> for Payload<'_>{
+        type Output=();
+        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,T>>;7],
+            key:&DataKey)->Result<(),Error>{
+            use crate::encrypted_storage::{CatalogGenesisPlan,
+                pooled::primary_mount::{DirectCatalogStep,DirectCatalogResult,DirectPlacement,
+                    DirectMigration,DirectMigrationStep}};
+            use sosofs::layout::InodePermissions;
+            p.check(p.device,pin,clients)?;
+            let mut disk=Image::open(&self.dir.join("media-primary.img"),p.geometry.device_blocks(),false);
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let read=|name:&str|fs::read(self.dir.join(name)).map_err(|_|Error::Authentication);
+            let load_plan=||CatalogGenesisPlan::decode(&read("direct-catalog-plan")?,
+                bytes32(self.dir,"direct-catalog-pin"));
+            let load_placement=||DirectPlacement::decode(p,&read("direct-placement")?,
+                bytes32(self.dir,"direct-placement-pin"));
+            let load_migration=||DirectMigration::decode(p,&read("direct-migration-plan")?,
+                bytes32(self.dir,"direct-migration-pin"));
+            match self.step{
+                PayloadStep::Map=>p.initialize_empty_map(&mut disk,p.device,pin,
+                    bytes32(self.dir,"direct-map-pin"),clients)?,
+                PayloadStep::Prepare=>{
+                    let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions)?;
+                    persist(self.dir,"direct-catalog-plan",&prepared.plan.encode()?)?;
+                    persist(self.dir,"direct-catalog-pin",&prepared.plan.commitment()?)?;
+                    persist(self.dir,"direct-reservation-pin",&prepared.reservation)?;
+                },
+                PayloadStep::Reserve=>{
+                    let mut plan=load_plan()?;
+                    if !matches!(p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,
+                        permissions,DirectCatalogStep::Reserve{authorized:bytes32(self.dir,"direct-reservation-pin")})?,
+                        DirectCatalogResult::Reserved(_)){return Err(Error::Authentication);}
+                },
+                PayloadStep::Placement=>{
+                    assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions).is_err());
+                    let mut plan=load_plan()?;
+                    let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,pin,
+                        clients,key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{
+                            authorized:bytes32(self.dir,"direct-reservation-pin")})?
+                        else{return Err(Error::Authentication);};
+                    persist(self.dir,"direct-placement",&placement.encode(p)?)?;
+                    persist(self.dir,"direct-placement-pin",&placement.commitment(p)?)?;
+                },
+                PayloadStep::Select|PayloadStep::PreviewMigration=>{
+                    let mut plan=load_plan()?;let placement=load_placement()?;
+                    let step=DirectCatalogStep::ResumePlacement{placement,
+                        authorized:bytes32(self.dir,"direct-placement-pin")};
+                    let DirectCatalogResult::Selected(root)=p.direct_catalog(&mut disk,p.device,pin,
+                        clients,key,&mut plan,permissions,step)? else{return Err(Error::Authentication);};
+                    if matches!(self.step,PayloadStep::PreviewMigration){
+                        let migration=p.direct_primary_migration(&mut disk,p.device,pin,clients,key,
+                            DirectMigrationStep::Preview{root})?;
+                        persist(self.dir,"direct-migration-plan",&migration.encode(p)?)?;
+                        persist(self.dir,"direct-migration-pin",&migration.commitment(p)?)?;
+                        persist(self.dir,"direct-retention-pin",&migration.anchor.commitment()?)?;
+                    }
+                },
+                PayloadStep::Migrate=>{
+                    let plan=load_migration()?;
+                    let step=DirectMigrationStep::Resume{plan,authorized:bytes32(self.dir,"direct-migration-pin")};
+                    if p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=plan{
+                        return Err(Error::Authentication);
+                    }
+                },
+                PayloadStep::Retain=>{
+                    let migration=load_migration()?;
+                    let retained=p.direct_initial_retention(&mut disk,p.device,pin,clients,key,migration,
+                        bytes32(self.dir,"direct-migration-pin"),bytes32(self.dir,"direct-retention-pin"),8*BLOCK_SIZE)?;
+                    if retained.anchor!=migration.anchor{return Err(Error::Authentication);}
+                },
+            }
+            disk.flush().map_err(|_|Error::Authentication)?;
+            Ok(())
+        }
+    }
     struct Check<'a>{dir:&'a Path,create:bool,calls:usize}
     impl AuthorizedConsumer<Socket> for Check<'_>{
         type Output=();
@@ -522,84 +610,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             }
             let pages=p.geometry.device_blocks();
             let path=self.dir.join("media-primary.img");
-            let mut disk=Image::open(&path,pages,self.create);
-            if self.create{
-                for (i,c) in clients.iter_mut().enumerate(){
-                    assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
-                }
-                // Exercise the new direct route using only the recovered
-                // credentials. The separate private runner directory is a
-                // disposable test authorization oracle, not production
-                // trust derived from either image.
-                use crate::encrypted_storage::{CatalogGenesisPlan,
-                    pooled::{primary_mount::{DirectCatalogStep,DirectCatalogResult,
-                        DirectMigration,DirectMigrationStep},relocation::Relocation}};
-                type Location<'a>=Relocation<'a,Client<Channel<'a,Socket>>,DiskSlots>;
-                let persist=|name:&str,bytes:&[u8]|->Result<(),Error>{
-                    let mut f=OpenOptions::new().create_new(true).write(true)
-                        .open(self.dir.join(name)).map_err(|_|Error::Authentication)?;
-                    f.write_all(bytes).map_err(|_|Error::Authentication)?;
-                    f.sync_all().map_err(|_|Error::Authentication)?;
-                    File::open(self.dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
-                    Ok(())
-                };
-                let (_,map_pin)=p.preview_empty_map()?;
-                persist("direct-map-pin",&map_pin)?;
-                p.initialize_empty_map(&mut disk,p.device,pin,map_pin,clients)?;
-                let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
-                let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions)?;
-                let plan_pin=prepared.plan.commitment()?;
-                let reserved=prepared.reservation;
-                let mut plan=prepared.plan;
-                persist("direct-catalog-plan",&plan.encode()?)?;
-                persist("direct-catalog-pin",&plan_pin)?;
-                if reserved!=Location::prepare_direct_reservation(p.config,&plan)?{
-                    return Err(Error::Authentication);
-                }
-                persist("direct-reservation-pin",&reserved)?;
-                let DirectCatalogResult::Reserved(allocation)=p.direct_catalog(&mut disk,p.device,pin,
-                    clients,key,&mut plan,permissions,DirectCatalogStep::Reserve{authorized:reserved})?
-                    else{return Err(Error::Authentication);};
-                // A mutated map cannot authorize a new randomized plan.
-                assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions).is_err());
-                // Reopen the persisted candidate and inspect the same
-                // reservation rather than allocating a second volume.
-                let mut plan=CatalogGenesisPlan::decode(&fs::read(self.dir.join("direct-catalog-plan"))
-                    .map_err(|_|Error::Authentication)?,bytes32(self.dir,"direct-catalog-pin"))?;
-                if p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,permissions,
-                    DirectCatalogStep::Inspect{authorized:reserved})?!=DirectCatalogResult::Reserved(allocation){
-                    return Err(Error::Authentication);
-                }
-                let location_pin=Location::prepare_direct(p.config,allocation,&mut plan,key,permissions)?;
-                persist("direct-location-pin",&location_pin)?;
-                let step=DirectCatalogStep::Resume{allocation,authorized:location_pin};
-                let DirectCatalogResult::Selected(root)=p.direct_catalog(&mut disk,p.device,pin,
-                    clients,key,&mut plan,permissions,step)? else{return Err(Error::Authentication);};
-                if p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,permissions,step)?
-                    !=DirectCatalogResult::Selected(root){return Err(Error::Authentication);}
-                let migration=p.direct_primary_migration(&mut disk,p.device,pin,clients,key,
-                    DirectMigrationStep::Preview{root})?;
-                let migration_pin=migration.commitment(p)?;
-                persist("direct-migration-plan",&migration.encode(p)?)?;
-                persist("direct-migration-pin",&migration_pin)?;
-                let migration=DirectMigration::decode(p,&fs::read(self.dir.join("direct-migration-plan"))
-                    .map_err(|_|Error::Authentication)?,bytes32(self.dir,"direct-migration-pin"))?;
-                let step=DirectMigrationStep::Resume{plan:migration,authorized:migration_pin};
-                if p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=migration ||
-                    p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=migration{
-                    return Err(Error::Authentication);
-                }
-                let anchor_pin=migration.anchor.commitment()?;
-                persist("direct-retention-pin",&anchor_pin)?;
-                let retained=p.direct_initial_retention(&mut disk,p.device,pin,clients,key,
-                    migration,migration_pin,anchor_pin,8*BLOCK_SIZE)?;
-                if p.direct_initial_retention(&mut disk,p.device,pin,clients,key,
-                    migration,migration_pin,anchor_pin,8*BLOCK_SIZE)?!=retained{
-                    return Err(Error::Authentication);
-                }
-                disk.flush().unwrap();
-                fs::copy(&path,self.dir.join("media-primary-before-write.img")).unwrap();
-            }
+            let mut disk=Image::open(&path,pages,false);
             let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create})?;
             let mut bytes=[0;40];bytes[..8].copy_from_slice(&root.generation.to_le_bytes());
             bytes[8..].copy_from_slice(&root.digest);
@@ -690,6 +701,48 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         if n!=media.policy_slot as usize{
             assert_eq!(&image[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
         }
+    }
+    if create{
+        // Each phase has a new file handle, custody recovery, transport
+        // and set of seven NV clients. A successful real TPM extend
+        // followed by a lost response must be resolved from selection.
+        let payload_path=dir.join("media-primary.img");
+        drop(Image::open(&payload_path,profile.geometry.device_blocks(),true));
+        persist(&dir,"direct-map-pin",&profile.preview_empty_map().unwrap().1).unwrap();
+        macro_rules! run_payload{
+            ($step:expr)=>{
+                media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,
+                    &mut Payload{dir:&dir,step:$step}).unwrap()
+            }
+        }
+        macro_rules! lose_payload{
+            ($step:expr,$index:expr)=>{{
+                let hit=core::cell::Cell::new(false);
+                let transport=LostExtend{inner:socket(),index:profile.authorities[$index].definition.index,hit:&hit};
+                assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,transport,
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,
+                    &mut Payload{dir:&dir,step:$step}).is_err());
+                assert!(hit.get(),"payload NV response loss at index {}",$index);
+            }}
+        }
+        lose_payload!(PayloadStep::Map,0);
+        run_payload!(PayloadStep::Map);
+        run_payload!(PayloadStep::Prepare);
+        lose_payload!(PayloadStep::Reserve,0);
+        run_payload!(PayloadStep::Placement);
+        lose_payload!(PayloadStep::Select,1);
+        lose_payload!(PayloadStep::Select,2);
+        run_payload!(PayloadStep::Select);
+        run_payload!(PayloadStep::PreviewMigration);
+        lose_payload!(PayloadStep::Migrate,0);
+        run_payload!(PayloadStep::Migrate);
+        lose_payload!(PayloadStep::Retain,3);
+        run_payload!(PayloadStep::Retain);
+        let selected=fs::read(&payload_path).unwrap();
+        run_payload!(PayloadStep::Retain);
+        assert_eq!(fs::read(&payload_path).unwrap(),selected);
+        fs::copy(&payload_path,dir.join("media-primary-before-write.img")).unwrap();
     }
     let mut check=Check{dir:&dir,create,calls:0};
     media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
