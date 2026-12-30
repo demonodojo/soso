@@ -547,17 +547,21 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 persist("direct-map-pin",&map_pin)?;
                 p.initialize_empty_map(&mut disk,p.device,pin,map_pin,clients)?;
                 let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
-                let request=p.config.request;
-                let slots=encrypted_storage::Geometry::with_layout(request.physical_blocks,request.layout)?.slots();
-                let mut plan=CatalogGenesisPlan::prepare(key,request,slots,permissions)?;
-                let plan_pin=plan.commitment()?;
+                let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions)?;
+                let plan_pin=prepared.plan.commitment()?;
+                let reserved=prepared.reservation;
+                let mut plan=prepared.plan;
                 persist("direct-catalog-plan",&plan.encode()?)?;
                 persist("direct-catalog-pin",&plan_pin)?;
-                let reserved=Location::prepare_direct_reservation(p.config,&plan)?;
+                if reserved!=Location::prepare_direct_reservation(p.config,&plan)?{
+                    return Err(Error::Authentication);
+                }
                 persist("direct-reservation-pin",&reserved)?;
                 let DirectCatalogResult::Reserved(allocation)=p.direct_catalog(&mut disk,p.device,pin,
                     clients,key,&mut plan,permissions,DirectCatalogStep::Reserve{authorized:reserved})?
                     else{return Err(Error::Authentication);};
+                // A mutated map cannot authorize a new randomized plan.
+                assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions).is_err());
                 // Reopen the persisted candidate and inspect the same
                 // reservation rather than allocating a second volume.
                 let mut plan=CatalogGenesisPlan::decode(&fs::read(self.dir.join("direct-catalog-plan"))
