@@ -56,6 +56,60 @@ pub struct DirectMigration{
     pub anchor:relocation::OtaAnchor,
 }
 impl DirectMigration{
+    /// Persist only public authenticated commitments and map locators.
+    /// No keys, NV authorizations or plaintext catalog data are encoded.
+    /// The independent authorization is retained separately from bytes.
+    pub fn encode(self,profile:&Profile)->Result<Vec<u8>,Error>{
+        self.commitment(profile)?;
+        let prior=self.prior.encode().map_err(|_|Error::Authentication)?;
+        let next=self.next.encode().map_err(|_|Error::Authentication)?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(8+32+prior.len()+next.len()+160)
+            .map_err(|_|Error::InvalidContext)?;
+        bytes.extend_from_slice(b"SOSODM01");
+        bytes.extend_from_slice(&profile.commitment()?);
+        bytes.extend_from_slice(&prior);bytes.extend_from_slice(&next);
+        bytes.extend_from_slice(&self.anchor.transaction);
+        bytes.extend_from_slice(&self.anchor.location);
+        let root=self.anchor.root;
+        bytes.extend_from_slice(&root.device);bytes.extend_from_slice(&root.binding);
+        bytes.extend_from_slice(&root.key_epoch.to_le_bytes());
+        bytes.extend_from_slice(&root.generation.to_le_bytes());
+        bytes.extend_from_slice(&root.digest);
+        Ok(bytes)
+    }
+
+    /// Canonical bounded decoder. An untrusted plan cannot authorize
+    /// itself: check the profile and independently pinned commitment.
+    pub fn decode(profile:&Profile,bytes:&[u8],authorized:[u8;32])->Result<Self,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::{
+            LocationPin,PIN_SIZE,primary::{PrimaryPin,PRIMARY_PIN_BYTES}};
+        const P:usize=40+PIN_SIZE;
+        const A:usize=P+PRIMARY_PIN_BYTES;
+        if authorized==[0;32] || bytes.len()!=A+160 || &bytes[..8]!=b"SOSODM01" ||
+            bytes[8..40]!=profile.commitment()?{
+            return Err(Error::Authentication);
+        }
+        let root=RootPin{
+            device:bytes[A+64..A+80].try_into().map_err(|_|Error::Authentication)?,
+            binding:bytes[A+80..A+112].try_into().map_err(|_|Error::Authentication)?,
+            key_epoch:u64::from_le_bytes(bytes[A+112..A+120].try_into().map_err(|_|Error::Authentication)?),
+            generation:u64::from_le_bytes(bytes[A+120..A+128].try_into().map_err(|_|Error::Authentication)?),
+            digest:bytes[A+128..A+160].try_into().map_err(|_|Error::Authentication)?,
+        };
+        let plan=Self{
+            prior:LocationPin::decode(&bytes[40..P]).map_err(|_|Error::Authentication)?,
+            next:PrimaryPin::decode(&bytes[P..A]).map_err(|_|Error::Authentication)?,
+            anchor:relocation::OtaAnchor{
+                transaction:bytes[A..A+32].try_into().map_err(|_|Error::Authentication)?,
+                location:bytes[A+32..A+64].try_into().map_err(|_|Error::Authentication)?,root},
+        };
+        if plan.commitment(profile)?!=authorized || plan.encode(profile)?.as_slice()!=bytes{
+            return Err(Error::Authentication);
+        }
+        Ok(plan)
+    }
+
     pub fn commitment(self,profile:&Profile)->Result<[u8;32],Error>{
         let p=self.prior;let n=self.next;
         let r=profile.config.request;let root=self.anchor.root;
@@ -647,6 +701,16 @@ mod tests{
                     DirectMigrationStep::Resume{plan,authorized:[1;32]}).is_err());
                 assert_eq!(disk.data(),before.data());
                 let authorized=plan.commitment(&p).unwrap();
+                let encoded=plan.encode(&p).unwrap();
+                let plan=DirectMigration::decode(&p,&encoded,authorized).unwrap();
+                assert!(DirectMigration::decode(&p,&encoded,[1;32]).is_err());
+                assert!(DirectMigration::decode(&p,&encoded[..encoded.len()-1],authorized).is_err());
+                let mut other=p.clone();other.transaction=[0x88;32];
+                assert!(DirectMigration::decode(&other,&encoded,authorized).is_err());
+                for i in [0,8,40,encoded.len()-1]{
+                    let mut changed=encoded.clone();changed[i]^=1;
+                    assert!(DirectMigration::decode(&p,&changed,authorized).is_err());
+                }
                 let migration=DirectMigrationStep::Resume{plan,authorized};
                 clients[0].fail=map_cut;
                 assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
