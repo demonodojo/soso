@@ -435,6 +435,22 @@ impl Profile{
                         DirectCatalogResult::Unreserved
                     },
                     Some(allocation)=>{
+                        // The only reachable selected reservation at this
+                        // stage is the first transition of the empty map,
+                        // with one fresh, still unmapped catalog allocation.
+                        // Reject unrelated pool growth before approving it.
+                        let prior=self.preview_empty_map()?.0;
+                        let current=pool.pin().map_err(|_|Error::Authentication)?;
+                        if prior.map.generation.checked_add(1)!=Some(current.map.generation) ||
+                            allocation.birth!=current.map.generation ||
+                            allocation.volume==current.bank_volume{
+                            return Err(Error::Authentication);
+                        }
+                        let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
+                        if !snapshot.volumes.iter().any(|v|v.id==allocation.volume && v.extents.is_empty()) ||
+                            snapshot.volumes.iter().any(|v|v.id!=current.bank_volume && v.id!=allocation.volume){
+                            return Err(Error::Authentication);
+                        }
                         let placement=DirectPlacement{allocation,plan_digest:plan.commitment()?,
                             reservation:authorized,
                             location:Relocation::<N,BlockSlots<'_,D>>::prepare_direct(
