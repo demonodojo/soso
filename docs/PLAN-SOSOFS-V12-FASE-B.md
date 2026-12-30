@@ -1126,3 +1126,23 @@ cargo test --locked -p soso-storage-pool
 cargo xtask test-storage-pool-nvme
 ```
 Mantener [skip ci].
+
+
+## Checkpoint 2026-12-30 — vigesimotercera iteración de integración #261
+
+Entrada 89167667dacea2090e3fa223f651ec3206eeabe7 (199 commits, 70 ficheros). Verificados HEAD, base, draft y los 199 asuntos del patch completo ([skip ci], incluyendo asuntos plegados). Revisado el roadmap íntegro hasta checkpoint 22 y las rutas de custodia, TPM, NVMe y fixture QEMU implicadas.
+
+- **Provisión offline física:** 73089d21 añade provision_primary_custody_media bajo storage-pool-nvme-offline. Valida la identidad TPM autenticada externamente y el perfil/plan autorizado; adquiere los leases exclusivos de payload y custodia, revalida Identify/geometría en ambos y usa StorageTransport real. Adaptador de escritura privado sólo para provision_media, limitado a las regiones de custodia; el adaptador de recuperación conserva rechazo de escritura/flush. Se mantiene el lease del payload pero no se escribe el catálogo. En error de provisión cerca el controlador de custodia hasta reset; reanudación explícita con el mismo plan y nuevos leases. No define ni reinicializa índices TPM, no exporta las credenciales recuperadas ni añade consumidor de arranque.
+- **Historias de génesis alcanzables:** 486c49e8 exige que los proveedores seleccionados constituyan exactamente un prefijo del orden bootstrap (8), proveedores 0..7, política al final. Rechaza huecos antes de efectuar escrituras incluso cuando todos los registros individuales son válidos. Añade test exhaustivo de las 512 máscaras de proveedores tanto con política seleccionada como sin ella (1024 casos). Test escrito, NO ejecutado.
+- **Pendientes prioritarios:** caller privilegiado y canal seguro de entrega del plan/protectores, inicialización autenticada del payload, fixture único guest QEMU con dos NVMe reales emulados y swtpm persistente 512/4096, reinicio completo, rollback separado, cortes y exclusión física. Sigue pendiente ejecutar las 48 inyecciones anteriores. No se ha implementado en esta iteración la integración VFS escribible/DAC/multicapa, índices de políticas, inventario OTA de múltiples transacciones ni contabilidad SMP adicional. No se activa producción.
+
+**Validación:** revisión estática y publicación; GitHub accesible por conector, clon local bloqueado por DNS; cargo, rustc, qemu-system-x86_64, swtpm y tpm2_nvextend no disponibles. No compilación, ejecución de tests ni CI. Las garantías de los cambios son objetivos de implementación, no resultados acreditados. Reproducir:
+```sh
+cargo test --locked -p soso-secrets only_genesis_publication_prefixes_can_resume
+cargo test --locked -p soso-secrets --features a2-rollback,host-tpm
+bash scripts/test-swtpm-pool.sh
+cargo test --locked -p soso-storage-pool
+(cd kernel && cargo check --locked --features v12-test-root,storage-pool-nvme-test,tpm-storage-pool,storage-pool-nvme-offline)
+cargo xtask test-storage-pool-nvme
+```
+Mantener PR #261 draft, todos los commits [skip ci]; no dispatch, merge, release, despliegue ROG ni OTA de producción.
