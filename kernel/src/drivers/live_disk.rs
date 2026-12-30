@@ -1341,6 +1341,7 @@ impl Drop for NativeRecoveryWindow {
 
 #[cfg(feature = "v12-ota")]
 pub(crate) fn begin_native_recovery() -> Option<NativeRecoveryWindow> {
+    if cfg!(feature="storage-pool-ota-offline"){return None;}
     if !protected_root() || !crate::task::v12_io::installed_root() || crate::task::v12_io::ota_quarantined()
         || crate::task::current_pid() != 0 { return None; }
     NATIVE_RECOVERY_PHASE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
