@@ -2216,6 +2216,45 @@ mod tests {
 
     #[cfg(feature="a2-confirmation")]
     #[test]
+    fn catalog_ota_staging_scope_preserves_unmanaged_files_and_directory_metadata(){
+        use super::catalog_write::ota_write::verify_staging_scope;
+        let blocks=510;
+        let slots=Geometry::with_layout(blocks,Layout::Pairs).unwrap().slots();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let mut disk=MemBlockDevice::new(blocks);
+        let mut root=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut disk,&mut root,&key,request,slots,root_permissions()).unwrap();
+        let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+        let file=layout::InodePermissions{uid:0,gid:0,mode:0o600};
+        let etc=s.create_catalog_directory(&mut root,&key,1,"etc",root_permissions(),1,slots,0).unwrap().0;
+        let wifi=s.create_catalog_file(&mut root,&key,etc,"wifi.conf",file,2,b"private",slots,0).unwrap().0;
+        // var exists already; lib and soso-update are created by staging.
+        let var=s.create_catalog_directory(&mut root,&key,1,"var",root_permissions(),1,slots,0).unwrap().0;
+        let original=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        let lib=s.create_catalog_directory(&mut root,&key,var,"lib",root_permissions(),3,slots,0).unwrap().0;
+        let base=s.create_catalog_directory(&mut root,&key,lib,"soso-update",root_permissions(),3,slots,0).unwrap().0;
+        let op=s.create_catalog_directory(&mut root,&key,base,"txn",root_permissions(),3,slots,0).unwrap().0;
+        s.create_catalog_file(&mut root,&key,op,"diario.1",file,3,b"candidate",slots,0).unwrap();
+        let staged=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        assert!(verify_staging_scope(&original,&staged,"txn").is_ok());
+        assert!(verify_staging_scope(&original,&staged,"other").is_err());
+        assert!(verify_staging_scope(&staged,&staged,"txn").is_err());
+        // Existing ancestor identity and metadata are retained, except
+        // directory insertion mtime. No chmod disguised as staging.
+        let mut forged=staged.clone();
+        let inode=forged.iter_mut().find(|i|i.key==Key::inode(var)).unwrap();
+        let Value::Inode{permissions,..}=&mut inode.value else{panic!("inode");};
+        permissions.mode=0o777;
+        assert!(verify_staging_scope(&original,&forged,"txn").is_err());
+        s.replace_catalog_file(&mut root,&key,wifi,4,b"tampered",slots,0).unwrap();
+        let tampered=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        assert!(verify_staging_scope(&original,&tampered,"txn").is_err());
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
     fn catalog_ota_inventory_reads_full_content_and_rejects_external_alias(){
         use super::read_view::ReadView;
         use sosofs::permissions::Identity;
