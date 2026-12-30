@@ -664,6 +664,47 @@ mod tests{
                 assert_eq!(disk.data(),selected.data());
                 assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
                 assert!(clients[3..].iter().all(|n|n.writes==0));
+                struct Probe{calls:usize}
+                impl Consumer for Probe{
+                    type Output=RootPin;
+                    fn consume<D:BlockDevice,A:RootAuthority>(&mut self,storage:&mut Storage<'_,D>,
+                        root:&mut A,key:&DataKey,slots:u64)->Result<RootPin,Error>{
+                        self.calls+=1;
+                        if storage.verify_current(key,slots)?.next_inode()!=Some(2){
+                            return Err(Error::Authentication);
+                        }
+                        root.current()
+                    }
+                }
+                let mut probe=Probe{calls:0};
+                assert!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).is_err());
+                assert_eq!(probe.calls,0);
+                let anchor_pin=plan.anchor.commitment().unwrap();
+                let before=disk.clone();
+                assert!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,[1;32],8*BLOCK_SIZE).is_err());
+                assert_eq!(disk.data(),before.data());
+                let retention_cut=(root_cut+2*location_cut)%3;
+                clients[3].fail=retention_cut;
+                assert_eq!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).is_ok(),retention_cut==0);
+                clients[3].fail=0;
+                let retained=p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).unwrap();
+                assert_eq!(retained.anchor,plan.anchor);
+                assert_ne!(retained.allocation,a);
+                let before_map_writes=clients[0].writes;let selected=disk.clone();
+                assert_eq!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).unwrap(),retained);
+                assert_eq!(disk.data(),selected.data());assert_eq!(clients[0].writes,before_map_writes);
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);assert_eq!(clients[3].writes,1);
+                assert!(clients[4..].iter().all(|n|n.writes==0));
+                assert_eq!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).unwrap(),expected);
+                assert_eq!(probe.calls,1);
+                let saved=clients[3].value;clients[3].value=p.authorities[3].initial;
+                assert!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).is_err());
+                assert_eq!(probe.calls,1);assert_eq!(disk.data(),selected.data());
+                clients[3].value=saved;
             }
         }
     }
