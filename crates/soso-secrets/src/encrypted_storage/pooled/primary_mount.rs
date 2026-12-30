@@ -6,6 +6,7 @@
 //! VFS dispatcher. All handles are scoped to one exclusive device lease.
 use super::*;
 pub mod provision;
+pub mod ota;
 use crate::{nv_checkpoint::{self,Domain,NvDigest,BlockSlots},
     tpm_authority::{Definition,validate_independent_definitions}};
 use soso_storage_pool::{device::lease::{DeviceLease,DynamicGeometry},
