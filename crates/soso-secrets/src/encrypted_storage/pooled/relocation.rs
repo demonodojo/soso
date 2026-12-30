@@ -9,27 +9,31 @@ use super::*;
 pub mod retention;
 use crate::nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots};
 const MAGIC:&[u8;8]=b"SOSOVL01";
+const DIRECT_MAGIC:&[u8;8]=b"SOSOVL02";
 const BYTES:usize=200;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Config{
-    pub source:[u8;32], // independently verified physical identity and range
+    pub source:[u8;32], // verified raw range; zero explicitly means direct pool genesis
     pub pool:[u8;32],
     pub request:GenesisRequest,
     pub guarantee:u64,
     pub floor:u64,
 }
 impl Config{
+    pub fn is_direct(self)->bool{self.source==[0;32]}
     pub fn binding(self)->Result<[u8;32],Error>{
         validate_floor(self.request,self.floor)?;
         let r=self.request;
-        if self.source==[0;32] || self.pool==[0;32] || self.source==self.pool ||
+        if self.pool==[0;32] || self.source==self.pool ||
             r.device==[0;16] || r.binding==[0;32] || r.key_epoch==0 ||
             self.guarantee<self.floor || self.guarantee>r.physical_blocks{
             return Err(Error::InvalidContext);
         }
         use sha2::{Digest,Sha256};
-        let mut h=Sha256::new();h.update(b"soso encrypted relocation v1\0");
+        let mut h=Sha256::new();
+        if self.is_direct(){h.update(b"soso encrypted direct location v1\0");}
+        else{h.update(b"soso encrypted relocation v1\0");}
         h.update(self.source);h.update(self.pool);h.update(r.device);h.update(r.binding);
         h.update(r.key_epoch.to_le_bytes());h.update([r.layout as u8]);
         h.update(r.physical_blocks.to_le_bytes());h.update(self.guarantee.to_le_bytes());
@@ -45,7 +49,9 @@ impl Config{
     // pooled attach API while NV still selects the frozen raw source.
     fn relocation_owner(self)->Result<[u8;32],Error>{
         use sha2::{Digest,Sha256};
-        let mut h=Sha256::new();h.update(b"soso relocating catalog owner v1\0");
+        let mut h=Sha256::new();
+        if self.is_direct(){h.update(b"soso direct location catalog owner v1\0");}
+        else{h.update(b"soso relocating catalog owner v1\0");}
         h.update(self.binding()?);Ok(h.finalize().into())
     }
     fn check_allocation(self,a:EncryptedAllocation)->Result<(),Error>{
@@ -61,9 +67,13 @@ struct Selection{root:RootPin,allocation:Option<EncryptedAllocation>}
 impl Selection{
     fn checkpoint(self,config:Config)->Result<Checkpoint,Error>{
         config.check_root(self.root)?;
-        let mut p=alloc::vec![0;BYTES];p[..8].copy_from_slice(MAGIC);
+        let mut p=alloc::vec![0;BYTES];
+        if config.is_direct(){
+            if self.allocation.is_none() || self.root.generation!=1{return Err(Error::Authentication);}
+            p[..8].copy_from_slice(DIRECT_MAGIC);
+        }else{p[..8].copy_from_slice(MAGIC);}
         p[8..40].copy_from_slice(&config.binding()?);
-        let revision=if self.allocation.is_some(){2u64}else{1u64};
+        let revision=if !config.is_direct() && self.allocation.is_some(){2u64}else{1u64};
         p[40..48].copy_from_slice(&revision.to_le_bytes());
         p[48..56].copy_from_slice(&self.root.generation.to_le_bytes());
         p[56..88].copy_from_slice(&self.root.digest);
@@ -78,14 +88,14 @@ impl Selection{
     }
     fn decode(config:Config,c:&Checkpoint)->Result<Self,Error>{
         let p=&c.payload;
-        if p.len()!=BYTES || &p[..8]!=MAGIC{return Err(Error::Authentication);}
+        if p.len()!=BYTES || &p[..8]!=if config.is_direct(){DIRECT_MAGIC}else{MAGIC}{return Err(Error::Authentication);}
         let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
         let r=config.request;
         let root=RootPin{device:r.device,binding:r.binding,key_epoch:r.key_epoch,
             generation:field(48),digest:p[56..88].try_into().unwrap()};
-        let allocation=match c.revision{
-            1=>None,
-            2=>Some(EncryptedAllocation{pool:p[88..120].try_into().unwrap(),owner:p[120..152].try_into().unwrap(),
+        let allocation=match (config.is_direct(),c.revision){
+            (false,1)=>None,
+            (false,2)|(true,1)=>Some(EncryptedAllocation{pool:p[88..120].try_into().unwrap(),owner:p[120..152].try_into().unwrap(),
                 birth:field(152),volume:field(160),blocks:field(168),floor:field(176),guarantee:field(184)}),
             _=>return Err(Error::Authentication),
         };
@@ -172,6 +182,118 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
         let result=(||{let c=self.journal.current()?;let s=Selection::decode(self.config,&c)?;Ok((c,s))})();
         if result.is_err(){self.fenced=true;}result
     }
+    /// Independently authorize reservation of a direct-location owner.
+    /// Unlike ordinary pooled genesis, this owner cannot be opened via
+    /// pooled::attach: the separate location selector is mandatory.
+    pub fn prepare_direct_reservation(config:Config,plan:&CatalogGenesisPlan)
+        ->Result<[u8;32],Error>{
+        if !config.is_direct(){return Err(Error::InvalidContext);}
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();h.update(b"soso direct catalog reservation v1\0");
+        h.update(config.binding()?);h.update(config.relocation_owner()?);
+        h.update(plan.commitment()?);Ok(h.finalize().into())
+    }
+
+    pub fn reserve_direct<P:EncryptedPool,A:GenesisAuthority>(&mut self,pool:&mut P,
+        authority:&mut A,key:&DataKey,initial:[u8;32],plan:&mut CatalogGenesisPlan,
+        authorized:[u8;32],permissions:layout::InodePermissions)->Result<EncryptedAllocation,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{
+            let config=self.config;
+            if authorized!=Self::prepare_direct_reservation(config,plan)? ||
+                pool.selector().map_err(|_|Error::Authentication)?.binding()!=config.pool{
+                return Err(Error::Authentication);
+            }
+            let g=validate_floor(config.request,config.floor)?;
+            let (_,_,records)=plan.verify(key,config.request,g.slots(),permissions)?;
+            if config.floor>g.physical_blocks()-2-g.physical_cost(records)?{
+                return Err(Error::InvalidContext);
+            }
+            self.journal.check_unused(initial)?;
+            authority.authorize_empty(config.request)?;
+            let owner=config.relocation_owner()?;
+            if pool.snapshot().map_err(|_|Error::Authentication)?.volumes.iter()
+                .any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
+                return Err(Error::Authentication);
+            }
+            let a=pool.create_encrypted(owner,config.request.physical_blocks,config.guarantee,config.floor)
+                .map_err(|_|Error::Authentication)?;
+            config.check_allocation(a)?;Ok(a)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Reopen a reservation after an uncertain map publication. This
+    /// read-only operation never creates a replacement incarnation.
+    pub fn inspect_direct_reservation<P:EncryptedPool>(&self,pool:&P,
+        plan:&CatalogGenesisPlan,authorized:[u8;32])->Result<EncryptedAllocation,Error>{
+        if self.fenced || authorized!=Self::prepare_direct_reservation(self.config,plan)? ||
+            pool.selector().map_err(|_|Error::Authentication)?.binding()!=self.config.pool{
+            return Err(Error::Authentication);
+        }
+        let a=pool.encrypted_allocation(self.config.relocation_owner()?)
+            .map_err(|_|Error::Authentication)?;
+        self.config.check_allocation(a)?;
+        if pool.encrypted_role(a).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+            return Err(Error::Authentication);
+        }
+        Ok(a)
+    }
+
+    /// Bind the independently authorized ciphertext, its exact initial
+    /// root and selected allocation to the new location checkpoint.
+    pub fn prepare_direct(config:Config,a:EncryptedAllocation,plan:&mut CatalogGenesisPlan,
+        key:&DataKey,permissions:layout::InodePermissions)->Result<[u8;32],Error>{
+        let reservation=Self::prepare_direct_reservation(config,plan)?;
+        let g=validate_floor(config.request,config.floor)?;
+        let (pin,_,_)=plan.verify(key,config.request,g.slots(),permissions)?;
+        let c=Selection{root:pin,allocation:Some(a)}.checkpoint(config)?;
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();h.update(b"soso direct catalog location genesis v1\0");
+        h.update(reservation);h.update(&c.payload);Ok(h.finalize().into())
+    }
+
+    /// Publish root first, location last. With location unused, resume
+    /// only the exact independently authorized generation-one plan.
+    /// With location selected, the root must already be selected too;
+    /// never repair a rolled-back root or reinitialize the location.
+    pub fn resume_direct<P:EncryptedPool,A:GenesisAuthority>(&mut self,pool:&mut P,
+        authority:&mut A,key:&DataKey,initial:[u8;32],a:EncryptedAllocation,
+        plan:&mut CatalogGenesisPlan,authorized:[u8;32],permissions:layout::InodePermissions)
+        ->Result<RootPin,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{
+            let config=self.config;
+            if authorized!=Self::prepare_direct(config,a,plan,key,permissions)? ||
+                pool.selector().map_err(|_|Error::Authentication)?.binding()!=config.pool ||
+                pool.encrypted_allocation(a.owner).map_err(|_|Error::Authentication)?!=a ||
+                pool.encrypted_role(a).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+                return Err(Error::Authentication);
+            }
+            let g=validate_floor(config.request,config.floor)?;
+            let (pin,_,_)=plan.verify(key,config.request,g.slots(),permissions)?;
+            let expected=Selection{root:pin,allocation:Some(a)}.checkpoint(config)?;
+            let location=self.journal.current_or_unused(initial)?;
+            if location.as_ref().is_some_and(|c|*c!=expected){return Err(Error::Authentication);}
+            let root=authority.recover_genesis(config.request)?;
+            if root.is_some_and(|p|p!=pin) || (location.is_some() && root!=Some(pin)){
+                return Err(Error::Authentication);
+            }
+            {
+                let mut dev=pool.borrow_encrypted(a).map_err(|_|Error::Authentication)?;
+                let mut root=PooledAuthority{root:authority,request:config.request,allocation:a};
+                if plan.resume(&mut dev,&mut root,key,config.request,g.slots(),permissions,plan.commitment()?)?!=pin{
+                    return Err(Error::Authentication);
+                }
+            }
+            if authority.current()?!=pin || self.journal.current_or_unused(initial)?!=location{
+                return Err(Error::Authentication);
+            }
+            if location.is_none(){self.journal.initialize(initial,&expected)?;}
+            if self.selected()?.0!=expected || authority.current()?!=pin{return Err(Error::Authentication);}
+            Ok(pin)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Authorize an exact frozen raw root, not an arbitrary future disk
     /// image. The source must already have been authenticated by setup.
     pub fn prepare_raw(config:Config,pin:RootPin)->Result<[u8;32],Error>{
@@ -190,7 +312,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
     /// No permission for subsequent raw writes is issued here.
     pub fn check_raw(&mut self,source:[u8;32],pin:RootPin)->Result<(),Error>{
         let (_,s)=self.selected()?;
-        if source!=self.config.source || s.allocation.is_some() || s.root!=pin{
+        if self.config.is_direct() || source!=self.config.source || s.allocation.is_some() || s.root!=pin{
             return Err(Error::Authentication);
         }
         Ok(())
@@ -229,7 +351,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             let config=self.config;
             let r=config.request;
             let pin=authority.current()?;
-            if source_binding!=config.source || selection.allocation.is_some() ||
+            if config.is_direct() || source_binding!=config.source || selection.allocation.is_some() ||
                 selection.root!=pin || pool.selector().map_err(|_|Error::Authentication)?.binding()!=config.pool ||
                 source.block_count()!=r.physical_blocks{return Err(Error::Authentication);}
             let geometry=validate_floor(r,config.floor)?;
@@ -307,6 +429,7 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             if self.selected()?.0!=before{return Err(Error::Authentication);}
             return Ok(SelectedMount::Pooled(dev,root));
         }
+        if self.config.is_direct(){return Err(Error::Authentication);}
         let (source,binding)=raw.ok_or(Error::Authentication)?;
         if source.block_count()!=self.config.request.physical_blocks{return Err(Error::Authentication);}
         let pin=authority.current()?;
