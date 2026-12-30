@@ -1316,6 +1316,54 @@ pub(crate) fn provision_primary_custody_media(
     result
 }
 
+/// Explicit first payload genesis, after selected hybrid custody.
+/// The independently authorized empty-map commitment is NOT inferred
+/// from the payload disk. The custody namespace is read-only throughout.
+/// No normal mount or callback is exposed; the map must still be empty.
+/// A failed publication requires reset and exact authorized recovery.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn initialize_provisioned_primary_map(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],authorized_genesis:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>)
+    ->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::pooled::primary_mount::{Profile,
+            provision::{AuthorizedConsumer,media::with_media}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    if profile.preview_empty_map()?.1!=authorized_genesis{return Err(Error::Authentication);}
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    struct Init<'a>{lease:&'a PoolNamespaceLease,per_page:u64,genesis:[u8;32],started:bool}
+    impl AuthorizedConsumer<T> for Init<'_>{
+        type Output=();
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey)->Result<(),Error>{
+            if self.started{return Err(Error::Authentication);}
+            self.started=true;
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page};
+            profile.initialize_empty_map(&mut payload,profile.device,authorized,self.genesis,clients)
+        }
+    }
+    let mut init=Init{lease:&payload,per_page,genesis:authorized_genesis,started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
+    if result.is_err() && init.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
 /// The only kernel-facing offline mount entry. Requires two distinct
 /// NVMe namespace leases, independently pinned placement, hybrid policy
 /// and exact custody envelopes. No default boot caller, no discovery of
