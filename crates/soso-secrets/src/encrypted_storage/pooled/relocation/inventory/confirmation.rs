@@ -6,7 +6,7 @@ use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
     TxnState,bootrec::{BoundBootRecord,Decision},kernel_pair::{self,Phase},
     journal::{Journal as A2Journal,Contenido,Medidor},
-    history::{BASE,MAX_RECORD},
+    history::{BASE,MAX_RECORD},punto::Punto,
     native_apply::{NATIVE_MANIFEST_NAME,NATIVE_RELEASE_METADATA_NAME,NATIVE_TRANSACTION_METADATA_NAME},
     metadata::release::verify_confirmed_inventory,
 }};
@@ -18,6 +18,7 @@ pub struct Evidence<'a>{
     pub boot:&'a [u8],
     pub pair:&'a [u8],
     pub esp:[u8;32],
+    pub esp_guid:&'a str,
     pub running:&'a Contenido,
     pub exclusion:[u8;32],
 }
@@ -53,6 +54,37 @@ pub(super) fn unused<Q:NvDigest,V:Slots>(e:&Entry,
     Ok(())
 }
 
+/// A2's only forward decision path is Armado -> Probando ->
+/// Confirmado, with a consecutive sequence and identical bindings.
+/// Reconstruct the admitted Armado envelope even after its slot ages
+/// out. No arbitrary terminal selector can replace that authorization.
+fn check_prepared_decision(p:Prepared,bound:&BoundBootRecord,guid:&str,exclusion:[u8;32])
+    ->Result<(),Error>{
+    let mut armed=bound.decision().clone();
+    if armed.decision!=Decision::Confirmado{return Err(Error::Authentication);}
+    armed.seq=armed.seq.checked_sub(2).ok_or(Error::Authentication)?;
+    armed.decision=Decision::Armado;
+    let armed=BoundBootRecord::new(armed,bound.release_metadata_digest(),bound.transaction_metadata_digest())
+        .map_err(|_|Error::Authentication)?;
+    if sha256(&armed.format().map_err(|_|Error::Authentication)?)!=p.decision ||
+        super::preparation::exclusion(&super::preparation::Evidence{bound:&armed,esp_guid:guid,exclusion})?
+            !=p.exclusion{return Err(Error::Authentication);}
+    Ok(())
+}
+
+fn check_confirmed_progress(p:Prepared,live:RootPin,j:&A2Journal)->Result<(),Error>{
+    let count=u64::try_from(j.entradas.len()).map_err(|_|Error::InvalidContext)?;
+    // From Preparado: arm, start, one journal publication per file,
+    // enter Probando, confirm. Each file also publishes one root.
+    if j.estado!=TxnState::Confirmado ||
+        p.sequence.checked_add(count).and_then(|n|n.checked_add(4))!=Some(j.seq) ||
+        p.root.generation.checked_add(count).and_then(|n|n.checked_add(count))
+            .and_then(|n|n.checked_add(4))!=Some(live.generation){
+        return Err(Error::Authentication);
+    }
+    Ok(())
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// Reconstruct the terminal confirmed pair; never accept an
     /// arbitrary digest as a substitute for reading both catalogs.
@@ -81,6 +113,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 evidence.running!=&pair.new_kernel{
                 return Err(Error::Authentication);
             }
+            let prepared=e.prepared.ok_or(Error::Authentication)?;
+            check_prepared_decision(prepared,&bound,evidence.esp_guid,evidence.exclusion)?;
             let retained=e.retained.ok_or(Error::Authentication)?;
             self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
             unused(e,journals,initials)?;
@@ -121,6 +155,11 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
                 let release=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
                 let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let point=read("punto.rec")?.ok_or(Error::Authentication)?;
+                if sha256(&point)!=prepared.point{return Err(Error::Authentication);}
+                Punto::parse(&point).map_err(|_|Error::Authentication)?
+                    .validar_inventario_nativo(&j,evidence.esp_guid).map_err(|_|Error::Authentication)?;
+                check_confirmed_progress(prepared,live,&j)?;
                 let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
                 verify_confirmed_inventory(&bound,&j,&manifest,&release,&metadata,&before,&actual)
                     .map_err(|_|Error::Authentication)?;
@@ -136,6 +175,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let mut h=Sha256::new();
             h.update(b"soso OTA inventory verified confirmed pair v1\0");
             h.update(evidence.esp);h.update(evidence.exclusion);
+            h.update(prepared.decision);h.update(prepared.point);h.update(prepared.exclusion);
             h.update(sha256(&bound.format().map_err(|_|Error::Authentication)?));
             h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
             h.update(journal_digest);h.update(anchor.commitment()?);

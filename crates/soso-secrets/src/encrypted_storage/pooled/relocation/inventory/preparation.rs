@@ -18,7 +18,7 @@ pub struct Evidence<'a>{
     pub esp_guid:&'a str,
     pub exclusion:[u8;32],
 }
-fn exclusion(e:&Evidence<'_>)->Result<[u8;32],Error>{
+pub(super) fn exclusion(e:&Evidence<'_>)->Result<[u8;32],Error>{
     if e.esp_guid.is_empty() || e.exclusion==[0;32]{return Err(Error::Authentication);}
     use sha2::{Digest,Sha256};
     let mut h=Sha256::new();
