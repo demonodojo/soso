@@ -21,6 +21,8 @@ pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 /// Recover or admit the early A2 boot transition before userspace starts.
 /// A step of an update that ends in a new decision restarts the machine.
 pub fn recuperar() -> bool {
+    // A live medium is written whole: it has no update to finish or undo.
+    if crate::task::v12_io::live_root() { return true; }
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-ota")]
         if crate::task::v12_io::installed_root() {
@@ -44,6 +46,33 @@ pub fn recuperar() -> bool {
 /// The experimental coordinator is called only on a certified pending decision.
 fn recuperar_v12_readonly() -> bool {
     use crate::task::v12_io::{boot_read,boot_list};
+    // The first converted-root boot must be admitted before espnativa can
+    // migrate a classic ESP. Certifying the native SOSOTXN slot here would
+    // make conversion depend on the very migration that runs only after the
+    // conversion has been confirmed. The conversion request was accepted on
+    // v11 only after checking its transaction state; recheck the classic
+    // mailbox/kernel pair, then let PID 1 accredit the v12 trial.
+    #[cfg(feature = "v12-installed-root")]
+    if crate::task::v12_io::installed_root()
+        && crate::task::v12_io::conversion_pending() == Some(true)
+    {
+        return admitir_prueba_conversion_con_esp_clasica();
+    }
+    // An already accredited v12 root can still keep the classic ESP layout
+    // when espnativa has not managed to migrate it yet (for example because
+    // the FAT needs repair). Do not strand the machine in the kernel shell:
+    // admit a closed classic decision and settled kernel pair, leaving all
+    // writes disabled until the ESP is prepared on a later boot.
+    #[cfg(feature = "v12-installed-root")]
+    if crate::task::v12_io::installed_root()
+        && crate::task::v12_io::conversion_pending() == Some(false)
+        && crate::drivers::live_disk::protected_root()
+        && crate::drivers::live_disk::esp_available()
+        && !crate::drivers::updslot::native_layout_detected()
+        && admitir_v12_con_esp_clasica_cerrada()
+    {
+        return true;
+    }
     #[cfg(feature = "v12-installed-root")]
     let esp = if crate::task::v12_io::installed_root() {
         // Missing ESP is not an empty transaction on an installed root.
@@ -225,25 +254,7 @@ fn recuperar_v12_readonly() -> bool {
                 return false;
             }
         }
-        // With a floor, read the actual root release, not just the two
-        // versions declared by the ESP. Never admit a pending decision.
-        let release = if rec.version_minima.is_some() {
-            match boot_read("/etc/soso-release") {
-                Ok(Some(bytes)) => Some(bytes),
-                _ => {
-                    crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
-                    return false;
-                }
-            }
-        } else { None };
-        let version = release.as_deref().and_then(|bytes| {
-            let text = core::str::from_utf8(bytes).ok()?;
-            let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
-            let version = versions.next()?;
-            if versions.next().is_some() { return None; }
-            Some(version)
-        });
-        if !rec.permite_arranque_sin_recuperacion(version) {
+        if !decision_admitida(rec) {
             crate::println!("V12_OTA_BOOT_REJECTED: decision or release floor");
             return false;
         }
@@ -252,6 +263,84 @@ fn recuperar_v12_readonly() -> bool {
         crate::println!("V12_OTA_BOOT_REJECTED: journal requires recovery");
         return false;
     }
+    true
+}
+
+/// A closed decision, and with a floor also the actual root release: not just
+/// the two versions declared by the ESP. Never admits a pending decision.
+fn decision_admitida(rec: &BootRecord) -> bool {
+    let release = if rec.version_minima.is_some() {
+        match crate::task::v12_io::boot_read("/etc/soso-release") {
+            Ok(Some(bytes)) => Some(bytes),
+            _ => return false,
+        }
+    } else { None };
+    let version = release.as_deref().and_then(|bytes| {
+        let text = core::str::from_utf8(bytes).ok()?;
+        let mut versions = text.lines().filter_map(|line| line.strip_prefix("version="));
+        let version = versions.next()?;
+        if versions.next().is_some() { return None; }
+        Some(version)
+    });
+    rec.permite_arranque_sin_recuperacion(version)
+}
+
+#[cfg(feature = "v12-installed-root")]
+fn admitir_prueba_conversion_con_esp_clasica() -> bool {
+    let mut mailbox = alloc::vec![0; soso_abi::UPD_MAILBOX_SIZE];
+    let mut metadata = alloc::vec![0; soso_abi::UPD_KERNEL_META_SIZE];
+    if crate::drivers::updslot::read(soso_abi::UPD_WHICH_MAILBOX, 0, &mut mailbox)
+        != Ok(mailbox.len())
+        || crate::drivers::updslot::read(soso_abi::UPD_WHICH_META, 0, &mut metadata)
+            != Ok(metadata.len())
+    {
+        crate::println!("V12_OTA_BOOT_REJECTED: conversion trial legacy ESP pair unreadable");
+        return false;
+    }
+    match soso_update_core::boot_guard::settled_legacy_pair(&mailbox, &metadata) {
+        Ok(()) => {
+            crate::println!("V12_OTA_CONVERSION_TRIAL_LEGACY_ESP_ADMITTED");
+            true
+        }
+        Err(error) => {
+            crate::println!("V12_OTA_BOOT_REJECTED: conversion trial legacy ESP pair {error:?}");
+            false
+        }
+    }
+}
+
+/// Admit an accredited v12 root whose ESP still uses the classic layout.
+/// The kernel pair must be settled, and the legacy decision terminal and
+/// consistent with its release floor. Anything else keeps the quarantine.
+#[cfg(feature = "v12-installed-root")]
+fn admitir_v12_con_esp_clasica_cerrada() -> bool {
+    let mut mailbox = alloc::vec![0; soso_abi::UPD_MAILBOX_SIZE];
+    let mut metadata = alloc::vec![0; soso_abi::UPD_KERNEL_META_SIZE];
+    if crate::drivers::updslot::read(soso_abi::UPD_WHICH_MAILBOX, 0, &mut mailbox)
+        != Ok(mailbox.len())
+        || crate::drivers::updslot::read(soso_abi::UPD_WHICH_META, 0, &mut metadata)
+            != Ok(metadata.len())
+    {
+        crate::println!("V12_OTA_BOOT_REJECTED: classic ESP pair unreadable");
+        return false;
+    }
+    if let Err(error) = soso_update_core::boot_guard::settled_legacy_pair(&mailbox, &metadata) {
+        crate::println!("V12_OTA_BOOT_REJECTED: classic ESP pair {error:?}");
+        return false;
+    }
+    match leer_bootrec() {
+        EstadoEsp::Ausente => {}
+        EstadoEsp::Registro(r) if decision_admitida(&r) => {}
+        EstadoEsp::Registro(_) => {
+            crate::println!("V12_OTA_BOOT_REJECTED: classic ESP decision or release floor");
+            return false;
+        }
+        EstadoEsp::Roto => {
+            crate::println!("V12_OTA_BOOT_REJECTED: unreadable classic ESP decision");
+            return false;
+        }
+    }
+    crate::println!("V12_OTA_V12_CLASSIC_ESP_ADMITTED");
     true
 }
 
@@ -284,7 +373,10 @@ fn interpretar_bootrec_layout(layout: soso_update_core::txn::bootrec::BootLayout
     match BootRecord::pick_layout(layout, buf) {
         Ok(r) => EstadoEsp::Registro(r),
         Err(BootRecError::Registro(RecordError::Vacia)) => EstadoEsp::Ausente,
-        Err(_) => EstadoEsp::Roto,
+        Err(e) => {
+            crate::println!("V12_OTA_BOOT_REJECTED: unreadable decision layout={layout:?} error={e:?}");
+            EstadoEsp::Roto
+        }
     }
 }
 

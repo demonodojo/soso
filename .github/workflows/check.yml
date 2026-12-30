@@ -7,15 +7,36 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "Suite extra (qemu-sys, e2e, shards o ambas)"
+        # Sólo se lanza lo elegido. `e2e` son todas las largas; `ambas`, además,
+        # todo lo que ya corre solo en cada PR.
+        description: "Qué lanzar: una suite larga, un grupo o todo (ambas)"
         default: qemu-sys
         type: choice
-        options: [qemu-sys, e2e, shards, ambas]
+        options:
+          - qemu-sys
+          - e2e
+          - shards
+          - ambas
+          - test-usb qemu
+          - test-usb nec
+          - test-usb kbd
+          - test-usb hub
+          - test-usb hotplug
+          - test-install
+          - test-installer
+          - test-update
   schedule:
     - cron: "17 4 * * 1"
 
+# Otro commit en el mismo PR deja sin sentido lo que corría con el anterior.
+# Lo demás (main, a mano, programado) nunca se cancela entre sí.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   host-and-build:
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'ambas'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +63,7 @@ jobs:
       github.event_name == 'push' ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' &&
-        (github.event.inputs.suite == 'qemu-sys' || github.event.inputs.suite == 'ambas')
+        (inputs.suite == 'qemu-sys' || inputs.suite == 'ambas')
     timeout-minutes: 90
     runs-on: ubuntu-latest
     steps:
@@ -72,11 +93,7 @@ jobs:
           if-no-files-found: warn
 
   qemu-socker-security:
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'ambas'
     timeout-minutes: 180
     runs-on: ubuntu-latest
     steps:
@@ -105,7 +122,7 @@ jobs:
           if-no-files-found: warn
 
   qemu-socker-smp:
-    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'ambas'
     timeout-minutes: 90
     runs-on: ubuntu-latest
     strategy:
@@ -144,7 +161,7 @@ jobs:
       github.event_name == 'push' ||
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' &&
-        (github.event.inputs.suite == 'shards' || github.event.inputs.suite == 'ambas')
+        (inputs.suite == 'shards' || inputs.suite == 'ambas')
     timeout-minutes: 360
     runs-on: ubuntu-latest
     steps:
@@ -175,27 +192,54 @@ jobs:
             target/test-*-run.log
           if-no-files-found: warn
 
-  e2e-live:
+  e2e-plan:
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' &&
-        (github.event.inputs.suite == 'e2e' || github.event.inputs.suite == 'ambas')
+        (contains(fromJSON('["e2e", "ambas"]'), inputs.suite) || startsWith(inputs.suite, 'test-'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - name: Elegir suites
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITE: ${{ inputs.suite }}
+          # Un runner por escenario USB: cada uno copia sus imágenes y los cinco
+          # juntos llenaban el disco y mataban al propio runner, sin logs.
+          # La lista es la de `run_usb` (xtask/src/test.rs).
+          TODAS: >-
+            ["test-usb qemu", "test-usb nec", "test-usb kbd", "test-usb hub", "test-usb hotplug",
+            "test-install", "test-installer", "test-update"]
+        run: |
+          set -euo pipefail
+          case "$SUITE" in
+            test-*) suites=$(jq -cn --arg s "$SUITE" '[$s]') ;;
+            *)
+              suites=$(jq -c . <<<"$TODAS")
+              # «SosoFS migration» lanza el mismo `test-install`. Si ya corre o
+              # ha pasado con este commit, no se repite. Ante la duda, se lanza.
+              n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/sosofs-migration.yml/runs?head_sha=$GITHUB_SHA" \
+                --jq '[.workflow_runs[] | select(.conclusion == null or .conclusion == "success")] | length') || n=0
+              if [ "$n" -gt 0 ]; then
+                suites=$(jq -c '. - ["test-install"]' <<<"$suites")
+                echo "::notice::test-install no se repite: lo lanza «SosoFS migration» con este mismo commit"
+              fi ;;
+          esac
+          echo "$suites"
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+
+  e2e-live:
+    needs: e2e-plan
     timeout-minutes: 360
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # Un runner por escenario USB: cada uno copia sus imágenes y los cinco
-        # juntos llenaban el disco y mataban al propio runner, sin logs.
-        # La lista es la de `run_usb` (xtask/src/test.rs).
-        suite:
-          - test-usb qemu
-          - test-usb nec
-          - test-usb kbd
-          - test-usb hub
-          - test-usb hotplug
-          - test-install
-          - test-update
+        suite: ${{ fromJSON(needs.e2e-plan.outputs.suites) }}
     steps:
       - uses: actions/checkout@v4
       - name: Instalar toolchain
@@ -210,10 +254,11 @@ jobs:
           sudo apt-get clean
           df -h /
       - name: Escritorio (Sal)
-        # `test-install` convierte a v12 y comprueba allí el escritorio.
-        if: matrix.suite == 'test-install'
+        # `test-install` convierte a v12 y comprueba allí el escritorio;
+        # `test-installer` instala un sistema completo.
+        if: startsWith(matrix.suite, 'test-install')
         run: |
-          sudo apt-get install -y clang zstd binutils
+          sudo apt-get install -y clang zstd binutils mtools dosfstools
           cargo xtask sal-build
           test -s rootfs/bin/soso-wm
           test -s rootfs/bin/soso-comp

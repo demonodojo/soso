@@ -63,7 +63,7 @@ pub fn init() {
     }
     // The v12 recovery writer is not enabled. Discover existing slots
     // without repairing, allocating or relocating anything in FAT.
-    if crate::drivers::live_disk::protected_root() {
+    if crate::drivers::live_disk::protected_root() && crate::drivers::live_disk::es_instalado() {
         MAILBOX.call_once(|| espfat::locate(b"SOSOUPD ", b"TXT", abi::UPD_MAILBOX_SIZE));
         KERNEL.call_once(|| espfat::locate(b"SOSOKRN ", b"BIN", abi::UPD_KERNEL_SLOT_SIZE as usize));
         TXN.call_once(|| espfat::locate(b"SOSOTXN ", b"BIN", soso_update_core::UPD_BOOTREC_SIZE));

@@ -4237,7 +4237,14 @@ extern "C" fn schedule_inner() -> ! {
             None => {
                 drop(procs);
                 crate::arch::percpu::set_current_pid(0);
-                // Nada listo: dormir hasta la próxima interrupción.
+                // Nada listo: el ejecutor de entropía (solo fixture legacy)
+                // corre fuera de IRQ sin bloquear tareas ejecutables.
+                if es_bsp {
+                    x86_64::instructions::interrupts::enable();
+                    #[cfg(feature = "legacy-jitter-qemu-boot")]
+                    crate::entropy::mantener();
+                }
+                // Dormir hasta la próxima interrupción.
                 x86_64::instructions::interrupts::enable_and_hlt();
             }
         }

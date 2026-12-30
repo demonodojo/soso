@@ -39,19 +39,16 @@ Detalles del reparticionado y de la petición de arranque en
 
 ## Dual-boot desde Linux (segundo disco + GRUB)
 
-Alternativa si prefieres que sea GRUB quien elija. Con un NVMe/SSD **vacío**
-aparte del Linux:
+Alternativa si prefieres que sea GRUB quien elija: instala con `soso-install`
+desde el live y añade después la entrada desde Linux. Copiar el live al disco
+desde Linux ya no sirve (su raíz v12 es sólo del pendrive).
 
 ```bash
 lsblk   # identificar el disco, p. ej. /dev/nvme1n1 — NO /dev/nvme0n1
 
-# Con cargo en la máquina de desarrollo:
-sudo env "PATH=$PATH" "HOME=$HOME" cargo xtask install-disk /dev/nvme1n1 --yes
-
-# O con USB live que incluye instalador (sin cargo en el PC destino):
 sudo env "PATH=$PATH" "HOME=$HOME" cargo xtask flash-usb-live /dev/sdX --yes   # flashear pendrive
 # … Linux en marcha, USB conectado …
-sudo /media/$USER/SOSOINSTALL/install-soso.sh /dev/nvme1n1 --yes
+sudo /media/$USER/SOSOINSTALL/install-soso.sh --grub-only /dev/nvme1n1
 
 # reiniciar → menú GRUB → "soso"
 ```
@@ -217,6 +214,7 @@ ls -lh target/usb-live/
 ```bash
 lsblk   # identificar el stick, p. ej. /dev/sde — NO /dev/nvme0n1
 sudo dd if=target/usb-live/soso-live.img of=/dev/sdX bs=4M status=progress conv=fsync
+sudo sgdisk -e /dev/sdX   # sin esto el kernel v12 no monta la raíz (V12_GPT_GEOMETRY_REJECTED)
 ```
 
 ### Placa — arranque
@@ -224,7 +222,7 @@ sudo dd if=target/usb-live/soso-live.img of=/dev/sdX bs=4M status=progress conv=
 1. UEFI → Boot once desde USB (F12 / menú de arranque).
 2. Consola serie o GOP: buscar líneas:
    - `live: GPT backend=… root LBA …`
-   - `fs: sosofs live`
+   - `V12_LIVE_ROOT_MOUNTED`
    - `fs: sosomfs live`
    - `net: dhcp …`
 3. Desde el host: `ssh -i target/soso_test_key soso@<ip>`
@@ -242,7 +240,7 @@ Tras arrancar desde USB, el kernel lee las particiones 2/3 **del mismo stick** v
 
 Si falla el montaje, busca en serie/`SOSOLOG.TXT`:
 
-- `usb: mass storage …` + `live: GPT backend=Usb` + `fs: sosofs live` → OK
+- `usb: mass storage …` + `live: GPT backend=Usb` + `V12_LIVE_ROOT_MOUNTED` → OK
 - `usb: … teclado HID (sin mass storage)` + `live: sin GPT sosofs` → BOT no atado (hub, recovery, UAS, etc.)
 - `live: GPT backend=Usb` + `fs: live sosofs falló` → imagen/partición 2 corrupta
 - `xhci: bulk … Stall Error` con `CSW inválido sig=0` → transferencia mayor de la que
@@ -263,7 +261,7 @@ Si falla el montaje, busca en serie/`SOSOLOG.TXT`:
 
 ```bash
 SOSO_QEMU_LIVE=1 cargo xtask run
-# Log esperado: live: GPT … | fs: sosofs live | sosh —
+# Log esperado: live: GPT … | V12_LIVE_ROOT_MOUNTED | sosh —
 
 SOSO_QEMU_LIVE=1 SOSO_QEMU_LIVE_USB=1 cargo xtask run
 # BOT en puerto root xHCI
@@ -278,7 +276,7 @@ cargo xtask test-install
 
 ## Modo clásico (segundo disco, manual)
 
-Si prefieres copiar las imágenes a mano en lugar de `install-disk`:
+Si prefieres copiar las imágenes a mano en lugar de `flash-usb-live`:
 
 ```bash
 cargo xtask package-usb
@@ -297,7 +295,7 @@ Ver `target/usb-package/FLASH.txt`.
 | 2 | `dd` → USB | Solo `/dev/sdX` del stick |
 | 3 | Boot UEFI USB | Log kernel `soso 0.1` |
 | 4 | ACPI/PCI | MCFG, ECAM, NIC PCI ID |
-| 5 | Live mount | `fs: sosofs live` + modelos listados |
+| 5 | Live mount | `V12_LIVE_ROOT_MOUNTED` + modelos listados |
 | 6 | Red | WiFi: `iwl_ax211: probe` → `firmware ALIVE (UCODE_ALIVE_NTFY)` → `net: dhcp …` → `ssh -i target/soso_test_key soso@<ip>` (**puerto 22**, no 2222) |
 | 6b | WiFi config | Editar `SOSOWIFI.TXT` en ESP p1 (`ssid=`, `psk=`) antes de arrancar, o `/etc/wifi.conf` en rootfs |
 | 7 | Inferencia | `ask hola` contesta **como asistente** (la plantilla de chat sale del modelo); `soso-llm run tinyllama --prompt hola --max 32 --chat` para lo mismo con diagnóstico |
@@ -305,7 +303,7 @@ Ver `target/usb-package/FLASH.txt`.
 | 7c | Offload: dice la verdad | Línea de arranque `pool VRAM=sí/no`; con `no`, `ask` dice `GPU presente sin pool de VRAM (fase=…)` y **nunca** `subida de pesos` |
 | 8 | Reboot sin USB | Linux host intacto |
 | 9 | `soso-install` / `list` | Lista discos y uso; Linux sale como `Linux (…)` ocupado, vacío como `vacío` |
-| 10 | `soso-install <id> --yes` | `copia terminada` + `GPT ajustada al disco` |
+| 10 | `soso-install <id> --yes` | `instalación terminada: … raíz v12, verificada` |
 | 11 | Reboot con USB puesto | `soso-shim: DONE Boot#### soso` (y en `SOSOBOOT.TXT`) |
 | 12 | Reboot sin USB | «soso» en el menú de la placa; `fs: sosofs live` desde el NVMe |
 

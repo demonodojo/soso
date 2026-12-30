@@ -1702,6 +1702,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "soso-install-core"
+version = "0.1.0"
+dependencies = [
+ "block-dev",
+ "espfat-core",
+ "gptdisk",
+ "soso-red-core",
+ "soso-update-core",
+ "sosofs",
+ "sosomfs",
+]
+
+[[package]]
 name = "soso-llm-api"
 version = "0.1.0"
 dependencies = [

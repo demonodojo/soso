@@ -364,7 +364,7 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_FB_INFO | abi::SYS_FB_SET_MODE | abi::SYS_FB_PRESENT | abi::SYS_FB_PRESENT_RECT | abi::SYS_FB_KEEPALIVE | abi::SYS_INPUT_POLL => Some(HostDevice::DisplayInput),
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
         abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
-        abi::SYS_DISK_WRITE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
+        abi::SYS_DISK_WRITE | abi::SYS_DISK_FLUSH | abi::SYS_DISK_RETIRE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
         abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 => Some(HostDevice::Firmware),
         abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE | abi::SYS_SOM_REMOVE => Some(HostDevice::ModelStore),
@@ -616,6 +616,8 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_DISK_LIST => sys_disk_list(a1, a2),
         abi::SYS_DISK_READ => sys_disk_read(a1, a2, a3, a4),
         abi::SYS_DISK_WRITE => sys_disk_write(a1, a2, a3, a4),
+        abi::SYS_DISK_FLUSH => crate::drivers::raw_disk::flush(a1).map(|()| 0),
+        abi::SYS_DISK_RETIRE => sys_disk_retire(a1, a2, a3, a4),
         abi::SYS_DNS_RESOLVE => sys_dns_resolve(a1, a2, a3),
         abi::SYS_BOOTREQ_WRITE => sys_bootreq_write(a1, a2),
         abi::SYS_BOOTREQ_READ => sys_bootreq_read(a1, a2),
@@ -4257,6 +4259,23 @@ fn sys_disk_write(id: u64, lba: u64, buf: u64, len: u64) -> Result<u64, i64> {
     })?;
     crate::drivers::raw_disk::write(id as u32, lba, &kbuf)?;
     Ok(len)
+}
+
+fn sys_disk_retire(id: u64, guid: u64, note: u64, len: u64) -> Result<u64, i64> {
+    if len > abi::DISK_RETIRE_NOTE_MAX as u64 {
+        return Err(-abi::EINVAL);
+    }
+    if !user_range_ok(guid, 16, false) || len > 0 && !user_range_ok(note, len, false) {
+        return Err(-abi::EFAULT);
+    }
+    let mut expected = [0u8; 16];
+    let mut text = alloc::vec![0u8; len as usize];
+    super::with_current(|p| {
+        let space = p.space.as_ref()?;
+        space.read_user(guid, &mut expected)?;
+        if len == 0 { Some(()) } else { space.read_user(note, &mut text) }
+    }).ok_or(-abi::EFAULT)?;
+    crate::drivers::raw_disk::retire(id, &expected, &text).map(|()| 0)
 }
 
 /// Convert a buffered native file to streaming without splitting ownership.

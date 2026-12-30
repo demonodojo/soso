@@ -220,6 +220,7 @@ pub(crate) fn as_invoking_user_for_build(root: &Path) -> AsInvokingUser {
         "soso-bios.img",
         "soso-uefi.img",
         "soso-data.img",
+        "soso-live-root.img",
         "soso-models.img",
         "soso-models-live.img",
         "OVMF_VARS.fd",

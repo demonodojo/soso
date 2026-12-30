@@ -481,7 +481,11 @@ pub(crate) fn candidate_models_writer()->Result<(crate::drivers::live_disk::Cand
         -soso_abi::EIO
     })?;
     let models=CANDIDATE_MODELS.get().ok_or(-soso_abi::ENOENT)?.lock();
-    Ok((dev,*models.fs.superblock(),models.fs.catalog_ref().clone()))
+    // The volume may come from a smaller disk: what is published next takes
+    // the whole partition.
+    let mut sb=*models.fs.superblock();
+    sosomfs::import::grow_superblock(&mut sb,dev.block_count());
+    Ok((dev,sb,models.fs.catalog_ref().clone()))
 }
 
 /// Nothing here writes with the volume locked: a page fault of any process
@@ -616,7 +620,7 @@ fn mount_live() {
                     Ok(()) => {
                         #[cfg(feature = "v12-installed-root")]
                         if !_fixture {
-                            if crate::task::v12_io::mount_installed_root(&root) { return; }
+                            if crate::task::v12_io::mount_gpt_root(&root) { return; }
                             println!("V12_INSTALLED_ROOT_REJECTED");
                             return;
                         }

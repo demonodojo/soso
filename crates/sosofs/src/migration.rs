@@ -3398,7 +3398,9 @@ mod tests {
             assert_eq!(view.read(root, "/original"), Err(AuthorizationError::Denied));
             assert_eq!(view.read(owner, "/original").unwrap(), b"existing content");
             assert_eq!(view.read_prefix(owner, "/original", 4).unwrap(), b"exis");
-            assert!(view.read_prefix(owner, "/original", 4097).is_err());
+            // Eight ML-DSA-65 keys and one byte more, as the SSH server asks.
+            assert!(view.read_prefix(owner, "/original", 8 * 1952 + 1).is_ok());
+            assert!(view.read_prefix(owner, "/original", 16 * 1024 + 1).is_err());
         }
         assert_eq!(dst.data(), before.as_slice());
         let mut restricted = RestrictedV12::open(dst, 128).unwrap();

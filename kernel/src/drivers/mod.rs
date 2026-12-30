@@ -49,6 +49,8 @@ pub mod espnativa;
 mod txnclasica;
 pub mod txnlock;
 #[cfg(feature = "drv-usb")]
+pub mod ehci;
+#[cfg(feature = "drv-usb")]
 pub mod usb_storage;
 #[cfg(feature = "drv-usb")]
 pub mod usbfs;

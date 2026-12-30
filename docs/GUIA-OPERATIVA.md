@@ -65,11 +65,8 @@ WiFi antes del primer arranque: editar `SOSOWIFI.TXT` en la ESP (partición 1) o
 
 Desde soso live: `soso-install` (ver manual de usuario).
 
-Desde Linux anfitrión (dual-boot):
-
-```sh
-cargo xtask install-disk /dev/nvmeXn1 --yes
-```
+Desde Linux sólo se añade, después, la entrada de GRUB
+(`install-soso.sh --grub-only`).
 
 ## 6. Validación en hardware (A8)
 

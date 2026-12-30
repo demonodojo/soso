@@ -42,7 +42,8 @@ pub fn run(filtro: Option<&str>) {
         }
     }
     crate::package_live::run();
-    let live = crate::package_live::live_image_path();
+    // Aquí se prueban las máquinas instaladas con raíz v11.
+    let live = crate::package_live::classic_live_copy(&dir);
 
     let Some((ovmf_code, ovmf_vars_src)) = crate::ovmf_paths() else {
         eprintln!("test-probe: necesita OVMF (cargo xtask test-install)");

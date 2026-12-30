@@ -89,6 +89,7 @@ fn main(args: &[String]) -> u8 {
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
+                println!("  (un live no se actualiza: se graba uno nuevo)");
                 mostrar_conversion();
                 return 0;
             }
@@ -350,6 +351,14 @@ fn mostrar_conversion() {
         println!("conversión a v12: preparación interrumpida; se restauró v11");
     } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_TRIAL {
         println!("conversión a v12: el arranque de prueba no llegó a acreditarse; se restauró v11");
+    } else if let Some(motivo)=texto.strip_prefix(soso_abi::CONVERSION_UNDONE_INCOHERENT_PREFIX) {
+        println!("conversión a v12: registro de arranque incoherente ({}) ; se restauró v11", motivo.trim());
+    } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_INCOHERENT {
+        println!("conversión a v12: el registro del arranque quedó incoherente; se restauró v11");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_NOT_MOUNTED {
+        println!("conversión a v12: el kernel no pudo montar la raíz; se restauró v11");
+    } else if texto.as_bytes()==soso_abi::CONVERSION_UNDONE_CONFIRMATION {
+        println!("conversión a v12: falló la confirmación del arranque; se restauró v11");
     } else if let Some(motivo)=texto.strip_prefix(soso_abi::CONVERSION_REFUSED) {
         println!("conversión a v12: rechazada, {}",motivo.trim());
     }

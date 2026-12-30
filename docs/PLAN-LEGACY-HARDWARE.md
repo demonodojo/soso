@@ -94,9 +94,83 @@ Un fallo en cualquiera de las dos lecturas impide publicar el estado. El
 resembrado rechaza semillas triviales, conserva el límite anterior ante fallo
 y borra el buffer temporal. Las pruebas host incluyen vector de referencia y
 fallos de fuente; la matriz QEMU comprueba por separado fallos inyectados de
-semilla inicial y resembrado. Esto aún no mantiene el colector después del
-arranque: falta un ejecutor fuera de IRQ que realice comprobaciones de salud
-y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
+semilla inicial y resembrado. Esto aún no mantiene el colector después del arranque: falta un ejecutor fuera de IRQ que realice comprobaciones de salud y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
+
+Ejecutor de ciclo de vida añadido solo al fixture QEMU: el colector Jitter se
+conserva vivo; cada petición pasa por una ventana de peticiones y una edad
+máxima (`kernel/src/entropy_lifecycle.rs`). Al vencer, el estado se rechaza
+hasta que el ejecutor corre en el camino inactivo del scheduler BSP, fuera de
+IRQ y sin candados durante la medición, y aplica una nueva semilla solo si la
+autoprueba de acondicionamiento y la lectura de salud pasan. Un fallo deja el
+DRBG borrado y el estado en fallo permanente. Pruebas host
+(`cargo test -p xtask entropy_lifecycle::tests` y `legacy_boot::tests`) y
+`TMPDIR=/tmp cargo xtask test-legacy-jitter-boot target/legacy-jitter-lifecycle-20261227b`
+terminaron 10/10, incluyendo caducidad sin servir estado viejo y un fallo
+inyectado de resembrado periódico que queda rechazado. Sigue siendo solo
+QEMU: no habilita entropía física ni el live en el Dell.
+
+Sonda EHCI aislada: primer paso de la ruta USB del Dell (allí el stick usa
+EHCI Intel 8086:3b3c/3b34, no xHCI). `kernel/src/drivers/ehci.rs` implementa
+un controlador síncrono mínimo para almacenamiento masivo BOT: solo 32 bits
+de DMA, sin IRQ, sin HID ni controladoras compañeras. No se integra todavía
+en `usb_storage`/`live_disk` ni monta discos. La feature `legacy-ehci-probe`
+se compila aislada (`drv-usb` y `drv-virtio-blk`) y termina antes de init de
+usuarios y de pedir entropía. `TMPDIR=/tmp cargo xtask test-legacy-ehci
+target/legacy-ehci-20261227f` arrancó Nehalem BIOS en q35 con `usb-ehci` y un
+`usb-storage` sintético: imprimió controladora 8086:24cd, puerto 1 a alta
+velocidad, disco de 32768 sectores, `LEGACY_EHCI_READ_OK` (cabecera GPT en
+LBA 1 y marca en LBA 2) y `LEGACY_EHCI_COMPLETE` con salida 33. El gate exige
+cada marcador y rechaza `FAIL`/`TRY_FAIL`. Pruebas host
+(`cargo test -p xtask legacy_ehci::tests`) pasan. El job `legacy-ehci` del
+workflow legacy conserva solo registros.
+
+Integración EHCI en `usb_storage`: cuando no aparece almacenamiento xHCI,
+`usb_storage::init()` (y `rescan()`) abre el primer disco EHCI de 512 B.
+`read_sector`, `read_sectors`, `write_sector`, `write_sectors`, `flush`,
+`active`, `sector_count`, `supports_durable_flush` e `inventory_lines` usan
+ese disco como alternativa; `live_disk` los consume sin cambios. El backend
+admite varias controladoras y puertos, comprueba DMA por debajo de 4 GiB y
+usa timeouts; el flush es SYNCHRONIZE CACHE(10) y se desactiva si el
+dispositivo lo rechaza. `usb: EHCI 00:03.0 8086:24cd puerto=1 — 32768
+sectores (16 MiB) sync=1` en `TMPDIR=/tmp cargo xtask
+test-legacy-ehci-storage target/legacy-ehci-storage-20261227a` (Nehalem BIOS
+q35, `usb-ehci` + `usb-storage`) pasó por `usb_storage`: leyó GPT en LBA 1,
+marcador en LBA 2, escribió LBA 3, releyó y verificó, y terminó con
+`LEGACY_EHCI_STORAGE_READ_OK`, `WRITE_OK`, `COMPLETE` y salida 33. Pruebas
+host `cargo test -p xtask legacy_ehci::tests` pasan 2/2. El job `legacy-ehci`
+ejecuta ambas sondas. Falta hotplug, fallos, validar placa física (incluido
+DMA bajo 4 GiB) y solo entonces habilitar el live.
+
+Montaje del rootfs live por EHCI en fixture QEMU: la feature
+`legacy-ehci-qemu-boot` combina el fixture jitter QEMU con `drv-live-disk`
+y solo arranca bajo hipervisor. `xtask/src/legacy_ehci.rs::run_boot`
+construye userspace legacy, un rootfs SosoFS de 128 MiB con `mkfs-soso` y un
+disco GPT validado (p2 root, p3 models vacía, GPT primaria y de respaldo con
+CRC) conectado como `usb-storage` en `usb-ehci`; el kernel arranca por
+BIOS/IDE. El gate exige `usb: EHCI ...`, `LEGACY_EHCI_BOOT_BACKEND_USB`
+(backend `Usb` y `ehci::present()` tras `live_disk::init()`), `fs: sosofs
+live`, `LEGACY_QEMU_INIT=`, `LEGACY_USER_FPU_SIGNALS_ENTROPY_OK`, `sosh —`
+y `LEGACY_USER_SOSH_READY`, sin rechazos ni fallo de init. `TMPDIR=/tmp
+cargo xtask test-legacy-ehci-boot target/legacy-ehci-boot-20261227a` pasó
+(`PASS legacy-ehci-boot Nehalem-bios-q35`, salida 0): `usb: EHCI 00:02.0
+8086:24cd puerto=1 — 266273 sectores (130 MiB) sync=1`, `fs: sosofs live
+(generación 1, 32768 bloques)`, 73 comprobaciones `init: OK` (XMM, señales,
+jitter) y `sosh`. La partición p3 vacía solo produce `fs: live sosomfs falló
+(SinSuperbloque)`, sin impedir el root. `cargo test --locked -p xtask
+legacy_ehci::tests` pasa 3/3 y el job `legacy-ehci` ejecuta los tres casos.
+Endurecimiento EHCI (opción 2, QEMU): `open_controller` ahora prueba la
+enumeración en cada puerto root y salta el puerto que falla en vez de abortar
+el controlador; el volcado de depuración `LEGACY_EHCI_QTD_ERR` queda tras
+`cfg(debug_assertions)` para no ensuciar las corridas de release. Nuevos
+fixtures: `test-legacy-ehci-boot-rejected` (sin disco EHCI: backend rechazado,
+`LEGACY_EHCI_BOOT_BACKEND_REJECTED`, salida 35, sin shell) y
+`test-legacy-ehci-boot-2ctrl` (disco solo en el segundo controlador EHCI:
+`usb: EHCI ... omitido (no high-speed port)` en el primero y montaje del root
+por el segundo hasta `sosh`). Ambos pasaron en QEMU q35 Nehalem BIOS
+(`PASS ... Nehalem-bios-q35`). `cargo test --locked -p xtask legacy_ehci::tests`
+pasa 4/4. Sigue siendo solo QEMU: no valida el Dell físico, hotplug en
+marcha, timeouts, DMA bajo 4 GiB en placa ni permite habilitar el live físico.
+
 
 ## Bloqueos comprobados
 
@@ -147,6 +221,11 @@ y resembrado periódico sin bloquear el scheduler ni servir estado vencido.
   UHCI/OHCI/EHCI/xHCI.
 - [ ] P1: validar acceso PCI en hardware y backend USB EHCI/UHCI/OHCI
   si procede, xHCI antiguo, DMA, timeouts, raíz live, lectura/escritura.
+  Avance: sonda EHCI BOT aislada, backend integrado en `usb_storage`
+  (lectura/escritura, flush, 32 bits de DMA) y montaje del rootfs live por
+  EHCI hasta `sosh` pasan en QEMU q35; además el rechazo sin disco y la
+  caída al segundo controlador pasan en QEMU. Falta validar en placa,
+  hotplug en marcha y fallos de timeout.
 - [ ] P2: SATA/AHCI, lectura primero, escritura en discos desechables,
   instalación SATA y recuperación. No tocar el disco interno del Dell.
 - [x] Reproductor de arranque de la misma imagen híbrida en SeaBIOS/OVMF,

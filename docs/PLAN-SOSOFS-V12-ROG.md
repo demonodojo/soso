@@ -826,6 +826,10 @@ el formato predeterminado.
 
 ### Avance #239 — preparación nativa y servicios de arranque
 
+> **Sustituido (2026-12-28).** `--prepare-v12` ya no existe: `soso-install`
+> escribe directamente una raíz v12 desde el live, conservando modelos y WiFi.
+> Es el camino B. Falta probarlo en la ROG.
+
 El instalador nativo dispone de `soso-install nvme0 --prepare-v12`.
 Este modo sólo prepara un destino vacío desde un USB legacy: requiere
 destino explícito, no acepta `--force`, exige raíz v11 alineada y
@@ -2550,7 +2554,9 @@ prueba) con la raíz p3 en v12 escribible. Arranca el init de la distribución
 copia verificada y existe un camino de vuelta probado.
 
 **No entra, al menos al principio:** la partición de modelos (p5) sigue como
-está, la migración automática no existe y el live USB no se migra.
+está y la migración automática no existe. (El live USB sí es v12 desde el
+2026-12-28: raíz propia, escrita sólo en su partición, y se instala con
+`soso-install`.)
 
 ## Dónde estamos
 
@@ -3157,9 +3163,9 @@ componentes.
   antes/después. El cliente rechaza antes de descargar o crear el punto
   de recuperación y mantiene la comprobación al armar. Aún no es una
   prueba OTA con raíz v12 ni acredita la release frontera; pendiente CI.
-- **Instalador y redimensionado.** Hay que decidir si `soso-install` crea v12
-  directamente, que es el camino B, o se queda en v11 y migra luego. También
-  hay que auditar `gptdisk` y el redimensionado con una p3 en v12, y que
+- **Instalador y redimensionado.** `soso-install` crea v12 directamente (camino
+  B, 2026-12-28; suite `cargo xtask test-installer`).
+  Queda auditar `gptdisk` y el redimensionado con una p3 en v12, y que
   `test-install` cubra los dos formatos.
 - **Copia de seguridad.** soso no monta USB de datos, así que la copia de p3 se
   hace **por SSH al host** (`dd` de la partición desmontada desde el live, o

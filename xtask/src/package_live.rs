@@ -24,6 +24,30 @@ pub(crate) fn live_driver_profile() -> DriverProfile {
     }
 }
 
+/// El live arranca de una raíz SosoFS v12 si su kernel sabe montarla. Los
+/// perfiles a medida que no la llevan (`deck`, `test-resize`) siguen en v11.
+pub(crate) fn live_root_is_v12(profile: &DriverProfile) -> bool {
+    profile.kernel_features.iter().any(|f| f == "v12-installed-root")
+}
+
+/// Cambia la raíz de una copia del live por una v11, como la de los live
+/// hasta la 0.5.2: de ahí salen las instalaciones que se actualizan y convierten.
+pub(crate) fn make_root_classic(img: &Path) -> Result<(), String> {
+    let data = super::mkfs_rootfs_with_profile(true, &live_driver_profile(), super::RootfsImgMode::PackOnly);
+    dd_to_partition(&data, img, 2)
+}
+
+/// El live recién empaquetado, copiado a `dir` con una raíz v11.
+pub(crate) fn classic_live_copy(dir: &Path) -> PathBuf {
+    let img = dir.join("live-v11.img");
+    super::copy_sparse(&live_image_path(), &img);
+    if let Err(e) = make_root_classic(&img) {
+        eprintln!("live con raíz v11: {e}");
+        exit(1);
+    }
+    img
+}
+
 pub fn run() {
     let capacity = std::env::var("SOSO_LIVE_CAPACITY")
         .ok()
@@ -55,10 +79,12 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
     let _ = super::build_image_with_profile(&profile, false);
 
     let uefi = root.join("target/soso-uefi.img");
-    let mut data = super::mkfs_rootfs_with_profile(true, &profile, super::RootfsImgMode::PackOnly);
+    // Los tamaños salen del árbol; la imagen se crea una vez, cuando ya se sabe
+    // el de su partición.
+    super::preparar_arbol_rootfs(&root, &profile);
 
     let align = 1024 * 1024;
-    let data_len = std::fs::metadata(&data).expect("data").len();
+    let data_len = super::rootfs_pack_mib(&root) * align;
     let esp_aligned = LIVE_ESP_BYTES;
     let rootfs_aligned = (data_len + align - 1) / align * align;
 
@@ -74,16 +100,23 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
         selection.tiny_dir.as_deref(),
     );
 
-    let mut total = live_image_bytes(&data, &models, measured_usb_bytes);
-    for _ in 0..2 {
-        write_rootfs_install_meta(&root, total);
-        data = super::mkfs_rootfs_with_profile(true, &profile, super::RootfsImgMode::PackOnly);
-        total = live_image_bytes(&data, &models, measured_usb_bytes);
-    }
-
-    let data_len = std::fs::metadata(&data).expect("data").len();
     let models_len = std::fs::metadata(&models).expect("models").len();
-    let total = live_image_bytes(&data, &models, measured_usb_bytes);
+    // Ese fichero cambia unos bytes del árbol, que puede cruzar un múltiplo.
+    let (mut data_len, mut total) = (data_len, 0);
+    for _ in 0..2 {
+        total = live_image_bytes(data_len, models_len, measured_usb_bytes);
+        write_rootfs_install_meta(&root, total);
+        data_len = super::rootfs_pack_mib(&root) * align;
+    }
+    let v12 = live_root_is_v12(&profile);
+    let data = if v12 {
+        super::mkfs_live_root_v12(&profile, live_root_partition_bytes(data_len, models_len, measured_usb_bytes))
+    } else {
+        let data = super::mkfs_rootfs_with_profile(true, &profile, super::RootfsImgMode::PackOnly);
+        data_len = std::fs::metadata(&data).expect("data").len();
+        data
+    };
+    total = total.max(live_image_bytes(data_len, models_len, measured_usb_bytes));
     let p2_size = live_root_partition_bytes(data_len, models_len, measured_usb_bytes);
     if p2_size > (data_len + align - 1) / align * align {
         println!(
@@ -192,7 +225,7 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
     );
     crate::fat32_write::drop_path_cache(&live);
 
-    write_installer_bundle(&out_dir, total);
+    write_installer_bundle(&out_dir, total, v12);
     let fat = build_install_fat(&out_dir);
     run_cmd(
         Command::new("dd")
@@ -222,8 +255,9 @@ pub fn run_with_capacity_measured(model_pick_bytes: Option<u64>, measured_usb_by
         total,
         measured_usb_bytes,
         &selection,
+        v12,
     );
-    write_installer_bundle(&out_dir, total);
+    write_installer_bundle(&out_dir, total, v12);
     println!("package-usb-live: {}", live.display());
     print_profile_summary(&profile);
     println!("\n✅ Live USB listo en {}", out_dir.display());
@@ -486,8 +520,8 @@ pub(crate) const ROOTFS_HEADROOM_MIN: u64 = 4 * 1024 * 1024 * 1024;
 /// a lo que dejan libre la ESP, SOSOINSTALL y el modelo ya elegido: primero el
 /// modelo, luego la holgura. Nunca baja del rootfs.
 ///
-/// Al montar, el kernel hace crecer sosofs hasta llenar la partición
-/// (`grow_root_if_needed`), así que la holgura también es espacio libre en el live.
+/// La holgura también es espacio libre en el live: la raíz v12 nace del tamaño
+/// de la partición, y una v11 crece al montarse (`grow_root_if_needed`).
 pub(crate) fn live_root_partition_bytes(data_len: u64, models_len: u64, usb_bytes: Option<u64>) -> u64 {
     const ALIGN: u64 = 1024 * 1024;
     let rootfs = data_len.div_ceil(ALIGN) * ALIGN;
@@ -502,9 +536,7 @@ pub(crate) fn live_root_partition_bytes(data_len: u64, models_len: u64, usb_byte
     rootfs + holgura
 }
 
-fn live_image_bytes(data: &Path, models: &Path, usb_bytes: Option<u64>) -> u64 {
-    let data_len = std::fs::metadata(data).expect("data").len();
-    let models_len = std::fs::metadata(models).expect("models").len();
+fn live_image_bytes(data_len: u64, models_len: u64, usb_bytes: Option<u64>) -> u64 {
     let align = 1024 * 1024;
     let header = LIVE_ESP_BYTES;
     let p2_size = live_root_partition_bytes(data_len, models_len, usb_bytes);
@@ -547,7 +579,14 @@ fn write_flash(
     total: u64,
     usb_bytes: Option<u64>,
     selection: &LiveModelSelection,
+    v12: bool,
 ) {
+    let formato = if v12 { "SosoFS v12" } else { "SosoFS v11" };
+    let desde_linux = if v12 {
+        "5) Desde Linux sólo se puede añadir la entrada de GRUB, después de instalar:\n\n   sudo ./install-soso.sh --grub-only /dev/nvme1n1"
+    } else {
+        "5) Instalar desde Linux (sin arrancar soso):\n\n   sudo ./install-soso.sh /dev/nvme1n1 --yes"
+    };
     let flash = out_dir.join("FLASH-LIVE.txt");
     let usb_line = usb_bytes
         .map(|b| format!("Medido al flashear: {}.\n", live_models::format_bytes(b)))
@@ -564,13 +603,16 @@ fn write_flash(
 
 Archivo: soso-live.img ({:.1} GiB)
   Partición 1 — ESP UEFI (kernel)
-  Partición 2 — rootfs sosofs (~{:.0} MiB)
+  Partición 2 — rootfs {formato} (~{:.0} MiB)
   Partición 4 — SOSOINSTALL (FAT, instalador Linux)
   Partición 3 — modelos sosomfs (~{:.1} GiB)
 {usb_line}
 1) Escribir SOLO en el pendrive (identifica con lsblk, ej. /dev/sdX):
 
    sudo dd if=soso-live.img of=/dev/sdX bs=4M status=progress conv=fsync
+   sudo sgdisk -e /dev/sdX      # imprescindible: lleva la copia de la GPT al final
+
+   Sin el segundo paso el kernel v12 no monta la raíz (V12_GPT_GEOMETRY_REJECTED).
 
    O con instalador y modelo según tamaño del stick:
 
@@ -578,7 +620,7 @@ Archivo: soso-live.img ({:.1} GiB)
 
 2) UEFI → arrancar una vez desde USB (F12 / Boot menu).
 
-3) Consola serie / GOP: live: GPT … | fs: sosofs live | ssh soso@<ip>
+3) Consola serie / GOP: live: GPT … | V12_LIVE_ROOT_MOUNTED (o «fs: sosofs live» en v11) | ssh soso@<ip>
 
    Trazas de arranque: al volver a Linux, monta la ESP del USB (partición 1):
    - BOOTMARK.TXT — la escribe el shim UEFI; si sigue vacía, el firmware nunca
@@ -598,9 +640,7 @@ Archivo: soso-live.img ({:.1} GiB)
    Reinicia con el USB puesto: el shim registra la entrada UEFI «soso».
    Después quita el USB y elige «soso» en el menú de arranque de la placa.
 
-5) Instalar desde Linux (sin arrancar soso):
-
-   sudo ./install-soso.sh /dev/nvme1n1 --yes
+{desde_linux}
 
 6) Flashear USB con instalador: cargo xtask flash-usb-live /dev/sdX --yes
    (mide el pendrive, elige el mejor modelo GGUF llama que quepa, estira p3 al
@@ -1106,15 +1146,31 @@ pub(crate) fn check_fits_partition(
         .ok_or_else(|| format!("sin partición {dst_part} en {}", dst.display()))?;
     let dst_sectors = dst_last.saturating_sub(dst_first).saturating_add(1);
     let need_sectors = data_len.div_ceil(512);
-    if need_sectors > dst_sectors {
+    // Una raíz v12 va cortada en su último bloque ocupado: lo que tiene que
+    // caber es el volumen que declara.
+    let volume = need_sectors.max(v12_volume_sectors(src).unwrap_or(0));
+    if volume > dst_sectors {
         return Err(format!(
             "{} ({} MiB) no cabe en la partición {dst_part} ({} MiB) — haz un flash completo",
             src.display(),
-            data_len / (1024 * 1024),
+            volume / 2048,
             dst_sectors / 2048
         ));
     }
     Ok((dst_first, need_sectors))
+}
+
+/// Sectores que declara el superbloque, si `img` es un volumen v12.
+fn v12_volume_sectors(img: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut block = [0u8; block_dev::BLOCK_SIZE];
+    std::fs::File::open(img).ok()?.read_exact(&mut block).ok()?;
+    if !block.starts_with(&sosofs::layout::MAGIC_V12) {
+        return None;
+    }
+    block[..8].copy_from_slice(&sosofs::layout::MAGIC);
+    let sb = sosofs::layout::Superblock::parse(&block)?;
+    sb.block_count.get().checked_mul(block_dev::BLOCK_SIZE as u64 / 512)
 }
 
 pub(crate) fn dd_to_partition(
@@ -1284,12 +1340,20 @@ pub fn ensure_live_image() {
     }
 }
 
-fn write_installer_bundle(out_dir: &Path, live_bytes: u64) {
+/// Una copia del pendrive no es una instalación: le faltan el arranque nativo,
+/// las claves propias y el sitio para los modelos.
+const SOLO_GRUB: &str = r#"
+echo "Este live se instala desde el propio soso: arranca el pendrive y usa «soso-install»." >&2
+echo "Desde Linux sólo sirve --grub-only, después de instalar." >&2
+exit 1
+"#;
+
+fn write_installer_bundle(out_dir: &Path, live_bytes: u64, v12: bool) {
     let bytes_file = out_dir.join("soso-live.bytes");
     std::fs::write(&bytes_file, live_bytes.to_string()).expect("soso-live.bytes");
 
     let script = out_dir.join("install-soso.sh");
-    std::fs::write(&script, install_soso_sh(live_bytes)).expect("install-soso.sh");
+    std::fs::write(&script, install_soso_sh(live_bytes, v12)).expect("install-soso.sh");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1297,13 +1361,18 @@ fn write_installer_bundle(out_dir: &Path, live_bytes: u64) {
     }
 
     let install_txt = out_dir.join("INSTALL.txt");
+    let paso2 = if v12 {
+        "2) Arranca el pendrive e instala con «soso-install». Copiar la imagen desde\n   Linux ya no sirve: el live arranca de una raíz SosoFS v12 propia.\n\n"
+    } else {
+        "2) Instala soso desde Linux:\n\n   sudo ./install-soso.sh /dev/nvme1n1 --yes\n\n"
+    };
     let body = format!(
         r#"soso — instalador dual-boot desde Linux (UEFI)
 
 Lo normal es NO necesitar nada de esto: arranca el USB live y usa `soso-install`
 desde el propio soso, que particiona el disco destino y registra la entrada de
-arranque UEFI sin tocar el disco de Linux. Este directorio es el camino
-alternativo, para instalar desde Linux o para forzar una entrada de GRUB.
+arranque UEFI sin tocar el disco de Linux. Este directorio sirve para forzar una
+entrada de GRUB.
 
 Archivos en este directorio:
   soso-live.img     — imagen GPT (ESP + sosofs + sosomfs)
@@ -1314,20 +1383,12 @@ Archivos en este directorio:
 
    lsblk
 
-2) Instala soso desde Linux:
-
-   sudo ./install-soso.sh /dev/nvme1n1 --yes
-
-   Solo GRUB (si ya instalaste desde soso live y prefieres GRUB a la entrada
+{paso2}   Solo GRUB (si ya instalaste desde soso live y prefieres GRUB a la entrada
    UEFI que registra el instalador nativo):
 
    sudo ./install-soso.sh --grub-only /dev/nvme1n1
 
 3) Reinicia → menú GRUB → "soso".
-
-Alternativa con cargo (misma máquina de desarrollo):
-
-   cargo xtask install-disk /dev/nvme1n1 --yes
 
 Desinstalar entrada GRUB:
 
@@ -1366,7 +1427,28 @@ fn build_install_fat(out_dir: &Path) -> PathBuf {
 }
 
 fn fill_install_fat(fat: &Path, out_dir: &Path) -> bool {
-    fill_fat_losetup(fat, out_dir) || fill_fat_udisks(fat, out_dir)
+    // The image itself is a regular FAT file. mtools can populate it directly,
+    // so building the live USB must not depend on loop devices, mount or D-Bus.
+    // Keep the mounted paths as fallbacks for hosts that lack mtools.
+    fill_fat_mtools(fat, out_dir)
+        || fill_fat_losetup(fat, out_dir)
+        || fill_fat_udisks(fat, out_dir)
+}
+
+fn fill_fat_mtools(fat: &Path, out_dir: &Path) -> bool {
+    let names = ["install-soso.sh", "soso-live.bytes", "INSTALL.txt"];
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| out_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if files.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("mcopy");
+    cmd.args(["-o", "-i"]).arg(fat);
+    cmd.args(&files).arg("::");
+    cmd.status().map(|status| status.success()).unwrap_or(false)
 }
 
 fn fill_fat_losetup(fat: &Path, out_dir: &Path) -> bool {
@@ -1486,7 +1568,8 @@ fn copy_installer_files(src_dir: &Path, dst: &Path) {
     }
 }
 
-fn install_soso_sh(live_bytes: u64) -> String {
+fn install_soso_sh(live_bytes: u64, v12: bool) -> String {
+    let solo_grub = if v12 { SOLO_GRUB } else { "" };
     format!(
         r#"#!/bin/bash
 # Instala soso en un disco vacío y añade entrada GRUB (dual-boot UEFI).
@@ -1532,7 +1615,7 @@ GRUB
   echo "GRUB: entrada soso (ESP UUID $uuid en $esp)"
   exit 0
 fi
-
+{solo_grub}
 for arg in "$@"; do
   case "$arg" in
     --yes|-y) YES=1 ;;

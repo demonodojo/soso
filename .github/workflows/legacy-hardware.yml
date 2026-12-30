@@ -16,6 +16,12 @@ on:
 permissions:
   contents: read
 
+# Otro commit en el mismo PR deja sin sentido lo que corría con el anterior.
+# Lo demás (main, a mano, programado) nunca se cancela entre sí.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   legacy-host:
     runs-on: ubuntu-latest
@@ -142,6 +148,60 @@ jobs:
             target/legacy-ci-hybrid/*/qemu.stdout
             target/legacy-ci-hybrid/*/qemu.stderr
             target/legacy-ci-hybrid/*/command.txt
+          if-no-files-found: warn
+
+  legacy-ehci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc
+      - name: Isolated EHCI mass storage probe
+        run: cargo xtask test-legacy-ehci target/legacy-ci-ehci
+      - name: Integrated EHCI storage probe through usb_storage
+        run: cargo xtask test-legacy-ehci-storage target/legacy-ci-ehci-storage
+      - name: Rootfs live mounted over EHCI to shell
+        run: cargo xtask test-legacy-ehci-boot target/legacy-ci-ehci-boot
+      - name: EHCI backend rejected without disk
+        run: cargo xtask test-legacy-ehci-boot-rejected target/legacy-ci-ehci-boot-rejected
+      - name: EHCI fallback to second controller
+        run: cargo xtask test-legacy-ehci-boot-2ctrl target/legacy-ci-ehci-boot-2ctrl
+      - name: Preserve probe logs (no disk images)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-ehci-probe-logs
+          path: |
+            target/legacy-ci-ehci/build.stdout
+            target/legacy-ci-ehci/build.stderr
+            target/legacy-ci-ehci/build.command
+            target/legacy-ci-ehci/serial.log
+            target/legacy-ci-ehci/qemu.stdout
+            target/legacy-ci-ehci/qemu.stderr
+            target/legacy-ci-ehci/command.txt
+            target/legacy-ci-ehci-storage/build.stdout
+            target/legacy-ci-ehci-storage/build.stderr
+            target/legacy-ci-ehci-storage/build.command
+            target/legacy-ci-ehci-storage/serial.log
+            target/legacy-ci-ehci-storage/qemu.stdout
+            target/legacy-ci-ehci-storage/qemu.stderr
+            target/legacy-ci-ehci-storage/command.txt
+            target/legacy-ci-ehci-boot/mkfs.stdout
+            target/legacy-ci-ehci-boot/mkfs.stderr
+            target/legacy-ci-ehci-boot/mkfs.command
+            target/legacy-ci-ehci-boot/kernel.stdout
+            target/legacy-ci-ehci-boot/kernel.stderr
+            target/legacy-ci-ehci-boot/kernel.command
+            target/legacy-ci-ehci-boot/user/build.stdout
+            target/legacy-ci-ehci-boot/user/build.stderr
+            target/legacy-ci-ehci-boot/user/manifest.txt
+            target/legacy-ci-ehci-boot/serial.log
+            target/legacy-ci-ehci-boot/qemu.stdout
+            target/legacy-ci-ehci-boot/qemu.stderr
+            target/legacy-ci-ehci-boot/command.txt
           if-no-files-found: warn
 
   legacy-sal-sdk:

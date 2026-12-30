@@ -164,6 +164,14 @@ fn main(args: &[alloc::string::String]) -> u8 {
         };
         return ejecutar_texto(texto.as_bytes());
     }
+    // La orden `wifi`, relanzada con permiso (ver `wifi_con_permiso`).
+    if args.first().map(|a| a.as_str()) == Some("--wifi") {
+        match args.get(1).map(|a| a.as_str()) {
+            Some("inicio") => wifi_setup_si_hace_falta(),
+            resto => ejecutar_wifi(resto.unwrap_or("")),
+        }
+        return 0;
+    }
     println!("sosh — escribe 'help' para la ayuda");
     let t0 = sys::uptime_ms();
     prefault_imagen();
@@ -1647,12 +1655,28 @@ fn ipv4_configurada() -> bool {
     sys::netinfo(&mut ni) >= 0 && ni.flags & abi::NET_FLAG_CONFIGURED != 0
 }
 
+/// En SosoFS v12 la sesión no puede tocar el WiFi: lo hace otra `sosh`, que el
+/// kernel admite sólo para esto. `true` si era el caso y ya está hecho.
+fn wifi_con_permiso(args: &str) -> bool {
+    let mut st = abi::WifiStatus::default();
+    if sys::wifi_status(&mut st) != -abi::EPERM {
+        return false;
+    }
+    if let Err(e) = libsoso::permisos::relanzar("/bin/sosh", &["sosh", "--wifi", args], abi::CAP_WIFI) {
+        println!("sosh: wifi: {}", errno_str(e));
+    }
+    true
+}
+
 fn wifi_setup_si_hace_falta() {
     let mut st = abi::WifiStatus::default();
+    if ipv4_configurada() || wifi_con_permiso("inicio") {
+        return;
+    }
     if sys::wifi_status(&mut st) < 0 || !wifi_adaptador_listo(&st) {
         return;
     }
-    if st.flags & abi::WIFI_FLAG_AUTHORIZED != 0 || ipv4_configurada() {
+    if st.flags & abi::WIFI_FLAG_AUTHORIZED != 0 {
         return;
     }
     wifi_setup_interactivo(false);
@@ -1769,6 +1793,9 @@ fn ejecutar_wifi(args: &str) {
     let args = args.trim();
     if args.is_empty() {
         wifi_uso();
+        return;
+    }
+    if wifi_con_permiso(args) {
         return;
     }
     if args == "setup" {

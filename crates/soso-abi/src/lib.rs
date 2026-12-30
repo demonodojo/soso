@@ -443,6 +443,20 @@ pub const SYS_CAP_REQUEST: u64 = 141;
 /// lo tiene abierto o mapeado, o si hay una importación en curso. Sólo en
 /// raíces v12 (`ENOSYS` en las demás).
 pub const SYS_SOM_REMOVE: u64 = 142;
+/// Lo escrito con `SYS_DISK_WRITE` en un disco tiene que sobrevivir a un corte
+/// de luz: `(id) → 0`.
+pub const SYS_DISK_FLUSH: u64 = 143;
+/// Da de baja la raíz v12 de un NVMe para poder reinstalar encima:
+/// `(id, *guid_del_disco[16], nota, len) → 0`. Sus dos superbloques pasan a
+/// «instalación sin terminar», con la nota del instalador (hasta
+/// `DISK_RETIRE_NOTE_MAX`) dentro, y el disco deja de estar protegido. Sólo desde un live
+/// arrancado por USB (`EPERM`), nunca en el disco de arranque (`EBUSY`), y sólo
+/// si el GUID es el del disco que hay ahora (`ESTALE`). `EINVAL` si no tiene
+/// una raíz v12 o a medio convertir.
+pub const SYS_DISK_RETIRE: u64 = 144;
+/// La nota va en el segundo bloque, tras su primer sector.
+pub const DISK_RETIRE_NOTE_AT: usize = 4096 + 512;
+pub const DISK_RETIRE_NOTE_MAX: usize = 4096 - 512;
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura
@@ -519,6 +533,12 @@ pub const CONVERSION_STARTED: &[u8] = b"en-curso\n";
 /// A completed rollback identifies the phase that failed to finish.
 pub const CONVERSION_UNDONE_INTERRUPTED: &[u8] = b"revertida: preparacion interrumpida\n";
 pub const CONVERSION_UNDONE_TRIAL: &[u8] = b"revertida: arranque de prueba sin acreditar\n";
+pub const CONVERSION_UNDONE_INCOHERENT: &[u8] = b"revertida: registro de arranque incoherente\n";
+pub const CONVERSION_UNDONE_INCOHERENT_PREFIX: &str = "revertida: registro de arranque incoherente: ";
+pub const CONVERSION_UNDONE_NOT_MOUNTED: &[u8] = b"revertida: raiz v12 no montada\n";
+pub const CONVERSION_UNDONE_CONFIRMATION: &[u8] = b"revertida: fallo al confirmar v12\n";
+pub const CONVERSION_RESULT_PATH: &str = "/var/lib/soso-conversion-result";
+pub const CONVERSION_RESULT_INCOHERENT_PREFIX: &str = "rejected:transaction-incoherent:";
 pub const CONVERSION_REFUSED: &str = "rechazada: ";
 pub const UPD_POLICY_SIZE: usize = 512;
 pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
@@ -1290,6 +1310,8 @@ pub struct DiskInfo {
 // ---- errnos (el kernel devuelve -errno) ----
 
 pub const EPERM: i64 = 1;
+/// Lo que se nombró ya no es lo que hay.
+pub const ESTALE: i64 = 116;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;

@@ -19,6 +19,12 @@ default = ["drv-all"]
 legacy-fpu-probe = ["drv-virtio-blk"]
 # Standalone physical inventory, never starts storage or userspace.
 legacy-hardware-probe = ["drv-virtio-blk"]
+# Isolated EHCI mass storage probe; no IRQ, no HID, never mounts disks.
+legacy-ehci-probe = ["drv-virtio-blk", "drv-usb"]
+# Integrated EHCI backend probe through usb_storage; no IRQ, never mounts.
+legacy-ehci-storage-probe = ["drv-virtio-blk", "drv-usb"]
+# QEMU-only legacy fixture: rootfs live mounted from EHCI mass storage.
+legacy-ehci-qemu-boot = ["legacy-jitter-qemu-boot", "drv-live-disk"]
 # Standalone hardware diagnostic; never seeds the kernel RNG or mounts disks.
 legacy-jitter-probe = ["drv-virtio-blk"]
 # Jitter-seeded legacy fixture, restricted to QEMU and a disposable rootfs.
@@ -26,6 +32,10 @@ legacy-jitter-qemu-boot = ["drv-virtio-blk"]
 # Fault injection for the disposable QEMU fixture only.
 legacy-jitter-qemu-fail = ["legacy-jitter-qemu-boot"]
 legacy-jitter-qemu-fail-reseed = ["legacy-jitter-qemu-boot"]
+# Small request window to exercise the lifecycle executor in QEMU.
+legacy-jitter-qemu-lifecycle = ["legacy-jitter-qemu-boot"]
+# Fault injection for the periodic reseed only.
+legacy-jitter-qemu-periodic-fail = ["legacy-jitter-qemu-lifecycle"]
 # Trusted virtual RNG only; never included in a production image.
 legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.
@@ -75,6 +85,10 @@ v12-test-model-pressure = ["v12-test-model-reclaim"]
 v12-test-desktop = ["v12-installed-root"]
 # Extended bounded WM test: real PTY terminals and native client.
 v12-test-desktop-apps = ["v12-test-desktop"]
+# Rescue-only: allow the SSH server to load the installed v12 credentials even
+# when the kernel/rootfs pair is incoherent (root stays quarantined/read-only).
+# Never include in a release.
+v12-ssh-rescue = []
 lxdde = []
 # Port nouveau enlazado (símbolos `lx_nouveau_*`). Sin esta feature la capa
 # lxdde usa un doble sin GPU: hace falta para perfiles como el de la Steam

@@ -16,6 +16,8 @@ enum SecondaryDisk {
     Root(crate::fs::RootDev),
     #[cfg(feature = "v12-installed-root")]
     Installed(crate::drivers::live_disk::InstalledV12RootDev),
+    #[cfg(feature = "v12-installed-root")]
+    Live(crate::drivers::live_disk::LiveV12RootDev),
 }
 #[cfg(feature = "drv-virtio-blk")]
 impl BlockDevice for SecondaryDisk {
@@ -23,12 +25,34 @@ impl BlockDevice for SecondaryDisk {
         Self::Secondary(d) => d.block_count(), Self::Root(d) => d.block_count(),
         #[cfg(feature = "v12-installed-root")]
         Self::Installed(d) => d.block_count(),
+        #[cfg(feature = "v12-installed-root")]
+        Self::Live(d) => d.block_count(),
     } }
     fn read_block(&mut self, b: u64, out: &mut Block) -> Result<(), BlockError> {
         match self {
             Self::Secondary(d) => d.read_block(b, out), Self::Root(d) => d.read_block(b, out),
             #[cfg(feature = "v12-installed-root")]
             Self::Installed(d) => d.read_block(b, out),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Live(d) => d.read_block(b, out),
+        }
+    }
+    fn max_blocks_per_request(&self) -> usize {
+        match self {
+            Self::Secondary(d) => d.max_blocks_per_request(), Self::Root(d) => d.max_blocks_per_request(),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Installed(d) => d.max_blocks_per_request(),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Live(d) => d.max_blocks_per_request(),
+        }
+    }
+    fn read_blocks(&mut self, start: u64, out: &mut [u8]) -> Result<(), BlockError> {
+        match self {
+            Self::Secondary(d) => d.read_blocks(start, out), Self::Root(d) => d.read_blocks(start, out),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Installed(d) => d.read_blocks(start, out),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Live(d) => d.read_blocks(start, out),
         }
     }
     fn write_block(&mut self, b: u64, data: &Block) -> Result<(), BlockError> {
@@ -42,6 +66,8 @@ impl BlockDevice for SecondaryDisk {
             Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.write_block(b, data),
             #[cfg(feature = "v12-installed-root")]
             Self::Installed(disk) if root_candidate() => disk.write_block(b, data),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Live(disk) if root_candidate() => disk.write_block(b, data),
             _ => return Err(BlockError::Io),
         };
         if result.is_err() { poison(); }
@@ -58,6 +84,8 @@ impl BlockDevice for SecondaryDisk {
             Self::Root(disk @ crate::fs::RootDev::Virtio(_)) if primary_writable() => disk.flush(),
             #[cfg(feature = "v12-installed-root")]
             Self::Installed(disk) if root_candidate() => disk.flush(),
+            #[cfg(feature = "v12-installed-root")]
+            Self::Live(disk) if root_candidate() => disk.flush(),
             _ => return Err(BlockError::Io),
         };
         if result.is_err() { poison(); }
@@ -104,6 +132,12 @@ static INSTALLED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::Atomic
 /// Actual mount provenance, not inferred from feature flags or ESP presence.
 pub(crate) fn installed_root() -> bool {
     INSTALLED_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
+static LIVE_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+/// The mounted v12 root is the one of a live medium. Installing is its job:
+/// it may reach the other disks, and there is no update to admit.
+pub(crate) fn live_root() -> bool {
+    LIVE_ROOT.load(core::sync::atomic::Ordering::Acquire)
 }
 /// Total and free blocks of the mounted v12 root.
 pub(crate) fn root_space() -> Option<(u64, u64)> {
@@ -236,28 +270,37 @@ pub(crate) fn mount_root_test(root: crate::fs::RootDev) -> bool {
     true
 }
 
-/// A separately opted-in installed root; no legacy FS handle is created.
-/// The partition capability was validated against both GPT copies and
-/// the installed identity, and cannot escape its pinned extent.
+/// The root of an installed system or of a live medium; no legacy FS handle
+/// is created. The partition capability was validated against both GPT copies and
+/// the identity in the ESP, and cannot escape its pinned extent.
 #[cfg(feature = "v12-installed-root")]
-pub(crate) fn mount_installed_root(root: &crate::drivers::live_disk::LiveRootDev) -> bool {
+pub(crate) fn mount_gpt_root(root: &crate::drivers::live_disk::LiveRootDev) -> bool {
     if cfg!(feature = "v12-test-root") || cfg!(feature = "v12-test-write")
         || VOLUME.get().is_some() { return false; }
     use sosofs::layout::FormatMarker;
-    let part = match crate::drivers::live_disk::installed_v12_root(root) {
-        Ok(part) => part,
+    let live = crate::drivers::live_disk::live_medium();
+    let part = if live { crate::drivers::live_disk::live_v12_root(root).map(SecondaryDisk::Live) }
+        else { crate::drivers::live_disk::installed_v12_root(root).map(SecondaryDisk::Installed) };
+    let mut disk = match part {
+        Ok(disk) => disk,
         Err(e) => { crate::println!("V12_INSTALLED_ADMISSION_REJECTED: {e}"); return false; }
     };
-    let mut disk = SecondaryDisk::Installed(part);
     if sosofs::migration::probe(&mut disk) != Ok([FormatMarker::Permissions12; 2]) {
         return false;
     }
-    let Ok(fs) = sosofs::migration::RestrictedV12::open_full(sosofs::CachedBlockDevice::with_capacity(disk, 64)) else { return false; };
+    // A stick answers in milliseconds where an NVMe does in microseconds.
+    let cache = if live { 1024 } else { 64 };
+    let Ok(fs) = sosofs::migration::RestrictedV12::open_full(sosofs::CachedBlockDevice::with_capacity(disk, cache)) else { return false; };
     VOLUME.call_once(|| spin::Mutex::new(fs));
     ROOT_TEST.store(true, core::sync::atomic::Ordering::Release);
     RESERVED.store(true, core::sync::atomic::Ordering::Release);
-    INSTALLED_ROOT.store(true,core::sync::atomic::Ordering::Release);
-    crate::println!("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme");
+    if live {
+        LIVE_ROOT.store(true, core::sync::atomic::Ordering::Release);
+        crate::println!("V12_LIVE_ROOT_MOUNTED");
+    } else {
+        INSTALLED_ROOT.store(true,core::sync::atomic::Ordering::Release);
+        crate::println!("V12_ROOT_CANDIDATE_WRITE backend=gpt-nvme");
+    }
     true
 }
 
@@ -272,6 +315,16 @@ pub(crate) fn conversion_pending() -> Option<bool> {
 pub(crate) fn confirm_conversion() -> Result<bool, sosofs::FsError> {
     if !installed_root() || failed() || ota_quarantined() { return Err(sosofs::FsError::Io); }
     VOLUME.get().ok_or(sosofs::FsError::Io)?.lock().confirm_conversion()
+}
+
+#[cfg(feature = "v12-installed-root")]
+pub(crate) fn write_conversion_result(text: &str) -> Result<(), sosofs::FsError> {
+    if !installed_root() || failed() || ota_quarantined() { return Err(sosofs::FsError::Io); }
+    let mut volume = VOLUME.get().ok_or(sosofs::FsError::Io)?.lock();
+    let id = sosofs::permissions::Identity { uid: 0, gid: 0, groups: &[] };
+    volume.authorized(id, 0o077)
+        .replace_or_create_regular(soso_abi::CONVERSION_RESULT_PATH, text.as_bytes(), crate::time::wall_secs(), 0o600)
+        .map_err(|_| sosofs::FsError::Io)
 }
 
 #[cfg(feature="lxdde")]
