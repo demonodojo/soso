@@ -1364,6 +1364,62 @@ pub(crate) fn initialize_provisioned_primary_map(
     result
 }
 
+/// Explicit, custody-backed direct catalog provisioning. The independently
+/// authorized persisted ciphertext plan is not recovered from the payload
+/// namespace. No mutable catalog handle is returned. Both NVMe namespace
+/// leases and the TPM transport remain exclusive through the final policy
+/// check, including the read-only reservation inspection phase.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_direct_primary_catalog(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    plan:&mut soso_secrets::encrypted_storage::CatalogGenesisPlan,
+    permissions:sosofs::layout::InodePermissions,
+    step:soso_secrets::encrypted_storage::pooled::primary_mount::DirectCatalogStep)
+    ->Result<soso_secrets::encrypted_storage::pooled::primary_mount::DirectCatalogResult,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::{CatalogGenesisPlan,pooled::primary_mount::{Profile,
+            DirectCatalogStep,DirectCatalogResult,provision::{AuthorizedConsumer,media::with_media}}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity || !profile.config.is_direct(){
+        return Err(Error::Authentication);
+    }
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    struct Init<'a>{
+        lease:&'a PoolNamespaceLease,per_page:u64,plan:&'a mut CatalogGenesisPlan,
+        permissions:sosofs::layout::InodePermissions,step:DirectCatalogStep,started:bool,
+    }
+    impl AuthorizedConsumer<T> for Init<'_>{
+        type Output=DirectCatalogResult;
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
+            if self.started{return Err(Error::Authentication);}
+            self.started=true;
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page};
+            profile.direct_catalog(&mut payload,profile.device,authorized,clients,key,
+                self.plan,self.permissions,self.step)
+        }
+    }
+    let mut init=Init{lease:&payload,per_page,plan,permissions,step,started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
+    if result.is_err() && init.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
 /// The only kernel-facing offline mount entry. Requires two distinct
 /// NVMe namespace leases, independently pinned placement, hybrid policy
 /// and exact custody envelopes. No default boot caller, no discovery of
