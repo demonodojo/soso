@@ -265,7 +265,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
         let result=(||{
             self.context.check_pool(pool)?;
             let bytes=self.context.encode(&History{revision:1,entries:Vec::new()})?;
-            self.records.initialize(pool,initial,authorized,&bytes,&[])?;
+            self.records.resume_initialize(pool,initial,authorized,&bytes,&[])?;
             Ok(())
         })();if result.is_err(){self.fenced=true;}result
     }

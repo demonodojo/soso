@@ -165,6 +165,26 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         if result.is_err(){self.fenced=true;}
         result
     }
+    /// Explicit idempotent genesis. An independently pinned unused NV
+    /// value permits staging; a selected record permits only verification
+    /// of the exact authorized genesis. Never reclaim a selected record
+    /// or regenerate history after a lost response.
+    pub(crate) fn resume_initialize(&mut self,pool:&mut impl RegistryPool,
+        initial:[u8;32],authorized:[u8;32],bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.genesis_digest(bytes,auth)!=authorized{return Err(Error::Authentication);}
+            if self.journal.current_or_unused(initial)?.is_none(){
+                return self.initialize(pool,initial,authorized,bytes,auth);
+            }
+            let (selected,actual)=self.recover_inner(pool)?;
+            if selected.revision!=1 || actual!=bytes || selected.authorization!=auth{
+                return Err(Error::Authentication);
+            }
+            Ok(selected)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Candidate must already be semantically validated by the typed
     /// capacity/quota wrapper, including verification of the old value.
     /// No cleanup after a failed/ambiguous publication. Old and new
