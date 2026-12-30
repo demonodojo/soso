@@ -1420,6 +1420,86 @@ pub(crate) fn provision_direct_primary_catalog(
     result
 }
 
+/// Explicit post-location provisioning phases under recovered custody.
+/// Migration plans and their independent authorizations are supplied
+/// by the trusted maintenance caller; retention is never inferred from
+/// the presence of a copied volume. No generic device consumer escapes.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) enum DirectPrimaryPhase{
+    Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigrationStep),
+    Retention{
+        migration:soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration,
+        authorized_migration:[u8;32],authorized_anchor:[u8;32],copy_memory_bytes:usize,
+    },
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) enum DirectPrimaryPhaseResult{
+    Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration),
+    Retention(soso_secrets::encrypted_storage::pooled::relocation::retention::RetainedRoot),
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_direct_primary_phase(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    phase:DirectPrimaryPhase)->Result<DirectPrimaryPhaseResult,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::pooled::primary_mount::{Profile,DirectMigrationStep,
+            provision::{AuthorizedConsumer,media::with_media}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity || !profile.config.is_direct(){
+        return Err(Error::Authentication);
+    }
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    match &phase{
+        DirectPrimaryPhase::Migration(DirectMigrationStep::Resume{plan,authorized})=>{
+            if plan.commitment(profile)?!=*authorized{return Err(Error::Authentication);}
+        },
+        DirectPrimaryPhase::Retention{migration,authorized_migration,authorized_anchor,..}=>{
+            if migration.commitment(profile)?!=*authorized_migration ||
+                migration.anchor.commitment()?!=*authorized_anchor{return Err(Error::Authentication);}
+        },
+        DirectPrimaryPhase::Migration(DirectMigrationStep::Preview{..})=>{},
+    }
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    struct Init<'a>{
+        lease:&'a PoolNamespaceLease,per_page:u64,phase:Option<DirectPrimaryPhase>,started:bool,
+    }
+    impl AuthorizedConsumer<T> for Init<'_>{
+        type Output=DirectPrimaryPhaseResult;
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
+            let phase=self.phase.take().ok_or(Error::Authentication)?;
+            self.started=true;
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page};
+            match phase{
+                DirectPrimaryPhase::Migration(step)=>Ok(DirectPrimaryPhaseResult::Migration(
+                    profile.direct_primary_migration(&mut payload,profile.device,authorized,clients,key,step)?)),
+                DirectPrimaryPhase::Retention{migration,authorized_migration,authorized_anchor,copy_memory_bytes}=>
+                    Ok(DirectPrimaryPhaseResult::Retention(profile.direct_initial_retention(
+                        &mut payload,profile.device,authorized,clients,key,migration,authorized_migration,
+                        authorized_anchor,copy_memory_bytes)?)),
+            }
+        }
+    }
+    let mut init=Init{lease:&payload,per_page,phase:Some(phase),started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
+    if result.is_err() && init.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
 /// The only kernel-facing offline mount entry. Requires two distinct
 /// NVMe namespace leases, independently pinned placement, hybrid policy
 /// and exact custody envelopes. No default boot caller, no discovery of
