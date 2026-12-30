@@ -376,7 +376,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         layout:Layout::Pairs,physical_blocks:64};
     let profile=Profile{device:bytes32(&dir,"pool-device"),
         geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
-        config:Config{source:[4;32],pool:[5;32],request,guarantee:64,floor:0},
+        config:Config{source:[0;32],pool:[5;32],request,guarantee:64,floor:0},
         transaction:[6;32],authorities:core::array::from_fn(|i|AuthorityPlacement{
             definition:definition(0x01501260+i as u32,DOMAINS[i],identity),
             slot_start:2*i as u64,initial:initial(&dir,&std::format!("init-m{i}"))})};
@@ -502,21 +502,20 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
                     key:&DataKey,slots:u64)->Result<RootPin,Error>{
                     let identity=Identity{uid:0,gid:0,groups:&[]};
+                    if self.create{
+                        let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
+                        s.create_catalog_file(root,key,1,"persistent",permissions,1,b"before restart",slots,0)?;
+                        s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                    }
                     {
                         let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)
                             .map_err(|_|Error::Authentication)?;
                         let mut out=[0;14];
                         assert_eq!(view.read("/persistent",0,&mut out).map_err(|_|Error::Authentication)?,14);
                         assert_eq!(&out,b"before restart");
-                        if !self.create{
-                            let mut out=[0;11];
-                            assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
-                            assert_eq!(&out,b"durable COW");
-                        }
-                    }
-                    if self.create{
-                        let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
-                        s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                        let mut out=[0;11];
+                        assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
+                        assert_eq!(&out,b"durable COW");
                     }
                     root.current()
                 }
@@ -528,9 +527,72 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 for (i,c) in clients.iter_mut().enumerate(){
                     assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
                 }
-                // Independent custody is already selected. Scratch payload
-                // genesis is test-only and uses only recovered credentials.
-                seed_primary_catalog(p,&mut disk,clients,key);
+                // Exercise the new direct route using only the recovered
+                // credentials. The separate private runner directory is a
+                // disposable test authorization oracle, not production
+                // trust derived from either image.
+                use crate::encrypted_storage::{CatalogGenesisPlan,
+                    pooled::{primary_mount::{DirectCatalogStep,DirectCatalogResult,
+                        DirectMigration,DirectMigrationStep},relocation::Relocation}};
+                type Location<'a>=Relocation<'a,Client<Channel<'a,Socket>>,DiskSlots>;
+                let persist=|name:&str,bytes:&[u8]|->Result<(),Error>{
+                    let mut f=OpenOptions::new().create_new(true).write(true)
+                        .open(self.dir.join(name)).map_err(|_|Error::Authentication)?;
+                    f.write_all(bytes).map_err(|_|Error::Authentication)?;
+                    f.sync_all().map_err(|_|Error::Authentication)?;
+                    File::open(self.dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
+                    Ok(())
+                };
+                let (_,map_pin)=p.preview_empty_map()?;
+                persist("direct-map-pin",&map_pin)?;
+                p.initialize_empty_map(&mut disk,p.device,pin,map_pin,clients)?;
+                let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+                let request=p.config.request;
+                let slots=encrypted_storage::Geometry::with_layout(request.physical_blocks,request.layout)?.slots();
+                let mut plan=CatalogGenesisPlan::prepare(key,request,slots,permissions)?;
+                let plan_pin=plan.commitment()?;
+                persist("direct-catalog-plan",&plan.encode()?)?;
+                persist("direct-catalog-pin",&plan_pin)?;
+                let reserved=Location::prepare_direct_reservation(p.config,&plan)?;
+                persist("direct-reservation-pin",&reserved)?;
+                let DirectCatalogResult::Reserved(allocation)=p.direct_catalog(&mut disk,p.device,pin,
+                    clients,key,&mut plan,permissions,DirectCatalogStep::Reserve{authorized:reserved})?
+                    else{return Err(Error::Authentication);};
+                // Reopen the persisted candidate and inspect the same
+                // reservation rather than allocating a second volume.
+                let mut plan=CatalogGenesisPlan::decode(&fs::read(self.dir.join("direct-catalog-plan"))
+                    .map_err(|_|Error::Authentication)?,bytes32(self.dir,"direct-catalog-pin"))?;
+                if p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,permissions,
+                    DirectCatalogStep::Inspect{authorized:reserved})?!=DirectCatalogResult::Reserved(allocation){
+                    return Err(Error::Authentication);
+                }
+                let location_pin=Location::prepare_direct(p.config,allocation,&mut plan,key,permissions)?;
+                persist("direct-location-pin",&location_pin)?;
+                let step=DirectCatalogStep::Resume{allocation,authorized:location_pin};
+                let DirectCatalogResult::Selected(root)=p.direct_catalog(&mut disk,p.device,pin,
+                    clients,key,&mut plan,permissions,step)? else{return Err(Error::Authentication);};
+                if p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,permissions,step)?
+                    !=DirectCatalogResult::Selected(root){return Err(Error::Authentication);}
+                let migration=p.direct_primary_migration(&mut disk,p.device,pin,clients,key,
+                    DirectMigrationStep::Preview{root})?;
+                let migration_pin=migration.commitment(p)?;
+                persist("direct-migration-plan",&migration.encode(p)?)?;
+                persist("direct-migration-pin",&migration_pin)?;
+                let migration=DirectMigration::decode(p,&fs::read(self.dir.join("direct-migration-plan"))
+                    .map_err(|_|Error::Authentication)?,bytes32(self.dir,"direct-migration-pin"))?;
+                let step=DirectMigrationStep::Resume{plan:migration,authorized:migration_pin};
+                if p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=migration ||
+                    p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=migration{
+                    return Err(Error::Authentication);
+                }
+                let anchor_pin=migration.anchor.commitment()?;
+                persist("direct-retention-pin",&anchor_pin)?;
+                let retained=p.direct_initial_retention(&mut disk,p.device,pin,clients,key,
+                    migration,migration_pin,anchor_pin,8*BLOCK_SIZE)?;
+                if p.direct_initial_retention(&mut disk,p.device,pin,clients,key,
+                    migration,migration_pin,anchor_pin,8*BLOCK_SIZE)?!=retained{
+                    return Err(Error::Authentication);
+                }
                 disk.flush().unwrap();
                 fs::copy(&path,self.dir.join("media-primary-before-write.img")).unwrap();
             }
