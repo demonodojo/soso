@@ -1,7 +1,7 @@
 //! Experimental installed-primary mount boundary. Provisioned physical
 //! identity, geometry, seven independent TPM definitions and unused
 //! digests are authenticated by the caller before opening any region.
-//! No GPT discovery, provisioning, legacy fallback or EFI permission.
+//! No GPT discovery, implicit provisioning, legacy fallback or EFI permission.
 //! This is an offline/maintenance integration entry, not yet a kernel
 //! VFS dispatcher. All handles are scoped to one exclusive device lease.
 use super::*;
@@ -89,6 +89,73 @@ impl Profile{
         }
         for (p,nv) in self.authorities.iter().zip(clients){
             if nv.domain()!=p.definition.domain || nv.binding()!=p.definition.binding()?{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare a deterministic initial empty SOSPDY04 map and a separate
+    /// genesis commitment bound to the entire authorized Profile.
+    /// This is a candidate for independent authorization, not authority
+    /// derived from the target disk. No disk or TPM access occurs.
+    pub fn preview_empty_map(&self)->Result<(soso_storage_pool::commit::authenticated::dynamic::LocationPin,[u8;32]),Error>{
+        use soso_storage_pool::{Allocator,commit::{CommitError,
+            authenticated::dynamic::{self,LocationAuthority,LocationPin}}};
+        struct HashOnly;
+        impl LocationAuthority for HashOnly{
+            fn current(&mut self)->Result<LocationPin,CommitError>{Err(CommitError::Conflict)}
+            fn compare_exchange(&mut self,_:LocationPin,_:LocationPin)->Result<(),CommitError>{
+                Err(CommitError::Conflict)
+            }
+            fn sha256(&self,bytes:&[u8])->[u8;32]{crate::digest(bytes)}
+        }
+        let profile=self.commitment()?;
+        let allocator=Allocator::new(self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::InvalidContext)?;
+        let pin=dynamic::initial_pin(&HashOnly,self.device,self.config.pool,&allocator)
+            .map_err(|_|Error::InvalidContext)?;
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"soso installed empty pool genesis v1\\0");
+        h.update(profile);h.update(pin.encode().map_err(|_|Error::InvalidContext)?);
+        Ok((pin,h.finalize().into()))
+    }
+
+    /// Explicit first payload provisioning step. All six non-map
+    /// selectors must still be unused; the map must be unused or
+    /// select the exact generation-one authorized empty map. A selected
+    /// map is only verified, never repaired or rewritten. This does
+    /// not initialize a catalog, publish Primary migration, or mount.
+    /// The caller holds exclusive physical and TPM leases throughout.
+    pub fn initialize_empty_map<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],authorized_genesis:[u8;32],
+        clients:&mut [N;7])->Result<(),Error>{
+        self.check(observed_device,authorized,clients)?;
+        let (pin,expected)=self.preview_empty_map()?;
+        if authorized_genesis!=expected{return Err(Error::Authentication);}
+        let (map_nv,others)=clients.split_first_mut().ok_or(Error::InvalidContext)?;
+        for (nv,p) in others.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (mut region,mut map_region,_regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let mut slots=BlockSlots::new(&mut map_region)?;
+        let p=&self.authorities[0];
+        let journal=nv_checkpoint::Journal::new(map_nv,&mut slots,DOMAINS[0],p.definition.binding()?)?;
+        let mut map=crate::nv_dynamic::Authority::new(journal,self.device,self.config.pool,
+            self.geometry.data_start(),self.geometry.data_blocks()).map_err(|_|Error::Authentication)?;
+        let allocator=soso_storage_pool::Allocator::new(self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::InvalidContext)?;
+        map.resume_initial_on_device(&mut region,p.initial,
+            crate::digest(&pin.encode().map_err(|_|Error::Authentication)?),pin,&allocator)
+            .map_err(|_|Error::Authentication)?;
+        for (nv,p) in others.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
                 return Err(Error::Authentication);
             }
         }
@@ -189,6 +256,58 @@ mod tests{
                     attributes:nv::AUTHREAD|nv::WRITTEN|(1<<2)|0x40,policy:Vec::new()},
                     slot_start:2*i as u64,initial:[i as u8+10;32]}
             })}
+    }
+    struct GenesisNv{domain:Domain,binding:[u8;32],value:[u8;32],fail:u8,writes:usize}
+    impl WireNvDigest for GenesisNv{
+        fn read_authenticated(&mut self)->Result<[u8;32],sosofs::FsError>{Ok(self.value)}
+        fn extend_once(&mut self,old:[u8;32],c:[u8;32])->Result<[u8;32],sosofs::FsError>{
+            if old!=self.value || self.fail==1{return Err(sosofs::FsError::Io);}
+            let mut input=[0;64];input[..32].copy_from_slice(&old);input[32..].copy_from_slice(&c);
+            self.value=crate::digest(&input);self.writes+=1;
+            if self.fail==2{return Err(sosofs::FsError::Io);}
+            Ok(self.value)
+        }
+    }
+    impl NvDigest for GenesisNv{
+        fn domain(&self)->Domain{self.domain}
+        fn binding(&self)->[u8;32]{self.binding}
+    }
+    #[test]
+    fn primary_empty_map_genesis_resumes_only_exact_authorized_state(){
+        let p=profile();let profile_pin=p.commitment().unwrap();
+        let (_,genesis)=p.preview_empty_map().unwrap();
+        for fail in [0,1,2]{
+            let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                binding:p.authorities[i].definition.binding().unwrap(),
+                value:p.authorities[i].initial,fail:0,writes:0});
+            let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+            let mut guard=[0;block_dev::BLOCK_SIZE];guard.fill(0x5a);
+            disk.write_block(14,&guard).unwrap();
+            let original=disk.data().to_vec();
+            assert!(p.initialize_empty_map(&mut disk,p.device,profile_pin,[1;32],&mut clients).is_err());
+            clients[1].value=[0x88;32];
+            assert!(p.initialize_empty_map(&mut disk,p.device,profile_pin,genesis,&mut clients).is_err());
+            clients[1].value=p.authorities[1].initial;
+            assert_eq!(disk.data(),original.as_slice());
+            clients[0].fail=fail;
+            assert_eq!(p.initialize_empty_map(&mut disk,p.device,profile_pin,genesis,&mut clients).is_ok(),fail==0);
+            let staged=disk.data().to_vec();
+            clients[0].fail=0;
+            p.initialize_empty_map(&mut disk,p.device,profile_pin,genesis,&mut clients).unwrap();
+            let selected=disk.data().to_vec();
+            assert_eq!(staged,selected);
+            assert_eq!(clients[0].writes,1);
+            assert!(clients[1..].iter().all(|n|n.writes==0));
+            p.initialize_empty_map(&mut disk,p.device,profile_pin,genesis,&mut clients).unwrap();
+            assert_eq!(disk.data(),selected.as_slice());
+            assert_eq!(clients[0].writes,1);
+            // Replaying the original blank image with the current NV
+            // must never be treated as an unused selector.
+            let mut replay=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+            replay.data_mut().copy_from_slice(&original);
+            assert!(p.initialize_empty_map(&mut replay,p.device,profile_pin,genesis,&mut clients).is_err());
+            assert_eq!(replay.data(),original.as_slice());
+        }
     }
     #[test]
     fn primary_mount_profile_rejects_identity_layout_and_authority_substitution(){
