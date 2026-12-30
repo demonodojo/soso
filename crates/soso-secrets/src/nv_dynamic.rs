@@ -68,6 +68,37 @@ impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
             self.initialize(initial,authorized,pin)
         })();if result.is_err(){self.fenced=true;}result
     }
+    /// Resume only the independently authorized generation-one map.
+    /// An unused selector permits staging blank pages or preserving exact
+    /// genesis pages. An already selected genesis is verified read-only;
+    /// missing bytes or a different (including Primary) pin are errors.
+    /// Never reset NV or infer an authorization from target bytes.
+    pub fn resume_initial_on_device<D:block_dev::BlockDevice>(&mut self,dev:&mut D,
+        initial:[u8;32],authorized:[u8;32],pin:LocationPin,
+        allocator:&soso_storage_pool::Allocator)->Result<(),CommitError>{
+        use soso_storage_pool::commit::authenticated::dynamic;
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let result=(||{
+            let expected=self.checkpoint(pin)?;
+            if expected.revision!=1 || digest(&expected.payload)!=authorized ||
+                dynamic::initial_pin(self,self.device,self.pool,allocator)?!=pin{
+                return Err(CommitError::Conflict);
+            }
+            match self.journal.current_or_unused(initial).map_err(|_|CommitError::Io)?{
+                None=>{
+                    dynamic::resume_seed(dev,self,pin,allocator)?;
+                    self.initialize(initial,authorized,pin)?;
+                },
+                Some(current)=>{
+                    if current!=expected{return Err(CommitError::Conflict);}
+                    dynamic::verify_seed(dev,self,pin,allocator)?;
+                    if self.selected()?!=pin{return Err(CommitError::Conflict);}
+                },
+            }
+            Ok(())
+        })();
+        if result.is_err(){self.fenced=true;}result
+    }
     pub fn initialize(&mut self,initial:[u8;32],authorized:[u8;32],pin:LocationPin)
         ->Result<(),CommitError>{
         if self.fenced{return Err(CommitError::Poisoned);}
