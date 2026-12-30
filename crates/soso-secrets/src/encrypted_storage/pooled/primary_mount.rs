@@ -117,7 +117,7 @@ impl Profile{
             .map_err(|_|Error::InvalidContext)?;
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
-        h.update(b"soso installed empty pool genesis v1\\0");
+        h.update(b"soso installed empty pool genesis v1\0");
         h.update(profile);h.update(pin.encode().map_err(|_|Error::InvalidContext)?);
         Ok((pin,h.finalize().into()))
     }
