@@ -191,7 +191,7 @@ impl Context{
     fn successor(&self,old:&History,transition:Transition)->Result<History,Error>{
         self.check(old)?;
         let mut entries=Vec::new();
-        let extra=usize::from(matches!(transition,Transition::Begin(_)));
+        let extra=if matches!(transition,Transition::Begin(_)){1}else{0};
         entries.try_reserve_exact(old.entries.len().checked_add(extra).ok_or(Error::InvalidContext)?)
             .map_err(|_|Error::InvalidContext)?;
         entries.extend_from_slice(&old.entries);
@@ -319,5 +319,86 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             if self.current(pool)?!=next{return Err(Error::Authentication);}
             Ok(next)
         })();if result.is_err(){self.fenced=true;}result
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn context()->Context{
+        Context{config:Config{source:[0;32],pool:[2;32],request:GenesisRequest{
+            device:[3;16],binding:[4;32],key_epoch:1,layout:crate::block::Layout::Pairs,
+            physical_blocks:64},guarantee:64,floor:0},profile:[5;32],
+            owner:[6;32],device:[7;32],start:16,blocks:512,baseline:[8;32],
+            location_binding:[9;32],reserved:(0..=9).map(|i|[i;32]).collect()}
+    }
+    fn begin(c:&Context,id:u8,generation:u64,root:u8)->Transaction{
+        Transaction{anchor:OtaAnchor{transaction:[id;32],location:[10;32],root:c.root(generation,[root;32])},
+            release:[11;32],authorities:core::array::from_fn(|i|[id+1+i as u8;32])}
+    }
+    fn empty()->History{History{revision:1,entries:Vec::new()}}
+    #[test]
+    fn inventory_sequences_confirm_and_revert_without_reusing_authorities(){
+        let c=context();let h=empty();
+        let a=begin(&c,20,1,1);
+        let b=begin(&c,30,3,3);
+        let h=c.successor(&h,Transition::Begin(a)).unwrap();
+        assert_eq!(h.revision(),2);assert_eq!(h.pending().unwrap().transaction,a);
+        assert!(c.successor(&h,Transition::Begin(b)).is_err());
+        let end=Terminal{outcome:Outcome::Confirmed,root:c.root(3,[3;32]),evidence:[12;32]};
+        assert!(c.successor(&h,Transition::Close{transaction:b.anchor.transaction,terminal:end}).is_err());
+        let h=c.successor(&h,Transition::Close{transaction:a.anchor.transaction,terminal:end}).unwrap();
+        assert!(h.pending().is_none());assert_eq!(h.revision(),3);
+        assert!(c.successor(&h,Transition::Begin(a)).is_err());
+        let mut bad=b;bad.authorities[0]=a.authorities[2];
+        assert!(c.successor(&h,Transition::Begin(bad)).is_err());
+        bad=b;bad.authorities[0]=c.location_binding;
+        assert!(c.successor(&h,Transition::Begin(bad)).is_err());
+        bad=b;bad.anchor.root=c.root(2,[2;32]);
+        assert!(c.successor(&h,Transition::Begin(bad)).is_err());
+        bad=b;bad.anchor.root=c.root(3,[9;32]);
+        assert!(c.successor(&h,Transition::Begin(bad)).is_err());
+        bad=b;bad.anchor.location=[99;32];
+        assert!(c.successor(&h,Transition::Begin(bad)).is_err());
+        let next=c.successor(&h,Transition::Begin(b)).unwrap();
+        let end=Terminal{outcome:Outcome::Reverted,root:c.root(5,[5;32]),evidence:[13;32]};
+        let final_h=c.successor(&next,Transition::Close{transaction:b.anchor.transaction,terminal:end}).unwrap();
+        assert_eq!(final_h.revision(),5);assert_eq!(final_h.entries.len(),2);
+        let bytes=c.encode(&final_h).unwrap();
+        assert_eq!(c.decode(&bytes).unwrap(),final_h);
+        assert!(c.decode(&bytes[..bytes.len()-1]).is_err());
+        for pos in [0,8,40,48,HEADER+296]{
+            let mut changed=bytes.clone();changed[pos]^=0x80;
+            assert!(c.decode(&changed).is_err());
+        }
+        let p=TransitionPlan{prior:digest(&c.encode(&h).unwrap()),next:digest(&c.encode(&next).unwrap())};
+        let q=TransitionPlan{prior:p.next,next:digest(&bytes)};
+        assert_ne!(c.authorization(p),c.authorization(q));
+        let mut other=context();other.owner=[99;32];
+        assert_ne!(c.authorization(p),other.authorization(p));
+    }
+
+    #[test]
+    fn inventory_encoding_scales_past_one_nv_slot_and_rejects_noncanonical_pending(){
+        let c=context();
+        let mut h=empty();
+        // This is a storage/codec test, not a practical TPM index quota.
+        for i in 0..24u64{
+            let id=|n:u64|{
+                let mut d=[0x55;32];d[..8].copy_from_slice(&n.to_le_bytes());d
+            };
+            let transaction=Transaction{anchor:OtaAnchor{transaction:id(6*i+1),
+                location:[10;32],root:c.root(i+1,[1;32])},release:[11;32],
+                authorities:core::array::from_fn(|j|id(6*i+2+j as u64))};
+            h=c.successor(&h,Transition::Begin(transaction)).unwrap();
+            let terminal=Terminal{outcome:Outcome::Confirmed,root:c.root(i+2,[1;32]),evidence:[12;32]};
+            h=c.successor(&h,Transition::Close{transaction:transaction.anchor.transaction,terminal}).unwrap();
+        }
+        let bytes=c.encode(&h).unwrap();
+        assert!(bytes.len()>nv_checkpoint::MAX_PAYLOAD);
+        assert_eq!(c.decode(&bytes).unwrap(),h);
+        assert_eq!(h.revision(),49);
+        h.entries[0].terminal=None;
+        assert!(c.encode(&h).is_err());
     }
 }
