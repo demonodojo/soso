@@ -32,6 +32,20 @@ pub struct Profile{
     pub transaction:[u8;32],
     pub authorities:[AuthorityPlacement;7],
 }
+/// Explicit, independently authorized maintenance phase. A reservation
+/// failure is resolved by Inspect, never by creating a second allocation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectCatalogStep{
+    Reserve{authorized:[u8;32]},
+    Inspect{authorized:[u8;32]},
+    Resume{allocation:EncryptedAllocation,authorized:[u8;32]},
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectCatalogResult{
+    Reserved(EncryptedAllocation),
+    Selected(RootPin),
+}
+
 impl Profile{
     /// Canonical commitment for independent provisioning. The expected
     /// value must be selected by the trusted boot/maintenance policy,
@@ -160,6 +174,63 @@ impl Profile{
             }
         }
         Ok(())
+    }
+
+    /// Installed-profile direct catalog provisioning, after exact empty
+    /// map genesis and before retention or Primary migration. No mounted
+    /// handles or arbitrary consumer callbacks escape. All regions and
+    /// clients remain bound to the independently authorized profile.
+    pub fn direct_catalog<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,plan:&mut CatalogGenesisPlan,permissions:layout::InodePermissions,
+        step:DirectCatalogStep)->Result<DirectCatalogResult,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        let [map_nv,root_nv,location_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut root_region,mut location_region,_,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut root_region)?;
+        let mut ls=BlockSlots::new(&mut location_region)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let initial=self.authorities[2].initial;
+        let result=match step{
+            DirectCatalogStep::Reserve{authorized}=>DirectCatalogResult::Reserved(
+                location.reserve_direct(&mut pool,&mut root,key,initial,plan,authorized,permissions)?),
+            DirectCatalogStep::Inspect{authorized}=>DirectCatalogResult::Reserved(
+                location.inspect_direct_reservation(&pool,plan,authorized)?),
+            DirectCatalogStep::Resume{allocation,authorized}=>DirectCatalogResult::Selected(
+                location.resume_direct(&mut pool,&mut root,key,initial,allocation,plan,authorized,permissions)?),
+        };
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(result)
     }
 
     /// Reopen only an already selected primary catalog, with mandatory
