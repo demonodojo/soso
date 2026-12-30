@@ -1146,3 +1146,26 @@ cargo test --locked -p soso-storage-pool
 cargo xtask test-storage-pool-nvme
 ```
 Mantener PR #261 draft, todos los commits [skip ci]; no dispatch, merge, release, despliegue ROG ni OTA de producción.
+
+
+## Checkpoint 2026-12-30 — vigesimocuarta iteración de integración #261
+
+Entrada 0d728bd24ccd793cd209d5ea4d7902ef339dbbe3 (202 commits, 70 ficheros). Mantener draft, [skip ci] en todos los commits, sin dispatch, merge, release, ROG ni OTA de producción.
+
+- **Génesis determinista del mapa:** 32a52e95 añade resume_seed y verify_seed. Preflight completo de las páginas de génesis: cada una debe estar vacía o coincidir exactamente con el candidato autorizado; sólo se escriben páginas ausentes, se hace flush y se verifica el mapa completo. Las páginas divergentes, incluso escrituras parciales que no coincidan con el candidato, se rechazan sin intento de reparación. verify_seed nunca escribe. El llamante debe mantener exclusión física y autorización independiente del pin, no usar esta ruta sobre un selector vivo.
+- **Selección NV:** f91f6346 implementa resume_initial_on_device. Distingue el digest inicial autorizado del checkpoint seleccionado; si está sin usar, admite la génesis exacta y publica; si ya selecciona la génesis autorizada, verifica sin modificar disco ni extender NV. No acepta una generación posterior o un formato Primary ya seleccionado. Error cerca la instancia.
+- **Frontera Profile:** 29df56d5 vincula el candidato de mapa vacío al compromiso del perfil completo, requiere autorización externa exacta y comprueba los otros seis selectores inicialmente sin usar antes y después de publicar. Usa una única lease física, las ranuras y regiones ya autorizadas, sin modificar custodia, raíz, localización ni retención. a404cb63 normaliza el separador NUL del dominio del compromiso. Añade regresiones de autorización errónea, pérdida de respuesta NV antes/después de la extensión, idempotencia y replay; no ejecutadas.
+- **Driver:** 99e7c66c añade initialize_provisioned_primary_map, sólo bajo storage-pool-nvme-offline. Revalida ambos dispositivos, mantiene sus leases durante la recuperación híbrida y la verificación final de política, usa transporte TPM real, deja custodia en solo lectura y limita el payload a sus regiones. No expone un callback de montaje, no toca EFI, no inicializa el catálogo ni migra a Primary. Si falla tras entrar en el callback interno, cerca payload hasta reset.
+- **Fixture:** f189465c usa Profile::initialize_empty_map dos veces con clientes swtpm en seed_primary_catalog; sustituye la inicialización de mapa anterior por el mismo paso autenticado y su verificación idempotente. El catálogo posterior sigue usando el helper de prueba con scratch RAM y no constituye una génesis completa reanudable. No se han ejecutado los fixtures.
+
+**Validación:** comprobada disponibilidad de git y ausencia en PATH de cargo, rustc, qemu-system-x86_64, swtpm y tpm2_nvextend; getent hosts github.com no devuelve dirección. Acceso remoto mediante conector GitHub, revisión estática focalizada y publicación. No compilación, ejecución de pruebas ni CI. Las garantías descritas son objetivos de implementación pendientes de acreditar. Reproducir cuando exista toolchain:
+```sh
+cargo test --locked -p soso-storage-pool exact_dynamic_genesis_can_resume_but_never_overwrite_divergent_pages
+cargo test --locked -p soso-secrets primary_empty_map_genesis_resumes_only_exact_authorized_state
+cargo test --locked -p soso-secrets --features a2-rollback,host-tpm
+bash scripts/test-swtpm-pool.sh
+(cd kernel && cargo check --locked --features v12-test-root,storage-pool-nvme-test,tpm-storage-pool,storage-pool-nvme-offline)
+cargo xtask test-storage-pool-nvme
+```
+
+**Pendiente:** creación autenticada y reanudable del catálogo/raíz/location/retención y migración Primary sin depender de scratch volátil tras cortes; provisionador privilegiado que entregue material protegido y autorización independiente; fixture conjunto QEMU con dos NVMe y swtpm persistente 512/4096, reinicio y rollback de cada medio. Mantener sin activar producción. VFS cifrado escribible, montajes multicapa, SosoMFS/Socker/Compose, índice de políticas, inventario OTA y contabilidad SMP siguen pendientes; no se modificaron en esta iteración.
