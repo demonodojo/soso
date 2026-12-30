@@ -567,6 +567,38 @@ mod tests{
                 assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
                     &mut restored,permissions,step).is_err());
                 assert_eq!(disk.data(),before.data());
+                clients[3].value=p.authorities[3].initial;
+                // Migrate to Primary before creating retention, so a
+                // historical copy can be born with a native typed role.
+                // Distribute all three map NV outcomes across the nine
+                // independent root/location failure combinations.
+                let map_cut=(root_cut+location_cut)%3;
+                let before_map_writes=clients[0].writes;
+                let plan=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    DirectMigrationStep::Preview{root:expected}).unwrap();
+                assert_eq!(clients[0].writes,before_map_writes);
+                let before=disk.clone();
+                assert!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    DirectMigrationStep::Resume{plan,authorized:[1;32]}).is_err());
+                assert_eq!(disk.data(),before.data());
+                let authorized=plan.commitment(&p).unwrap();
+                let migration=DirectMigrationStep::Resume{plan,authorized};
+                clients[0].fail=map_cut;
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).is_ok(),map_cut==0);
+                clients[0].fail=0;
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).unwrap(),plan);
+                assert_eq!(clients[0].writes,before_map_writes+1);
+                let selected=disk.clone();
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).unwrap(),plan);
+                assert_eq!(disk.data(),selected.data());assert_eq!(clients[0].writes,before_map_writes+1);
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),selected.data());
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                assert!(clients[3..].iter().all(|n|n.writes==0));
             }
         }
     }
