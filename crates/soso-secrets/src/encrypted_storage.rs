@@ -471,9 +471,9 @@ impl CatalogGenesisPlan{
         }else{None};
         // Check the entire geometry before any write, including the
         // unallocated area. A partial write is not accepted as blank.
-        let mut actual=[0;BLOCK_SIZE];let mut planned=[0;BLOCK_SIZE];
+        let mut planned=[0;BLOCK_SIZE];
         for n in 0..geometry.physical_blocks(){
-            actual=read_fresh(device,n)?;
+            let actual=read_fresh(device,n)?;
             self.image.read_block(n,&mut planned).map_err(|_|Error::InvalidContext)?;
             if actual!=planned && (selected.is_some() || actual.iter().any(|&b|b!=0)){
                 return Err(Error::Authentication);
@@ -1400,6 +1400,12 @@ mod tests {
         }
     }
     impl GenesisAuthority for FreshAuthority{
+        fn recover_genesis(&mut self,request:GenesisRequest)->Result<Option<RootPin>,Error>{
+            if request!=self.request || (self.current.is_none() && !self.authorized){
+                return Err(Error::Authentication);
+            }
+            Ok(self.current)
+        }
         fn genesis_floor(&mut self,_:GenesisRequest)->Result<u64,Error>{Ok(0)}
         fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
             if self.request!=request || !self.authorized || self.current.is_some(){
@@ -1533,6 +1539,59 @@ mod tests {
             assert!(provision_empty_catalog(&mut device,&mut authority,&key,request,60,perms).is_err());
             assert_eq!(device.data(),original.data());
             assert!(authority.current.is_none());
+        }
+    }
+
+    #[test]
+    fn exact_catalog_genesis_recovers_persisted_ciphertext_and_nv_ambiguity(){
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let (mut complete,key,mut authority)=genesis_fixture(layout);
+            let request=authority.request;
+            let slots=Geometry::with_layout(request.physical_blocks,layout).unwrap().slots();
+            let mut plan=CatalogGenesisPlan::prepare(&key,request,slots,root_permissions()).unwrap();
+            let encoded=plan.encode().unwrap();let authorized=plan.commitment().unwrap();
+            let pin=plan.resume(&mut complete,&mut authority,&key,request,slots,root_permissions(),authorized).unwrap();
+            let page_order:Vec<_>=core::iter::once(1u64).chain(
+                plan.image.pages[2..].iter().map(|(n,_)|*n)).chain(core::iter::once(0)).collect();
+            for prefix in 0..=page_order.len(){
+                for fail in [0,1,2]{
+                    let mut disk=MemBlockDevice::new(request.physical_blocks);
+                    let mut root=FreshAuthority{request,current:None,authorized:true,fail};
+                    for &n in &page_order[..prefix]{
+                        let bytes=read_fresh(&mut complete,n).unwrap();
+                        disk.write_block(n,&bytes).unwrap();
+                    }
+                    // Restore the same externally retained encoded plan,
+                    // not fresh random ciphertext from another prepare.
+                    let mut restored=CatalogGenesisPlan::decode(&encoded,authorized).unwrap();
+                    assert_eq!(restored.resume(&mut disk,&mut root,&key,request,slots,
+                        root_permissions(),authorized).is_ok(),fail==0);
+                    root.fail=0;
+                    assert_eq!(restored.resume(&mut disk,&mut root,&key,request,slots,
+                        root_permissions(),authorized).unwrap(),pin);
+                    assert_eq!(disk.data(),complete.data());
+                    assert_eq!(root.current,Some(pin));
+                    assert_eq!(restored.encode().unwrap(),encoded);
+                }
+            }
+            let mut corrupt=encoded.clone();let last=corrupt.len()-1;corrupt[last]^=1;
+            assert!(CatalogGenesisPlan::decode(&corrupt,authorized).is_err());
+            // A selected root with missing data is never repaired.
+            let mut lost=complete.clone();lost.write_block(2,&[0;BLOCK_SIZE]).unwrap();
+            let before=lost.clone();
+            assert!(plan.resume(&mut lost,&mut authority,&key,request,slots,root_permissions(),authorized).is_err());
+            assert_eq!(lost.data(),before.data());
+            // Reject nonzero unallocated data before writing the fence.
+            let mut dirty=MemBlockDevice::new(request.physical_blocks);
+            dirty.write_block(request.physical_blocks-1,&[0xa5;BLOCK_SIZE]).unwrap();
+            let before=dirty.clone();
+            let mut unused=FreshAuthority{request,current:None,authorized:true,fail:0};
+            assert!(plan.resume(&mut dirty,&mut unused,&key,request,slots,root_permissions(),authorized).is_err());
+            assert_eq!(dirty.data(),before.data());assert!(unused.current.is_none());
+            let mut blank=MemBlockDevice::new(request.physical_blocks);
+            let mut wrong_permissions=root_permissions();wrong_permissions.uid=17;
+            assert!(plan.resume(&mut blank,&mut unused,&key,request,slots,wrong_permissions,authorized).is_err());
+            assert!(blank.data().iter().all(|&b|b==0));assert!(unused.current.is_none());
         }
     }
 
