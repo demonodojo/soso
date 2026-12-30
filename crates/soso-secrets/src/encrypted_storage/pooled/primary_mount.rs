@@ -726,6 +726,79 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn direct_reservation_recovers_exact_placement_after_ambiguous_map_publication(){
+        let mut p=profile();p.config.source=[0;32];
+        let pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        for cut in [0,1,2]{
+            let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                binding:p.authorities[i].definition.binding().unwrap(),
+                value:p.authorities[i].initial,fail:0,writes:0});
+            let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+            p.initialize_empty_map(&mut disk,p.device,pin,map_genesis,&mut clients).unwrap();
+            let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).unwrap();
+            let reserved=prepared.reservation;
+            let plan_pin=prepared.plan.commitment().unwrap();
+            let bytes=prepared.plan.encode().unwrap();
+            let mut plan=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+            let recover=DirectCatalogStep::RecoverReservation{authorized:reserved};
+            let before=disk.clone();
+            assert_eq!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).unwrap(),DirectCatalogResult::Unreserved);
+            assert_eq!(disk.data(),before.data());
+            let prior=clients[0].writes;
+            clients[0].fail=cut;
+            let reserve=DirectCatalogStep::Reserve{authorized:reserved};
+            let result=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,reserve);
+            assert_eq!(result.is_ok(),cut==0);
+            clients[0].fail=0;
+            let mut plan=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+            let before=disk.clone();
+            let selected=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).unwrap();
+            assert_eq!(disk.data(),before.data());
+            if cut==1{
+                assert_eq!(selected,DirectCatalogResult::Unreserved);
+                assert_eq!(clients[0].writes,prior);
+                assert!(matches!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                    permissions,reserve).unwrap(),DirectCatalogResult::Reserved(_)));
+            }else{
+                assert!(matches!(selected,DirectCatalogResult::Placement(_)));
+            }
+            assert_eq!(clients[0].writes,prior+1);
+            let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,
+                &mut plan,permissions,recover).unwrap() else{panic!("placement expected");};
+            let authorization=placement.commitment(&p).unwrap();
+            let encoded=placement.encode(&p).unwrap();
+            let placement=DirectPlacement::decode(&p,&encoded,authorization).unwrap();
+            assert!(DirectPlacement::decode(&p,&encoded,[1;32]).is_err());
+            assert!(DirectPlacement::decode(&p,&encoded[..239],authorization).is_err());
+            for i in [8,40,72,104,168,200,208,232]{
+                let mut changed=encoded;changed[i]^=1;
+                assert!(DirectPlacement::decode(&p,&changed,authorization).is_err());
+            }
+            let mut other=p.clone();other.transaction=[0x88;32];
+            assert!(DirectPlacement::decode(&other,&encoded,authorization).is_err());
+            let before=disk.clone();
+            let mut wrong=placement;wrong.allocation.birth+=1;
+            assert!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,DirectCatalogStep::ResumePlacement{placement:wrong,authorized:authorization}).is_err());
+            assert_eq!(disk.data(),before.data());
+            let step=DirectCatalogStep::ResumePlacement{placement,authorized:authorization};
+            assert!(matches!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,step).unwrap(),DirectCatalogResult::Selected(_)));
+            let before=disk.clone();
+            assert!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).is_err());
+            assert_eq!(disk.data(),before.data());
+        }
+    }
+
+    #[test]
     fn direct_catalog_preparation_requires_exact_unused_empty_map_without_writes(){
         let mut p=profile();p.config.source=[0;32];
         let pin=p.commitment().unwrap();
