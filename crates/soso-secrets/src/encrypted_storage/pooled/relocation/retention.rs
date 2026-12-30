@@ -228,6 +228,10 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             self.journal.check_unused(initial)?;
             reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
             let config=self.config;
+            if config.is_direct() && !matches!(pool.selector().map_err(|_|Error::Authentication)?,
+                soso_storage_pool::commit::authenticated::classified::PoolSelector::Primary(_)){
+                return Err(Error::Authentication);
+            }
             let (_,selection)=reloc.selected()?;
             let source=selection.allocation.ok_or(Error::Authentication)?;
             config.check_allocation(source)?;
@@ -247,6 +251,10 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
                 pool.create_retained(owner,source.blocks,config.guarantee,config.floor)
                     .map_err(|_|Error::Authentication)?
             };
+            if config.is_direct() && pool.encrypted_role(allocation).map_err(|_|Error::Authentication)?
+                !=soso_storage_pool::EncryptedRole::Retention{
+                return Err(Error::Authentication);
+            }
             let record=RetainedRoot{anchor,allocation};
             let checkpoint=record.checkpoint(config,self.transaction)?;
             if allocation==source || pool.encrypted_allocation(source.owner).map_err(|_|Error::Authentication)?!=source{
@@ -281,6 +289,48 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             Ok(record)
         })();if result.is_err(){self.fenced=true;}result
     }
+    /// Initial direct-catalog retention on the already selected Primary
+    /// format. A lost response from NV_Extend is resolved by reading the
+    /// selected record, never recapturing or rewriting selected history.
+    /// The live root must still be exactly generation one, and the
+    /// independently authorized location/anchor must still be current.
+    pub fn resume_initial_direct<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        initial:[u8;32],anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)
+        ->Result<RetainedRoot,Error>{
+        let result=(||{
+            self.check_relocation(reloc)?;
+            if !self.config.is_direct() || anchor.root.generation!=1 ||
+                anchor.transaction!=self.transaction || anchor.commitment()?!=authorized ||
+                !matches!(pool.selector().map_err(|_|Error::Authentication)?,
+                    soso_storage_pool::commit::authenticated::classified::PoolSelector::Primary(_)){
+                return Err(Error::Authentication);
+            }
+            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+            let selected=self.journal.current_or_unused(initial)?;
+            let record=if let Some(c)=selected{
+                let record=RetainedRoot::decode(self.config,self.transaction,&c)?;
+                if record.anchor!=anchor || pool.encrypted_role(record.allocation)
+                    .map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Retention{
+                    return Err(Error::Authentication);
+                }
+                if self.recover(reloc,pool,authority,key)?!=record || self.journal.current()?!=c{
+                    return Err(Error::Authentication);
+                }
+                record
+            }else{
+                self.capture(reloc,pool,authority,key,initial,anchor,authorized,copy_memory_bytes)?
+            };
+            if record.anchor!=anchor || pool.encrypted_role(record.allocation)
+                .map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Retention{
+                return Err(Error::Authentication);
+            }
+            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+            if self.selected()?.1!=record{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     fn verify_copy<P:EncryptedPool>(&self,pool:&mut P,key:&DataKey,record:RetainedRoot)->Result<(),Error>{
         if pool.encrypted_allocation(record.allocation.owner).map_err(|_|Error::Authentication)?!=record.allocation{
             return Err(Error::Authentication);
