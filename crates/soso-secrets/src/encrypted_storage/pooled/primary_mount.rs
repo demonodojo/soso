@@ -40,17 +40,73 @@ pub struct PreparedDirectCatalog{
     pub reservation:[u8;32],
 }
 
+/// Persistible candidate for approval of the exact selected allocation.
+/// No secret material or self-authorization; commitment is pinned
+/// independently before the root or location can advance.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DirectPlacement{
+    pub allocation:EncryptedAllocation,
+    pub plan_digest:[u8;32],
+    pub reservation:[u8;32],
+    pub location:[u8;32],
+}
+impl DirectPlacement{
+    pub fn encode(self,profile:&Profile)->Result<[u8;240],Error>{
+        if !profile.config.is_direct() || self.plan_digest==[0;32] ||
+            self.reservation==[0;32] || self.location==[0;32]{
+            return Err(Error::Authentication);
+        }
+        let a=self.allocation;
+        profile.config.check_allocation(a)?;
+        let mut bytes=[0;240];bytes[..8].copy_from_slice(b"SOSODP01");
+        bytes[8..40].copy_from_slice(&profile.commitment()?);
+        bytes[40..72].copy_from_slice(&self.plan_digest);
+        bytes[72..104].copy_from_slice(&self.reservation);
+        bytes[104..136].copy_from_slice(&self.location);
+        bytes[136..168].copy_from_slice(&a.pool);
+        bytes[168..200].copy_from_slice(&a.owner);
+        for (i,n) in [a.birth,a.volume,a.blocks,a.floor,a.guarantee].into_iter().enumerate(){
+            bytes[200+8*i..208+8*i].copy_from_slice(&n.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+    pub fn commitment(self,profile:&Profile)->Result<[u8;32],Error>{
+        Ok(crate::digest(&self.encode(profile)?))
+    }
+    pub fn decode(profile:&Profile,bytes:&[u8],authorized:[u8;32])->Result<Self,Error>{
+        if bytes.len()!=240 || authorized==[0;32] || crate::digest(bytes)!=authorized ||
+            &bytes[..8]!=b"SOSODP01" || bytes[8..40]!=profile.commitment()?{
+            return Err(Error::Authentication);
+        }
+        let n=|at:usize|u64::from_le_bytes(bytes[at..at+8].try_into().unwrap());
+        let candidate=Self{
+            plan_digest:bytes[40..72].try_into().unwrap(),
+            reservation:bytes[72..104].try_into().unwrap(),
+            location:bytes[104..136].try_into().unwrap(),
+            allocation:EncryptedAllocation{
+                pool:bytes[136..168].try_into().unwrap(),owner:bytes[168..200].try_into().unwrap(),
+                birth:n(200),volume:n(208),blocks:n(216),floor:n(224),guarantee:n(232)},
+        };
+        if candidate.encode(profile)?.as_slice()!=bytes{return Err(Error::Authentication);}
+        Ok(candidate)
+    }
+}
+
 /// Explicit, independently authorized maintenance phase. A reservation
 /// failure is resolved by Inspect, never by creating a second allocation.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum DirectCatalogStep{
     Reserve{authorized:[u8;32]},
     Inspect{authorized:[u8;32]},
+    RecoverReservation{authorized:[u8;32]},
+    ResumePlacement{placement:DirectPlacement,authorized:[u8;32]},
     Resume{allocation:EncryptedAllocation,authorized:[u8;32]},
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum DirectCatalogResult{
     Reserved(EncryptedAllocation),
+    Unreserved,
+    Placement(DirectPlacement),
     Selected(RootPin),
 }
 
@@ -362,8 +418,40 @@ impl Profile{
         let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
         let initial=self.authorities[2].initial;
         let result=match step{
-            DirectCatalogStep::Reserve{authorized}=>DirectCatalogResult::Reserved(
-                location.reserve_direct(&mut pool,&mut root,key,initial,plan,authorized,permissions)?),
+            DirectCatalogStep::Reserve{authorized}=>{
+                if pool.pin().map_err(|_|Error::Authentication)?!=self.preview_empty_map()?.0{
+                    return Err(Error::Authentication);
+                }
+                DirectCatalogResult::Reserved(location.reserve_direct(
+                    &mut pool,&mut root,key,initial,plan,authorized,permissions)?)
+            },
+            DirectCatalogStep::RecoverReservation{authorized}=>{
+                match location.recover_direct_reservation(&pool,&mut root,key,initial,
+                    plan,authorized,permissions)?{
+                    None=>{
+                        if pool.pin().map_err(|_|Error::Authentication)?!=self.preview_empty_map()?.0{
+                            return Err(Error::Authentication);
+                        }
+                        DirectCatalogResult::Unreserved
+                    },
+                    Some(allocation)=>{
+                        let placement=DirectPlacement{allocation,plan_digest:plan.commitment()?,
+                            reservation:authorized,
+                            location:Relocation::<N,BlockSlots<'_,D>>::prepare_direct(
+                                self.config,allocation,plan,key,permissions)?};
+                        placement.commitment(self)?;
+                        DirectCatalogResult::Placement(placement)
+                    },
+                }
+            },
+            DirectCatalogStep::ResumePlacement{placement,authorized}=>{
+                if placement.commitment(self)?!=authorized || placement.plan_digest!=plan.commitment()? ||
+                    placement.reservation!=Relocation::<N,BlockSlots<'_,D>>::prepare_direct_reservation(self.config,plan)?{
+                    return Err(Error::Authentication);
+                }
+                DirectCatalogResult::Selected(location.resume_direct(&mut pool,&mut root,key,initial,
+                    placement.allocation,plan,placement.location,permissions)?)
+            },
             DirectCatalogStep::Inspect{authorized}=>DirectCatalogResult::Reserved(
                 location.inspect_direct_reservation(&pool,plan,authorized)?),
             DirectCatalogStep::Resume{allocation,authorized}=>DirectCatalogResult::Selected(
