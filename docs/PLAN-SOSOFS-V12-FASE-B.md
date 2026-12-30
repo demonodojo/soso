@@ -1224,3 +1224,26 @@ cargo xtask test-storage-pool-nvme
 Main CI de #261 consultado sin lanzar suites: Socker OCI success (52710038898), check in_progress (52710038945), SosoFS migration queued (52710038905) en la última lectura. Estos runs no corresponden a los nuevos commits.
 
 **Siguiente:** integrar migración y retención directa en el caller NVMe/TPM; codec y persistencia de plan de migración y autorizaciones, provisioner privilegiado y canal seguro de protectores, fixture host con swtpm real para la ruta directa, fixture conjunto QEMU con dos NVMe persistentes 512/4096 y swtpm (cortes, exclusión, rollback separado, CoW y reapertura). VFS cifrado escribible, montajes multicapa, SosoMFS/Socker/Compose, índice de políticas, capacidad, inventario OTA de múltiples transacciones y SMP siguen pendientes; no se modificaron aquí. No se acredita funcionamiento ni se activa producción.
+
+
+## Checkpoint 2026-12-30 — vigesimoséptima iteración, PR #268
+
+Entrada a864a8d9ff01d6a44c7fc8c8785cc188ddaf0f08, base a8a023fff834cca7975eb9b7f0f074a1e0579c44. Mantener draft, [skip ci] en todos los commits de desarrollo; sin merge, dispatch manual, release, actualización ROG ni OTA de producción.
+
+- **Plan persistible de migración:** 21f3e396 añade codec canónico SOSODM01 de longitud determinada por los dos selectores y el anchor, con compromiso del perfil, predecesor Dynamic, sucesor Primary, transacción, ubicación y raíz. Decode exige compromiso autorizado independiente, perfil idéntico, canonicalidad de ambas estructuras y recodificación exacta. No serializa DataKey, autenticación NV ni protector. Añade pruebas de truncado, alteración y sustitución del perfil. El compromiso externo sigue siendo autoridad; el archivo nunca se autoriza a sí mismo.
+- **Integración privilegiada NVMe:** 9015260c añade DirectPrimaryPhase Migration/Retention y provision_direct_primary_phase bajo storage-pool-nvme-offline. Verifica media, perfil, identidad TPM y autorizaciones de fase, mantiene dos leases independientes y transporte TPM bajo custodia recuperada, devuelve sólo resultados tipados. Error tras entrada cerca el namespace payload. No caller de boot ni exportación de handle. 71692bfb añade prepare_direct_catalog: sólo con mapa vacío exacto autenticado, seis NV restantes unused y DataKey recuperada, prepara ciphertext y compromiso candidato de reserva sin escrituras. Tras mutación del mapa se rechaza preparar un nuevo plan. 42f93ea4 integra PrepareCatalog en la misma frontera NVMe. El caller deberá persistir y autorizar independientemente cada candidato antes de mutar; aún falta provisioner de producción y canal de autorizaciones/protectores.
+- **Fixture de custodia real:** 6f51b656 y 18d65f2e modifican swtpm_custody_media_genesis_resumes_and_recovers para usar modo directo, sin volumen raw temporal en este fixture híbrido de 17 índices. Dentro de la custodia seleccionada: mapa vacío, preparación de plan, persistencia de plan y compromisos con sync_all y directorio privado, reserva, inspección, ubicación, migración y retención nativa; relectura de planes codificados, repetición de fases seleccionadas, montaje protegido, dos escrituras CoW y lectura tras reinicio swtpm; se conservan comprobaciones de rollback independiente de ambos medios y cortes de custodia previos. El fixture legacy de siete índices conserva la ruta raw anterior. Las aprobaciones del directorio privado de prueba son un oráculo explícito de fixture, no firma externa de producción. No se afirma que el proceso reanude automáticamente tras un corte a mitad de provisión del payload ni que el fixture cubra cortes físicos de todas sus fases.
+- **Regresión:** 37bd4306 prueba preparación sin NV/map writes, rechazo con mapa no seleccionado, cualquiera de los seis NV sustituidos, clave incorrecta y mapa ya modificado por reserva. Pruebas escritas, no ejecutadas.
+
+Validación: HEAD y checkpoint inicial comprobados; revisión estática focalizada, commits remotos. Se verificó localmente que git existe, cargo, rustc, qemu-system-x86_64, swtpm y tpm2_nvextend no están disponibles en PATH, y getent hosts github.com no devuelve resultado. No compilación, ejecución de pruebas ni dispatch CI de #268. Último main CI consultado: Socker OCI success; check in_progress; SosoFS migration queued. No corresponde a estos cambios.
+
+Reproducir:
+```sh
+cargo test --locked -p soso-secrets direct_catalog_preparation_requires_exact_unused_empty_map_without_writes
+cargo test --locked -p soso-secrets direct_catalog_location_is_last_and_recovery_never_mounts_an_unselected_owner
+cargo test --locked -p soso-secrets --features a2-rollback,host-tpm
+bash scripts/test-swtpm-pool.sh
+(cd kernel && cargo check --locked --features v12-test-root,storage-pool-nvme-test,tpm-storage-pool,storage-pool-nvme-offline)
+```
+
+**Siguiente:** persistencia del plan y autorizaciones por provisioner independiente (incluida asignación exacta); reabrir custodia/TPM entre fases y extender cortes reales del payload, plan de fixture QEMU con dos NVMe persistentes 512/4096 y swtpm, sin confundir evidencia host con QEMU. Integración VFS cifrado escribible y montajes multicapa, SosoMFS/Socker/Compose, capacidad y políticas, OTA y SMP permanecen pendientes. No habilitar producción.
