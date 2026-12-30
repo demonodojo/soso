@@ -472,50 +472,61 @@ impl CatalogGenesisPlan{
         // Check the entire geometry before any write, including the
         // unallocated area. A partial write is not accepted as blank.
         let mut planned=[0;BLOCK_SIZE];
+        let mut missing=Vec::new();
+        missing.try_reserve_exact(self.image.pages.len()).map_err(|_|Error::InvalidContext)?;
         for n in 0..geometry.physical_blocks(){
             let actual=read_fresh(device,n)?;
             self.image.read_block(n,&mut planned).map_err(|_|Error::InvalidContext)?;
-            if actual!=planned && (selected.is_some() || actual.iter().any(|&b|b!=0)){
-                return Err(Error::Authentication);
+            if actual!=planned{
+                if selected.is_some() || actual.iter().any(|&b|b!=0){
+                    return Err(Error::Authentication);
+                }
+                missing.push(n);
             }
         }
         if let Some(floor)=floor{
             authority.authorize_empty(request)?;
             if authority.genesis_floor(request)?!=floor{return Err(Error::Authentication);}
+            // Admit all still-missing writes before touching the target.
+            // Backends that support external CoW admission reserve the
+            // exact ordered fence/payload/root batches. False is not a
+            // reservation and does not promise that later I/O succeeds.
+            let fence=if missing.binary_search(&1).is_ok(){&[1u64][..]}else{&[][..]};
+            let root=if missing.binary_search(&0).is_ok(){&[0u64][..]}else{&[][..]};
+            let payload=&missing[missing.partition_point(|&n|n<2)..];
+            let mut writes=Vec::new();
+            writes.try_reserve_exact(payload.len()).map_err(|_|Error::InvalidContext)?;
+            for &n in payload{
+                let i=self.image.pages.binary_search_by_key(&n,|(at,_)|*at)
+                    .map_err(|_|Error::Authentication)?;
+                writes.push((n,&self.image.pages[i].1));
+            }
+            let admitted=device.begin_write_sequence(&[fence,payload,root])
+                .map_err(|_|Error::Authentication)?;
             // Fence first, payload records/sidecars second, root last.
             // Matching pages are not rewritten (including on a retry).
-            let mut persist=|n:u64,bytes:&Block|->Result<(),Error>{
-                let current=read_fresh(device,n)?;
-                if current!=*bytes{
-                    if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
-                    device.write_block(n,bytes).map_err(|_|Error::Authentication)?;
-                }
-                Ok(())
-            };
-            // Use one closure per phase so flush/readback does not
-            // overlap a mutable borrow of the target.
-            persist(1,&self.image.pages[1].1)?;
-            drop(persist);
+            if !fence.is_empty(){
+                device.write_block_batch(&[(1,&self.image.pages[1].1)])
+                    .map_err(|_|Error::Authentication)?;
+            }
             device.flush().map_err(|_|Error::Authentication)?;
             if read_fresh(device,1)?!=self.image.pages[1].1{return Err(Error::Authentication);}
-            for (n,bytes) in &self.image.pages[2..]{
-                let current=read_fresh(device,*n)?;
-                if current!=*bytes{
-                    if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
-                    device.write_block(*n,bytes).map_err(|_|Error::Authentication)?;
-                }
+            if !writes.is_empty(){
+                device.write_block_batch(&writes).map_err(|_|Error::Authentication)?;
             }
             device.flush().map_err(|_|Error::Authentication)?;
             for (n,bytes) in &self.image.pages[2..]{
                 if read_fresh(device,*n)?!=*bytes{return Err(Error::Authentication);}
             }
-            let current=read_fresh(device,0)?;
-            if current!=self.image.pages[0].1{
-                if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
-                device.write_block(0,&self.image.pages[0].1).map_err(|_|Error::Authentication)?;
+            if !root.is_empty(){
+                device.write_block_batch(&[(0,&self.image.pages[0].1)])
+                    .map_err(|_|Error::Authentication)?;
             }
             device.flush().map_err(|_|Error::Authentication)?;
             if read_fresh(device,0)?!=self.image.pages[0].1{return Err(Error::Authentication);}
+            if admitted{
+                device.finish_write_sequence().map_err(|_|Error::Authentication)?;
+            }
             {
                 let mut storage=Storage::attach(device,pin)?;
                 storage.verify_current(key,max_slots)?;
