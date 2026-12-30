@@ -344,6 +344,112 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn direct_catalog_location_is_last_and_recovery_never_mounts_an_unselected_owner(){
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        use crate::encrypted_storage::pooled;
+        use block_dev::MemBlockDevice;
+        type Location<'a>=Relocation<'a,GenesisNv,BlockSlots<'a,MemBlockDevice>>;
+        let mut p=profile();let legacy=p.config;
+        p.config.source=[0;32];
+        assert_ne!(p.config.binding().unwrap(),legacy.binding().unwrap());
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut plan=CatalogGenesisPlan::prepare(&key,request,slots,permissions).unwrap();
+        let bytes=plan.encode().unwrap();let plan_pin=plan.commitment().unwrap();
+        let reservation=Location::prepare_direct_reservation(p.config,&plan).unwrap();
+        let (expected,_,_)=plan.verify(&key,request,slots,permissions).unwrap();
+        assert!(Location::prepare_raw(p.config,expected).is_err());
+        assert!(Location::prepare_direct_reservation(legacy,&plan).is_err());
+        for root_cut in [0,1,2]{
+            for location_cut in [0,1,2]{
+                let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                    binding:p.authorities[i].definition.binding().unwrap(),
+                    value:p.authorities[i].initial,fail:0,writes:0});
+                let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+                p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+                let mut restored=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+                let DirectCatalogResult::Reserved(a)=p.direct_catalog(&mut disk,p.device,profile_pin,
+                    &mut clients,&key,&mut restored,permissions,DirectCatalogStep::Reserve{authorized:reservation}).unwrap()
+                    else{panic!("reservation expected");};
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,DirectCatalogStep::Inspect{authorized:reservation}).unwrap(),
+                    DirectCatalogResult::Reserved(a));
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,DirectCatalogStep::Reserve{authorized:reservation}).is_err());
+                let authorized=Location::prepare_direct(p.config,a,&mut restored,&key,permissions).unwrap();
+                let step=DirectCatalogStep::Resume{allocation:a,authorized};
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut restored,
+                    permissions,DirectCatalogStep::Resume{allocation:a,authorized:[1;32]}).is_err());
+                assert_eq!(clients[1].writes,0);assert_eq!(clients[2].writes,0);
+                if root_cut!=0{
+                    clients[1].fail=root_cut;
+                    assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                        &mut restored,permissions,step).is_err());
+                    assert_eq!(clients[2].writes,0);
+                    clients[1].fail=0;
+                }
+                clients[2].fail=location_cut;
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_ok(),location_cut==0);
+                clients[2].fail=0;
+                let before_map_writes=clients[0].writes;
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).unwrap(),DirectCatalogResult::Selected(expected));
+                assert_eq!(clients[0].writes,before_map_writes);
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                assert!(clients[3..].iter().all(|n|n.writes==0));
+                // Ordinary pooled attach must not find a direct-location
+                // owner even after root selection. The authorized location
+                // selects the exact incarnation and rejects raw paths.
+                {
+                    let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                    let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[(2,2),(4,2),
+                        (6,2),(8,2),(10,2),(12,2)]).unwrap();
+                    let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                    let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                    let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                    let mut rs=BlockSlots::new(&mut rr).unwrap();
+                    let mut ls=BlockSlots::new(&mut lr).unwrap();
+                    let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                        DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                        p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                    let mut pool=Dynamic::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                        p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                    let mut root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                        DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                        crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                    let mut location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                        DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                    assert!(pooled::attach(&mut pool,&mut root,request).is_err());
+                    assert!(location.check_raw([0;32],expected).is_err());
+                    let (mut device,mut root)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+                    assert_eq!(storage.verify_current(&key,slots).unwrap().next_inode(),Some(2));
+                }
+                // Root reset/substitution cannot be interpreted as a
+                // new genesis after the location was selected.
+                let saved=clients[1].value;
+                clients[1].value=p.authorities[1].initial;
+                let before=disk.clone();
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),before.data());
+                clients[1].value=saved;
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                // Retention or role state is outside the genesis stage.
+                clients[3].value=[0x88;32];
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),before.data());
+            }
+        }
+    }
+
+    #[test]
     fn pooled_catalog_genesis_keeps_exact_allocation_and_root_across_nv_cuts(){
         use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
         use crate::encrypted_storage::{CatalogGenesisPlan,pooled};
