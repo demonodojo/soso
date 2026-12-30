@@ -54,7 +54,7 @@ impl Config{
         else{h.update(b"soso relocating catalog owner v1\0");}
         h.update(self.binding()?);Ok(h.finalize().into())
     }
-    fn check_allocation(self,a:EncryptedAllocation)->Result<(),Error>{
+    pub(super) fn check_allocation(self,a:EncryptedAllocation)->Result<(),Error>{
         if a.pool!=self.pool || a.owner!=self.relocation_owner()? || a.birth==0 ||
             a.volume==0 || a.blocks!=self.request.physical_blocks ||
             a.guarantee!=self.guarantee || a.floor!=self.floor{return Err(Error::Authentication);}
@@ -237,6 +237,37 @@ impl<'a,N:NvDigest,S:Slots> Relocation<'a,N,S>{
             return Err(Error::Authentication);
         }
         Ok(a)
+    }
+
+    /// Resolve an uncertain reservation publication only while root
+    /// and location remain unused. Absence is established by an
+    /// authenticated snapshot, not by treating a lookup error as absence.
+    /// The caller must additionally prove an exact empty map before
+    /// allowing another reservation attempt.
+    pub(super) fn recover_direct_reservation<P:EncryptedPool,A:GenesisAuthority>(
+        &mut self,pool:&P,authority:&mut A,key:&DataKey,initial:[u8;32],
+        plan:&mut CatalogGenesisPlan,authorized:[u8;32],permissions:layout::InodePermissions)
+        ->Result<Option<EncryptedAllocation>,Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{
+            let config=self.config;
+            if authorized!=Self::prepare_direct_reservation(config,plan)? ||
+                pool.selector().map_err(|_|Error::Authentication)?.binding()!=config.pool{
+                return Err(Error::Authentication);
+            }
+            let g=validate_floor(config.request,config.floor)?;
+            let (_,_,records)=plan.verify(key,config.request,g.slots(),permissions)?;
+            if config.floor>g.physical_blocks()-2-g.physical_cost(records)?{
+                return Err(Error::InvalidContext);
+            }
+            self.journal.check_unused(initial)?;
+            authority.authorize_empty(config.request)?;
+            let owner=config.relocation_owner()?;
+            let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
+            if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
+                Ok(Some(self.inspect_direct_reservation(pool,plan,authorized)?))
+            }else{Ok(None)}
+        })();if result.is_err(){self.fenced=true;}result
     }
 
     /// Bind the independently authorized ciphertext, its exact initial
