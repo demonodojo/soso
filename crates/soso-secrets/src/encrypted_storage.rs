@@ -1989,6 +1989,130 @@ mod tests {
 
     #[cfg(feature="a2-rollback")]
     #[test]
+    fn catalog_native_a2_apply_resumes_after_each_root_publication(){
+        use soso_update_core::txn::{TxnId,TxnState,bootrec::{BootRecord,Decision},
+            native_plan::{self,FileImage},metadata::FileMetadata,
+            journal::{Journal as A2Journal,Contenido,Progreso},punto::Punto};
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        struct CutRoot{pin:RootPin,cut:Option<usize>,writes:usize}
+        impl RootAuthority for CutRoot{
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+            fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=old{return Err(Error::Authentication);}
+                self.pin=next;self.writes+=1;
+                if self.cut==Some(self.writes){return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        let old_kernel=Contenido::de(b"old kernel");
+        let new_kernel=Contenido::de(b"new kernel");
+        let id=TxnId::from_manifest(b"fixture");
+        let meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:2};
+        let updated=FileMetadata{uid:1000,gid:1000,mode:0o755,mtime:3};
+        let old_release=b"version=1.0.0\n";
+        let new_release=b"version=1.1.0\n";
+        let image=|b:&[u8],m:FileMetadata|FileImage{content:Contenido::de(b),metadata:m};
+        let before=BTreeMap::from([
+            ("bin/app".into(),image(b"old",meta)),
+            ("bin/remove".into(),image(b"remove",meta)),
+            ("etc/soso-release".into(),image(old_release,meta))]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),image(b"new",updated)),
+            ("bin/add".into(),image(b"added",updated)),
+            ("etc/soso-release".into(),image(new_release,meta))]);
+        let plan=native_plan::build(id,"1.1.0","1.0.0",new_kernel.clone(),old_kernel.clone(),
+            &before,&after).unwrap();
+        let mut j=plan.journal;j.estado=TxnState::Armado;j.seq=1;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata=plan.metadata;
+        let mut point_entries=j.entradas.clone();
+        for e in &mut point_entries{e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",old_kernel.clone(),point_entries);
+        let decision=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        let blocks=1022;
+        let slots=Geometry::with_layout(blocks,Layout::Pairs).unwrap().slots();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let mut original=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let mut initial=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut original,&mut initial,&key,request,slots,root_permissions()).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut original,&mut initial).unwrap();
+            macro_rules! dir{
+                ($p:expr,$n:expr)=>{s.create_catalog_directory(&mut initial,&key,$p,$n,
+                    root_permissions(),1,slots,0).unwrap().0}
+            }
+            macro_rules! file{
+                ($p:expr,$n:expr,$b:expr)=>{s.create_catalog_file(&mut initial,&key,$p,$n,
+                    layout::InodePermissions{uid:0,gid:0,mode:0o644},2,$b,slots,0).unwrap()}
+            }
+            let bin=dir!(1,"bin");let etc=dir!(1,"etc");
+            file!(bin,"app",b"old");file!(bin,"remove",b"remove");
+            file!(etc,"soso-release",old_release);
+            let var=dir!(1,"var");let lib=dir!(var,"lib");let base=dir!(lib,"soso-update");
+            let op=dir!(base,&id.dir());
+            file!(op,"diario.1",&j.format());
+            file!(op,"punto.rec",&point.format());
+            file!(op,"metadata.native.rec",&metadata.format(&j).unwrap());
+            let stage=dir!(op,"etapa");let backup=dir!(op,"respaldo");
+            let sb=dir!(stage,"bin");let se=dir!(stage,"etc");
+            let bb=dir!(backup,"bin");let be=dir!(backup,"etc");
+            file!(sb,"app",b"new");file!(sb,"add",b"added");file!(se,"soso-release",new_release);
+            file!(bb,"app",b"old");file!(bb,"remove",b"remove");file!(be,"soso-release",old_release);
+        }
+        let prior=initial.current().unwrap();
+        let identity=Identity{uid:0,gid:0,groups:&[]};
+        let apply=|disk:&mut MemBlockDevice,root:&mut CutRoot|{
+            let mut s=Storage::attach_current(disk,root).unwrap();
+            s.ota_apply_fixture(root,&key,slots,0,j.clone(),metadata.clone(),&decision,"esp",
+                &new_kernel,&old_kernel)
+        };
+        let check=|disk:&mut MemBlockDevice,root:&mut CutRoot|{
+            let mut s=Storage::attach_current(disk,root).unwrap();
+            let mut view=ReadView::open(&mut s,root,&key,identity,1,slots).unwrap();
+            for (p,want) in [("/bin/app",b"new".as_slice()),("/bin/add",b"added".as_slice()),
+                ("/etc/soso-release",new_release.as_slice())]{
+                let mut bytes=[0;32];let n=view.read(p,0,&mut bytes).unwrap();
+                assert_eq!(&bytes[..n],want);
+            }
+            assert!(view.stat("/bin/remove").is_err());
+            let stat=view.stat("/bin/app").unwrap();
+            assert_eq!(stat.permissions.uid,updated.uid);assert_eq!(stat.permissions.mode,updated.mode);
+            assert_eq!(stat.mtime,updated.mtime);
+            let base=alloc::format!("/var/lib/soso-update/{}",id.dir());
+            let mut copies=[None,None];
+            for i in 0..2{
+                let path=alloc::format!("{base}/diario.{i}");
+                let size=view.stat(&path).unwrap().size as usize;
+                let mut bytes=alloc::vec![0;size];
+                assert_eq!(view.read(&path,0,&mut bytes).unwrap(),size);
+                copies[i]=Some(bytes);
+            }
+            A2Journal::pick_native([copies[0].as_deref(),copies[1].as_deref()]).unwrap()
+        };
+        let mut completed=original.clone();let mut root=CutRoot{pin:prior,cut:None,writes:0};
+        assert_eq!(apply(&mut completed,&mut root).unwrap().estado,TxnState::Probando);
+        let writes=root.writes;
+        assert!(writes>4);
+        assert_eq!(check(&mut completed,&mut root).estado,TxnState::Probando);
+        for cut in 1..=writes{
+            let mut disk=original.clone();let mut root=CutRoot{pin:prior,cut:Some(cut),writes:0};
+            assert!(apply(&mut disk,&mut root).is_err());
+            root.cut=None;
+            // Last publication already selects Probando; all earlier
+            // cuts are resumed by the native metadata-aware applicator.
+            if cut!=writes{
+                assert_eq!(apply(&mut disk,&mut root).unwrap().estado,TxnState::Probando);
+            }
+            assert_eq!(check(&mut disk,&mut root).estado,TxnState::Probando);
+        }
+    }
+
+    #[cfg(feature="a2-rollback")]
+    #[test]
     fn catalog_ota_image_publication_is_atomic_across_root_cas_cuts(){
         use soso_update_core::txn::{native_plan::FileImage,metadata::FileMetadata,journal::Contenido};
         use super::read_view::ReadView;
