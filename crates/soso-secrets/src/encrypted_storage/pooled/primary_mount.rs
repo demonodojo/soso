@@ -273,6 +273,85 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn pooled_catalog_genesis_keeps_exact_allocation_and_root_across_nv_cuts(){
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        use crate::encrypted_storage::{CatalogGenesisPlan,pooled};
+        let p=profile();let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=sosofs::layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let plan=CatalogGenesisPlan::prepare(&key,request,slots,permissions).unwrap();
+        let bytes=plan.encode().unwrap();let plan_pin=plan.commitment().unwrap();
+        let reservation=pooled::genesis_reservation_commitment(p.config.pool,request,
+            p.config.guarantee,p.config.floor,&plan).unwrap();
+        for fail in [0,1,2]{
+            let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                binding:p.authorities[i].definition.binding().unwrap(),
+                value:p.authorities[i].initial,fail:0,writes:0});
+            let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+            p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+            let mut allocation=None;
+            let mut final_map=None;
+            let mut final_pin=None;
+            for attempt in 0..2{
+                clients[1].fail=if attempt==0{fail}else{0};
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[(2,2),(4,2),
+                    (6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut root_region,_,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,_,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut root_region).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut pool=Dynamic::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut restored=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+                let a=if attempt==0{
+                    let a=pooled::reserve_catalog_genesis(&mut pool,&mut root,&key,request,
+                        p.config.guarantee,p.config.floor,&mut restored,reservation,permissions).unwrap();
+                    allocation=Some(a);
+                    assert!(pooled::reserve_catalog_genesis(&mut pool,&mut root,&key,request,
+                        p.config.guarantee,p.config.floor,&mut restored,reservation,permissions).is_err());
+                    a
+                }else{
+                    let a=pooled::inspect_catalog_genesis_reservation(&pool,request,p.config.guarantee,
+                        p.config.floor,&restored,reservation).unwrap();
+                    assert_eq!(Some(a),allocation);
+                    a
+                };
+                let authorized=pooled::catalog_genesis_commitment(request,a,&restored).unwrap();
+                let before=pool.pin().unwrap();
+                assert!(pooled::resume_catalog(&mut pool,&mut root,&key,request,a,&mut restored,[1;32],
+                    permissions).is_err());
+                assert_eq!(pool.pin().unwrap(),before);
+                let result=pooled::resume_catalog(&mut pool,&mut root,&key,request,a,&mut restored,
+                    authorized,permissions);
+                if attempt==0{
+                    assert_eq!(result.is_ok(),fail==0);
+                    final_map=Some(pool.pin().unwrap());
+                    final_pin=result.ok();
+                }else{
+                    let pin=result.unwrap();
+                    assert_eq!(Some(pool.pin().unwrap()),final_map);
+                    if let Some(expected)=final_pin{assert_eq!(pin,expected);}
+                    let (mut device,mut root)=pooled::attach(&mut pool,&mut root,request).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+                    assert_eq!(storage.verify_current(&key,slots).unwrap().next_inode(),Some(2));
+                }
+            }
+            assert_eq!(clients[1].writes,1);
+            assert!(clients[2..].iter().all(|n|n.writes==0));
+        }
+    }
+
+    #[test]
     fn primary_empty_map_genesis_resumes_only_exact_authorized_state(){
         let p=profile();let profile_pin=p.commitment().unwrap();
         let (_,genesis)=p.preview_empty_map().unwrap();
