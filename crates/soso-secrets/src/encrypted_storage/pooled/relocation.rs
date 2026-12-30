@@ -7,6 +7,7 @@
 //! Not wired into installed boot or the legacy raw mount dispatcher.
 use super::*;
 pub mod retention;
+pub mod inventory;
 use crate::nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots};
 const MAGIC:&[u8;8]=b"SOSOVL01";
 const DIRECT_MAGIC:&[u8;8]=b"SOSOVL02";
