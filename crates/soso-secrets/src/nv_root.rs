@@ -104,6 +104,22 @@ impl<N:NvDigest,S:Slots> RootAuthority for Authority<'_,N,S>{
     // authenticated global capacity grant is mandatory to use Storage.
 }
 impl<N:NvDigest,S:Slots> GenesisAuthority for Authority<'_,N,S>{
+    fn recover_genesis(&mut self,request:GenesisRequest)->Result<Option<RootPin>,Error>{
+        let result=(||{
+            self.check()?;
+            if request!=self.config.request{return Err(Error::Authentication);}
+            match self.journal.current_or_unused(self.config.initial)?{
+                None=>Ok(None),
+                Some(c)=>{
+                    let pin=decode(self.config,&c)?;
+                    if pin.generation!=1{return Err(Error::Authentication);}
+                    Ok(Some(pin))
+                },
+            }
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
     fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
         let result=(||{
             self.check()?;
