@@ -468,6 +468,40 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         })();self.finish(result)
     }
 
+    /// Measure an individual staged/backup file without allocating it
+    /// in RAM. Missing is distinct from an unreadable or aliased file.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_measure_file(&mut self,path:&str,max:u64)
+        ->Result<Option<soso_update_core::txn::journal::Contenido>>{
+        let result=(||{
+            if self.root!=1 || !self.mounts.is_empty(){return Err(ViewError::Denied);}
+            self.check()?;
+            let (ino,stat)=match self.resolve(path){
+                Ok(found)=>found,
+                Err(ViewError::NotFound)=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            if stat.file_type!=layout::FT_FILE || stat.size>max{return Err(ViewError::Limit);}
+            let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+                .ok_or(ViewError::Storage(Error::Authentication))?;
+            if !matches!(item.value,Value::Inode{nlink:1,..}){
+                return Err(ViewError::Storage(Error::Authentication));
+            }
+            let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
+            let mut meter=soso_update_core::txn::journal::Medidor::default();
+            let mut offset=0;
+            while offset<stat.size{
+                let n=(stat.size-offset).min(BLOCK_SIZE as u64) as usize;
+                if self.read(path,offset,&mut scratch[..n])?!=n{
+                    return Err(ViewError::Storage(Error::Authentication));
+                }
+                meter.tramo(&scratch[..n]);offset+=n as u64;
+            }
+            if self.stat(path)?!=stat{return Err(ViewError::Storage(Error::Authentication));}
+            Ok(Some(meter.fin()))
+        })();self.finish(result)
+    }
+
     /// Offline OTA measurement of the entire managed tree in this
     /// authenticated catalog. No overlay, aliases, whiteouts or special
     /// files may represent a managed path. Use the existing native

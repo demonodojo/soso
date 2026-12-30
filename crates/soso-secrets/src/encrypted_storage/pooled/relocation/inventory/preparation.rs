@@ -3,7 +3,8 @@
 use super::*;
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
-    TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso},
+    TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
+    kernel_pair::{self,Phase},
     history::{BASE,MAX_RECORD},punto::Punto,
     native_apply::{NATIVE_MANIFEST_NAME,NATIVE_RELEASE_METADATA_NAME,NATIVE_TRANSACTION_METADATA_NAME},
     metadata::release::verify_application_inventory,
@@ -26,6 +27,38 @@ fn exclusion(e:&Evidence<'_>)->Result<[u8;32],Error>{
     Ok(h.finalize().into())
 }
 
+/// Fresh selected EFI and kernel-pair bytes plus a trusted boot
+/// measurement. Callers must hold the actual ESP, TPM and root leases.
+pub struct ApplyEvidence<'a>{
+    pub boot:&'a [u8],
+    pub pair:&'a [u8],
+    pub running:&'a Contenido,
+    pub esp_guid:&'a str,
+    pub exclusion:[u8;32],
+}
+
+/// A root CAS is published once for each durable journal advance and
+/// each changed image. Only the first outstanding image can be ahead
+/// of its journal. This also excludes unrelated intervening root CAS.
+fn verify_progress(p:Prepared,live:RootPin,j:&A2Journal,changed:u64)->Result<(),Error>{
+    let applied=u64::try_from(j.entradas.iter().filter(|e|e.progreso==Progreso::Aplicado).count())
+        .map_err(|_|Error::InvalidContext)?;
+    let delta=match j.estado{
+        TxnState::Preparado if applied==0 && changed==0=>0,
+        TxnState::Armado if applied==0 && changed==0=>1,
+        TxnState::Aplicando if changed==applied || applied.checked_add(1)==Some(changed)=>
+            applied.checked_add(2).ok_or(Error::InvalidContext)?,
+        TxnState::Probando if changed==applied=>applied.checked_add(3).ok_or(Error::InvalidContext)?,
+        _=>return Err(Error::Authentication),
+    };
+    if p.sequence.checked_add(delta)!=Some(j.seq) ||
+        p.root.generation.checked_add(delta).and_then(|n|n.checked_add(changed))!=Some(live.generation) ||
+        (delta==0 && live!=p.root){
+        return Err(Error::Authentication);
+    }
+    Ok(())
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// Reconstruct the historical inventory from the selected retained
     /// allocation, and inspect the actual staged root. Before admitting
@@ -35,6 +68,13 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         retention:&mut Retention<'_,R,U>,evidence:&Evidence<'_>)
         ->Result<Prepared,Error>{
+        self.observe_application(reloc,pool,root,key,retention,evidence,false).map(|(p,_)|p)
+    }
+
+    fn observe_application<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,evidence:&Evidence<'_>,resume:bool)
+        ->Result<(Prepared,A2Journal),Error>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.pending().ok_or(Error::Authentication)?;
@@ -57,9 +97,14 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
+                let bytes=view.ota_record("/etc/soso-release",4096).map_err(|_|Error::Authentication)?
+                    .ok_or(Error::Authentication)?;
+                let mut old=decision.clone();old.decision=Decision::Revertido;
+                soso_update_core::boot_guard::native_root_release(Some(&old),&bytes)
+                    .map_err(|_|Error::Authentication)?;
                 view.ota_inventory().map_err(|_|Error::Authentication)?
             };
-            let (sequence,point)={
+            let (j,point,changed)={
                 let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
                 let mut storage=Storage::attach_current(&mut device,&mut authority)?;
                 let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
@@ -69,8 +114,10 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                     .map_err(|_|Error::Authentication);
                 let a=read("diario.0")?;let b=read("diario.1")?;
                 let j=A2Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|Error::Authentication)?;
-                if !matches!(j.estado,TxnState::Preparado|TxnState::Armado) ||
-                    j.entradas.iter().any(|e|e.progreso!=Progreso::Respaldado){
+                // Admit preparation before publishing the prospective
+                // Armado record. Resume is a different verification.
+                if !resume && (j.estado!=TxnState::Preparado ||
+                    j.entradas.iter().any(|e|e.progreso!=Progreso::Respaldado)){
                     return Err(Error::Authentication);
                 }
                 let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
@@ -82,15 +129,79 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
                 verify_application_inventory(bound,&j,&manifest,&release,&metadata,&before,&actual)
                     .map_err(|_|Error::Authentication)?;
-                (j.seq,sha256(&point))
+                // All expected bytes are checked against the journal;
+                // do not treat arbitrary stage filenames as authorization.
+                for entry in &j.entradas{
+                    for (dir,want) in [("etapa",entry.nuevo.as_ref()),("respaldo",entry.respaldo.as_ref())]{
+                        if let Some(want)=want{
+                            if view.ota_measure_file(&alloc::format!("{base}/{dir}/{}",entry.path),want.size)
+                                .map_err(|_|Error::Authentication)?.as_ref()!=Some(want){
+                                return Err(Error::Authentication);
+                            }
+                        }
+                    }
+                    // The current applicator does not create missing
+                    // directories. Reject such a release before arming.
+                    let parent=entry.path.rsplit_once('/').ok_or(Error::Authentication)?.0;
+                    if view.stat(&alloc::format!("/{parent}")).map_err(|_|Error::Authentication)?.file_type
+                        !=layout::FT_DIR{return Err(Error::Authentication);}
+                }
+                let changed=u64::try_from(j.entradas.iter().filter(|entry|
+                    before.get(&entry.path)!=actual.get(&entry.path)).count())
+                    .map_err(|_|Error::InvalidContext)?;
+                (j,sha256(&point),changed)
             };
-            let p=Prepared{root:live,sequence,decision:sha256(&bound.format().map_err(|_|Error::Authentication)?),
+            let candidate=Prepared{root:live,sequence:j.seq,decision:sha256(&bound.format().map_err(|_|Error::Authentication)?),
                 point,exclusion:exclusion(evidence)?};
-            if e.prepared.is_some_and(|old|old!=p){return Err(Error::Authentication);}
+            let p=if resume{
+                let selected=e.prepared.ok_or(Error::Authentication)?;
+                if selected.decision!=candidate.decision || selected.point!=candidate.point ||
+                    selected.exclusion!=candidate.exclusion{return Err(Error::Authentication);}
+                verify_progress(selected,live,&j,changed)?;
+                selected
+            }else{
+                if e.prepared.is_some_and(|old|old!=candidate){return Err(Error::Authentication);}
+                candidate
+            };
             self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
-            Ok(p)
+            Ok((p,j))
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Recover application admission from durable inventory and fresh
+    /// selected firmware evidence. This verifies, but does not publish
+    /// root or EFI, and cannot issue a boot permit.
+    pub fn verify_resumable_application<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RootPin,A2Journal),Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
+            if bound.decision().decision!=Decision::Armado ||
+                !matches!(pair.phase,Phase::Installed|Phase::Booted) ||
+                evidence.running!=&pair.new_kernel{return Err(Error::Authentication);}
+            super::confirmation::unused(e,journals,initials)?;
+            let prepared=Evidence{bound:&bound,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
+            let live=root.current()?;
+            let (_,j)=self.observe_application(reloc,pool,root,key,retention,&prepared,true)?;
+            if j.kernel_nuevo.as_ref()!=Some(&pair.new_kernel) ||
+                j.kernel_anterior.as_ref()!=Some(&pair.old_kernel){return Err(Error::Authentication);}
+            super::confirmation::measure(&pair.new_kernel,read_installed)?;
+            super::confirmation::measure(&pair.old_kernel,read_retained)?;
+            super::confirmation::unused(e,journals,initials)?;
+            if self.current(pool)?!=history || root.current()?!=live{return Err(Error::Authentication);}
+            Ok((live,j))
         })();if result.is_err(){self.fenced=true;}result
     }
 

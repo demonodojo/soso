@@ -22,7 +22,7 @@ pub struct Evidence<'a>{
     pub exclusion:[u8;32],
 }
 
-fn measure(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+pub(super) fn measure(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
     ->Result<(),Error>{
     if expected.size==0 || expected.size>soso_update_core::UPD_KERNEL_SLOT_SIZE as u64{
         return Err(Error::Authentication);
@@ -38,7 +38,7 @@ fn measure(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Err
     Ok(())
 }
 
-fn unused<Q:NvDigest,V:Slots>(e:&Entry,
+pub(super) fn unused<Q:NvDigest,V:Slots>(e:&Entry,
     journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4])
     ->Result<(),Error>{
     let domains=[Domain::OtaRestore,Domain::OtaCoordinator,Domain::OtaRetire,Domain::OtaReclaim];
