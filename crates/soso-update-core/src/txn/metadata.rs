@@ -253,13 +253,25 @@ pub mod release {
         journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
         before:&BTreeMap<String,super::super::native_plan::FileImage>,
         live:&BTreeMap<String,super::super::native_plan::FileImage>)->Result<(),MetadataError>{
-        use super::super::{TxnState,bootrec::Decision,native_plan,
-            native_plan::FileImage,journal::{Contenido,Progreso}};
+        use super::super::{TxnState,bootrec::Decision,journal::Progreso};
         let decision=bound.decision();
         if decision.decision!=Decision::Confirmado || journal.estado!=TxnState::Confirmado ||
             journal.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado){
             return Err(MetadataError::Inventory);
         }
+        let target=authorized_target(bound,journal,manifest_bytes,release_raw,transaction_raw,before)?;
+        if &target!=live{return Err(MetadataError::Inventory);}
+        Ok(())
+    }
+
+    /// The full historical-to-target plan is independent of progress.
+    /// Both preparation and confirmation use exactly this reconstruction.
+    fn authorized_target(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>)
+        ->Result<BTreeMap<String,super::super::native_plan::FileImage>,MetadataError>{
+        use super::super::{native_plan,native_plan::FileImage,journal::Contenido};
+        let decision=bound.decision();
         journal.validate_native().map_err(|_|MetadataError::Inventory)?;
         let metadata=bound.verify_inventory(journal,transaction_raw)
             .map_err(|_|MetadataError::Inventory)?;
@@ -285,7 +297,6 @@ pub mod release {
         native_plan::preserve_empty_files(before,&mut target);
         native_plan::preserve_active_updater(before,&mut target);
         native_plan::preserve_mtime_only(before,&mut target);
-        if &target!=live{return Err(MetadataError::Inventory);}
         let plan=native_plan::build(journal.id,&journal.version_nueva,&journal.version_anterior,
             journal.kernel_nuevo.clone().ok_or(MetadataError::Inventory)?,
             journal.kernel_anterior.clone().ok_or(MetadataError::Inventory)?,before,&target)
@@ -299,6 +310,45 @@ pub mod release {
                 return Err(MetadataError::Inventory);
             }
         }
+        Ok(target)
+    }
+
+    /// Verify the entire live managed inventory at preparation or
+    /// application recovery. Only the first outstanding entry may
+    /// already have its new image (the file CAS succeeded before the
+    /// progress CAS); all later entries must still be historical.
+    /// This does not authorize applying, publish EFI or attest health.
+    pub fn verify_application_inventory(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>,
+        live:&BTreeMap<String,super::super::native_plan::FileImage>)->Result<(),MetadataError>{
+        use super::super::{TxnState,bootrec::Decision,journal::Progreso};
+        if bound.decision().decision!=Decision::Armado ||
+            !matches!(journal.estado,TxnState::Preparado|TxnState::Armado|TxnState::Aplicando|TxnState::Probando){
+            return Err(MetadataError::Inventory);
+        }
+        let target=authorized_target(bound,journal,manifest_bytes,release_raw,transaction_raw,before)?;
+        let mut expected=before.clone();
+        let mut pending=false;
+        for entry in &journal.entradas{
+            let first_pending=!pending;
+            let use_new=match entry.progreso{
+                Progreso::Aplicado if !pending &&
+                    matches!(journal.estado,TxnState::Aplicando|TxnState::Probando)=>true,
+                Progreso::Respaldado=>{
+                    pending=true;
+                    journal.estado==TxnState::Aplicando && first_pending &&
+                        live.get(&entry.path)==target.get(&entry.path)
+                },
+                _=>return Err(MetadataError::Inventory),
+            };
+            if use_new{
+                if let Some(image)=target.get(&entry.path){
+                    expected.insert(entry.path.clone(),image.clone());
+                }else{expected.remove(&entry.path);}
+            }
+        }
+        if &expected!=live{return Err(MetadataError::Inventory);}
         Ok(())
     }
 
