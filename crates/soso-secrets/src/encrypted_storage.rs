@@ -183,25 +183,27 @@ pub struct GenesisRequest {
 /// based on disk contents or infer that a missing pin means "new volume".
 pub trait GenesisAuthority:RootAuthority {
     fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>;
+    /// Explicit genesis recovery requires independently distinguishing
+    /// the authorized unused state from a selected root. Old providers
+    /// do not gain that capability merely by failing current().
+    fn recover_genesis(&mut self,_request:GenesisRequest)->Result<Option<RootPin>,Error>{
+        Err(Error::Authentication)
+    }
     fn genesis_floor(&mut self,_request:GenesisRequest)->Result<u64,Error>{Err(Error::Authentication)}
     fn initialize(&mut self,request:GenesisRequest,pin:RootPin)->Result<(),Error>;
 }
 
-/// Explicit offline genesis on a completely zeroed, exclusively owned
-/// volume. The independent provider, not the disk, authorizes creation.
-/// The bitmap includes its own complete preplanned multilevel index.
-/// No implicit formatting or retry.
-/// A partial creation with no committed authority requires separate,
-/// explicitly authorized recovery; this function rejects nonzero media.
-pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
-    device:&mut D,authority:&mut A,key:&DataKey,request:GenesisRequest,
-    max_slots:u64,permissions:layout::InodePermissions,
-)->Result<RootPin,Error>{
+// Seal once: a recovery plan must preserve these exact random ciphertexts,
+// not derive deterministic salts or repeat encryption after interruption.
+fn prepare_catalog_genesis(key:&DataKey,request:GenesisRequest,max_slots:u64,
+    permissions:layout::InodePermissions)
+    ->Result<(Geometry,RootCommitment,RootPin,[u8;block::RECORD_BYTES],
+        Vec<(u64,[u8;block::RECORD_BYTES])>),Error>{
     let geometry=Geometry::with_layout(request.physical_blocks,request.layout)?;
     let bitmap_count=bitmap_tree::node_count(geometry.slots())?;
     let records=1u64.checked_add(u64::try_from(bitmap_count).map_err(|_|Error::InvalidContext)?)
         .ok_or(Error::InvalidContext)?;
-    if device.block_count()!=request.physical_blocks || geometry.slots()>max_slots
+    if geometry.slots()>max_slots
         || geometry.physical_cost(records)?.checked_mul(2).and_then(|n|n.checked_add(2))
             .is_none_or(|n|n>geometry.physical_blocks())
     {return Err(Error::InvalidContext);}
@@ -231,6 +233,24 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     let bytes=root.encode()?;
     let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
         generation:1,digest:digest(&bytes)};
+    Ok((geometry,root,pin,tree_bytes,bitmap_records))
+}
+
+/// Explicit offline genesis on a completely zeroed, exclusively owned
+/// volume. The independent provider, not the disk, authorizes creation.
+/// The bitmap includes its own complete preplanned multilevel index.
+/// No implicit formatting or retry.
+/// A partial creation with no committed authority requires separate,
+/// explicitly authorized recovery; this function rejects nonzero media.
+pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
+    device:&mut D,authority:&mut A,key:&DataKey,request:GenesisRequest,
+    max_slots:u64,permissions:layout::InodePermissions,
+)->Result<RootPin,Error>{
+    if device.block_count()!=request.physical_blocks{return Err(Error::InvalidContext);}
+    let (geometry,root,pin,tree_bytes,bitmap_records)=prepare_catalog_genesis(key,request,max_slots,permissions)?;
+    let records=1u64.checked_add(u64::try_from(bitmap_records.len()).map_err(|_|Error::InvalidContext)?)
+        .ok_or(Error::InvalidContext)?;
+    let bytes=root.encode()?;
     authority.authorize_empty(request)?;
     let floor=authority.genesis_floor(request)?;
     if floor>geometry.physical_blocks()-2-geometry.physical_cost(records)?{
@@ -274,6 +294,240 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     let mut reopened=Storage::attach_current(storage.device,authority)?;
     reopened.verify_current(key,max_slots)?;
     Ok(pin)
+}
+
+// Sparse private workspace: only sealed records, sidecars and root
+// markers are retained. The plan never contains a plaintext key or seed.
+struct GenesisPages{blocks:u64,pages:Vec<(u64,Block)>}
+impl BlockDevice for GenesisPages{
+    fn block_count(&self)->u64{self.blocks}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),block_dev::BlockError>{
+        if n>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+        match self.pages.binary_search_by_key(&n,|(at,_)|*at){
+            Ok(i)=>*out=self.pages[i].1,
+            Err(_)=>out.fill(0),
+        }
+        Ok(())
+    }
+    fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),block_dev::BlockError>{
+        if n>=self.blocks{return Err(block_dev::BlockError::OutOfRange);}
+        match self.pages.binary_search_by_key(&n,|(at,_)|*at){
+            Ok(i)=>self.pages[i].1=*bytes,
+            Err(i)=>{
+                self.pages.try_reserve(1).map_err(|_|block_dev::BlockError::Io)?;
+                self.pages.insert(i,(n,*bytes));
+            },
+        }
+        Ok(())
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{Ok(())}
+}
+
+/// Exact, persistible ciphertext candidate for an independently authorized
+/// empty catalog. The caller must durably retain the encoded plan and its
+/// authenticated commitment BEFORE changing any target block or NV index.
+/// No plaintext key material is exported. Recovery does not reseal.
+pub struct CatalogGenesisPlan{image:GenesisPages}
+impl CatalogGenesisPlan{
+    pub fn prepare(key:&DataKey,request:GenesisRequest,max_slots:u64,
+        permissions:layout::InodePermissions)->Result<Self,Error>{
+        let (geometry,root,pin,tree,bitmap)=prepare_catalog_genesis(key,request,max_slots,permissions)?;
+        let mut image=GenesisPages{blocks:request.physical_blocks,pages:Vec::new()};
+        let mut fence=[0;BLOCK_SIZE];
+        fence[..8].copy_from_slice(magic(request.layout,Profile::Catalog));
+        image.write_block(1,&fence).map_err(|_|Error::InvalidContext)?;
+        {
+            let mut storage=Storage{device:&mut image,geometry,fenced:false,active:root,active_pin:pin,
+                root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+            storage.stage_record(2,&tree)?;
+            for (slot,bytes) in &bitmap{storage.stage_record(*slot,bytes)?;}
+            storage.flush_records()?;
+            encrypted_graph::verify(&mut storage,key,root,max_slots)?;
+        }
+        image.write_block(0,&wrap_root(&root.encode()?)).map_err(|_|Error::InvalidContext)?;
+        Ok(Self{image})
+    }
+
+    /// Canonical SOSOGP01: geometry and ordered (physical, full-page)
+    /// entries. Unlisted pages are zero. No pointer or allocation ID
+    /// from this encoding conveys authority.
+    pub fn encode(&self)->Result<Vec<u8>,Error>{
+        let entry=8+BLOCK_SIZE;
+        let size=self.image.pages.len().checked_mul(entry).and_then(|n|n.checked_add(24))
+            .ok_or(Error::InvalidContext)?;
+        let mut out=Vec::new();
+        out.try_reserve_exact(size).map_err(|_|Error::InvalidContext)?;
+        out.extend_from_slice(b"SOSOGP01");
+        out.extend_from_slice(&self.image.blocks.to_le_bytes());
+        out.extend_from_slice(&u64::try_from(self.image.pages.len()).map_err(|_|Error::InvalidContext)?.to_le_bytes());
+        for (n,bytes) in &self.image.pages{
+            out.extend_from_slice(&n.to_le_bytes());out.extend_from_slice(bytes);
+        }
+        Ok(out)
+    }
+    pub fn commitment(&self)->Result<[u8;32],Error>{Ok(digest(&self.encode()?))}
+
+    /// Authenticate all bytes before decoding any entries or trusting
+    /// their addresses. The expected digest comes from independent
+    /// provisioning, never from the file or device being recovered.
+    pub fn decode(bytes:&[u8],authorized:[u8;32])->Result<Self,Error>{
+        if authorized==[0;32] || digest(bytes)!=authorized || bytes.len()<24 ||
+            &bytes[..8]!=b"SOSOGP01"{return Err(Error::Authentication);}
+        let blocks=u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let count=u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let entry=8+BLOCK_SIZE;
+        let n=usize::try_from(count).map_err(|_|Error::InvalidContext)?;
+        if count>blocks || n.checked_mul(entry).and_then(|v|v.checked_add(24))!=Some(bytes.len()){
+            return Err(Error::InvalidEnvelope);
+        }
+        let mut pages=Vec::new();
+        pages.try_reserve_exact(n).map_err(|_|Error::InvalidContext)?;
+        let mut previous=None;
+        for chunk in bytes[24..].chunks_exact(entry){
+            let address=u64::from_le_bytes(chunk[..8].try_into().unwrap());
+            if address>=blocks || previous.is_some_and(|p|address<=p){return Err(Error::InvalidEnvelope);}
+            pages.push((address,chunk[8..].try_into().unwrap()));
+            previous=Some(address);
+        }
+        Ok(Self{image:GenesisPages{blocks,pages}})
+    }
+
+    /// Validate the complete empty graph, exact root permissions and
+    /// exact set of physical pages before the first target write.
+    fn verify(&mut self,key:&DataKey,request:GenesisRequest,max_slots:u64,
+        permissions:layout::InodePermissions)->Result<(RootPin,Geometry,u64),Error>{
+        let geometry=Geometry::with_layout(request.physical_blocks,request.layout)?;
+        if self.image.blocks!=request.physical_blocks || geometry.slots()>max_slots{
+            return Err(Error::InvalidContext);
+        }
+        let bytes=root_bytes(&read_fresh(&mut self.image,0)?)?;
+        let root=RootCommitment::decode(&bytes)?;
+        if root.layout!=request.layout || root.profile!=Profile::Catalog ||
+            root.device!=request.device || root.binding!=request.binding || root.key_epoch!=request.key_epoch ||
+            root.generation!=1 || root.previous!=[0;32] || root.geometry!=geometry.slots() ||
+            root.tree.physical!=2 || root.tree.logical!=0 || !key.matches_root(root){
+            return Err(Error::Authentication);
+        }
+        let pin=RootPin{device:root.device,binding:root.binding,key_epoch:root.key_epoch,
+            generation:1,digest:digest(&bytes)};
+        let mut fence=[0;BLOCK_SIZE];fence[..8].copy_from_slice(magic(request.layout,Profile::Catalog));
+        if read_fresh(&mut self.image,1)?!=fence{return Err(Error::Authentication);}
+        let mut expected=BTreeSet::new();expected.insert(0);expected.insert(1);
+        let records={
+            let mut storage=Storage::attach(&mut self.image,pin)?;
+            let graph=storage.verify_current(key,max_slots)?;
+            let bitmap_count=bitmap_tree::node_count(geometry.slots())?;
+            if graph.next_inode()!=Some(2) ||
+                graph.references().len()!=bitmap_count.checked_add(1).ok_or(Error::InvalidContext)?{
+                return Err(Error::Authentication);
+            }
+            let root_item=Item{key:Key::inode(layout::ROOT_INODE),value:Value::Inode{
+                file_type:layout::FT_DIR,size:0,mtime:0,nlink:1,permissions}};
+            let plain=encrypted_catalog::encode_root_leaf(&[root_item],geometry.slots(),1,2)
+                .map_err(|_|Error::InvalidContext)?;
+            let tree=storage.read_record(2)?;
+            let context=BlockContext{device:request.device,key_epoch:request.key_epoch,
+                generation:1,physical:2,owner:0,logical:0,kind:block::Kind::Tree};
+            if &*block::open_block(key,context,root.tree.digest,&tree)?!=&plain{
+                return Err(Error::Authentication);
+            }
+            for &slot in graph.references().keys(){
+                let at=geometry.record_start(slot)?;
+                expected.insert(at);
+                match request.layout{
+                    Layout::Pairs=>{expected.insert(at+1);},
+                    Layout::Packed=>{expected.insert(geometry.sidecar(geometry.group(slot)?)?);},
+                }
+            }
+            u64::try_from(graph.references().len()).map_err(|_|Error::InvalidContext)?
+        };
+        if !self.image.pages.iter().map(|(n,_)|*n).eq(expected.iter().copied()) ||
+            geometry.physical_cost(records)?.checked_mul(2).and_then(|n|n.checked_add(2))
+                .is_none_or(|n|n>geometry.physical_blocks()){
+            return Err(Error::Authentication);
+        }
+        Ok((pin,geometry,records))
+    }
+
+    /// Resume ONLY this authorized genesis under exclusive volume and
+    /// authority leases. An unselected target can contain zero or exact
+    /// planned pages; divergent/torn bytes fail closed. Once selected,
+    /// even a missing page is corruption, never permission to repair.
+    pub fn resume<D:BlockDevice,A:GenesisAuthority>(&mut self,device:&mut D,authority:&mut A,
+        key:&DataKey,request:GenesisRequest,max_slots:u64,permissions:layout::InodePermissions,
+        authorized:[u8;32])->Result<RootPin,Error>{
+        if authorized==[0;32] || self.commitment()?!=authorized{return Err(Error::Authentication);}
+        let (pin,geometry,records)=self.verify(key,request,max_slots,permissions)?;
+        if device.block_count()!=geometry.physical_blocks(){return Err(Error::Authentication);}
+        let selected=authority.recover_genesis(request)?;
+        if selected.is_some_and(|p|p!=pin){return Err(Error::Authentication);}
+        let floor=if selected.is_none(){
+            authority.authorize_empty(request)?;
+            let floor=authority.genesis_floor(request)?;
+            if floor>geometry.physical_blocks()-2-geometry.physical_cost(records)?{
+                return Err(Error::InvalidContext);
+            }
+            Some(floor)
+        }else{None};
+        // Check the entire geometry before any write, including the
+        // unallocated area. A partial write is not accepted as blank.
+        let mut actual=[0;BLOCK_SIZE];let mut planned=[0;BLOCK_SIZE];
+        for n in 0..geometry.physical_blocks(){
+            actual=read_fresh(device,n)?;
+            self.image.read_block(n,&mut planned).map_err(|_|Error::InvalidContext)?;
+            if actual!=planned && (selected.is_some() || actual.iter().any(|&b|b!=0)){
+                return Err(Error::Authentication);
+            }
+        }
+        if let Some(floor)=floor{
+            authority.authorize_empty(request)?;
+            if authority.genesis_floor(request)?!=floor{return Err(Error::Authentication);}
+            // Fence first, payload records/sidecars second, root last.
+            // Matching pages are not rewritten (including on a retry).
+            let mut persist=|n:u64,bytes:&Block|->Result<(),Error>{
+                let current=read_fresh(device,n)?;
+                if current!=*bytes{
+                    if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
+                    device.write_block(n,bytes).map_err(|_|Error::Authentication)?;
+                }
+                Ok(())
+            };
+            // Use one closure per phase so flush/readback does not
+            // overlap a mutable borrow of the target.
+            persist(1,&self.image.pages[1].1)?;
+            drop(persist);
+            device.flush().map_err(|_|Error::Authentication)?;
+            if read_fresh(device,1)?!=self.image.pages[1].1{return Err(Error::Authentication);}
+            for (n,bytes) in &self.image.pages[2..]{
+                let current=read_fresh(device,*n)?;
+                if current!=*bytes{
+                    if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
+                    device.write_block(*n,bytes).map_err(|_|Error::Authentication)?;
+                }
+            }
+            device.flush().map_err(|_|Error::Authentication)?;
+            for (n,bytes) in &self.image.pages[2..]{
+                if read_fresh(device,*n)?!=*bytes{return Err(Error::Authentication);}
+            }
+            let current=read_fresh(device,0)?;
+            if current!=self.image.pages[0].1{
+                if current.iter().any(|&b|b!=0){return Err(Error::Authentication);}
+                device.write_block(0,&self.image.pages[0].1).map_err(|_|Error::Authentication)?;
+            }
+            device.flush().map_err(|_|Error::Authentication)?;
+            if read_fresh(device,0)?!=self.image.pages[0].1{return Err(Error::Authentication);}
+            {
+                let mut storage=Storage::attach(device,pin)?;
+                storage.verify_current(key,max_slots)?;
+            }
+            authority.initialize(request,pin)?;
+        }
+        if authority.current()?!=pin{return Err(Error::Authentication);}
+        let mut storage=Storage::attach_current(device,authority)?;
+        storage.verify_current(key,max_slots)?;
+        if authority.current()?!=pin{return Err(Error::Authentication);}
+        Ok(pin)
+    }
 }
 
 /// Storage adapter for a single transaction. Reattach against a newly
