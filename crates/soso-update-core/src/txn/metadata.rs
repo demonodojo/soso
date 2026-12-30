@@ -490,7 +490,7 @@ mod tests {
     #[cfg(feature = "full")]
     #[test]
     fn confirmed_inventory_rejects_omitted_unchanged_files_and_forged_journal(){
-        use super::release::{ReleaseMetadata,verify_confirmed_inventory};
+        use super::release::{ReleaseMetadata,verify_confirmed_inventory,verify_application_inventory};
         use super::super::{TxnState,TxnId,bootrec::{BootRecord,BoundBootRecord,Decision},
             native_plan::{self,FileImage},journal::{Contenido,Progreso}};
         let image=|bytes:&[u8],mode:u16,mtime:u64|FileImage{
@@ -527,6 +527,42 @@ mod tests {
         let verify=|j:&super::super::journal::Journal,b:&BTreeMap<String,FileImage>,
             l:&BTreeMap<String,FileImage>|verify_confirmed_inventory(&bound,j,manifest,&release_raw,&transaction,b,l);
         assert!(verify(&j,&before,&live).is_ok());
+        let mut armed=decision.clone();armed.decision=Decision::Armado;
+        let armed=BoundBootRecord::new(armed,crate::sha256(&release_raw),crate::sha256(&transaction)).unwrap();
+        let check=|j:&super::super::journal::Journal,l:&BTreeMap<String,FileImage>|
+            verify_application_inventory(&armed,j,manifest,&release_raw,&transaction,&before,l);
+        let mut pending=j.clone();pending.estado=TxnState::Preparado;
+        for e in &mut pending.entradas{e.progreso=Progreso::Respaldado;}
+        assert!(check(&pending,&before).is_ok());
+        assert!(check(&pending,&live).is_err());
+        pending.estado=TxnState::Armado;
+        assert!(check(&pending,&before).is_ok());
+        pending.estado=TxnState::Aplicando;
+        let image_after=|path:&str,map:&mut BTreeMap<String,FileImage>|{
+            if let Some(value)=live.get(path){map.insert(path.into(),value.clone());}
+            else{map.remove(path);}
+        };
+        let mut partial=before.clone();
+        let first=pending.entradas[0].path.clone();
+        let second=pending.entradas[1].path.clone();
+        image_after(&second,&mut partial);
+        assert!(check(&pending,&partial).is_err());
+        partial=before.clone();image_after(&first,&mut partial);
+        assert!(check(&pending,&partial).is_ok());
+        assert!(check(&pending,&live).is_err());
+        pending.entradas[0].progreso=Progreso::Aplicado;
+        assert!(check(&pending,&before).is_err());
+        assert!(check(&pending,&partial).is_ok());
+        image_after(&second,&mut partial);
+        assert!(check(&pending,&partial).is_ok());
+        pending.entradas[1].progreso=Progreso::Aplicado;
+        pending.estado=TxnState::Probando;
+        assert!(check(&pending,&live).is_ok());
+        partial.remove("bin/app");
+        assert!(check(&pending,&partial).is_err());
+        pending.estado=TxnState::Aplicando;
+        pending.entradas[0].progreso=Progreso::Respaldado;
+        assert!(check(&pending,&live).is_err());
         let mut wrong=live.clone();wrong.remove("bin/app");
         assert!(verify(&j,&before,&wrong).is_err());
         wrong=live.clone();wrong.get_mut("bin/app").unwrap().metadata.mode=0o644;

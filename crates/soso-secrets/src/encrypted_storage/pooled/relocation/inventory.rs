@@ -564,6 +564,30 @@ mod tests{
             blocks:c.config.request.physical_blocks,floor:c.config.floor,guarantee:c.config.guarantee}}
     }
     #[test]
+    fn prepared_record_requires_retention_and_exact_monotonic_root(){
+        let c=context();let t=begin(&c,20,1,1);
+        let h=c.successor(&empty(),Transition::Begin(t)).unwrap();
+        let p=Prepared{root:c.root(2,[2;32]),sequence:7,decision:[40;32],
+            point:[41;32],exclusion:[42;32]};
+        assert!(c.successor(&h,Transition::Prepare(p)).is_err());
+        let h=c.successor(&h,Transition::BindRetention(retained(&c,t))).unwrap();
+        let mut wrong=p;wrong.root=t.anchor.root;
+        assert!(c.successor(&h,Transition::Prepare(wrong)).is_err());
+        wrong=p;wrong.exclusion=[0;32];
+        assert!(c.successor(&h,Transition::Prepare(wrong)).is_err());
+        let next=c.successor(&h,Transition::Prepare(p)).unwrap();
+        assert_eq!(next.revision(),4);
+        assert_eq!(next.pending().unwrap().prepared,Some(p));
+        assert!(c.successor(&next,Transition::Prepare(p)).is_err());
+        let bytes=c.encode(&next).unwrap();
+        assert_eq!(c.decode(&bytes).unwrap(),next);
+        let mut old=bytes.clone();old[..8].copy_from_slice(b"SOSOTI02");
+        assert!(c.decode(&old).is_err());
+        let end=Terminal{outcome:Outcome::Confirmed,root:p.root,evidence:[12;32]};
+        assert!(c.successor(&next,Transition::Close{transaction:t.anchor.transaction,terminal:end}).is_err());
+    }
+
+    #[test]
     fn inventory_sequences_confirm_and_revert_without_reusing_authorities(){
         let c=context();let h=empty();
         let a=begin(&c,20,1,1);

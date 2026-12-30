@@ -254,3 +254,40 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.publish_inner(reloc,pool,root,key,Transition::Prepare(p),plan,authorized)
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use soso_update_core::txn::{TxnId,journal::{Entrada,Accion}};
+    #[test]
+    fn preparation_progress_accounts_for_exact_file_and_journal_publications(){
+        let initial=RootPin{device:[1;16],binding:[2;32],key_epoch:1,generation:10,digest:[3;32]};
+        let p=Prepared{root:initial,sequence:7,decision:[4;32],point:[5;32],exclusion:[6;32]};
+        let mut j=A2Journal::nuevo(TxnId::from_manifest(b"fixture"),"1.1.0","1.0.0");
+        for path in ["bin/one","bin/two"]{
+            j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Respaldado,
+                path:path.into(),nuevo:Some(Contenido::de(b"new")),respaldo:None});
+        }
+        let pin=|g|RootPin{generation:g,digest:[g as u8;32],..initial};
+        j.estado=TxnState::Preparado;j.seq=7;
+        assert!(verify_progress(p,initial,&j,0).is_ok());
+        assert!(verify_progress(p,pin(10),&j,0).is_err());
+        j.estado=TxnState::Armado;j.seq=8;
+        assert!(verify_progress(p,pin(11),&j,0).is_ok());
+        j.estado=TxnState::Aplicando;j.seq=9;
+        assert!(verify_progress(p,pin(12),&j,0).is_ok());
+        assert!(verify_progress(p,pin(13),&j,1).is_ok());
+        assert!(verify_progress(p,pin(14),&j,2).is_err());
+        assert!(verify_progress(p,pin(13),&j,0).is_err());
+        j.entradas[0].progreso=Progreso::Aplicado;j.seq=10;
+        assert!(verify_progress(p,pin(14),&j,1).is_ok());
+        assert!(verify_progress(p,pin(15),&j,2).is_ok());
+        j.entradas[1].progreso=Progreso::Aplicado;j.seq=11;
+        assert!(verify_progress(p,pin(16),&j,2).is_ok());
+        j.estado=TxnState::Probando;j.seq=12;
+        assert!(verify_progress(p,pin(17),&j,2).is_ok());
+        assert!(verify_progress(p,pin(18),&j,2).is_err());
+        j.seq=13;
+        assert!(verify_progress(p,pin(18),&j,2).is_err());
+    }
+}
