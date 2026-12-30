@@ -550,6 +550,61 @@ pub fn seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,authorize
     write_map(dev,authority,authorized,&candidate,&bytes,None)
 }
 
+/// Explicit recovery of the deterministic initial map while its independent
+/// selector is still proven unused. All target pages must be either blank
+/// or exactly the authorized genesis bytes; reject any other content
+/// before writing any page. The caller must hold the exclusive physical
+/// and authority leases, and independently authorize the exact pin.
+/// This is not a repair operation for a selected or corrupt map.
+pub fn resume_seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,
+    authorized:LocationPin,a:&Allocator)->Result<(),CommitError>{
+    if initial_pin(authority,authorized.device,authorized.map.binding,a)?!=authorized ||
+        dev.block_count()!=authorized.blocks{return Err(CommitError::Conflict);}
+    let (_,candidate,bytes)=build(authority,authorized.device,authorized.map.binding,1,
+        a,clone_map(a)?,a.shared_free_blocks())?;
+    let count=bytes.len().div_ceil(PAGE_PAYLOAD);
+    let mut next=0;let mut digest=[0;32];let mut actual=[0;BLOCK_SIZE];
+    // Validate the entire target before any write, even if a later
+    // page is corrupt. Compute each expected page tail-first.
+    for i in (0..count).rev(){
+        let expected=page_bytes(&bytes,i,next,digest)?;
+        let address=physical(&candidate,authorized.bank_volume,i as u64)?;
+        fresh(dev,address-authorized.start,&mut actual)?;
+        if actual!=expected && actual.iter().any(|&b|b!=0){
+            return Err(CommitError::NotBlank);
+        }
+        next=address;digest=authority.sha256(&expected);
+    }
+    next=0;digest=[0;32];
+    for i in (0..count).rev(){
+        let expected=page_bytes(&bytes,i,next,digest)?;
+        let address=physical(&candidate,authorized.bank_volume,i as u64)?;
+        let local=address-authorized.start;
+        fresh(dev,local,&mut actual)?;
+        if actual!=expected{
+            if actual.iter().any(|&b|b!=0){return Err(CommitError::NotBlank);}
+            dev.write_block(local,&expected).map_err(|_|CommitError::Io)?;
+            dev.invalidate_block(local);
+        }
+        next=address;digest=authority.sha256(&expected);
+    }
+    dev.flush().map_err(|_|CommitError::Io)?;
+    if read_map(dev,authority,authorized)?.1!=bytes{return Err(CommitError::Corrupt);}
+    Ok(())
+}
+
+/// Verify an already staged exact genesis without modifying any bytes.
+/// A missing page is corruption, not permission to repair a selected map.
+pub fn verify_seed<D:BlockDevice,A:LocationAuthority>(dev:&mut D,authority:&A,
+    authorized:LocationPin,a:&Allocator)->Result<(),CommitError>{
+    if initial_pin(authority,authorized.device,authorized.map.binding,a)?!=authorized ||
+        dev.block_count()!=authorized.blocks{return Err(CommitError::Conflict);}
+    let (_,_,bytes)=build(authority,authorized.device,authorized.map.binding,1,
+        a,clone_map(a)?,a.shared_free_blocks())?;
+    if read_map(dev,authority,authorized)?.1!=bytes{return Err(CommitError::Corrupt);}
+    Ok(())
+}
+
 /// A sole exclusive local-coordinate device lease. Ordinary and typed
 /// classified volumes are supported. No raw handles or metadata
 /// bytes are exposed; snapshots include the private reservation so
@@ -1062,6 +1117,34 @@ mod headroom_tests {
             for (i,&b) in bytes.iter().enumerate(){out[i%32]=out[i%32].wrapping_mul(17).wrapping_add(b);}
             out[0]|=1;out
         }
+    }
+    #[test]
+    fn exact_dynamic_genesis_can_resume_but_never_overwrite_divergent_pages(){
+        let hash=CountingHash{images:core::cell::Cell::new(0)};
+        let mut a=Allocator::new(0,512).unwrap();
+        for id in 1..=240{a.create_volume(id,4).unwrap();}
+        let pin=initial_pin(&hash,[3;32],[4;32],&a).unwrap();
+        assert!(pin.bank_blocks>1);
+        let mut complete=block_dev::MemBlockDevice::new(512);
+        seed(&mut complete,&hash,pin,&a).unwrap();
+        verify_seed(&mut complete,&hash,pin,&a).unwrap();
+        let (_,candidate,_)=build(&hash,[3;32],[4;32],1,&a,clone_map(&a).unwrap(),
+            a.shared_free_blocks()).unwrap();
+        for missing in 0..pin.bank_blocks{
+            let mut disk=block_dev::MemBlockDevice::new(512);
+            disk.data_mut().copy_from_slice(complete.data());
+            let addr=physical(&candidate,pin.bank_volume,missing).unwrap();
+            disk.write_block(addr,&[0;BLOCK_SIZE]).unwrap();
+            assert!(verify_seed(&mut disk,&hash,pin,&a).is_err());
+            resume_seed(&mut disk,&hash,pin,&a).unwrap();
+            assert_eq!(disk.data(),complete.data());
+        }
+        let mut disk=block_dev::MemBlockDevice::new(512);
+        let addr=physical(&candidate,pin.bank_volume,0).unwrap();
+        disk.write_block(addr,&[0xa5;BLOCK_SIZE]).unwrap();
+        let before=disk.data().to_vec();
+        assert_eq!(resume_seed(&mut disk,&hash,pin,&a),Err(CommitError::NotBlank));
+        assert_eq!(disk.data(),before.as_slice());
     }
     #[test]
     fn dynamic_layout_hashes_only_the_selected_canonical_map(){
