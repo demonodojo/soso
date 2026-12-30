@@ -24,7 +24,7 @@ fn retention_owner(config:Config,anchor:OtaAnchor)->Result<[u8;32],Error>{
     h.update(config.binding()?);h.update(anchor.commitment()?);Ok(h.finalize().into())
 }
 impl RetainedRoot{
-    fn checkpoint(self,config:Config,transaction:[u8;32])->Result<Checkpoint,Error>{
+    pub(super) fn checkpoint(self,config:Config,transaction:[u8;32])->Result<Checkpoint,Error>{
         config.check_root(self.anchor.root)?;
         self.anchor.commitment()?;
         let a=self.allocation;
@@ -45,7 +45,7 @@ impl RetainedRoot{
         }
         Ok(Checkpoint{revision:1,payload:p})
     }
-    fn decode(config:Config,transaction:[u8;32],c:&Checkpoint)->Result<Self,Error>{
+    pub(super) fn decode(config:Config,transaction:[u8;32],c:&Checkpoint)->Result<Self,Error>{
         let p=&c.payload;
         if p.len()!=BYTES || &p[..8]!=MAGIC{return Err(Error::Authentication);}
         let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
@@ -191,7 +191,7 @@ impl RetainedRoot{
 /// An interrupted capture may be retried only after recovering unused
 /// NV, the exact same live anchor, and the same classified destination.
 pub struct Retention<'a,N,S>{
-    journal:nv_checkpoint::Journal<'a,N,S>,config:Config,transaction:[u8;32],fenced:bool,
+    pub(super) journal:nv_checkpoint::Journal<'a,N,S>,pub(super) config:Config,pub(super) transaction:[u8;32],fenced:bool,
 }
 impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
     pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,config:Config,transaction:[u8;32])->Result<Self,Error>{
@@ -298,9 +298,21 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
         initial:[u8;32],anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)
         ->Result<RetainedRoot,Error>{
+        if anchor.root.generation!=1{return Err(Error::Authentication);}
+        self.resume_direct_capture(reloc,pool,authority,key,initial,anchor,authorized,copy_memory_bytes)
+    }
+
+    /// The inventory must select the exact transaction intention before
+    /// calling this sibling-only entry. A lost capture response recovers
+    /// the authenticated allocation; an already selected copy is never
+    /// rewritten. Unlike baseline genesis, later roots are permitted.
+    pub(super) fn resume_direct_capture<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        initial:[u8;32],anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)
+        ->Result<RetainedRoot,Error>{
         let result=(||{
             self.check_relocation(reloc)?;
-            if !self.config.is_direct() || anchor.root.generation!=1 ||
+            if !self.config.is_direct() ||
                 anchor.transaction!=self.transaction || anchor.commitment()?!=authorized ||
                 !matches!(pool.selector().map_err(|_|Error::Authentication)?,
                     soso_storage_pool::commit::authenticated::classified::PoolSelector::Primary(_)){
