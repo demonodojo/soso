@@ -837,6 +837,329 @@ mod tests{
         assert_eq!(disk.data(),selected.data());
     }
 
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_prepared_ota_applies_and_recovers_every_selected_root(){
+        use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome};
+        use crate::encrypted_storage::read_view::ReadView;
+        use block_dev::MemBlockDevice;
+        use soso_update_core::{sha256,hex_sha256,txn::{
+            TxnId,TxnState,TxnEvent,bootrec::{BootRecord,BoundBootRecord,Decision,
+                NATIVE_SLOT_SIZE,NATIVE_BOOTREC_SIZE},
+            kernel_pair::{self,Phase},journal::{Contenido,Progreso},
+            metadata::{FileMetadata,release::ReleaseMetadata},
+            native_plan::{self,FileImage},punto::Punto}};
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(8208,(16,8192),(0,2)).unwrap();
+        p.config.request.physical_blocks=1022;p.config.guarantee=1022;
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+
+        let image=|b:&[u8],mode:u16,mtime:u64|FileImage{
+            content:Contenido::de(b),metadata:FileMetadata{uid:0,gid:0,mode,mtime}};
+        let old_kernel=b"old kernel";
+        let new_kernel=b"new kernel";
+        let old_release=b"version=1.0.0\n";
+        let kh=hex_sha256(new_kernel);
+        let app=hex_sha256(b"new");
+        let add=hex_sha256(b"added");
+        let pack=hex_sha256(b"newadded");
+        let manifest=alloc::format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kh} 10\npack {pack} 8\nf {app} 0 3 bin/app\nf {add} 3 5 bin/add\n");
+        let release_identity=alloc::format!("version=1.1.0\nbuild=test\nfecha=now\nkernel={kh}\n");
+        let before=BTreeMap::from([
+            ("bin/app".into(),image(b"old",0o644,2)),
+            ("bin/remove".into(),image(b"remove",0o644,2)),
+            ("bin/empty".into(),image(b"",0o644,2)),
+            ("etc/soso-release".into(),image(old_release,0o644,2))]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),image(b"new",0o755,3)),
+            ("bin/add".into(),image(b"added",0o644,2)),
+            ("bin/empty".into(),before["bin/empty"].clone()),
+            ("etc/soso-release".into(),image(release_identity.as_bytes(),0o644,2))]);
+        let release=ReleaseMetadata::new(manifest.as_bytes(),after.iter()
+            .filter(|(path,_)|path.as_str()!="bin/empty")
+            .map(|(path,img)|(path.clone(),img.metadata)).collect()).unwrap();
+        let release_raw=release.format(manifest.as_bytes()).unwrap();
+        let id=TxnId::from_manifest(manifest.as_bytes());
+        let plan=native_plan::build(id,"1.1.0","1.0.0",Contenido::de(new_kernel),
+            Contenido::de(old_kernel),&before,&after).unwrap();
+        let mut j=plan.journal;j.estado=TxnState::Preparado;j.seq=1;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata_raw=plan.metadata.format(&j).unwrap();
+        let mut entries=j.entradas.clone();
+        for e in &mut entries{e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",Contenido::de(old_kernel),entries);
+        let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        armed.elevar_suelo("1.0.0").unwrap();
+        let bound=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
+        let mut boot=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        let at=armed.ranura()*NATIVE_SLOT_SIZE;
+        boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&bound.format().unwrap());
+        assert_eq!(BoundBootRecord::pick(&boot).unwrap(),bound);
+        let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
+            Contenido::de(new_kernel),Contenido::de(old_kernel)).unwrap();
+        let mut pair_image=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        let first=kernel_pair::Publication::prepare_first(&pair_image,pair.clone()).unwrap();
+        pair_image[first.offset()..first.offset()+first.slot().len()].copy_from_slice(first.slot());
+        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted]{
+            pair=pair.advance(phase).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+        }
+        let transaction=open!(inventory,pool,root,location,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            {
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+                let bin=storage.create_catalog_directory(&mut authority,&key,1,"bin",permissions,1,slots,0).unwrap().0;
+                let etc=storage.create_catalog_directory(&mut authority,&key,1,"etc",permissions,1,slots,0).unwrap().0;
+                storage.create_catalog_directory(&mut authority,&key,1,"lib",permissions,1,slots,0).unwrap();
+                for (parent,name,bytes) in [(bin,"app",b"old".as_slice()),(bin,"remove",b"remove".as_slice()),
+                    (bin,"empty",b"".as_slice()),(etc,"soso-release",old_release.as_slice()),
+                    (etc,"wifi.conf",b"private".as_slice())]{
+                    storage.create_catalog_file(&mut authority,&key,parent,name,file,2,bytes,slots,0).unwrap();
+                }
+            };
+            let live=root.current().unwrap();
+            let anchor=location.ota_anchor(&mut pool,&mut root,&key,id.0,live).unwrap();
+            let transaction=Transaction{anchor,release:sha256(&release_raw),
+                authorities:core::array::from_fn(|i|[100+i as u8;32])};
+            let transition=Transition::Begin(transaction);
+            let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
+            inventory.publish(&mut location,&mut pool,&mut root,&key,transition,plan,approval).unwrap();
+            transaction
+        });
+        let mut retain_nv=GenesisNv{domain:Domain::OtaRetention,binding:transaction.authorities[0],
+            value:[82;32],fail:0,writes:0};
+        let mut retain_disk=MemBlockDevice::new(2);
+        let domains=[Domain::OtaRestore,Domain::OtaCoordinator,Domain::OtaRetire,Domain::OtaReclaim];
+        let initials=[[83;32],[84;32],[85;32],[86;32]];
+        let mut auxiliary:[GenesisNv;4]=core::array::from_fn(|i|GenesisNv{domain:domains[i],
+            binding:transaction.authorities[i+1],value:initials[i],fail:0,writes:0});
+        let mut aux_disks:[MemBlockDevice;4]=core::array::from_fn(|_|MemBlockDevice::new(2));
+        // Recreate every journal handle for each operation; the bytes
+        // and NV selectors, not Rust state, survive the injected cut.
+        macro_rules! with_txn{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$retention:ident,$journals:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut ts=BlockSlots::new(&mut retain_disk).unwrap();
+                    let mut $retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut ts,
+                        Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id.0).unwrap();
+                    let [a,b,c,d]=&mut auxiliary;
+                    let [da,db,dc,dd]=&mut aux_disks;
+                    let mut sa=BlockSlots::new(da).unwrap();let mut sb=BlockSlots::new(db).unwrap();
+                    let mut sc=BlockSlots::new(dc).unwrap();let mut sd=BlockSlots::new(dd).unwrap();
+                    let mut ja=nv_checkpoint::Journal::new(a,&mut sa,domains[0],transaction.authorities[1]).unwrap();
+                    let mut jb=nv_checkpoint::Journal::new(b,&mut sb,domains[1],transaction.authorities[2]).unwrap();
+                    let mut jc=nv_checkpoint::Journal::new(c,&mut sc,domains[2],transaction.authorities[3]).unwrap();
+                    let mut jd=nv_checkpoint::Journal::new(d,&mut sd,domains[3],transaction.authorities[4]).unwrap();
+                    let mut $journals=[&mut ja,&mut jb,&mut jc,&mut jd];
+                    $body
+                })
+            }
+        }
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            let record=inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                [82;32],id.0,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+            inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                record,plan,approval).unwrap();
+            assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                id.0,transaction.release).unwrap(),record);
+        });
+        open!(inventory,pool,root,location,{
+            let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            macro_rules! dir{
+                ($p:expr,$n:expr)=>{storage.create_catalog_directory(&mut authority,&key,$p,$n,
+                    permissions,1,slots,0).unwrap().0}
+            }
+            macro_rules! file{
+                ($p:expr,$n:expr,$b:expr)=>{storage.create_catalog_file(&mut authority,&key,$p,$n,
+                    layout::InodePermissions{uid:0,gid:0,mode:0o644},2,$b,slots,0).unwrap()}
+            }
+            let var=dir!(1,"var");let lib=dir!(var,"lib");let base=dir!(lib,"soso-update");
+            let op=dir!(base,&id.dir());
+            file!(op,"diario.1",&j.format());
+            file!(op,"punto.rec",&point.format());
+            file!(op,"manifest.native.rec",manifest.as_bytes());
+            file!(op,"metadata.release.rec",&release_raw);
+            file!(op,"metadata.native.rec",&metadata_raw);
+            let stage=dir!(op,"etapa");let backup=dir!(op,"respaldo");
+            let sb=dir!(stage,"bin");let se=dir!(stage,"etc");
+            let bb=dir!(backup,"bin");let be=dir!(backup,"etc");
+            file!(sb,"app",b"new");file!(sb,"add",b"added");
+            file!(se,"soso-release",release_identity.as_bytes());
+            file!(bb,"app",b"old");file!(bb,"remove",b"remove");file!(be,"soso-release",old_release);
+        });
+        let evidence=preparation::Evidence{bound:&bound,esp_guid:"esp",exclusion:[88;32]};
+        let (prepared,publication,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+            let prepared=inventory.verified_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
+            (prepared,publication,approval)
+        });
+        nv.fail=2;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).is_err());
+        });
+        nv.fail=0;let nv_writes=nv.writes;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            let before=pool.pin().unwrap();
+            let h=inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).unwrap();
+            assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+            assert_eq!(pool.pin().unwrap(),before);
+        });
+        assert_eq!(nv.writes,nv_writes);
+        let running=Contenido::de(new_kernel);
+        let apply=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+            esp_guid:"esp",exclusion:[88;32]};
+        let read_new=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&new_kernel[at..at+out.len()]);Ok(())
+        };
+        let read_old=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&old_kernel[at..at+out.len()]);Ok(())
+        };
+        let count=j.entradas.len();
+        // Reopen after every successful root NV_Extend whose response
+        // was lost, including the final root journal Probando.
+        for _ in 0..2*count+3{
+            clients[1].fail=2;let writes=clients[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&apply,read_new,read_old).is_err());
+            });
+            assert_eq!(clients[1].writes,writes+1);
+            clients[1].fail=0;
+        }
+        let writes=clients[1].writes;
+        let (live,mut trial)=with_txn!(inventory,pool,root,location,retention,journals,{
+            let before=pool.pin().unwrap();
+            let result=inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&apply,read_new,read_old).unwrap();
+            assert_eq!(pool.pin().unwrap(),before);
+            result
+        });
+        assert_eq!(clients[1].writes,writes);
+        assert_eq!(trial.estado,TxnState::Probando);
+        assert_eq!(live.generation,prepared.root.generation+2*count as u64+3);
+        // Fixture-only health/EFI progression. The actual kernel
+        // dispatcher remains absent; verify the real terminal reader.
+        trial.avanzar(TxnEvent::PruebaSuperada).unwrap();
+        open!(inventory,pool,root,location,{
+            let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let path=alloc::format!("/var/lib/soso-update/{}/diario.{}",id.dir(),trial.seq%2);
+            let ino={
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                let stat=view.stat(&path).unwrap();
+                assert_eq!(view.ota_inventory().unwrap(),after);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+                stat.inode
+            };
+            storage.replace_catalog_file(&mut authority,&key,ino,2,&trial.format(),slots,0).unwrap();
+        });
+        for state in [Decision::Probando,Decision::Confirmado]{
+            armed.seq+=1;armed.decision=state;
+            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
+            let offset=armed.ranura()*NATIVE_SLOT_SIZE;
+            boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+        }
+        pair=pair.advance(Phase::Confirmed).unwrap();
+        let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+        pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+        let confirmed=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        let (transition,publication,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+            let transition=inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+            (transition,publication,approval)
+        });
+        nv.fail=2;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old,publication,approval).is_err());
+        });
+        nv.fail=0;let writes=nv.writes;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            let map=pool.pin().unwrap();
+            let h=inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old,publication,approval).unwrap();
+            let terminal=h.entries()[0].terminal.unwrap();
+            assert_eq!(terminal.outcome,Outcome::Confirmed);
+            assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+            assert_eq!(h.revision(),5);assert!(h.pending().is_none());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(nv.writes,writes);
+        assert!(auxiliary.iter().all(|n|n.writes==0));
+    }
+
     #[test]
     fn primary_ota_inventory_reopens_exact_successor_after_nv_response_loss(){
         use relocation::inventory::{Inventory,Transaction,Transition,Terminal,Outcome};
