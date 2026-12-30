@@ -54,6 +54,15 @@ pub enum Transition{
     Close{transaction:[u8;32],terminal:Terminal},
 }
 
+/// Persist these exact digests before attempting publication. The
+/// approval is obtained independently; a digest returned by preview
+/// is only a signing candidate.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct TransitionPlan{
+    pub prior:[u8;32],
+    pub next:[u8;32],
+}
+
 struct Context{
     config:Config,
     profile:[u8;32],
@@ -62,6 +71,7 @@ struct Context{
     start:u64,
     blocks:u64,
     baseline:[u8;32],
+    location_binding:[u8;32],
     reserved:Vec<[u8;32]>,
 }
 impl Context{
@@ -75,7 +85,7 @@ impl Context{
         reserved.push(owner);
         Ok(Self{config:profile.config,profile:pin,owner,device:profile.device,
             start:profile.geometry.data_start(),blocks:profile.geometry.data_blocks(),
-            baseline:profile.transaction,reserved})
+            baseline:profile.transaction,location_binding:profile.authorities[2].definition.binding()?,reserved})
     }
     fn check_pool(&self,pool:&impl RegistryPool)->Result<(),Error>{
         let PoolSelector::Primary(pin)=pool.selector().map_err(|_|Error::Authentication)?
@@ -202,11 +212,11 @@ impl Context{
         self.check(&next)?;
         Ok(next)
     }
-    fn authorization(&self,old:&[u8],next:&[u8])->[u8;32]{
+    fn authorization(&self,plan:TransitionPlan)->[u8;32]{
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
         h.update(b"soso OTA inventory transition v1\0");
-        h.update(self.owner);h.update(self.profile);h.update(digest(old));h.update(digest(next));
+        h.update(self.owner);h.update(self.profile);h.update(plan.prior);h.update(plan.next);
         h.finalize().into()
     }
 }
@@ -247,10 +257,13 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
         })();if result.is_err(){self.fenced=true;}result
     }
     /// Preview only; the candidate digest must be approved independently.
-    pub fn preview(&mut self,pool:&mut impl RegistryPool,transition:Transition)->Result<[u8;32],Error>{
+    pub fn preview(&mut self,pool:&mut impl RegistryPool,transition:Transition)
+        ->Result<(TransitionPlan,[u8;32]),Error>{
         let old=self.current(pool)?;
         let next=self.context.successor(&old,transition)?;
-        Ok(self.context.authorization(&self.context.encode(&old)?,&self.context.encode(&next)?))
+        let plan=TransitionPlan{prior:digest(&self.context.encode(&old)?),
+            next:digest(&self.context.encode(&next)?)};
+        Ok((plan,self.context.authorization(plan)))
     }
     /// Verify the actual live catalog and location before publication,
     /// under the same exclusive pool lease. Terminal evidence must be
@@ -258,20 +271,40 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
     /// operation in this module changes the root or EFI, or frees data.
     pub fn publish<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
-        transition:Transition,authorized:[u8;32])->Result<History,Error>{
+        transition:Transition,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
         if self.fenced{return Err(Error::Authentication);}
         let result=(||{
             self.context.check_pool(pool)?;
             if reloc.config!=self.context.config ||
-                reloc.journal.binding()==self.context.owner{return Err(Error::Authentication);}
+                reloc.journal.binding()!=self.context.location_binding{return Err(Error::Authentication);}
             let (selected,bytes)=self.records.recover(pool)?;
             let old=self.context.decode(&bytes)?;
             if selected.revision!=old.revision || !selected.authorization.is_empty(){
                 return Err(Error::Authentication);
             }
+            if plan.prior==plan.next || self.context.authorization(plan)!=authorized{
+                return Err(Error::Authentication);
+            }
+            let actual_digest=digest(&bytes);
+            // After a lost NV response, the exact approved successor
+            // may already be selected. Verify its last entry and actual
+            // live anchor, without staging or reclaiming another record.
+            if actual_digest==plan.next{
+                let e=old.entries.last().ok_or(Error::Authentication)?;
+                let anchor=match transition{
+                    Transition::Begin(t) if e.transaction==t && e.terminal.is_none()=>t.anchor,
+                    Transition::Close{transaction,terminal} if e.transaction.anchor.transaction==transaction &&
+                        e.terminal==Some(terminal)=>OtaAnchor{root:terminal.root,..e.transaction.anchor},
+                    _=>return Err(Error::Authentication),
+                };
+                reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
+                if self.current(pool)?!=old{return Err(Error::Authentication);}
+                return Ok(old);
+            }
+            if actual_digest!=plan.prior{return Err(Error::Authentication);}
             let next=self.context.successor(&old,transition)?;
             let encoded=self.context.encode(&next)?;
-            if self.context.authorization(&bytes,&encoded)!=authorized{return Err(Error::Authentication);}
+            if digest(&encoded)!=plan.next{return Err(Error::Authentication);}
             let anchor=match transition{
                 Transition::Begin(t)=>t.anchor,
                 Transition::Close{terminal,..}=>{
