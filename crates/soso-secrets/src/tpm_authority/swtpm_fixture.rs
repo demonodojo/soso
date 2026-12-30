@@ -150,14 +150,21 @@ fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount
         encrypted_storage::{self,Storage,Geometry,GenesisRequest,GenesisAuthority,
             pooled::{primary_mount::DOMAINS,relocation::{Relocation,retention::Retention}}}};
     use block_dev::MemBlockDevice;
-    use soso_storage_pool::{Allocator,device::lease::DeviceLease,
-        commit::authenticated::dynamic::{self,Dynamic,primary::Primary}};
+    use soso_storage_pool::{device::lease::DeviceLease,
+        commit::authenticated::dynamic::{Dynamic,primary::Primary}};
     use sosofs::layout::InodePermissions;
     let config=profile.config;let request=config.request;let device=profile.device;
     let start=profile.geometry.data_start();let blocks=profile.geometry.data_blocks();
     let pages=profile.geometry.device_blocks();
     let slots=Geometry::with_layout(request.physical_blocks,request.layout).unwrap().slots();
     let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+    // Exercise the same independently authorized first payload step
+    // used by offline NVMe provisioning, with actual swtpm clients.
+    let profile_pin=profile.commitment().unwrap();
+    let (_,genesis)=profile.preview_empty_map().unwrap();
+    profile.initialize_empty_map(disk,device,profile_pin,genesis,clients).unwrap();
+    // An already selected genesis is verified, not published again.
+    profile.initialize_empty_map(disk,device,profile_pin,genesis,clients).unwrap();
     // Only the raw scratch genesis in this fixture uses a zero floor.
     // The returned pooled mount obtains its floor from the authenticated
     // physical allocation and delegates root CAS to the real TPM.
@@ -177,18 +184,14 @@ fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount
     {
         {
             let mut lease=DeviceLease::new(disk,pages).unwrap();
-            let (mut region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
+            let (region,mut ms,regions)=lease.split_primary(profile.geometry,&[(2,2),(4,2),(6,2),
                 (8,2),(10,2),(12,2)]).unwrap();
             let [mut rs,mut ls,mut ts,_,_,_]=regions.try_into().ok().unwrap();
             let [map_nv,root_nv,location_nv,retention_nv,_,_,_]=clients;
             let mut map_slots=nv_checkpoint::BlockSlots::new(&mut ms).unwrap();
             let j=nv_checkpoint::Journal::new(map_nv,&mut map_slots,DOMAINS[0],
                 profile.authorities[0].definition.binding().unwrap()).unwrap();
-            let mut auth=crate::nv_dynamic::Authority::new(j,device,config.pool,start,blocks).unwrap();
-            let allocator=Allocator::new(start,blocks).unwrap();
-            let first=dynamic::initial_pin(&auth,device,config.pool,&allocator).unwrap();
-            auth.initialize_on_device(&mut region,profile.authorities[0].initial,
-                digest(&first.encode().unwrap()),first,&allocator).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,device,config.pool,start,blocks).unwrap();
             let mut pool=Dynamic::open_leased(region,auth,device,config.pool,pages,start,blocks).unwrap();
             let mut root_slots=nv_checkpoint::BlockSlots::new(&mut rs).unwrap();
             let j=nv_checkpoint::Journal::new(root_nv,&mut root_slots,DOMAINS[1],
