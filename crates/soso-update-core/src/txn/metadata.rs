@@ -242,6 +242,66 @@ pub mod release {
             .map_err(|_|MetadataError::Inventory)
     }
 
+    /// Reconstruct the complete target from an independently admitted
+    /// release and measured historical inventory. Reuse the native
+    /// planner's preservation rules, then compare the actual live
+    /// inventory and every immutable journal change. Checking only
+    /// changed entries would miss omissions and unexpected live files.
+    /// Both measured maps must come from exclusive authenticated roots;
+    /// no caller-supplied digest can substitute for enumeration.
+    pub fn verify_confirmed_inventory(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>,
+        live:&BTreeMap<String,super::super::native_plan::FileImage>)->Result<(),MetadataError>{
+        use super::super::{TxnState,bootrec::Decision,native_plan,
+            native_plan::FileImage,journal::{Contenido,Progreso}};
+        let decision=bound.decision();
+        if decision.decision!=Decision::Confirmado || journal.estado!=TxnState::Confirmado ||
+            journal.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado){
+            return Err(MetadataError::Inventory);
+        }
+        journal.validate_native().map_err(|_|MetadataError::Inventory)?;
+        let metadata=bound.verify_inventory(journal,transaction_raw)
+            .map_err(|_|MetadataError::Inventory)?;
+        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,decision.id.0,
+            bound.release_metadata_digest())?;
+        release.validate_transaction(manifest_bytes,journal,&metadata)?;
+        let manifest=release.check_manifest(manifest_bytes)?;
+        let mut target=BTreeMap::new();
+        for entry in &manifest.files{
+            if !crate::es_administrada(&entry.path){continue;}
+            let m=*release.metadata(&entry.path).ok_or(MetadataError::Inventory)?;
+            target.insert(entry.path.clone(),FileImage{
+                content:Contenido{size:entry.size,hash:entry.hash_hex.clone()},metadata:m});
+        }
+        // Native A2 updates include the kernel. Do not silently accept
+        // a --sin-kernel identity or a release label without its digest.
+        let identity=format!("version={}\nbuild={}\nfecha={}\nkernel={}\n",
+            manifest.version_raw,manifest.build,manifest.fecha,manifest.kernel_hash);
+        target.insert("etc/soso-release".into(),FileImage{
+            content:Contenido::de(identity.as_bytes()),
+            metadata:*release.metadata("etc/soso-release").ok_or(MetadataError::Inventory)?});
+        if target.len()!=release.len(){return Err(MetadataError::Inventory);}
+        native_plan::preserve_empty_files(before,&mut target);
+        native_plan::preserve_active_updater(before,&mut target);
+        native_plan::preserve_mtime_only(before,&mut target);
+        if &target!=live{return Err(MetadataError::Inventory);}
+        let plan=native_plan::build(journal.id,&journal.version_nueva,&journal.version_anterior,
+            journal.kernel_nuevo.clone().ok_or(MetadataError::Inventory)?,
+            journal.kernel_anterior.clone().ok_or(MetadataError::Inventory)?,before,&target)
+            .map_err(|_|MetadataError::Inventory)?;
+        if plan.metadata!=metadata || plan.journal.entradas.len()!=journal.entradas.len(){
+            return Err(MetadataError::Inventory);
+        }
+        for (planned,actual) in plan.journal.entradas.iter().zip(&journal.entradas){
+            if planned.path!=actual.path || planned.accion!=actual.accion ||
+                planned.nuevo!=actual.nuevo || planned.respaldo!=actual.respaldo{
+                return Err(MetadataError::Inventory);
+            }
+        }
+        Ok(())
+    }
+
     impl ReleaseMetadata {
         pub fn len(&self)->usize {self.files.len()}
         /// Metadata for one publisher-managed target path.
