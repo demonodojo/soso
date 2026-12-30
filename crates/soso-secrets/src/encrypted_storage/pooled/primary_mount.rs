@@ -355,6 +355,71 @@ impl Profile{
         Ok(result)
     }
 
+    /// Explicit initial retention after the authorized direct migration.
+    /// Only a native Primary historical allocation is permitted. The
+    /// exact migration identity and initial root/location remain pinned;
+    /// map revisions may advance to stage the retained ciphertext.
+    /// A selected retention record is recovered read-only. This is
+    /// provisioning, not OTA activation or a writable mount callback.
+    pub fn direct_initial_retention<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,migration:DirectMigration,authorized_migration:[u8;32],
+        authorized_anchor:[u8;32],copy_memory_bytes:usize)
+        ->Result<relocation::retention::RetainedRoot,Error>{
+        self.check(observed_device,authorized,clients)?;
+        if migration.commitment(self)?!=authorized_migration ||
+            migration.anchor.commitment()?!=authorized_anchor{return Err(Error::Authentication);}
+        let [map_nv,root_nv,location_nv,retention_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[4..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut rr,mut lr,mut tr,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut rr)?;
+        let mut ls=BlockSlots::new(&mut lr)?;
+        let mut ts=BlockSlots::new(&mut tr)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut pool=Primary::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let selected=pool.pin().map_err(|_|Error::Authentication)?;
+        let n=migration.next;
+        if selected.device!=n.device || selected.pool!=n.pool || selected.start!=n.start ||
+            selected.blocks!=n.blocks || selected.metadata_volume!=n.metadata_volume ||
+            selected.migration!=n.migration || selected.generation<n.generation ||
+            (selected.generation==n.generation && selected!=n){
+            return Err(Error::Authentication);
+        }
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let mut retention=Retention::new(journal!(retention_nv,ts,3),self.config,self.transaction)?;
+        let record=retention.resume_initial_direct(&mut location,&mut pool,&mut root,key,
+            self.authorities[3].initial,migration.anchor,authorized_anchor,copy_memory_bytes)?;
+        pool.audit().map_err(|_|Error::Authentication)?;
+        if root.current()?!=migration.anchor.root{return Err(Error::Authentication);}
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[4..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(record)
+    }
+
     /// Reopen only an already selected primary catalog, with mandatory
     /// role/reclaim gates. No direct raw or unguarded mount handle is
     /// issued. The callback receives verified Storage and its exact
