@@ -205,6 +205,44 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         })();if result.is_err(){self.fenced=true;}result
     }
 
+    /// Offline forward application only. Revalidate exact selected
+    /// preparation before entering the private CoW applicator, and
+    /// re-measure the resulting root before returning. The firmware
+    /// stays Armado; Probando here describes the root journal ONLY.
+    /// The caller must fence its entire physical lease on any failure.
+    pub fn apply_prepared<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&ApplyEvidence<'_>,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RootPin,A2Journal),Error>{
+        let result=(||{
+            let (initial,j)=self.verify_resumable_application(reloc,pool,root,key,retention,journals,
+                initials,evidence,&mut read_installed,&mut read_retained)?;
+            if j.estado==TxnState::Probando{return Ok((initial,j));}
+            let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+            let floor=self.context.config.floor;
+            let expected={
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                if authority.current()?!=initial{return Err(Error::Authentication);}
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                storage.ota_apply_bound(&mut authority,key,slots,floor,j,&bound,evidence.esp_guid,
+                    &pair.new_kernel,&pair.old_kernel)?
+            };
+            let (live,actual)=self.verify_resumable_application(reloc,pool,root,key,retention,journals,
+                initials,evidence,&mut read_installed,&mut read_retained)?;
+            if expected!=actual || actual.estado!=TxnState::Probando || live.generation<=initial.generation{
+                return Err(Error::Authentication);
+            }
+            Ok((live,actual))
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Re-run the observation at publication, under the same exclusive
     /// leases. Requires separate authorization of the exact inventory
     /// successor. An already selected identical record is read-only.

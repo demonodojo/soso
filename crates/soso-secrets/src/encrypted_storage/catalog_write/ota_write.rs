@@ -363,6 +363,38 @@ impl<D:BlockDevice,A:RootAuthority> Store for ApplyStore<'_,'_,D,A>{
 }
 
 impl<D:BlockDevice> Storage<'_,D>{
+    /// Only the offline inventory coordinator may call this entry after
+    /// checking selected preparation, actual progress and kernel bytes.
+    /// No public userspace or boot dispatch; keep the raw adapter private.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_apply_bound<A:RootAuthority>(
+        &mut self,root:&mut A,key:&DataKey,slots:u64,floor:u64,
+        plan:A2Journal,bound:&soso_update_core::txn::bootrec::BoundBootRecord,guid:&str,
+        installed:&Contenido,retained:&Contenido)->Result<A2Journal,Error>{
+        use soso_update_core::txn::native_apply::{self,NATIVE_MANIFEST_NAME,
+            NATIVE_RELEASE_METADATA_NAME,NATIVE_TRANSACTION_METADATA_NAME};
+        let result=(||{
+            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let (manifest,release,raw)={
+                let mut view=super::super::read_view::ReadView::open(self,root,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let base=alloc::format!("{}/{}",history::BASE,plan.id.dir());
+                let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),history::MAX_RECORD)
+                    .map_err(|_|Error::Authentication)?.ok_or(Error::Authentication);
+                (read(NATIVE_MANIFEST_NAME)?,read(NATIVE_RELEASE_METADATA_NAME)?,
+                    read(NATIVE_TRANSACTION_METADATA_NAME)?)
+            };
+            let metadata=bound.verify_inventory(&plan,&raw).map_err(|_|Error::Authentication)?;
+            let mut adapter=ApplyStore::open(self,root,key,slots,floor,plan.clone(),metadata)?;
+            if adapter.selected_journal()?.0!=plan{return Err(Error::Authentication);}
+            native_apply::run_bound_with_release(&mut adapter,bound,guid,installed,retained,
+                native_apply::Direction::Apply,&manifest,&release,&raw)
+                .map_err(|_|Error::Authentication)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    // Test-only adapter entry without firmware or inventory admission.
+    // It must never be used by the privileged coordinator.
     // Intentionally test-only until the privileged coordinator can
     // bind staged root and immutable plan to the selected inventory
     // and recover the authorization across root CAS publications.
