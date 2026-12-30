@@ -630,6 +630,29 @@ mod tests{
                 assert_eq!(retention.recover_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,&mut coordinator,expected,&terminal,authorized,installed).unwrap(),
                     (Stage::PairVerified,Recovery::OldPairVerified{root:live}));
+                // PairVerified with an EFI Revertir selector is not a
+                // terminal inventory decision. Build the actual selected
+                // terminal format-4 record, then measure the old kernel
+                // again and require an unchanged map and root.
+                assert!(terminal.terminal.is_none());
+                let mut final_boot=boot.clone();
+                let bound=BoundBootRecord::pick(&boot).unwrap();
+                let mut decision=bound.decision().clone();
+                decision.seq+=1;decision.decision=Decision::Revertido;
+                let at=decision.ranura()*soso_update_core::txn::bootrec::NATIVE_SLOT_SIZE;
+                let record=BoundBootRecord::new(decision,bound.release_metadata_digest(),
+                    bound.transaction_metadata_digest()).unwrap().format().unwrap();
+                final_boot[at..at+record.len()].copy_from_slice(&record);
+                let final_binding=bind(&final_boot,&a2,&pair,&inventory,[8;32],b"old kernel").unwrap();
+                let map_before=pool.pin().unwrap();
+                let evidence=retention.verify_inventory_reversal(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&final_binding,authorized,exclusion,installed).unwrap();
+                assert_eq!(evidence.0,retained);assert_eq!(evidence.1,live);
+                assert_ne!(evidence.2,[0;32]);
+                assert_eq!(retention.verify_inventory_reversal(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&final_binding,authorized,exclusion,installed).unwrap(),evidence);
+                assert_eq!(pool.pin().unwrap(),map_before);
+                assert_eq!(root.current().unwrap(),live);
                 open!(grant_nv,gd,gs,grant,OtaRetire,25);
                 open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
                 // Both independently provisioned authorities are unused:

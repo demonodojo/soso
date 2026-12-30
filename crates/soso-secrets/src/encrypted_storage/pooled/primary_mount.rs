@@ -842,6 +842,24 @@ mod tests{
             let mut retain_nv=GenesisNv{domain:Domain::OtaRetention,binding:transaction.authorities[0],
                 value:[82;32],fail:0,writes:0};
             let mut retain_disk=MemBlockDevice::new(2);
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                let before=pool.pin().unwrap();
+                assert!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id,transaction.release).is_err());
+                assert_eq!(pool.pin().unwrap(),before);
+            });
+            retain_nv.fail=2;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                assert!(inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).is_err());
+            });
+            retain_nv.fail=0;
             let record=open!(inventory,pool,root,location,{
                 let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
                 let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
@@ -849,6 +867,7 @@ mod tests{
                 inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
                     [82;32],id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap()
             });
+            assert_eq!(retain_nv.writes,1);
             let bind=Transition::BindRetention(record);
             let (bind_plan,bind_approval)=open!(inventory,pool,root,location,{
                 inventory.preview(&mut pool,bind).unwrap()
