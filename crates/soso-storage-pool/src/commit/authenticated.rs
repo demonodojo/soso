@@ -50,13 +50,18 @@ pub trait MapAuthority{
     fn current(&mut self)->Result<MapPin,CommitError>;
     fn compare_exchange(&mut self,old:MapPin,new:MapPin)->Result<(),CommitError>;
     fn sha256(&self,bytes:&[u8])->[u8;32];
+    /// Same digest as sha256(canonical SOSPIMG1 bytes). Authorities
+    /// with incremental SHA-256 may override this without allocating
+    /// a complete encoded image. The default preserves existing backends.
+    fn sha256_image(&self,a:&Allocator,generation:u64,capacity:usize)->Result<[u8;32],ImageError>{
+        Ok(self.sha256(&image::encode_with_capacity(a,generation,capacity)?))
+    }
 }
 
 fn make_pin(authority:&impl MapAuthority,binding:[u8;32],generation:u64,slot:usize,
     allocator:&Allocator,capacity:usize)->Result<MapPin,CommitError>{
-    let payload=image::encode_with_capacity(allocator,generation,capacity)?;
     let pin=MapPin{binding,generation,slot:u8::try_from(slot).map_err(|_|CommitError::Corrupt)?,
-        digest:authority.sha256(&payload)};
+        digest:authority.sha256_image(allocator,generation,capacity)?};
     pin.encode()?;
     Ok(pin)
 }
@@ -113,6 +118,7 @@ pub mod encrypted;
 pub mod delta;
 pub mod classified;
 pub mod dynamic;
+pub mod extent_index;
 
 /// Sole authenticated I/O session. Never export the underlying legacy
 /// session, raw device or mutable active map. Caller must hold the

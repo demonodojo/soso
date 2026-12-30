@@ -88,6 +88,49 @@ fn touch_dir(items:&mut [Item],ino:u64,mtime:u64)->Result<(),Error>{
     Ok(())
 }
 
+// The data/tree/bitmap emitters share the exact increasing allocation
+// prefix. Describe their physical writes without sealing or retaining
+// payloads. The final batch is the inactive root slot.
+fn catalog_batches(geometry:Geometry,slots:&[u64],generation:u64)->Result<Vec<Vec<u64>>,Error>{
+    if generation<2 || slots.is_empty(){return Err(Error::InvalidContext);}
+    let mut batches:Vec<Vec<u64>>=Vec::new();
+    let mut previous=None;
+    let mut group=None;
+    for &slot in slots{
+        if previous.is_some_and(|p|slot<=p){return Err(Error::Authentication);}
+        previous=Some(slot);
+        let start=geometry.record_start(slot)?;
+        match geometry.layout(){
+            Layout::Pairs=>{
+                batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                let mut batch=Vec::new();
+                batch.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+                batch.extend([start,start+1]);batches.push(batch);
+            },
+            Layout::Packed=>{
+                let g=geometry.group(slot)?;
+                if group!=Some(g){
+                    if let Some(old)=group{
+                        batches.last_mut().ok_or(Error::Authentication)?.push(geometry.sidecar(old)?);
+                    }
+                    batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                    let mut batch=Vec::new();
+                    batch.try_reserve_exact(GROUP_BLOCKS as usize).map_err(|_|Error::InvalidContext)?;
+                    batches.push(batch);group=Some(g);
+                }
+                batches.last_mut().ok_or(Error::Authentication)?.push(start);
+            }
+        }
+    }
+    if let Some(g)=group{
+        batches.last_mut().ok_or(Error::Authentication)?.push(geometry.sidecar(g)?);
+    }
+    batches.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+    let mut root=Vec::new();root.try_reserve_exact(1).map_err(|_|Error::InvalidContext)?;
+    root.push((generation-1)&1);batches.push(root);
+    Ok(batches)
+}
+
 enum DataInput<'a>{
     Bytes(&'a [u8]),
     Relocate(Child),
@@ -99,6 +142,43 @@ enum DataInput<'a>{
 struct DataUpdate<'a>{
     key:Key,
     input:DataInput<'a>,
+}
+
+// Catalog mutations start with no staged records. Extend the exact
+// initial data prefix in address order instead of rebuilding a full
+// allocation plan for every changed tree node. No writes or reserve
+// mutations occur here; plan_bitmap revalidates the complete prefix.
+pub(super) struct CatalogSlotCursor{
+    geometry:Geometry,next:u64,remaining:u64,floor:u64,
+}
+impl CatalogSlotCursor{
+    pub(super) fn new(geometry:Geometry,plan:&AllocationPlan,floor:u64)->Result<Self,Error>{
+        if plan.remaining_physical_blocks<floor{return Err(Error::InvalidContext);}
+        let next=match plan.slots.last(){Some(n)=>n.checked_add(1).ok_or(Error::InvalidContext)?,None=>2};
+        if next>geometry.slots(){return Err(Error::InvalidContext);}
+        Ok(Self{geometry,next,remaining:plan.remaining_physical_blocks,floor})
+    }
+    pub(super) fn take(&mut self,graph:&VerifiedGraph)->Result<u64,Error>{
+        let (per,cost)=match self.geometry.layout(){Layout::Pairs=>(1,2),Layout::Packed=>(RECORDS_PER_GROUP,GROUP_BLOCKS)};
+        if graph.root().geometry!=self.geometry.slots() || graph.root().layout!=self.geometry.layout(){
+            return Err(Error::Authentication);
+        }
+        while self.next<self.geometry.slots(){
+            // A partial group was already charged by the initial plan
+            // or this cursor. On a new group, skip any live reference.
+            if (self.next-2)%per==0{
+                let end=self.next.checked_add(per).ok_or(Error::InvalidContext)?;
+                if graph.references().range(self.next..end).next().is_some(){
+                    self.next=end;continue;
+                }
+                let remaining=self.remaining.checked_sub(cost).ok_or(Error::InvalidContext)?;
+                if remaining<self.floor{return Err(Error::InvalidContext);}
+                self.remaining=remaining;
+            }
+            let slot=self.next;self.next+=1;return Ok(slot);
+        }
+        Err(Error::InvalidContext)
+    }
 }
 
 impl<D:BlockDevice> Storage<'_,D>{
@@ -322,8 +402,10 @@ impl<D:BlockDevice> Storage<'_,D>{
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=updates.len();
         let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
-        if item_count==0{return Err(Error::InvalidContext);}
+        if item_count==0 || !self.staged.is_empty(){return Err(Error::InvalidContext);}
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
+        let floor=min_remaining_physical.max(authority.physical_floor(old,self.geometry.physical_blocks())?);
+        let mut cursor=CatalogSlotCursor::new(self.geometry,&data_plan,floor)?;
         items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
         // and exact planned addresses before any writes. Each is replaced
@@ -341,11 +423,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         // are deterministic under the exclusive lease.
         let mut tree_slots=Vec::new();
         let (_,retained)=self.build_catalog_tree(graph,key,&items,next_inode,
-            |storage,logical,_plain|{
-                let count=data_count.checked_add(tree_slots.len()).and_then(|n|n.checked_add(1))
-                    .ok_or(Error::InvalidContext)?;
-                let plan=storage.plan_free_records(authority,graph,count,min_remaining_physical)?;
-                let physical=*plan.slots.last().ok_or(Error::InvalidContext)?;
+            |_storage,logical,_plain|{
+                let physical=cursor.take(graph)?;
+                tree_slots.try_reserve(1).map_err(|_|Error::InvalidContext)?;
                 tree_slots.push(physical);
                 Ok(RecordRef{physical,logical,generation,digest:[1;32]})
             },forbidden_groups)?;
@@ -375,24 +455,31 @@ impl<D:BlockDevice> Storage<'_,D>{
             }
         }
 
+        // Ask the lower device to admit the full schedule BEFORE reading
+        // source payloads or sealing/staging any record. Dynamic CoW
+        // holds the exclusive map lease and enforces each batch and pin.
+        // Raw/legacy devices return false: their existing inner allocation
+        // preflight still applies, but no outer reservation is claimed.
+        {
+            let batches=catalog_batches(self.geometry,&plan.slots,generation)?;
+            let mut refs=Vec::new();
+            refs.try_reserve_exact(batches.len()).map_err(|_|Error::InvalidContext)?;
+            refs.extend(batches.iter().map(|b|b.as_slice()));
+            self.sequence_admitted=self.device.begin_write_sequence(&refs)
+                .map_err(|_|Error::InvalidContext)?;
+        }
+
         // Stream at most one Packed physical group of ciphertext.
         // The layout determines this buffer size, not file length.
         // Plaintext remains a single zeroized scratch block.
         let packed=self.geometry.layout()==Layout::Packed;
         let mut pending=Vec::new();let mut pending_group=None;
         if packed{
-            pending.try_reserve_exact(data_count.min(RECORDS_PER_GROUP as usize))
+            pending.try_reserve_exact(plan.slots.len().min(RECORDS_PER_GROUP as usize))
                 .map_err(|_|Error::InvalidContext)?;
         }
         for (index,update) in updates.iter().enumerate(){
             let slot=plan.slots[index];
-            if packed{
-                let group=self.geometry.group(slot)?;
-                if pending_group!=Some(group){
-                    self.flush_packed_payloads(&mut pending)?;
-                    pending_group=Some(group);
-                }
-            }
             let plain=match &update.input{
                 DataInput::Bytes(chunk)=>{
                     let mut plain=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
@@ -418,22 +505,21 @@ impl<D:BlockDevice> Storage<'_,D>{
             let logical=update.key.offset/BLOCK_SIZE as u64;
             let context=BlockContext{device:old.device,key_epoch:old.key_epoch,
                 generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data};
-            let record=if packed{
-                self.stage_inner(authority,graph,key,context,&plain,Some(&mut pending))?
-            }else{self.stage(authority,graph,key,context,&plain)?};
+            let record=self.stage_streamed(authority,graph,key,context,&plain,
+                &mut pending,&mut pending_group)?;
             let index=items.binary_search_by_key(&update.key,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
             items[index].value=Value::Extent(encrypted_catalog::DataRef{
                 slot:record.physical,generation:record.generation,digest:record.digest});
         }
-        if packed{self.flush_packed_payloads(&mut pending)?;}
         let mut slots=tree_slots.iter().copied();
         let (tree,actual_retained)=self.build_catalog_tree(graph,key,&items,next_inode,
-            |storage,logical,plain|storage.stage(authority,graph,key,BlockContext{
+            |storage,logical,plain|storage.stage_streamed(authority,graph,key,BlockContext{
                 device:old.device,key_epoch:old.key_epoch,generation,
                 physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,
-                kind:block::Kind::Tree},plain),&forbidden_groups)?;
+                kind:block::Kind::Tree},plain,&mut pending,&mut pending_group),&forbidden_groups)?;
         if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
-        let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan)?;
+        let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan,&mut pending,&mut pending_group)?;
+        if packed{self.flush_packed_group(&mut pending,pending_group)?;}
         {
             let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
             source(None,&mut scratch)?;
@@ -441,6 +527,82 @@ impl<D:BlockDevice> Storage<'_,D>{
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
         self.publish(authority,key,graph,pin,next,max_slots)
+    }
+
+    /// Offline recovery of authenticated historical contents, never of the
+    /// historical counter. The caller must exclusively hold both incarnations
+    /// and authorize the exact source and current destination pins.
+    pub(super) fn restore_catalog_from<S:BlockDevice>(
+        &mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        source:&mut Storage<'_,S>,source_authority:&mut impl RootAuthority,
+        historical:RootPin,expected:RootPin,max_slots:u64,min_remaining_physical:u64,
+    )->Result<RootPin,Error>{
+        let result=(||{
+            if authority.current()?!=expected || source_authority.current()?!=historical ||
+                historical.device!=expected.device || historical.binding!=expected.binding ||
+                historical.key_epoch!=expected.key_epoch || historical.generation>=expected.generation ||
+                self.geometry!=source.geometry{return Err(Error::Authentication);}
+            let live=self.write_base(authority,key,max_slots)?;
+            let retained=source.write_base(source_authority,key,max_slots)?;
+            let mut next=live.next_inode().ok_or(Error::Authentication)?
+                .max(retained.next_inode().ok_or(Error::Authentication)?);
+            // Preserve continuously live identities. A deleted inode must
+            // acquire a fresh identity, including all its hardlinks.
+            let mut remap=BTreeMap::new();
+            for &ino in retained.inodes(){
+                let id=if live.inodes().contains(&ino){ino}else{
+                    let id=next;next=next.checked_add(1).ok_or(Error::InvalidContext)?;id
+                };
+                remap.insert(ino,id);
+            }
+            if remap.get(&layout::ROOT_INODE)!=Some(&layout::ROOT_INODE){
+                return Err(Error::Authentication);
+            }
+            let mut items=Vec::new();
+            let mut updates=Vec::new();
+            let mut children=Vec::new();
+            let historical_items=source.collect_catalog_items(&retained,key)?;
+            items.try_reserve(historical_items.len()).map_err(|_|Error::InvalidContext)?;
+            for mut item in historical_items{
+                let old_ino=item.key.inode;
+                item.key.inode=*remap.get(&old_ino).ok_or(Error::Authentication)?;
+                match &mut item.value{
+                    Value::Dirent{child,..}=>{
+                        *child=*remap.get(child).ok_or(Error::Authentication)?;
+                    },
+                    Value::Extent(extent)=>{
+                        let child=*retained.references().get(&extent.slot).ok_or(Error::Authentication)?;
+                        if child.kind!=block::Kind::Data || child.owner!=old_ino ||
+                            child.record.logical!=item.key.offset/BLOCK_SIZE as u64 ||
+                            child.record.generation!=extent.generation || child.record.digest!=extent.digest{
+                            return Err(Error::Authentication);
+                        }
+                        children.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        updates.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                        updates.push(DataUpdate{key:item.key,input:DataInput::Stream{
+                            source:children.len(),offset:0}});
+                        children.push(child);
+                        continue;
+                    },
+                    _=>{},
+                }
+                items.push(item);
+            }
+            self.commit_changes_stream(authority,&live,key,items,&updates,next,max_slots,
+                min_remaining_physical,&BTreeSet::new(),|request,out|{
+                    if source_authority.current()?!=historical{return Err(Error::Authentication);}
+                    if let Some((id,offset))=request{
+                        if offset!=0{return Err(Error::InvalidContext);}
+                        let child=*children.get(id).ok_or(Error::Authentication)?;
+                        let plain=source.open_verified_record(&retained,key,child)?;
+                        out.copy_from_slice(&plain[..]);
+                    }else{
+                        source.verify_current(key,max_slots)?;
+                        if source_authority.current()?!=historical{return Err(Error::Authentication);}
+                    }
+                    Ok(())
+                })
+        })();if result.is_err(){self.fenced=true;}result
     }
 
     /// Evacuate selected live packed groups, retaining all other

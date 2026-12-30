@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - 'crates/soso-storage-pool/**'
+      - 'crates/soso-secrets/**'
+      - 'crates/soso-hw/src/tpm/**'
+      - 'scripts/test-swtpm-pool.sh'
       - 'crates/block-dev/**'
       - 'crates/sosofs/**'
       - 'crates/sosomfs/**'
@@ -42,6 +45,8 @@ jobs:
         run: cargo check --locked -p soso-storage-pool --lib --target x86_64-unknown-none
       - name: Pool unit and filesystem integration tests
         run: cargo test --locked -p soso-storage-pool
+      - name: Encrypted pool, A2 receipt and host TPM API regression
+        run: cargo test --locked -p soso-secrets --features a2-rollback,host-tpm
       - name: SosoMFS streaming and existing filesystem regression
         run: cargo test --locked -p sosomfs --features std
       - name: SosoFS regression
@@ -50,7 +55,7 @@ jobs:
         run: cargo test --locked -p soso-update-core --features std
       - name: Check optional guest kernel
         run: |
-          (cd kernel && cargo check --locked --features storage-pool-nvme-test)
+          (cd kernel && cargo check --locked --features storage-pool-nvme-test,tpm-storage-pool)
           cargo check --locked -p xtask
 
   pool-qemu:

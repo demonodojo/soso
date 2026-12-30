@@ -538,6 +538,16 @@ mod tests {
             }
             assert!(!provider_disk.data().windows(32).any(|w|w==[13;32]));
             let old_provider=provider_disk.clone();
+            // The independently pinned genesis also applies on reopen,
+            // not just initial publication. An authenticated NV selection
+            // under the wrong external placement is not sufficient.
+            {
+                let mut slots=BlockSlots::new(&mut provider_disk).unwrap();
+                let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Custody,config.provider_binding).unwrap();
+                let mut provider=Provider::new(journal,Config{genesis_pin_digest:[0x99;32],..config},
+                    Zeroizing::new([17;32])).unwrap();
+                assert!(provider.current().is_err());
+            }
             {
                 let mut slots=BlockSlots::new(&mut provider_disk).unwrap();
                 let journal=nv_checkpoint::Journal::new(&mut nv,&mut slots,Domain::Custody,config.provider_binding).unwrap();

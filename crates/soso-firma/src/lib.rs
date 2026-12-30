@@ -195,6 +195,24 @@ pub fn verify_secret_manifest(record:&[u8],signature:&[u8],keys:&[Vec<u8>])->boo
         keys.iter().any(|key|signed_by(key,&msg,signature)))
 }
 
+/// Detached authorization of the exact immutable Primary maintenance
+/// profile and its eight custody manifests. Distinct from executable,
+/// quota and secret-envelope signatures; both hybrid signatures required.
+pub const PRIMARY_MOUNT_POLICY_BYTES:usize=616;
+pub fn primary_mount_policy_message(record:&[u8])->Option<Vec<u8>>{
+    if record.len()!=PRIMARY_MOUNT_POLICY_BYTES || &record[..8]!=b"SOSOMP01" ||
+        record[8..].chunks_exact(32).any(|field|field==[0;32]){
+        return None;
+    }
+    let domain=b"soso: primary mount provisioning policy v1\0";
+    let mut msg=Vec::with_capacity(domain.len()+record.len());
+    msg.extend_from_slice(domain);msg.extend_from_slice(record);Some(msg)
+}
+pub fn verify_primary_mount_policy(record:&[u8],signature:&[u8],keys:&[Vec<u8>])->bool{
+    primary_mount_policy_message(record).is_some_and(|msg|
+        keys.iter().any(|key|signed_by(key,&msg,signature)))
+}
+
 /// Public keys in hexadecimal, separated by commas. All of them or none.
 pub fn parse_keys(text: &str) -> Option<Vec<Vec<u8>>> {
     text.split(',').filter(|k| !k.is_empty()).map(|k| {

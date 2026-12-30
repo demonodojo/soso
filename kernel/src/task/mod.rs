@@ -1254,7 +1254,9 @@ fn finish_death_locked(procs: &mut Vec<Process>, idx: usize, code: u8) {
     syscall::soltar_fds(&mut procs[idx].fds, pid);
     crate::drivers::fb::release_owner_if(pid);
     if procs[idx].is_thread {
-        // Un hilo no se espera: se retira y suelta su referencia al espacio.
+        // The task is no longer executing. Kernel-owned TLS may now
+        // enter deferred retirement, independently of the user's FS base.
+        if let Some(space)=procs[idx].space.as_ref(){space.release_thread_tls(pid);}
         procs.remove(idx);
         retire_v12_overlay_if_last(procs,overlay_namespace);
         return;
@@ -1774,7 +1776,7 @@ fn process_memory_pages(procs:&[Process],cont:u64,excluir:Option<u64>)->u64{
         let id = space.id();
         if Some(id) == excluir || procs[..i].iter().any(|q| q.contenedor == cont
             && q.space.as_ref().is_some_and(|s| s.id() == id)) { continue; }
-        used = used.saturating_add(space.paginas());
+        used = used.saturating_add(space.accounted_pages());
     }
     used
 }
@@ -1988,7 +1990,7 @@ impl LegacyFileFault {
             return Some(false);
         }
         self.commit(va, HUGE, |available| {
-            if available < 512 || self.space.map_page_2m(va, pending.frame(), mmap::region_prot(r)).is_none() {
+            if self.space.map_page_2m_budgeted(va,pending.frame(),mmap::region_prot(r),available).is_none() {
                 return false;
             }
             pending.installed();
@@ -2022,6 +2024,7 @@ impl LegacyFileFault {
         self.commit(base_va, bytes as u64, |available| {
             if available < pages as u64 { return false; }
             let mut served = false;
+            let mut room=available;
             for i in 0..pages {
                 let va = base_va + (i*4096) as u64;
                 if self.space.is_mapped(va) {
@@ -2032,9 +2035,11 @@ impl LegacyFileFault {
                 let dst = unsafe { &mut *crate::mm::phys_to_virt(
                     pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
                 dst.copy_from_slice(&buf[i*4096..(i+1)*4096]);
-                if self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+                let before=self.space.accounted_pages();
+                if self.space.map_new_fault_page_budgeted(va,pending.frame(),mmap::region_prot(r),room).is_none(){
                     break;
                 }
+                room=room.saturating_sub(self.space.accounted_pages().saturating_sub(before));
                 pending.installed();
                 crate::mm::reclaim::register(&self.space, va, false);
                 if va == page { served = true; }
@@ -2068,7 +2073,7 @@ impl LegacyFileFault {
             return self.commit(va, 4096, |_| false);
         }
         self.commit(va, 4096, |available| {
-            if available == 0 || self.space.map_new_fault_page(va, pending.frame(), mmap::region_prot(r)).is_none() {
+            if self.space.map_new_fault_page_budgeted(va,pending.frame(),mmap::region_prot(r),available).is_none() {
                 return false;
             }
             pending.installed();
@@ -2086,8 +2091,9 @@ fn mmap_fault_fail(addr: u64, is_write: bool, reason: &str) {
     // RECLAIM -> page tables -> allocator/retirement state.
     let free = crate::mm::FRAME_ALLOC.get().map(|a| a.lock().free_frames()).unwrap_or(0);
     let evict = crate::mm::reclaim::reclaimable_frames();
+    let (retired, quarantined) = crate::mm::reclaim::retirement_counts();
     crate::println!(
-        "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict})",
+        "mmap-fault: pid={pid} va={addr:#x} wr={} {reason} (frames={free} evict={evict} retired={retired} quarantined={quarantined})",
         is_write as u8
     );
 }
@@ -2144,7 +2150,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
                 reason = Some((is_write, "tope de memoria (pila)"));
                 return false;
             }
-            return space.ensure_mapped(addr & !0xfff).is_some();
+            return space.ensure_mapped_budgeted(addr & !0xfff,addrspace::UserProt::Rw,available).is_some();
         }
         let (region, revision) = match space.mmap_fault_snapshot(addr) {
             Some(r) => r,
@@ -2199,7 +2205,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
             let dst=unsafe{&mut *crate::mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr::<[u8;4096]>()};
             dst.fill(0);
             if v12_io::read_model_mapping(region.inode,off,&mut dst[..n]).is_err()
-                || space.map_new_model_page(va,frame).is_none(){
+                || space.map_new_fault_page_budgeted(va,frame,addrspace::UserProt::R,available).is_none(){
                 unsafe{crate::mm::FRAME_ALLOC.get().unwrap().lock().deallocate_frame(frame);}
                 return false;
             }
@@ -2358,7 +2364,7 @@ fn handle_mmap_fault_once(addr: u64, error_bits: u64) -> Option<bool> {
         let dst = unsafe { &mut *crate::mm::phys_to_virt(
             pending.frame().start_address().as_u64()).as_mut_ptr::<[u8;4096]>() };
         dst.fill(0);
-        if space.map_new_fault_page(addr & !0xfff, pending.frame(), mmap::region_prot(&region)).is_none() {
+        if space.map_new_fault_page_budgeted(addr & !0xfff,pending.frame(),mmap::region_prot(&region),available).is_none(){
             reason = Some((is_write, "map_page falló"));
             return false;
         }
@@ -3117,7 +3123,7 @@ pub fn spawn_console_io_cwd(
         }
     }
     if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
-    if space.paginas() > memoria_disponible(&procs, contenedor, mem_tope, None) {
+    if space.accounted_pages() > memoria_disponible(&procs, contenedor, mem_tope, None) {
         return Err(-abi::ENOMEM);
     }
     let elevada = if let Some(decision) = decision {
@@ -3147,7 +3153,7 @@ pub fn spawn_console_io_cwd(
         // A spawn cannot escape the parent's resource policy.
         fds.0.1.set(parent.fds.limits());
     }
-    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.paginas());
+    let fd_pages=memoria_disponible(&procs,contenedor,mem_tope,None).saturating_sub(space.accounted_pages());
     fds.set_memory_room(if mem_tope==0{u64::MAX}else{fd_pages});
     fds.reserve_free(stdio_fds.slot_count())?;
     if mem_tope!=0 && fds.storage_pages()>fd_pages{return Err(-abi::ENOMEM);}
@@ -3395,11 +3401,10 @@ pub fn thread_spawn(entry: u64, arg: u64, stack_top: u64, join_uaddr: u64) -> Re
     {
         let mut procs = PROCS.lock();
         if !container_task_room(&procs, contenedor) { return Err(-abi::EAGAIN); }
-        // Native TLS layout has a bounded maximum (1 MiB plus TCB page).
-        if space.has_elf_tls() && memoria_disponible(&procs, contenedor, mem_tope, None) < 257 {
-            return Err(-abi::ENOMEM);
-        }
-        let tls_base = space.new_thread_tls(tls_base).ok_or(-abi::ENOMEM)?;
+        // Charge the actual TLS payload and missing tables instead of
+        // requiring the former worst-case 257 pages for every thread.
+        let available=memoria_disponible(&procs,contenedor,mem_tope,None);
+        let tls_base=space.new_thread_tls_budgeted(tid,tls_base,available).ok_or(-abi::ENOMEM)?;
         recargar_ventana_cpu(&mut procs, crate::arch::pit::uptime_ms());
         let presupuesto = procs.iter().find(|p| p.pid == parent)
             .map(|p| p.presupuesto_cpu).unwrap_or(presupuesto);
@@ -3561,22 +3566,17 @@ pub fn exit_current(code: u8) -> ! {
             // Clear a Linux TID while the page tables are protected by PROCS.
             let cleared=linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
                 sp.write_user(join_uaddr,&0u32.to_le_bytes()).is_some());
+            // Complete the native join store before detaching its TLS.
+            let joined=!linux && join_uaddr!=0 && procs[idx].space.as_ref().is_some_and(|sp|
+                sp.write_user(join_uaddr,&1u32.to_le_bytes()).is_some());
+            if let Some(space)=procs[idx].space.as_ref(){space.release_thread_tls(pid);}
             syscall::soltar_fds(&mut procs[idx].fds, pid);
             space = procs.remove(idx).space;
             retire_v12_overlay_if_last(&procs,overlay_namespace);
             crate::arch::percpu::set_current_pid(0);
             drop(procs);
-            if cleared {
+            if cleared || joined {
                 if let Some(pml4)=join_pml4{futex::wake(pml4,join_uaddr,1);}
-            } else if !linux && join_uaddr != 0 {
-                if let Some(ref sp) = space {
-                    let one = 1u32.to_le_bytes();
-                    if sp.write_user(join_uaddr, &one).is_some() {
-                        if let Some(pml4) = join_pml4 {
-                            futex::wake(pml4, join_uaddr, 1);
-                        }
-                    }
-                }
             }
             drop(space);
             schedule();
@@ -4940,7 +4940,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     let next_credentials = if v12_io::root_test() { credentials.child() } else { credentials };
     let (ctx,brk,tls_base)=elf::linux::spawn(&space,&data,argv,&env,next_credentials,fetch).map_err(|_|-8)?;
     space.fijar_brk(brk);
-    if limit!=0 && space.paginas()>limit{return Err(-abi::ENOMEM)}
+    if limit!=0 && space.accounted_pages()>limit{return Err(-abi::ENOMEM)}
     // No thread may run on this address space while it is being replaced.
     let pid=current_pid();
     x86_64::instructions::interrupts::disable();
@@ -4953,7 +4953,7 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
         x86_64::instructions::interrupts::enable();
         return Err(-abi::EBUSY)
     }
-    if space.paginas()>memoria_disponible(&procs,procs[idx].contenedor,limit,Some(old_id)){
+    if space.accounted_pages()>memoria_disponible(&procs,procs[idx].contenedor,limit,Some(old_id)){
         drop(procs);
         x86_64::instructions::interrupts::enable();
         return Err(-abi::ENOMEM)
@@ -5047,15 +5047,15 @@ pub(crate) fn linux_fork_current(ctx:Context)->Result<u64,i64>{
     }
     if !container_task_room(&procs,p.contenedor){return Err(-abi::EAGAIN)}
     let available=memoria_disponible(&procs,p.contenedor,p.mem_tope_paginas,None);
-    if parent_space.paginas()>available{return Err(-abi::ENOMEM)}
+    if parent_space.accounted_pages()>available{return Err(-abi::ENOMEM)}
     let space=parent_space.fork_linux_private().ok_or(-abi::ENOMEM)?;
-    if space.paginas()>available{return Err(-abi::ENOMEM)}
+    if space.accounted_pages()>available{return Err(-abi::ENOMEM)}
     let pid=allocate_pid()?;
     let vista=siguiente_vista_en(&procs,p.contenedor,p.pid_vista);
     // Reserve a new table identity before issuing any delegated lease.
     // First admit every distinct v12 open description, then clone legacy
     // pipe references. On error all newly issued leases are dropped.
-    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.paginas())};
+    let fd_pages=if p.mem_tope_paginas==0{u64::MAX}else{available.saturating_sub(space.accounted_pages())};
     let mut fds=p.fds.fork_empty(fd_pages)?;
     let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
         epoch: parent_space.id(), namespace: p.contenedor };
@@ -5246,6 +5246,7 @@ pub(crate) fn inspect_v12_boot<D: block_dev::BlockDevice>(dev: &mut D) -> Result
         peer.take(0);
         peer.reserve_free(1).map_err(|_|"fd reuse within page budget")?;
         pipe::budget_diagnostic()?;
+        addrspace::mmap_budget_diagnostic()?;
         crate::net::buffer_budget_diagnostic()?;
         crate::println!("V12_NET_BUFFER_MEMORY_OK");
         crate::println!("V12_PIPE_MEMORY_OK");

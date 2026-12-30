@@ -60,23 +60,24 @@ pub struct UserUdp {
 }
 
 impl UserUdp {
-    /// UDP may lose the datagram: no room in the queue or in the budget is
-    /// `Ok`. Only `BUSY` is an error, and then nothing was queued.
-    fn enqueue(&mut self, origen: soso_abi::SockAddr, datos: &[u8]) -> Result<(), i64> {
-        if self.cola.len() >= PAQUETES { return Ok(()); }
-        let used: usize = self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
+    // Drop on a genuine queue/budget limit as UDP permits, but a busy
+    // accounting lock must not consume the datagram.
+    fn enqueue(&mut self, origen:soso_abi::SockAddr, datos:&[u8])->Result<(),i64>{
+        use super::memory::{Charge,Refusal,BUSY};
+        if self.cola.len()>=PAQUETES{return Ok(());}
+        let used:usize=self.cola.iter().map(|(_,data,_)|data.capacity()).sum();
         if datos.len()>LOCAL_QUEUE_BYTES.saturating_sub(used){return Ok(());}
+        let mut charge=match Charge::new(self.contenedor,datos.len()){
+            Ok(c)=>c,Err(Refusal::Busy)=>return Err(BUSY),Err(Refusal::NoMemory)=>return Ok(()),
+        };
         let mut copy=Vec::new();
         if copy.try_reserve_exact(datos.len()).is_err() ||
             copy.capacity()>LOCAL_QUEUE_BYTES.saturating_sub(used){return Ok(());}
-        let charge=match super::memory::Charge::new(self.contenedor,copy.capacity()){
-            Ok(charge)=>charge,
-            Err(super::memory::Refusal::Busy)=>return Err(super::memory::BUSY),
-            Err(super::memory::Refusal::NoMemory)=>return Ok(()),
-        };
+        match charge.cover(copy.capacity()){
+            Ok(())=>{},Err(Refusal::Busy)=>return Err(BUSY),Err(Refusal::NoMemory)=>return Ok(()),
+        }
         copy.extend_from_slice(datos);
-        self.cola.push_back((origen,copy,charge));
-        Ok(())
+        self.cola.push_back((origen,copy,charge));Ok(())
     }
 }
 
@@ -89,6 +90,11 @@ pub(super) fn socket_with_buffers(owner:u64)
         v.try_reserve_exact(count).map_err(|_|-soso_abi::ENOMEM)?;
         v.resize(count,value);Ok(v)
     }
+    let requested=PAQUETES.checked_mul(2)
+        .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
+        .and_then(|n|n.checked_add(RX_BYTES))
+        .and_then(|n|n.checked_add(TX_BYTES)).ok_or(-soso_abi::ENOMEM)?;
+    let mut charge=super::memory::Charge::new(owner,requested).map_err(|e|e.code())?;
     let rx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let tx_meta=alloc(PAQUETES,udp::PacketMetadata::EMPTY)?;
     let rx=alloc(RX_BYTES,0u8)?;let tx=alloc(TX_BYTES,0u8)?;
@@ -96,7 +102,7 @@ pub(super) fn socket_with_buffers(owner:u64)
         .and_then(|n|n.checked_mul(core::mem::size_of_val(&udp::PacketMetadata::EMPTY)))
         .and_then(|n|n.checked_add(rx.capacity()))
         .and_then(|n|n.checked_add(tx.capacity())).ok_or(-soso_abi::ENOMEM)?;
-    let charge=super::memory::Charge::new(owner,bytes).map_err(|e|e.code())?;
+    charge.cover(bytes).map_err(|e|e.code())?;
     Ok((udp::Socket::new(udp::PacketBuffer::new(rx_meta,rx),
         udp::PacketBuffer::new(tx_meta,tx)),charge))
 }
@@ -181,11 +187,13 @@ impl UdpTable {
         } else {
             puerto
         };
+        let slot_size=core::mem::size_of::<(soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>();
+        let mut queue_slots=super::memory::Charge::new(contenedor,
+            PAQUETES.checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?).map_err(|e|e.code())?;
         let mut cola=VecDeque::new();
         cola.try_reserve_exact(PAQUETES).map_err(|_|-soso_abi::ENOMEM)?;
-        let slot_bytes=cola.capacity().checked_mul(core::mem::size_of::<(
-            soso_abi::SockAddr,Vec<u8>,super::memory::Charge)>()).ok_or(-soso_abi::ENOMEM)?;
-        let queue_slots=super::memory::Charge::new(contenedor,slot_bytes).map_err(|e|e.code())?;
+        let slot_bytes=cola.capacity().checked_mul(slot_size).ok_or(-soso_abi::ENOMEM)?;
+        queue_slots.cover(slot_bytes).map_err(|e|e.code())?;
         let (handle,handle_charge) = if ip[0] == 127 || solo_local {
             (None,None)
         } else {

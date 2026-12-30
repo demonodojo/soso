@@ -148,7 +148,8 @@ impl<D:BlockDevice> Storage<'_,D>{
     }
 
     pub(super) fn execute_bitmap(&mut self,authority:&mut impl RootAuthority,
-        graph:&VerifiedGraph,key:&DataKey,plan:&IncrementalPlan)->Result<RecordRef,Error>
+        graph:&VerifiedGraph,key:&DataKey,plan:&IncrementalPlan,
+        pending:&mut Vec<(u64,Block)>,pending_group:&mut Option<u64>)->Result<RecordRef,Error>
     {
         let root=graph.root();
         let generation=root.generation.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -160,8 +161,8 @@ impl<D:BlockDevice> Storage<'_,D>{
                 if &*bytes!=plain{return Err(Error::Authentication);}
                 Ok(record)
             }else{
-                self.stage(authority,graph,key,BlockContext{device:root.device,key_epoch:root.key_epoch,
-                    generation,physical,owner:0,logical,kind:block::Kind::Bitmap},plain)
+                self.stage_streamed(authority,graph,key,BlockContext{device:root.device,key_epoch:root.key_epoch,
+                    generation,physical,owner:0,logical,kind:block::Kind::Bitmap},plain,pending,pending_group)
             }
         })
     }

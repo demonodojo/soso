@@ -30,25 +30,34 @@ pub enum ImageError {
     Geometry,
 }
 
-pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+// Castagnoli reflected polynomial. Generate once at compile time, so
+// encoding and decoding large maps need one table lookup per byte
+// rather than eight polynomial steps. The wire checksum is unchanged.
+const fn crc32c_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = 0u32.wrapping_sub(crc & 1);
             crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
 }
+static CRC32C_TABLE: [u32; 256] = crc32c_table();
 
-fn put_u32(buf: &mut Vec<u8>, x: u32) {
-    buf.extend_from_slice(&x.to_le_bytes());
+fn crc32c_update(mut crc:u32,bytes:&[u8])->u32{
+    for &byte in bytes{
+        crc=(crc>>8)^CRC32C_TABLE[((crc^u32::from(byte))&0xff) as usize];
+    }
+    crc
 }
-
-fn put_u64(buf: &mut Vec<u8>, x: u64) {
-    buf.extend_from_slice(&x.to_le_bytes());
-}
+pub(crate) fn crc32c(bytes:&[u8])->u32{!crc32c_update(!0u32,bytes)}
 
 /// Serialize a canonical allocator snapshot with a nonzero generation.
 /// A caller must still publish it atomically; successful encode is not a
@@ -60,6 +69,10 @@ pub fn encode(a: &Allocator, generation: u64) -> Result<Vec<u8>, ImageError> {
 /// Bound canonical metadata by the actual slot budget and the u32
 /// fields of the existing format, not a fixed volume or extent count.
 pub fn encoded_len(a:&Allocator,capacity:usize)->Result<usize,ImageError>{
+    // Never silently erase a primary-only retention role in SOSPIMG1.
+    if a.volumes.values().any(|v|v.encrypted.is_some_and(|t|t.role!=crate::EncryptedRole::Unclassified)){
+        return Err(ImageError::Unsupported);
+    }
     let volumes=a.volumes.len();
     u32::try_from(volumes).map_err(|_|ImageError::TooLarge)?;
     let volume_bytes=VOLUME+if a.volumes.values().any(|v|v.encrypted.is_some()){ENCRYPTED_FIELDS}else if a.volumes.values().any(|v|v.registry.is_some()){REGISTRY_FIELDS}else{0};
@@ -76,47 +89,83 @@ pub fn encoded_len(a:&Allocator,capacity:usize)->Result<usize,ImageError>{
 }
 
 pub fn encode_with_capacity(a:&Allocator,generation:u64,capacity:usize)->Result<Vec<u8>,ImageError>{
-    if generation==0{return Err(ImageError::Invalid);}
-    let volume_count=a.volumes.len();
     let len=encoded_len(a,capacity)?;
-    let mut buf=Vec::new();
-    buf.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
-    buf.extend_from_slice(MAGIC);
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
+    encode_to(a,generation,capacity,|part|bytes.extend_from_slice(part))?;
+    if bytes.len()!=len{return Err(ImageError::Invalid);}
+    Ok(bytes)
+}
+
+/// Emit the exact existing SOSPIMG1 wire image (including CRC footer)
+/// without allocating a contiguous payload or cloning any extent.
+/// The sink is not an authority: only a complete successfully returned
+/// image may be hashed, compared or published by its caller.
+pub fn encode_to(a:&Allocator,generation:u64,capacity:usize,mut emit:impl FnMut(&[u8]))
+    ->Result<(),ImageError>{
+    if generation==0{return Err(ImageError::Invalid);}
+    let len=encoded_len(a,capacity)?;
     let registry=a.volumes.values().any(|v|v.registry.is_some());
     let encrypted=a.volumes.values().any(|v|v.encrypted.is_some());
-    if a.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth>generation) || v.encrypted.is_some_and(|t|t.birth>generation)){
+    if a.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth>generation) ||
+        v.encrypted.is_some_and(|t|t.birth>generation)){
         return Err(ImageError::Invalid);
     }
-    put_u32(&mut buf, if encrypted{ENCRYPTED_VERSION}else if registry{REGISTRY_VERSION}else{VERSION});
-    put_u32(&mut buf, 0); // required features
-    put_u64(&mut buf, generation);
-    put_u64(&mut buf, a.start);
-    put_u64(&mut buf, a.total);
-    put_u32(&mut buf, volume_count as u32);
-    put_u32(&mut buf, len as u32);
-    for (&id, v) in &a.volumes {
-        put_u64(&mut buf, id);
-        put_u64(&mut buf, v.capacity);
-        put_u64(&mut buf, v.policy.limit);
-        put_u64(&mut buf, v.policy.guarantee);
-        put_u32(&mut buf, v.extents.len() as u32);
-        put_u32(&mut buf, 0); // reserved
-        if encrypted{
-            let (kind,owner,birth,floor)=if let Some(t)=v.encrypted{(2u64,t.owner,t.birth,t.floor)}else if let Some(t)=v.registry{(1,t.owner,t.birth,0)}else{(0,[0;32],0,0)};
-            put_u64(&mut buf,kind);buf.extend_from_slice(&owner);put_u64(&mut buf,birth);put_u64(&mut buf,floor);
+    let mut crc=!0u32;
+    let mut output=|bytes:&[u8]|{crc=crc32c_update(crc,bytes);emit(bytes);};
+    let mut header=[0u8;HEADER];
+    header[..8].copy_from_slice(MAGIC);
+    let version=if encrypted{ENCRYPTED_VERSION}else if registry{REGISTRY_VERSION}else{VERSION};
+    header[8..12].copy_from_slice(&version.to_le_bytes());
+    header[16..24].copy_from_slice(&generation.to_le_bytes());
+    header[24..32].copy_from_slice(&a.start.to_le_bytes());
+    header[32..40].copy_from_slice(&a.total.to_le_bytes());
+    header[40..44].copy_from_slice(&(a.volumes.len() as u32).to_le_bytes());
+    header[44..48].copy_from_slice(&(len as u32).to_le_bytes());
+    output(&header);
+    for (&id,v) in &a.volumes{
+        let mut volume=[0u8;VOLUME+ENCRYPTED_FIELDS];
+        for (index,n) in [id,v.capacity,v.policy.limit,v.policy.guarantee].into_iter().enumerate(){
+            volume[index*8..index*8+8].copy_from_slice(&n.to_le_bytes());
+        }
+        volume[32..36].copy_from_slice(&(v.extents.len() as u32).to_le_bytes());
+        let width=if encrypted{
+            let (kind,owner,birth,floor)=if let Some(t)=v.encrypted{(2u64,t.owner,t.birth,t.floor)}
+                else if let Some(t)=v.registry{(1,t.owner,t.birth,0)}else{(0,[0;32],0,0)};
+            volume[40..48].copy_from_slice(&kind.to_le_bytes());
+            volume[48..80].copy_from_slice(&owner);
+            volume[80..88].copy_from_slice(&birth.to_le_bytes());
+            volume[88..96].copy_from_slice(&floor.to_le_bytes());
+            VOLUME+ENCRYPTED_FIELDS
         }else if registry{
             let tag=v.registry.unwrap_or(RegistryTag{owner:[0;32],birth:0});
-            buf.extend_from_slice(&tag.owner);put_u64(&mut buf,tag.birth);
-        }
-        for e in v.extents.values() {
-            put_u64(&mut buf, e.logical);
-            put_u64(&mut buf, e.physical);
-            put_u64(&mut buf, e.blocks);
+            volume[40..72].copy_from_slice(&tag.owner);
+            volume[72..80].copy_from_slice(&tag.birth.to_le_bytes());
+            VOLUME+REGISTRY_FIELDS
+        }else{VOLUME};
+        output(&volume[..width]);
+        for e in v.extents.values(){
+            let mut extent=[0u8;EXTENT];
+            extent[..8].copy_from_slice(&e.logical.to_le_bytes());
+            extent[8..16].copy_from_slice(&e.physical.to_le_bytes());
+            extent[16..24].copy_from_slice(&e.blocks.to_le_bytes());
+            output(&extent);
         }
     }
-    let crc = crc32c(&buf);
-    put_u32(&mut buf, crc);
-    Ok(buf)
+    drop(output);
+    emit(&(!crc).to_le_bytes());
+    Ok(())
+}
+
+/// Compare canonical bytes without creating a second complete image.
+pub(crate) fn matches_canonical(a:&Allocator,generation:u64,bytes:&[u8])->Result<bool,ImageError>{
+    let mut pos=0usize;let mut equal=true;
+    encode_to(a,generation,bytes.len(),|part|{
+        let end=pos+part.len();
+        if bytes.get(pos..end)!=Some(part){equal=false;}
+        pos=end;
+    })?;
+    Ok(equal && pos==bytes.len())
 }
 
 struct Reader<'a> {
@@ -218,7 +267,7 @@ pub fn decode_with_capacity(bytes:&[u8],start:u64,blocks:u64,capacity:usize)
             match kind{
                 0 if owner==[0;32] && birth==0 && floor==0=>(None,None),
                 1 if owner!=[0;32] && birth!=0 && birth<=generation && floor==0=>(Some(RegistryTag{owner,birth}),None),
-                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth,floor})),
+                2 if owner!=[0;32] && birth!=0 && birth<=generation=>(None,Some(EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified})),
                 _=>return Err(ImageError::Invalid),
             }
         }else if version==REGISTRY_VERSION{
@@ -264,6 +313,78 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    // Independent pre-streaming encoder to protect all existing wire bytes.
+    fn put_u32(buf:&mut Vec<u8>,x:u32){buf.extend_from_slice(&x.to_le_bytes());}
+    fn put_u64(buf:&mut Vec<u8>,x:u64){buf.extend_from_slice(&x.to_le_bytes());}
+fn legacy_encode(a:&Allocator,generation:u64,capacity:usize)->Result<Vec<u8>,ImageError>{
+    if generation==0{return Err(ImageError::Invalid);}
+    let volume_count=a.volumes.len();
+    let len=encoded_len(a,capacity)?;
+    let mut buf=Vec::new();
+    buf.try_reserve_exact(len).map_err(|_|ImageError::TooLarge)?;
+    buf.extend_from_slice(MAGIC);
+    let registry=a.volumes.values().any(|v|v.registry.is_some());
+    let encrypted=a.volumes.values().any(|v|v.encrypted.is_some());
+    if a.volumes.values().any(|v|v.registry.is_some_and(|t|t.birth>generation) || v.encrypted.is_some_and(|t|t.birth>generation)){
+        return Err(ImageError::Invalid);
+    }
+    put_u32(&mut buf, if encrypted{ENCRYPTED_VERSION}else if registry{REGISTRY_VERSION}else{VERSION});
+    put_u32(&mut buf, 0); // required features
+    put_u64(&mut buf, generation);
+    put_u64(&mut buf, a.start);
+    put_u64(&mut buf, a.total);
+    put_u32(&mut buf, volume_count as u32);
+    put_u32(&mut buf, len as u32);
+    for (&id, v) in &a.volumes {
+        put_u64(&mut buf, id);
+        put_u64(&mut buf, v.capacity);
+        put_u64(&mut buf, v.policy.limit);
+        put_u64(&mut buf, v.policy.guarantee);
+        put_u32(&mut buf, v.extents.len() as u32);
+        put_u32(&mut buf, 0); // reserved
+        if encrypted{
+            let (kind,owner,birth,floor)=if let Some(t)=v.encrypted{(2u64,t.owner,t.birth,t.floor)}else if let Some(t)=v.registry{(1,t.owner,t.birth,0)}else{(0,[0;32],0,0)};
+            put_u64(&mut buf,kind);buf.extend_from_slice(&owner);put_u64(&mut buf,birth);put_u64(&mut buf,floor);
+        }else if registry{
+            let tag=v.registry.unwrap_or(RegistryTag{owner:[0;32],birth:0});
+            buf.extend_from_slice(&tag.owner);put_u64(&mut buf,tag.birth);
+        }
+        for e in v.extents.values() {
+            put_u64(&mut buf, e.logical);
+            put_u64(&mut buf, e.physical);
+            put_u64(&mut buf, e.blocks);
+        }
+    }
+    let crc = crc32c(&buf);
+    put_u32(&mut buf, crc);
+    Ok(buf)
+}
+
+    #[test]
+    fn streaming_image_matches_legacy_in_all_wire_profiles(){
+        let mut a=sample();
+        for profile in 0..3{
+            if profile==1{
+                a.create_volume(3,1).unwrap();a.allocate(3,0,1,1).unwrap();
+                a.mark_registry(3,RegistryTag{owner:[7;32],birth:2}).unwrap();
+            }
+            if profile==2{
+                a.create_volume(4,20).unwrap();
+                a.set_policy(4,Policy{limit:20,guarantee:2}).unwrap();
+                a.mark_encrypted(4,EncryptedTag{owner:[8;32],birth:3,floor:2,role:crate::EncryptedRole::Unclassified}).unwrap();
+            }
+            let generation=4;
+            let old=legacy_encode(&a,generation,usize::MAX).unwrap();
+            let mut streamed=Vec::new();
+            encode_to(&a,generation,old.len(),|chunk|streamed.extend_from_slice(chunk)).unwrap();
+            assert_eq!(streamed,old);
+            assert!(matches_canonical(&a,generation,&old).unwrap());
+            assert!(encode_to(&a,generation,old.len()-1,|_|panic!("oversize emission")).is_err());
+            let mut bad=old.clone();bad[0]^=1;
+            assert!(!matches_canonical(&a,generation,&bad).unwrap());
+        }
+    }
+
     fn sample() -> Allocator {
         let mut a = Allocator::new(8, 100).unwrap();
         a.create_volume(1, 200).unwrap();
@@ -278,6 +399,27 @@ mod tests {
         let end = bytes.len() - CHECKSUM;
         let crc = crc32c(&bytes[..end]);
         bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn crc_table_matches_bitwise_for_every_prefix() {
+        fn bitwise(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = 0u32.wrapping_sub(crc & 1);
+                    crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+                }
+            }
+            !crc
+        }
+        let bytes: Vec<u8> = (0..4096).map(|i| (i ^ (i >> 5)) as u8).collect();
+        for n in 0..=256 {
+            assert_eq!(crc32c(&bytes[..n]), bitwise(&bytes[..n]));
+        }
+        assert_eq!(crc32c(&bytes), bitwise(&bytes));
+        assert_eq!(crc32c(&[]), 0);
     }
 
     #[test]

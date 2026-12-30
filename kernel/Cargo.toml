@@ -10,6 +10,8 @@ build = "build.rs"
 tpm-probe = []
 # Explicit experimental authenticated NV path; no default boot writes.
 tpm-nv = ["tpm-probe"]
+# Common authenticated NV transport; no production caller or provisioner.
+tpm-storage-pool = ["tpm-nv", "dep:soso-secrets"]
 # Disposable RAM-only QEMU fixture; never a release or installed-root profile.
 v12-test-encrypted-ram = ["dep:soso-secrets"]
 default = ["drv-all"]
@@ -39,7 +41,9 @@ legacy-qemu-entropy = []
 # Disposable test kernel; never use for hardware or release. Only virtio root.
 legacy-qemu-boot = ["legacy-qemu-entropy", "drv-virtio-blk"]
 # Dedicated early-boot QEMU storage pool test; never a release feature.
-storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool"]
+storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool", "dep:soso-secrets"]
+# Explicit privileged offline Primary mount; no installed boot dispatcher.
+storage-pool-nvme-offline = ["drv-nvme", "dep:soso-storage-pool", "tpm-storage-pool"]
 # Only for the disposable secondary-image QEMU migration test.
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.

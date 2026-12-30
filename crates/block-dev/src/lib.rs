@@ -34,6 +34,23 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Optional exact, address-only admission for a streamed sequence.
+    /// True means the device has planned all batches under its exclusive
+    /// lease and will enforce their order through finish_write_sequence.
+    /// False means unsupported (raw and legacy devices retain their
+    /// ordinary write/flush semantics). Never infer a reservation from false.
+    /// No payload bytes need to be retained or read by the caller.
+    fn begin_write_sequence(&mut self, batches:&[&[u64]]) -> Result<bool,BlockError>{
+        if batches.iter().flat_map(|batch|batch.iter()).any(|&n|n>=self.block_count()){
+            return Err(BlockError::OutOfRange);
+        }
+        Ok(false)
+    }
+
+    /// Check that all admitted writes completed, before publishing any
+    /// higher-level root. Ordinary devices have no reservation to close.
+    fn finish_write_sequence(&mut self)->Result<(),BlockError>{Ok(())}
+
     /// `true` si la **última** `read_block` se sirvió de una caché en RAM en
     /// vez de ir al dispositivo.
     ///

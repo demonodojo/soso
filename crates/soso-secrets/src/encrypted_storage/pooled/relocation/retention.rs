@@ -1,10 +1,16 @@
 //! Experimental immutable OTA recovery copy. Separate NV authority
 //! selects the exact retained incarnation and captured root. The live
 //! root authority NEVER accepts the old RootPin as its current value.
-//! This is not a rollback executor, nor permission to write EFI.
+//! Offline catalog restore only; no permission to select or write EFI.
 use super::*;
 const MAGIC:&[u8;8]=b"SOSOOR01";
 const BYTES:usize=248;
+mod receipt;
+pub mod retirement;
+pub mod role_migration;
+pub use receipt::{RestoreReceipt,RestoreOutcome};
+#[cfg(feature="a2-rollback")]
+pub mod a2;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct RetainedRoot{
@@ -87,6 +93,99 @@ impl RootAuthority for HistoricalRoot{
     }
 }
 
+// Keep the entire pool exclusively borrowed; each physical operation
+// acquires exactly one classified volume loan. No simultaneous raw
+// handles or writable historical view. Any I/O failure fences both.
+struct RestorePool<'p,P>{
+    pool:core::cell::RefCell<&'p mut P>,failed:core::cell::Cell<bool>,
+}
+struct RestoreDevice<'s,'p,P>{
+    session:&'s RestorePool<'p,P>,allocation:EncryptedAllocation,writable:bool,
+    sequence:Option<soso_storage_pool::commit::authenticated::classified::ClassifiedSequence>,
+}
+impl<P:EncryptedPool> RestoreDevice<'_,'_,P>{
+    fn io<T>(&self,f:impl FnOnce(&mut P)->Result<T,block_dev::BlockError>)
+        ->Result<T,block_dev::BlockError>{
+        if self.session.failed.get(){return Err(block_dev::BlockError::Io);}
+        let result=match self.session.pool.try_borrow_mut(){
+            Ok(mut pool)=>f(&mut **pool),
+            Err(_)=>Err(block_dev::BlockError::Io),
+        };
+        if result.is_err(){self.session.failed.set(true);}
+        result
+    }
+}
+impl<P:EncryptedPool> BlockDevice for RestoreDevice<'_,'_,P>{
+    fn block_count(&self)->u64{self.allocation.blocks}
+    fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),block_dev::BlockError>{
+        out.fill(0);
+        if n>=self.block_count(){return Err(block_dev::BlockError::OutOfRange);}
+        self.io(|pool|{
+            let mut dev=pool.borrow_encrypted(self.allocation).map_err(|_|block_dev::BlockError::Io)?;
+            *out=read_fresh(&mut dev,n).map_err(|_|block_dev::BlockError::Io)?;
+            Ok(())
+        })
+    }
+    fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),block_dev::BlockError>{
+        self.write_block_batch(&[(n,bytes)])
+    }
+    fn write_block_batch(&mut self,writes:&[(u64,&Block)])->Result<(),block_dev::BlockError>{
+        if !self.writable{return Err(block_dev::BlockError::Io);}
+        if writes.iter().any(|(n,_)|*n>=self.block_count()){return Err(block_dev::BlockError::OutOfRange);}
+        let mut sequence=self.sequence.take();
+        let result=self.io(|pool|{
+            if let Some(reserved)=&mut sequence{
+                return pool.write_encrypted_sequence(self.allocation,reserved,writes)
+                    .map_err(|_|block_dev::BlockError::Io);
+            }
+            let mut dev=pool.borrow_encrypted(self.allocation).map_err(|_|block_dev::BlockError::Io)?;
+            dev.write_block_batch(writes)
+        });
+        if result.is_ok(){self.sequence=sequence;}
+        result
+    }
+    fn begin_write_sequence(&mut self,batches:&[&[u64]])->Result<bool,block_dev::BlockError>{
+        if !self.writable || self.sequence.is_some(){return Err(block_dev::BlockError::Io);}
+        let sequence=self.io(|pool|pool.plan_encrypted_sequence(self.allocation,batches)
+            .map_err(|_|block_dev::BlockError::Io))?;
+        self.sequence=sequence;
+        Ok(self.sequence.is_some())
+    }
+    fn finish_write_sequence(&mut self)->Result<(),block_dev::BlockError>{
+        if !self.writable{return Err(block_dev::BlockError::Io);}
+        let sequence=self.sequence.take();
+        self.io(|pool|{
+            if let Some(reserved)=sequence{
+                pool.finish_encrypted_sequence(self.allocation,reserved)
+                    .map_err(|_|block_dev::BlockError::Io)?;
+            }
+            Ok(())
+        })
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        if !self.writable{return Ok(());}
+        self.io(|pool|{
+            let mut dev=pool.borrow_encrypted(self.allocation).map_err(|_|block_dev::BlockError::Io)?;
+            dev.flush()
+        })
+    }
+}
+
+impl RetainedRoot{
+    /// Authorization must come from the trusted rollback coordinator;
+    /// this digest binds both exact incarnations and the live predecessor.
+    pub fn restore_commitment(self,config:Config,live:RootPin)->Result<[u8;32],Error>{
+        use sha2::{Digest,Sha256};
+        config.check_root(live)?;
+        if live.generation<=self.anchor.root.generation{return Err(Error::Authentication);}
+        let checkpoint=self.checkpoint(config,self.anchor.transaction)?;
+        let mut h=Sha256::new();
+        h.update(b"soso ota restore successor v1\0");h.update(&checkpoint.payload);
+        h.update(live.generation.to_le_bytes());h.update(live.digest);
+        Ok(h.finalize().into())
+    }
+}
+
 /// One explicitly provisioned independent NV index per retained OTA
 /// transaction. No implicit reuse, delete, or reclaim after ambiguity.
 /// An interrupted capture may be retried only after recovering unused
@@ -132,6 +231,9 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             let (_,selection)=reloc.selected()?;
             let source=selection.allocation.ok_or(Error::Authentication)?;
             config.check_allocation(source)?;
+            if pool.encrypted_role(source).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+                return Err(Error::Authentication);
+            }
             let owner=retention_owner(config,anchor)?;
             let limit=(copy_memory_bytes/(core::mem::size_of::<(u64,Block)>()+
                 core::mem::size_of::<(u64,&Block)>())).min(usize::try_from(source.blocks).unwrap_or(usize::MAX));
@@ -142,7 +244,7 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             let allocation=if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
                 pool.encrypted_allocation(owner).map_err(|_|Error::Authentication)?
             }else{
-                pool.create_encrypted(owner,source.blocks,config.guarantee,config.floor)
+                pool.create_retained(owner,source.blocks,config.guarantee,config.floor)
                     .map_err(|_|Error::Authentication)?
             };
             let record=RetainedRoot{anchor,allocation};
@@ -213,6 +315,47 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
             Ok(record)
         })();if result.is_err(){self.fenced=true;}result
     }
+    /// Internal catalog writer only, invoked with RecordingRoot by
+    /// restore_recorded. Never expose a second unjournaled OTA entrypoint.
+    /// Does not select a kernel, write EFI or reclaim retention.
+    fn restore_catalog_inner<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        expected:RootPin,authorized:[u8;32])->Result<RootPin,Error>{
+        let result=(||{
+            let record=self.recover(reloc,pool,authority,key)?;
+            let config=self.config;
+            if record.restore_commitment(config,expected)?!=authorized ||
+                authority.current()?!=expected{return Err(Error::Authentication);}
+            let (before,selected)=self.selected()?;
+            let (location,selection)=reloc.selected()?;
+            let live=selection.allocation.ok_or(Error::Authentication)?;
+            config.check_allocation(live)?;
+            if selected!=record || live==record.allocation ||
+                digest(&location.payload)!=record.anchor.location ||
+                pool.encrypted_allocation(live.owner).map_err(|_|Error::Authentication)?!=live{
+                return Err(Error::Authentication);
+            }
+            let geometry=validate_floor(config.request,config.floor)?;
+            let pin={
+                let session=RestorePool{pool:core::cell::RefCell::new(pool),
+                    failed:core::cell::Cell::new(false)};
+                let mut src=RestoreDevice{session:&session,allocation:record.allocation,writable:false,sequence:None};
+                let mut dst=RestoreDevice{session:&session,allocation:live,writable:true,sequence:None};
+                let mut historical=HistoricalRoot{pin:record.anchor.root,config};
+                let mut root=PooledAuthority{root:authority,request:config.request,allocation:live};
+                let mut source=Storage::attach_current(&mut src,&mut historical)?;
+                let mut target=Storage::attach_current(&mut dst,&mut root)?;
+                target.restore_catalog_from(&mut root,key,&mut source,&mut historical,
+                    record.anchor.root,expected,geometry.slots(),config.floor)?
+            };
+            if self.selected()?.0!=before || reloc.selected()?.0!=location ||
+                authority.current()?!=pin || expected.generation.checked_add(1)!=Some(pin.generation){
+                return Err(Error::Authentication);
+            }
+            Ok(pin)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Return a verified historical read-only device and authority for
     /// future restore-as-new-generation code. No write permission.
     pub fn open<'p,P:EncryptedPool+'p,A:RootAuthority,M:NvDigest,T:Slots>(

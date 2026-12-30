@@ -35,11 +35,13 @@ impl LoopPair {
     fn new(client:u64,server:u64)->Result<Self,i64>{
         // Reserve the existing maximum per direction once. The pair
         // owns both allocations until BOTH endpoints close.
+        let mut client_buffer=super::memory::Charge::new(client,LOOPBACK_BUF).map_err(|e|e.code())?;
+        let mut server_buffer=super::memory::Charge::new(server,LOOPBACK_BUF).map_err(|e|e.code())?;
         let mut c2s=Vec::new();let mut s2c=Vec::new();
         c2s.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
         s2c.try_reserve_exact(LOOPBACK_BUF).map_err(|_|-soso_abi::ENOMEM)?;
-        let client_buffer=super::memory::Charge::new(client,c2s.capacity()).map_err(|e|e.code())?;
-        let server_buffer=super::memory::Charge::new(server,s2c.capacity()).map_err(|e|e.code())?;
+        client_buffer.cover(c2s.capacity()).map_err(|e|e.code())?;
+        server_buffer.cover(s2c.capacity()).map_err(|e|e.code())?;
         Ok(Self {
             c2s,
             c2s_read: 0,

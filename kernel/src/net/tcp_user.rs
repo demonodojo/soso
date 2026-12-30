@@ -721,9 +721,10 @@ fn socket_with_buffers(rx:usize,tx:usize,owner:u64)
         data.resize(size, 0);
         Ok(data)
     }
+    let mut charge=super::memory::Charge::new(owner,rx.checked_add(tx).ok_or(-soso_abi::ENOMEM)?).map_err(|e|e.code())?;
     let rx=buffer(rx)?;let tx=buffer(tx)?;
     let bytes=rx.capacity().checked_add(tx.capacity()).ok_or(-soso_abi::ENOMEM)?;
-    let charge=super::memory::Charge::new(owner,bytes).map_err(|e|e.code())?;
+    charge.cover(bytes).map_err(|e|e.code())?;
     Ok((tcp::Socket::new(tcp::SocketBuffer::new(rx),tcp::SocketBuffer::new(tx)),charge))
 }
 fn nuevo_socket(large:bool,owner:u64)->Result<(tcp::Socket<'static>,super::memory::Charge),i64>{

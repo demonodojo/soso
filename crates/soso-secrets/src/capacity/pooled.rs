@@ -6,17 +6,18 @@
 //! of the same physical extents.
 use super::*;
 use crate::pool_records::{Records,Selected};
-use soso_storage_pool::{device::{Geometry,lease::IncrementalGeometry},commit::authenticated::classified::RegistryPool};
+use soso_storage_pool::{device::{Geometry,lease::{IncrementalGeometry,DynamicGeometry}},commit::authenticated::classified::{RegistryPool,PoolSelector}};
 
 #[derive(Clone,Copy)]
-enum Placement{Legacy(Geometry),Incremental(IncrementalGeometry)}
+enum Placement{Legacy(Geometry),Incremental(IncrementalGeometry),Primary(DynamicGeometry)}
 impl Placement{
-    fn data_start(self)->u64{match self{Self::Legacy(g)=>g.data_start(),Self::Incremental(g)=>g.data_start()}}
-    fn data_blocks(self)->u64{match self{Self::Legacy(g)=>g.data_blocks(),Self::Incremental(g)=>g.data_blocks()}}
+    fn data_start(self)->u64{match self{Self::Legacy(g)=>g.data_start(),Self::Incremental(g)=>g.data_start(),Self::Primary(g)=>g.data_start()}}
+    fn data_blocks(self)->u64{match self{Self::Legacy(g)=>g.data_blocks(),Self::Incremental(g)=>g.data_blocks(),Self::Primary(g)=>g.data_blocks()}}
     fn overlaps(self,start:u64,end:u64)->bool{
         match self{
             Self::Legacy(g)=>{let r=g.region();start<r.end && r.start<end},
             Self::Incremental(g)=>g.ranges().iter().any(|&(s,n)|start<s+n && s<end),
+            Self::Primary(g)=>g.ranges().iter().any(|&(s,n)|start<s+n && s<end),
         }
     }
 }
@@ -45,7 +46,27 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
         }
         Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry:placement})
     }
+    /// Primary-only placement. The whole dynamic pool and its original
+    /// map checkpoint are excluded from raw encrypted reservations.
+    /// Additional independent authorities remain provisioner exclusions.
+    pub fn new_primary(journal:nv_checkpoint::Journal<'a,N,S>,pool_binding:[u8;32],
+        reservations:Pool,geometry:DynamicGeometry)->Result<Self,Error>{
+        let end=reservations.end()?;
+        let placement=Placement::Primary(geometry);
+        if geometry.device_blocks()!=reservations.device_blocks || placement.overlaps(reservations.start,end){
+            return Err(Error::InvalidContext);
+        }
+        Ok(Self{records:Records::new(journal,Domain::Capacity,pool_binding)?,reservations,geometry:placement})
+    }
     fn check_geometry(&self,pool:&impl RegistryPool)->Result<(),Error>{
+        // Primary's entire physical range includes its private metadata.
+        // Never accept equal data coordinates as proof of the old
+        // fixed-bank placement, or use a legacy backend as primary.
+        match (self.geometry,pool.selector().map_err(|_|Error::Authentication)?){
+            (Placement::Primary(g),PoolSelector::Primary(pin))=>g.check_primary(pin).map_err(|_|Error::Authentication)?,
+            (Placement::Primary(_),_)|(_,PoolSelector::Primary(_))=>return Err(Error::Authentication),
+            _=>{},
+        }
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
         // Compare the independently provisioned data geometry on
         // every access. Setup also excludes NV checkpoint regions and
@@ -97,6 +118,9 @@ impl<'a,N:NvDigest,S:Slots> PoolLedger<'a,N,S>{
                     &[(r.start,r.end-r.start)])?;
             },
             Placement::Incremental(g)=>{
+                arena.check_migration_regions(g.device_blocks(),&g.ranges())?;
+            },
+            Placement::Primary(g)=>{
                 arena.check_migration_regions(g.device_blocks(),&g.ranges())?;
             },
         }

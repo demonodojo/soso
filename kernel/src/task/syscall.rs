@@ -3622,15 +3622,18 @@ fn mover_brk(destino: impl FnOnce(u64) -> Option<u64>) -> Result<u64, i64> {
             let nuevo = destino(old)
                 .filter(|&b| b >= minimo && b <= BRK_MAX.min(0x4800_0000))
                 .ok_or(-abi::ENOMEM)?;
-            if nuevo > old {
-                // Tope C1: las páginas nuevas del brk cuentan de golpe.
-                let (desde, hasta) = (old.next_multiple_of(4096), nuevo.next_multiple_of(4096));
-                if (hasta - desde) / 4096 > available {
-                    return Err(-abi::ENOMEM);
-                }
-                for va in (desde..hasta).step_by(4096) {
-                    space.ensure_mapped(va).ok_or(-abi::ENOMEM)?;
-                }
+            let old_end=old.checked_next_multiple_of(4096).ok_or(-abi::ENOMEM)?;
+            let new_end=nuevo.checked_next_multiple_of(4096).ok_or(-abi::ENOMEM)?;
+            if new_end>old_end{
+                space.map_fresh_range_budgeted(old_end,new_end-old_end,
+                    super::addrspace::UserProt::Rw,available).ok_or(-abi::ENOMEM)?;
+            }else if new_end<old_end{
+                // BRK owns this range; retain the partial last page. Do
+                // not retire pinned frames or leave stale reclaim entries.
+                let len=old_end-new_end;
+                let _guard=crate::mm::reclaim::guard_unpinned_range(space,new_end,len).ok_or(-abi::EBUSY)?;
+                crate::mm::reclaim::forget_range(space,new_end,len);
+                space.unmap_range(new_end,len);
             }
             Ok(nuevo)
         })
@@ -3689,6 +3692,7 @@ fn sys_mmap(addr: u64, len: u64, fd: u64, offset: u64) -> Result<u64, i64> {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let virt = space.with_mmap_mut(|book| {
             let virt = super::mmap::next_addr(&book.regions, addr, len_aligned).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.saturating_sub(extra))?;
             book.regions.push(super::mmap::MmapRegion {
                 virt_start: virt,
                 len: len_aligned,
@@ -3732,7 +3736,7 @@ fn mmap_model_readonly(addr:u64,len:u64,aligned:u64,offset:u64,ino:u64,size:u64,
             if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
                 return Err(-abi::EEXIST);
             }
-            book.regions.try_reserve(1).map_err(|_|-abi::ENOMEM)?;
+            book.reserve_region(available.saturating_sub(aligned/4096))?;
             book.regions.push(super::mmap::MmapRegion{
                 virt_start:base,len:aligned,inode:ino,file_offset:offset,file_len:end,
                 writable:false,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:true,
@@ -3759,18 +3763,20 @@ fn mmap_v12_snapshot(addr: u64, len: u64, aligned: u64, offset: u64,
             || space.id() != owner.epoch || p.credentials != credentials {
             return Err(-abi::EACCES);
         }
-        if aligned / 4096 > available { return Err(-abi::ENOMEM); }
-        let base = space.with_mmap_mut(|book|
-            super::mmap::next_addr(&book.regions, 0, aligned)).ok_or(-abi::ENOMEM)?;
-        if (base..base+aligned).step_by(4096).any(|va| space.is_mapped(va)) {
-            return Err(-abi::EEXIST);
-        }
-        for va in (base..base+aligned).step_by(4096) {
-            if space.ensure_mapped_prot(va, super::addrspace::UserProt::R).is_none() {
-                space.unmap_range(base, va-base);
-                return Err(-abi::ENOMEM);
+        let scratch=(data.capacity() as u64).div_ceil(4096);
+        let available=available.checked_sub(scratch).ok_or(-abi::ENOMEM)?;
+        let (base,cost)=space.with_mmap_mut(|book|{
+            let base=super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?;
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){
+                return Err(-abi::EEXIST);
             }
-        }
+            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
+            let cost=(aligned/4096).checked_add(tables).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.checked_sub(cost).ok_or(-abi::ENOMEM)?)?;
+            Ok::<_,i64>((base,cost))
+        })?;
+        space.map_fresh_range_budgeted(base,aligned,super::addrspace::UserProt::R,cost)
+            .ok_or(-abi::ENOMEM)?;
         // Kernel direct copy; all user PTEs are already read-only + NX.
         if space.write(base, &data).is_none() {
             space.unmap_range(base, aligned);
@@ -3796,7 +3802,7 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         return Err(-abi::EINVAL);
     }
     let len_aligned = len.next_multiple_of(4096);
-    super::with_current(|p| {
+    super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
         let pin_start = addr & !0xfff;
@@ -3815,13 +3821,25 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
                 && r.virt_start.saturating_add(r.len) > (addr & !0xfff))) {
             return Err(-abi::EINVAL);
         }
-        let shm_touch: alloc::vec::Vec<super::mmap::MmapRegion> = space.with_mmap_mut(|book| {
-            book.regions
-                .iter()
-                .filter(|r| r.shm_id != 0 && r.virt_start < end && r.virt_start.saturating_add(r.len) > addr)
-                .cloned()
-                .collect()
-        });
+        let shm_touch=space.with_mmap_mut(|book|{
+            let touches=|r:&&super::mmap::MmapRegion|r.shm_id!=0 && r.virt_start<end &&
+                r.virt_start.saturating_add(r.len)>addr;
+            let count=book.regions.iter().filter(touches).count();
+            let cost=super::addrspace::MmapBook::storage_pages_for(count);
+            if cost>available{return Err(-abi::ENOMEM);}
+            let mut list=alloc::vec::Vec::new();
+            list.try_reserve_exact(count).map_err(|_|-abi::ENOMEM)?;
+            let room=available.checked_sub(super::addrspace::MmapBook::storage_pages_for(list.capacity()))
+                .ok_or(-abi::ENOMEM)?;
+            list.extend(book.regions.iter().filter(touches).cloned());
+            // Splitting SHM would duplicate a reference; reject before any edit.
+            if list.iter().any(|r|r.virt_start<addr || r.virt_start.saturating_add(r.len)>end){
+                return Err(-abi::EINVAL);
+            }
+            let extra=super::mmap::edit_growth(&book.regions,addr,len_aligned,false).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,room)?;
+            Ok::<_,i64>(list)
+        })?;
         // Splitting shared regions would duplicate their single reference.
         if shm_touch.iter().any(|r| r.virt_start < addr || r.virt_start.saturating_add(r.len) > end) {
             return Err(-abi::EINVAL);
@@ -5361,7 +5379,8 @@ fn sys_shm_grant(id: u64, pid_vista: u64) -> Result<u64, i64> {
     let target = procs.iter().find(|q| q.pid == target_pid && q.contenedor == p.contenedor)
         .ok_or(-abi::ESRCH)?;
     let target_as = target.space.as_ref().ok_or(-abi::ESRCH)?.id();
-    super::shm::grant(id, caller, target_as, p.contenedor)?;
+    let available=super::memoria_disponible(&procs,p.contenedor,p.mem_tope_paginas,None);
+    super::shm::grant(id, caller, target_as, p.contenedor,available)?;
     Ok(0)
 }
 
@@ -6242,7 +6261,7 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
     } else {
         super::addrspace::UserProt::R
     };
-    super::with_current(|p| {
+    super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::EFAULT)?;
         let pin_start = addr & !0xfff;
         let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
@@ -6283,6 +6302,10 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, i64> {
             }
             va += 4096;
         }
+        space.with_mmap_mut(|book|{
+            let extra=super::mmap::edit_growth(&book.regions,addr,len,true).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,available)
+        })?;
         crate::mm::reclaim::forget_range(space,addr & !0xfff,end-(addr & !0xfff));
         space
             .set_prot(addr, len, user_prot, sin_acceso)
@@ -6339,6 +6362,13 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
             })
         }) {
             return Err(-abi::EINVAL);
+        }
+        if new>old{
+            let tables=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old)
+                .ok_or(-abi::ENOMEM)?;
+            if (new-old)/4096>available.saturating_sub(tables) || tables>available{
+                return Err(-abi::ENOMEM);
+            }
         }
         space.grow_anon(addr, old, new).ok_or(-abi::ENOMEM)
     })
@@ -7170,7 +7200,9 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
             // Reject mappings crossing full EOF pages (SIGBUS not implemented).
             if off>=size || off.checked_add(aligned).is_none_or(|end|end>size.next_multiple_of(4096)) {return Err(-abi::EINVAL)}
             let n=aligned.min(size-off) as usize;
-            let mut bytes=alloc::vec![0u8;n];
+            let mut bytes=alloc::vec::Vec::new();
+            bytes.try_reserve_exact(n).map_err(|_|-abi::ENOMEM)?;
+            bytes.resize(n,0u8);
             if matches!(slot,Fd::File{..}) {
                 if super::fcache::leer(ino,off as usize,&mut bytes)!=Some(n){return Err(-abi::EIO)}
             }else{with_vfs(||crate::vfs::read_file_range(ino,off as usize,n,&mut bytes))?;}
@@ -7178,30 +7210,29 @@ fn linux_mmap(addr:u64,len:u64,prot:u64,flags:u64,fd:u64,off:u64)->Result<u64,i6
         })?
     };
     super::with_current_memoria(|p, available|{
-        if aligned/4096 > available {return Err(-abi::ENOMEM)}
+        let available=available.checked_sub((data.capacity() as u64).div_ceil(4096)).ok_or(-abi::ENOMEM)?;
         let space=p.space.as_ref().ok_or(-abi::ENOMEM)?;
-        let base=space.with_mmap_mut(|book|{
-            if fixed {
+        let (base,cost)=space.with_mmap_mut(|book|{
+            let base=if fixed {
                 if book.regions.iter().any(|r|addr<r.virt_start.saturating_add(r.len)&&r.virt_start<addr+aligned) {
                     return Err(-abi::EEXIST)
                 }
-                Ok(addr)
+                addr
             } else {
-                super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)
-            }
+                super::mmap::next_addr(&book.regions,0,aligned).ok_or(-abi::ENOMEM)?
+            };
+            if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)){return Err(-abi::EEXIST);}
+            let tables=space.range_table_pages(base,aligned).ok_or(-abi::ENOMEM)?;
+            let cost=(aligned/4096).checked_add(tables).ok_or(-abi::ENOMEM)?;
+            book.reserve_region(available.checked_sub(cost).ok_or(-abi::ENOMEM)?)?;
+            Ok::<_,i64>((base,cost))
         })?;
-        if (base..base+aligned).step_by(4096).any(|va|space.is_mapped(va)) {return Err(-abi::EEXIST)}
         let perm=match prot {
             1=>super::addrspace::UserProt::R,
             5=>super::addrspace::UserProt::Rx,
             _=>super::addrspace::UserProt::Rw,
         };
-        for va in (base..base+aligned).step_by(4096) {
-            if space.ensure_mapped_prot(va,perm).is_none() {
-                space.unmap_range(base,va-base);
-                return Err(-abi::ENOMEM)
-            }
-        }
+        space.map_fresh_range_budgeted(base,aligned,perm,cost).ok_or(-abi::ENOMEM)?;
         if space.write(base,&data).is_none(){
             space.unmap_range(base,aligned);return Err(-abi::EFAULT)
         }
@@ -7390,10 +7421,15 @@ fn linux_fixed_anon(addr:u64,len:u64,prot:u64)->Result<u64,i64>{
                 reclaimed+=1;
             }
         }
-        if (len/4096).saturating_sub(reclaimed) > available{return Err(-abi::ENOMEM)}
+        let growth=(len/4096).saturating_sub(reclaimed);
+        if growth>available{return Err(-abi::ENOMEM)}
         space.with_mmap_mut(|book|{
+            let extra=super::mmap::edit_growth(&book.regions,addr,len,false).ok_or(-abi::ENOMEM)?
+                .checked_add(1).ok_or(-abi::ENOMEM)?;
+            book.reserve_regions(extra,available-growth)?;
             super::mmap::remove_region(&mut book.regions,addr,len);
-        });
+            Ok::<(),i64>(())
+        })?;
         crate::mm::reclaim::forget_range(space,addr,len);
         space.unmap_range(addr,len);
         crate::arch::apic::tlb_shootdown_all();

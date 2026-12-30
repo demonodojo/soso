@@ -57,6 +57,9 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
     pub fn migrate_arena(&mut self,pool:&mut impl RegistryPool,
         geometry:soso_storage_pool::device::Geometry,arena:RegistryArena,source:&mut dyn RegistrySlots,
         expected_revision:u64,signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
+        // These entrypoints authenticate only legacy/fixed-bank layout.
+        // Primary requires the explicit complete-geometry path.
+        pool.selector().map_err(|_|Error::Authentication)?.canonical().map_err(|_|Error::Authentication)?;
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
         if map.start!=geometry.data_start() || map.blocks!=geometry.data_blocks(){
             return Err(Error::InvalidContext);
@@ -79,10 +82,30 @@ impl<'a,N:NvDigest,S:Slots,V:Fn(&[u8],&[u8])->bool> PoolQuota<'a,N,S,V>{
         geometry:soso_storage_pool::device::lease::IncrementalGeometry,
         arena:RegistryArena,source:&mut dyn RegistrySlots,expected_revision:u64,
         signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
+        // These entrypoints authenticate only legacy/fixed-bank layout.
+        // Primary requires the explicit complete-geometry path.
+        pool.selector().map_err(|_|Error::Authentication)?.canonical().map_err(|_|Error::Authentication)?;
         let map=pool.snapshot().map_err(|_|Error::Authentication)?;
         if map.start!=geometry.data_start() || map.blocks!=geometry.data_blocks(){
             return Err(Error::InvalidContext);
         }
+        arena.check_migration_regions(geometry.device_blocks(),&geometry.ranges())?;
+        let old=self.records.legacy_checkpoint()?;
+        self.migrate_selected(pool,arena,source,expected_revision,signed,next,old)
+    }
+    /// Explicit migration to a primary pool under the complete
+    /// single-selector geometry. Preserve the selected quota entries
+    /// and require a fresh signature; never overlap the source arena
+    /// with the dynamic metadata region or its map NV slots.
+    pub fn migrate_arena_primary(&mut self,pool:&mut impl RegistryPool,
+        geometry:soso_storage_pool::device::lease::DynamicGeometry,
+        arena:RegistryArena,source:&mut dyn RegistrySlots,expected_revision:u64,
+        signed:&SignedAnchor,next:&SharedVolumePolicy)->Result<u64,Error>{
+        use soso_storage_pool::commit::authenticated::classified::PoolSelector;
+        let PoolSelector::Primary(pin)=pool.selector().map_err(|_|Error::Authentication)? else{
+            return Err(Error::Authentication);
+        };
+        geometry.check_primary(pin).map_err(|_|Error::Authentication)?;
         arena.check_migration_regions(geometry.device_blocks(),&geometry.ranges())?;
         let old=self.records.legacy_checkpoint()?;
         self.migrate_selected(pool,arena,source,expected_revision,signed,next,old)

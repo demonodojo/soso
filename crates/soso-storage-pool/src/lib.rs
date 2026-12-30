@@ -62,7 +62,12 @@ pub struct RegistryTag {
 
 /// Separate classification for mutable root-authenticated volumes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64, pub floor:u64 }
+pub struct EncryptedTag { pub owner:[u8;32], pub birth:u64, pub floor:u64, pub role:EncryptedRole }
+/// Old authenticated encodings only represent Unclassified. A retention
+/// role is assigned at creation by the primary profile, never inferred
+/// from an owner hash or retroactively granted by a legacy decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncryptedRole { Unclassified, Retention }
 
 /// Portable in-memory metadata image, not an on-disk encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -380,9 +385,17 @@ impl Allocator {
         if blocks == 0 || end > volume.capacity {
             return Err(Error::InvalidRange);
         }
-        let affected: Vec<Extent> = volume.extents.range(..end)
-            .filter_map(|(_, &e)| (e.logical + e.blocks > logical).then_some(e))
-            .collect();
+        // Only the predecessor of logical can overlap from the left.
+        // Seek directly to it, then visit the affected ordered range;
+        // never scan unrelated lower extents for a high-offset CoW.
+        let first = volume.extents.range(..logical).next_back()
+            .filter(|(_, e)| e.logical + e.blocks > logical)
+            .map_or(logical, |(&start, _)| start);
+        let mut affected = Vec::new();
+        for &e in volume.extents.range(first..end).map(|(_, e)| e) {
+            affected.try_reserve(1).map_err(|_| Error::NoSpace)?;
+            affected.push(e);
+        }
         let mut removed = 0;
         for e in affected {
             let from = logical.max(e.logical);
@@ -429,6 +442,24 @@ impl Allocator {
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
+
+    #[test]
+    fn release_range_seeks_over_sparse_prefix_and_preserves_boundary_fragments() {
+        let mut a=Allocator::new(0,128).unwrap();
+        a.create_volume(1,1_000_000).unwrap();
+        for n in 0..64{a.allocate(1,n*3,1,1).unwrap();}
+        let first=a.allocate(1,900_000,8,1).unwrap();
+        let second=a.allocate(1,900_010,8,1).unwrap();
+        let before=a.free_blocks();
+        assert_eq!(a.release_range(1,899_990,10),Ok(0));
+        assert_eq!(a.release_range(1,900_004,8),Ok(6));
+        assert_eq!(a.free_blocks(),before+6);
+        for n in 0..64{assert_eq!(a.translate(1,n*3),Ok(Some(n)));}
+        for n in 0..4{assert_eq!(a.translate(1,900_000+n),Ok(Some(first.physical+n)));}
+        for n in 900_004..900_012{assert_eq!(a.translate(1,n),Ok(None));}
+        for n in 2..8{assert_eq!(a.translate(1,900_010+n),Ok(Some(second.physical+n)));}
+        assert_eq!(a.snapshot(),Allocator::restore(0,128,&a.snapshot()).unwrap().snapshot());
+    }
 
     #[test]
     fn shared_space_and_reuse() {

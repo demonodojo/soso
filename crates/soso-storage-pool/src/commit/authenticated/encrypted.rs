@@ -15,7 +15,7 @@ impl<D:DataIo,A:MapAuthority> AuthenticatedSession<D,A>{
         let mut id=1u64;for &used in a.volumes.keys(){if used>id{break;}if used==id{id=id.checked_add(1).ok_or(CommitError::Allocation(crate::Error::NoSpace))?;}}
         a.create_volume(id,blocks).map_err(CommitError::Allocation)?;
         a.set_policy(id,crate::Policy{limit:blocks,guarantee}).map_err(CommitError::Allocation)?;
-        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor}).map_err(CommitError::Allocation)?;
+        a.mark_encrypted(id,crate::EncryptedTag{owner,birth,floor,role:crate::EncryptedRole::Unclassified}).map_err(CommitError::Allocation)?;
         self.apply_inner(pin,a,&[])?;
         Ok(EncryptedAllocation{pool:pin.binding,owner,birth,volume:id,blocks,floor,guarantee})
     }
@@ -40,6 +40,10 @@ pub(super) fn prepare_batch(a:&mut Allocator,id:VolumeId,writes:&[(u64,&Block)])
     let mut logical=Vec::new();
     logical.try_reserve_exact(writes.len()).map_err(|_|CommitError::Allocation(crate::Error::NoSpace))?;
     logical.extend(writes.iter().map(|(n,_)|*n));
+    prepare_addresses(a,id,logical)
+}
+pub(super) fn prepare_addresses(a:&mut Allocator,id:VolumeId,mut logical:Vec<u64>)
+    ->Result<(),CommitError>{
     logical.sort_unstable();
     if logical.windows(2).any(|p|p[0]==p[1]){return Err(CommitError::InvalidDataWrite);}
     let mut replacements=Vec::new();

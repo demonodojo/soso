@@ -109,12 +109,164 @@ pub struct MmapBook {
     revision: u64,
 }
 
+impl MmapBook{
+    pub(super) fn storage_pages_for(capacity:usize)->u64{
+        u64::try_from(capacity.saturating_mul(core::mem::size_of::<MmapRegion>()).div_ceil(4096))
+            .unwrap_or(u64::MAX)
+    }
+    fn storage_pages(&self)->u64{Self::storage_pages_for(self.regions.capacity())}
+    /// Called under the same PROCS admission as the new mapping. Charge
+    /// the complete replacement allocation while the old list is live.
+    pub(super) fn reserve_region(&mut self,available:u64)->Result<(),i64>{
+        self.reserve_regions(1,available)
+    }
+    pub(super) fn reserve_regions(&mut self,extra:usize,available:u64)->Result<(),i64>{
+        use soso_abi as abi;
+        let minimum=self.regions.len().checked_add(extra).ok_or(-abi::ENOMEM)?;
+        if minimum<=self.regions.capacity(){return Ok(());}
+        if Self::storage_pages_for(minimum)>available{return Err(-abi::ENOMEM);}
+        let preferred=self.regions.capacity().saturating_mul(2).max(minimum);
+        let capacity=if Self::storage_pages_for(preferred)<=available{preferred}else{minimum};
+        let mut next=Vec::new();
+        next.try_reserve_exact(capacity).map_err(|_|-abi::ENOMEM)?;
+        if Self::storage_pages_for(next.capacity())>available{return Err(-abi::ENOMEM);}
+        next.append(&mut self.regions);
+        self.regions=next;
+        Ok(())
+    }
+}
+
+#[cfg(feature="v12-test-root")]
+pub(super) fn mmap_budget_diagnostic()->Result<(),&'static str>{
+    let mut book=MmapBook{regions:Vec::new(),next:soso_abi::MMAP_BASE,revision:0};
+    if book.reserve_region(0)!=Err(-soso_abi::ENOMEM) || book.storage_pages()!=0{
+        return Err("mmap zero budget");
+    }
+    book.reserve_region(1).map_err(|_|"mmap initial budget")?;
+    let capacity=book.regions.capacity();
+    if capacity==0 || book.storage_pages()!=1{return Err("mmap capacity charge");}
+    for n in 0..capacity{
+        book.regions.push(MmapRegion{virt_start:soso_abi::MMAP_BASE+n as u64*4096,len:4096,
+            inode:0,file_offset:0,file_len:0,writable:true,exec:false,sin_acceso:false,
+            shm_id:0,v12_snapshot:false});
+    }
+    if book.reserve_region(0)!=Err(-soso_abi::ENOMEM) || book.regions.len()!=capacity{
+        return Err("mmap denied growth preserves entries");
+    }
+    book.reserve_region(1).map_err(|_|"mmap admitted growth")?;
+    if book.regions.len()!=capacity || book.regions.capacity()<=capacity{
+        return Err("mmap admitted growth preserves entries");
+    }
+
+    // Overlapping regions are legal (the last region wins). A protection
+    // edit may split MORE than two entries; charge the exact worst growth.
+    let base=soso_abi::MMAP_BASE;
+    let mut book=MmapBook{regions:Vec::new(),next:base,revision:0};
+    book.reserve_regions(3,1).map_err(|_|"mmap split fixture reserve")?;
+    for inode in [1,2,3]{
+        book.regions.push(MmapRegion{virt_start:base,len:3*4096,inode,file_offset:4096,
+            file_len:4*4096,writable:true,exec:false,sin_acceso:false,shm_id:0,v12_snapshot:false});
+    }
+    let extra=mmap::edit_growth(&book.regions,base+4096,4096,true).ok_or("mmap split growth")?;
+    if extra!=6{return Err("mmap split underestimated overlap");}
+    if book.reserve_regions(extra,0)!=Err(-soso_abi::ENOMEM) || book.regions.len()!=3{
+        return Err("mmap split denial");
+    }
+    book.reserve_regions(extra,1).map_err(|_|"mmap split admission")?;
+    let allocated=book.regions.capacity();
+    if !mmap::split_prot(&mut book.regions,base+4096,4096,false,false,false) ||
+        book.regions.len()!=9 || book.regions.capacity()!=allocated{
+        return Err("mmap split allocation");
+    }
+    let selected=mmap::find_region(&book.regions,base+4096).ok_or("mmap overlap lost")?;
+    if selected.inode!=3 || selected.writable || selected.file_offset!=8192{
+        return Err("mmap overlap semantics");
+    }
+    if mmap::edit_growth(&book.regions,base,3*4096,false)!=Some(0) ||
+        !mmap::remove_region(&mut book.regions,base,3*4096) ||
+        !book.regions.is_empty() || book.regions.capacity()!=allocated{
+        return Err("mmap full removal must not grow");
+    }
+    // A real private tree. A fresh address space owns one PML4, then
+    // needs three more table frames and one payload for its first leaf.
+    let space=AddrSpace::new().ok_or("page table diagnostic space")?;
+    let va=(1u64<<30)-4096;
+    if space.accounted_pages()!=1 || space.range_table_pages(va,8192)!=Some(5) ||
+        space.range_table_pages(va-4096,8192)!=Some(3){
+        return Err("page table range cost");
+    }
+    if space.ensure_mapped_budgeted(va,UserProt::Rw,3).is_some() ||
+        space.accounted_pages()!=1 || space.is_mapped(va){
+        return Err("page table budget denial");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table first leaf")?;
+    if space.accounted_pages()!=5 || space.paginas()!=1 ||
+        space.range_table_pages(va,8192)!=Some(2){
+        return Err("page table first leaf accounting");
+    }
+    space.ensure_mapped_budgeted(va+4096,UserProt::Rw,3).ok_or("page table boundary leaf")?;
+    if space.accounted_pages()!=8 || space.paginas()!=2 ||
+        space.range_table_pages(va,8192)!=Some(0){
+        return Err("page table boundary accounting");
+    }
+    // Same 2 MiB table: a further leaf needs only its own frame.
+    space.ensure_mapped_budgeted(va+8192,UserProt::Rw,1).ok_or("page table reuse")?;
+    if space.accounted_pages()!=9 || space.paginas()!=3{
+        return Err("page table reuse accounting");
+    }
+    let start=va+3*4096;
+    let before=space.accounted_pages();
+    if space.map_fresh_range_budgeted(start,8192,UserProt::Rw,1).is_some() ||
+        space.accounted_pages()!=before || space.is_mapped(start){
+        return Err("eager range denied");
+    }
+    space.map_fresh_range_budgeted(start,8192,UserProt::Rw,2).ok_or("eager range admitted")?;
+    if space.accounted_pages()!=before+2 ||
+        space.map_fresh_range_budgeted(start,8192,UserProt::Rw,10).is_some() ||
+        space.accounted_pages()!=before+2{
+        return Err("eager range must not adopt existing leaves");
+    }
+    // Detach one path across the 1 GiB boundary. Its sibling must
+    // remain mapped and charged. Then remove the remaining leaves and
+    // their private tables, preserving the root for reuse.
+    space.unmap_range(va,4096);
+    if space.is_mapped(va) || !space.is_mapped(va+4096) ||
+        space.paginas()!=4 || space.accounted_pages()!=8{
+        return Err("page table prune sibling");
+    }
+    space.unmap_range(va+4096,4*4096);
+    if space.paginas()!=0 || space.accounted_pages()!=1 ||
+        space.range_table_pages(va,8192)!=Some(5){
+        return Err("page table prune empty tree");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("page table remap after prune")?;
+    if space.accounted_pages()!=5{return Err("page table prune remap accounting");}
+    space.set_prot(va,4096,UserProt::R,false).ok_or("eviction RO fixture")?;
+    let phys=space.reclaim_identity(va,false).ok_or("eviction physical identity")?;
+    if !space.evict_page_if_identity(va,false,phys) || space.is_mapped(va) ||
+        space.paginas()!=0 || space.accounted_pages()!=1{
+        return Err("eviction must prune empty private tables");
+    }
+    space.ensure_mapped_budgeted(va,UserProt::Rw,4).ok_or("refault after table eviction")?;
+    if space.accounted_pages()!=5{return Err("refault table accounting");}
+    // Never switch CR3 to this disposable tree.
+    drop(space);
+    super::elf::tls::retirement_diagnostic()?;
+    Ok(())
+}
+
 struct AddrSpaceInner {
     id: u64,
     pml4: PhysFrame,
     // Serializes page-table operations within this address space.
     page_tables: Mutex<()>,
+    // Own PML4 plus every allocated user intermediate table. The
+    // kernel-shared upper entries are not charged to this address space.
+    table_pages:AtomicU64,
     mmap: Mutex<MmapBook>,
+    // Published under the mmap lock. PROCS accounting must not acquire
+    // that lock from a fault/reclaim path which may already own it.
+    mmap_pages: AtomicU64,
     brk: Mutex<Brk>,
     /// Páginas de usuario vivas en este espacio (socker C1: tope de memoria).
     /// Se suma en cada mapeo nuevo y se resta en cada desmapeo; vale 0 cuando
@@ -128,6 +280,7 @@ struct AddrSpaceInner {
     linux_abi: AtomicBool,
     v12_executable: AtomicBool,
     elf_tls: Mutex<Option<super::elf::tls::Layout>>,
+    tls_metadata_pages:AtomicU64,
     runtime_libraries: Mutex<super::elf::RuntimeLibraries>,
 }
 
@@ -137,16 +290,12 @@ impl Drop for AddrSpaceInner {
         #[cfg(feature = "drv-gpu-nvidia")]
         crate::drivers::gpu::espacio_muerto(self.id);
         crate::vfs::soltar_inodo(*self.inodo_elf.get_mut());
-        let shm_regions: Vec<MmapRegion> = self
-            .mmap
-            .lock()
-            .regions
-            .iter()
-            .filter(|r| r.shm_id != 0)
-            .cloned()
-            .collect();
-        for r in &shm_regions {
-            let _ = unmap_keep_frames(self.pml4, r.virt_start, r.len);
+        // Last Arc owner: no concurrent mmap reader exists. Teardown
+        // must not allocate a temporary region list while handling OOM.
+        // Do not hold the mmap lock across SHM/frame retirement.
+        let pml4=self.pml4;
+        for r in self.mmap.get_mut().regions.iter().filter(|r|r.shm_id!=0){
+            let _=unmap_keep_frames(pml4,r.virt_start,r.len);
             super::shm::drop_ref(r.shm_id);
         }
         super::shm::owner_gone(self.id);
@@ -177,6 +326,18 @@ impl WeakAddrSpace {
 
     pub fn vivo(&self) -> bool {
         self.inner.strong_count() > 0
+    }
+}
+
+// x86_64's mapper requests only intermediate page-table frames through
+// this allocator. Count even tables left behind by a failed leaf install;
+// they remain charged until detached by pruning or address-space teardown.
+struct TableFrames<'a,A>{allocator:&'a mut A,pages:&'a AtomicU64}
+unsafe impl<A:FrameAllocator<Size4KiB>> FrameAllocator<Size4KiB> for TableFrames<'_,A>{
+    fn allocate_frame(&mut self)->Option<PhysFrame>{
+        let frame=self.allocator.allocate_frame()?;
+        self.pages.fetch_add(1,Ordering::AcqRel);
+        Some(frame)
     }
 }
 
@@ -214,32 +375,43 @@ fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) -> u64 {
 }
 
 fn free_user_tree(pml4: PhysFrame) {
-    let mut fa = mm::FRAME_ALLOC.get().unwrap().lock();
-    let l4 = table_mut(pml4);
-    for l4e in l4.iter().take(1).filter(|e| !e.is_unused()) {
-        let l3 = table_mut(PhysFrame::containing_address(l4e.addr()));
-        for l3e in l3.iter().filter(|e| !e.is_unused()) {
-            let l2 = table_mut(PhysFrame::containing_address(l3e.addr()));
-            for l2e in l2.iter().filter(|e| !e.is_unused()) {
-                if l2e.flags().contains(PageTableFlags::HUGE_PAGE) {
-                    unsafe {
-                        fa.deallocate_2m(PhysFrame::containing_address(l2e.addr()));
-                    }
+    // The last Arc guarantees no CPU still executes this CR3. However,
+    // a completed context switch is not an allocator reuse permission:
+    // use the same SMP retirement barrier for every detached private
+    // table and payload, including the root. Shared kernel entries and
+    // shared payload already detached by the SHM path are not retired.
+    let mut batch=mm::reclaim::RetirementBatch::new();
+    let l4=table_mut(pml4);
+    for l4e in l4.iter_mut().take(1).filter(|e|!e.is_unused()){
+        let f3=PhysFrame::containing_address(l4e.addr());
+        let l3=table_mut(f3);
+        for l3e in l3.iter_mut().filter(|e|!e.is_unused()){
+            let f2=PhysFrame::containing_address(l3e.addr());
+            let l2=table_mut(f2);
+            for l2e in l2.iter_mut().filter(|e|!e.is_unused()){
+                let frame=PhysFrame::containing_address(l2e.addr());
+                if l2e.flags().contains(PageTableFlags::HUGE_PAGE){
+                    l2e.set_unused();
+                    batch.push(frame,true);
                     continue;
                 }
-                let l1 = table_mut(PhysFrame::containing_address(l2e.addr()));
-                for l1e in l1.iter().filter(|e| !e.is_unused()) {
-                    unsafe {
-                        fa.deallocate_frame(PhysFrame::containing_address(l1e.addr()));
-                    }
+                let l1=table_mut(frame);
+                for l1e in l1.iter_mut().filter(|e|!e.is_unused()){
+                    let leaf=PhysFrame::containing_address(l1e.addr());
+                    l1e.set_unused();
+                    batch.push(leaf,false);
                 }
-                unsafe { fa.deallocate_frame(PhysFrame::containing_address(l2e.addr())) };
+                l2e.set_unused();
+                batch.push(frame,false);
             }
-            unsafe { fa.deallocate_frame(PhysFrame::containing_address(l3e.addr())) };
+            l3e.set_unused();
+            batch.push(f2,false);
         }
-        unsafe { fa.deallocate_frame(PhysFrame::containing_address(l4e.addr())) };
+        l4e.set_unused();
+        batch.push(f3,false);
     }
-    unsafe { fa.deallocate_frame(pml4) };
+    // No access to this tree after the final retirement batch.
+    batch.push(pml4,false);
 }
 
 impl AddrSpace {
@@ -261,16 +433,19 @@ impl AddrSpace {
                 id,
                 pml4: frame,
                 page_tables: Mutex::new(()),
+                table_pages:AtomicU64::new(1),
                 mmap: Mutex::new(MmapBook {
                     regions: Vec::new(),
                     next: soso_abi::MMAP_BASE,
                     revision: 0,
                 }),
+                mmap_pages: AtomicU64::new(0),
                 brk: Mutex::new(Brk::default()),
                 inodo_elf: AtomicU64::new(0),
                 linux_abi: AtomicBool::new(false),
                 v12_executable: AtomicBool::new(false),
                 elf_tls: Mutex::new(None),
+                tls_metadata_pages:AtomicU64::new(0),
                 runtime_libraries: Mutex::new(super::elf::RuntimeLibraries::new()),
                 paginas: AtomicU64::new(0),
             }),
@@ -308,14 +483,29 @@ impl AddrSpace {
         let mut state = self.inner.elf_tls.lock();
         if state.is_some() { return None; }
         *state = Some(layout);
-        state.as_mut()?.allocate(self)
+        let layout=state.as_mut()?;
+        let result=layout.allocate(self);
+        self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
+        result
     }
 
-    pub fn new_thread_tls(&self, inherited: u64) -> Option<u64> {
-        let mut state = self.inner.elf_tls.lock();
-        match state.as_mut() {
-            Some(layout) => layout.allocate(self),
-            None => Some(inherited),
+    pub(super) fn new_thread_tls_budgeted(&self,tid:u64,inherited:u64,available:u64)->Option<u64>{
+        let mut state=self.inner.elf_tls.lock();
+        match state.as_mut(){
+            Some(layout)=>{
+                let result=layout.allocate_thread(self,tid,available);
+                self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
+                result
+            },
+            None=>Some(inherited),
+        }
+    }
+
+    pub(super) fn release_thread_tls(&self,tid:u64){
+        let mut state=self.inner.elf_tls.lock();
+        if let Some(layout)=state.as_mut(){
+            layout.release_thread(self,tid);
+            self.inner.tls_metadata_pages.store(layout.storage_pages(),Ordering::Release);
         }
     }
 
@@ -355,7 +545,9 @@ impl AddrSpace {
         // Conservatively invalidate snapshots even for callers using this
         // mutable API for inspection. Never reuse a previous revision.
         book.revision = book.revision.checked_add(1).expect("mmap revision exhausted");
-        f(&mut book)
+        let result=f(&mut book);
+        self.inner.mmap_pages.store(book.storage_pages(),Ordering::Release);
+        result
     }
 
     pub(super) fn mmap_fault_snapshot(&self, addr: u64) -> Option<(MmapRegion, u64)> {
@@ -397,9 +589,110 @@ impl AddrSpace {
     /// de 2 MiB cuentan 512). Es el contador del tope de memoria de socker
     /// (C1): lo lee el kernel antes de admitir un mapeo nuevo, y lo
     /// mantienen `map_page*`/`unmap_range*`/`evict_page`. No incluye las
-    /// páginas de las tablas, que no son del proceso.
+    /// páginas de las tablas; accounted_pages añade su coste privado.
     pub fn paginas(&self) -> u64 {
         self.inner.paginas.load(Ordering::Relaxed)
+    }
+
+    // Count actual private intermediate tables including empty retained
+    // ones. Read atomically; PROCS never acquires the page-table lock for
+    // accounting, which would invert the reclaim path's lock order.
+    pub(super) fn accounted_pages(&self)->u64{
+        self.paginas().saturating_add(self.inner.mmap_pages.load(Ordering::Acquire))
+            .saturating_add(self.inner.table_pages.load(Ordering::Acquire))
+            .saturating_add(self.inner.tls_metadata_pages.load(Ordering::Acquire))
+    }
+
+    /// Detach only empty, private intermediate tables on a user path.
+    /// Caller holds page_tables and has dropped every mutable mapper.
+    /// Parent entries are cleared before issuing the retirement ticket.
+    /// Never free a table merely because it has no PRESENT leaf: a
+    /// nonzero non-present entry is also considered occupied.
+    fn prune_empty_path_locked(&self,va:u64,batch:&mut mm::reclaim::RetirementBatch){
+        if va>=USER_MAX{return;}
+        fn private_table(e:&x86_64::structures::paging::page_table::PageTableEntry)->Option<PhysFrame>{
+            let flags=e.flags();
+            if e.is_unused() || !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) ||
+                flags.intersects(PageTableFlags::HUGE_PAGE | PageTableFlags::GLOBAL){
+                return None;
+            }
+            Some(PhysFrame::containing_address(e.addr()))
+        }
+        let l4=&mut table_mut(self.pml4())[0];
+        let Some(f3)=private_table(l4) else{return;};
+        let t3=table_mut(f3);
+        let l3=&mut t3[((va>>30)&511) as usize];
+        if let Some(f2)=private_table(l3){
+            let t2=table_mut(f2);
+            let l2=&mut t2[((va>>21)&511) as usize];
+            if let Some(f1)=private_table(l2){
+                if table_mut(f1).iter().all(|e|e.is_unused()){
+                    l2.set_unused();
+                    batch.push(f1,false);
+                    self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+                }
+            }
+            if t2.iter().all(|e|e.is_unused()){
+                l3.set_unused();
+                batch.push(f2,false);
+                self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+            }
+        }
+        if t3.iter().all(|e|e.is_unused()){
+            l4.set_unused();
+            batch.push(f3,false);
+            self.inner.table_pages.fetch_sub(1,Ordering::AcqRel);
+        }
+    }
+
+    fn prune_empty_range_locked(&self,start:u64,end:u64,batch:&mut mm::reclaim::RetirementBatch){
+        // Visit each affected L1 table at most once, even for large unmaps.
+        let mut va=start;
+        while va<end{
+            self.prune_empty_path_locked(va,batch);
+            va=((va>>21)+1)<<21;
+        }
+    }
+
+    /// Exact additional frames for a missing leaf, under page_tables lock.
+    /// No table walk beyond an unused or huge parent. User addresses
+    /// occupy L4[0]; a shared kernel entry is never admitted here.
+    fn missing_tables_locked(&self,va:u64,huge:bool)->Option<u64>{
+        if va>=USER_MAX{return None;}
+        let l4=&table_mut(self.pml4())[0];
+        if l4.is_unused(){return Some(if huge{2}else{3});}
+        if !l4.flags().contains(PageTableFlags::PRESENT) || l4.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        let l3=&table_mut(PhysFrame::containing_address(l4.addr()))[((va>>30)&511) as usize];
+        if l3.is_unused(){return Some(if huge{1}else{2});}
+        if !l3.flags().contains(PageTableFlags::PRESENT) || l3.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        let l2=&table_mut(PhysFrame::containing_address(l3.addr()))[((va>>21)&511) as usize];
+        if huge{return if l2.is_unused(){Some(0)}else{None};}
+        if l2.is_unused(){return Some(1);}
+        if !l2.flags().contains(PageTableFlags::PRESENT) || l2.flags().contains(PageTableFlags::HUGE_PAGE){return None;}
+        Some(0)
+    }
+
+    /// Exact upper-tree growth for a contiguous 4 KiB mapping range.
+    /// Count each missing table only once, including across 1 GiB and
+    /// 2 MiB boundaries. PROCS callers serialize subsequent installs.
+    pub(super) fn range_table_pages(&self,start:u64,len:u64)->Option<u64>{
+        if start%4096!=0 || len%4096!=0{return None;}
+        let end=start.checked_add(len)?;
+        if end>USER_MAX{return None;}
+        let _tables=self.inner.page_tables.lock();
+        let mut va=start;
+        let mut total=0u64;let mut l4=false;let mut last_l3=None;
+        while va<end{
+            let missing=self.missing_tables_locked(va,false)?;
+            if missing>=3 && !l4{total=total.checked_add(1)?;l4=true;}
+            let l3=va>>30;
+            if missing>=2 && last_l3!=Some(l3){
+                total=total.checked_add(1)?;last_l3=Some(l3);
+            }
+            if missing>=1{total=total.checked_add(1)?;}
+            va=((va>>21)+1)<<21;
+        }
+        Some(total)
     }
 
     /// Suma (o resta, si `resta`) páginas al contador. Saturante hacia abajo:
@@ -444,12 +737,16 @@ impl AddrSpace {
     }
 
     pub fn ensure_mapped_prot(&self, va: u64, prot: UserProt) -> Option<PhysFrame> {
+        self.ensure_mapped_budgeted(va,prot,u64::MAX)
+    }
+    pub(super) fn ensure_mapped_budgeted(&self,va:u64,prot:UserProt,available:u64)->Option<PhysFrame>{
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-        let mut mapper = self.mapper();
-        if let Some(frame) = mapper.translate_page(page).ok() {
-            return Some(frame);
-        }
+        // Do not keep a mutable mapper alive across a raw table walk.
+        if let Ok(frame)=self.mapper().translate_page(page){return Some(frame);}
+        if self.missing_tables_locked(va,false)?.checked_add(1)? > available{return None;}
+        let mut mapper=self.mapper();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         let frame = fa.allocate_frame()?;
         unsafe {
@@ -457,7 +754,7 @@ impl AddrSpace {
                 .as_mut_ptr::<[u8; 4096]>()
                 .write([0; 4096]);
             if mapper.map_to_with_table_flags(
-                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa,
+                page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages},
             ).is_err() {
                 // No leaf was installed. Return the data frame even if
                 // allocation of an intermediate page table failed.
@@ -469,6 +766,38 @@ impl AddrSpace {
         }
         self.paginas_suma(1, false);
         Some(frame)
+    }
+
+    /// Admit and materialize an entirely fresh contiguous range. Caller
+    /// serializes address-space mutations (PROCS or a private unpublished
+    /// space). No existing leaf can be adopted or retired by this helper.
+    /// On failure detach only the prefix installed here and prune empty
+    /// private tables, including those allocated by the failed install.
+    pub(super) fn map_fresh_range_budgeted(&self,start:u64,len:u64,prot:UserProt,available:u64)->Option<()>{
+        if start==0 || start%4096!=0 || len%4096!=0{return None;}
+        let end=start.checked_add(len)?;
+        if end>USER_MAX{return None;}
+        if len==0{return Some(());}
+        let tables=self.range_table_pages(start,len)?;
+        let cost=(len/4096).checked_add(tables)?;
+        if cost>available || cost>mm::FRAME_ALLOC.get()?.lock().free_frames() as u64{return None;}
+        if (start..end).step_by(4096).any(|va|self.is_mapped(va)){return None;}
+        let mut room=available;
+        let mut va=start;
+        while va<end{
+            let before=self.inner.table_pages.load(Ordering::Acquire);
+            if self.ensure_mapped_budgeted(va,prot,room).is_none(){
+                self.unmap_range(start,va-start);
+                let _tables=self.inner.page_tables.lock();
+                let mut batch=mm::reclaim::RetirementBatch::new();
+                self.prune_empty_path_locked(va,&mut batch);
+                return None;
+            }
+            let growth=self.inner.table_pages.load(Ordering::Acquire).saturating_sub(before);
+            room=room.saturating_sub(1+growth);
+            va+=4096;
+        }
+        Some(())
     }
 
     /// Lee `out.len()` bytes desde `va` del espacio.
@@ -567,6 +896,7 @@ impl AddrSpace {
 
     /// Mapea una página de usuario con el frame dado.
     pub fn map_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let mut mapper = self.mapper();
@@ -581,14 +911,14 @@ impl AddrSpace {
                 self.paginas_suma(1, true);
                 let mut fa = mm::FRAME_ALLOC.get()?.lock();
                 mapper
-                    .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
+                    .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                     .ok()?;
                 self.paginas_suma(1, false);
                 return Some(());
             }
             let mut fa = mm::FRAME_ALLOC.get()?.lock();
             mapper
-                .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?;
         }
         self.paginas_suma(1, false);
@@ -604,6 +934,10 @@ impl AddrSpace {
     }
 
     pub(super) fn map_new_fault_page(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        self.map_new_fault_page_budgeted(va,frame,prot,u64::MAX)
+    }
+
+    pub(super) fn map_new_fault_page_budgeted(&self,va:u64,frame:PhysFrame,prot:UserProt,available:u64)->Option<()>{
         if va == 0 || va % 4096 != 0
             || va.checked_add(4096).is_none_or(|end| end > USER_MAX)
         {
@@ -611,17 +945,18 @@ impl AddrSpace {
         }
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-        let mut mapper = self.mapper();
         if !matches!(
-            mapper.translate(VirtAddr::new(va)),
+            self.mapper().translate(VirtAddr::new(va)),
             x86_64::structures::paging::mapper::TranslateResult::NotMapped
         ) {
             return None;
         }
+        if self.missing_tables_locked(va,false)?.checked_add(1)? > available{return None;}
+        let mut mapper=self.mapper();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
-                .map_to_with_table_flags(page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame, prot.leaf_flags(), PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?
                 .flush();
         }
@@ -631,15 +966,21 @@ impl AddrSpace {
 
     /// Mapea una página de usuario de 2 MiB con el bloque físico dado.
     pub fn map_page_2m(&self, va: u64, frame: PhysFrame, prot: UserProt) -> Option<()> {
+        self.map_page_2m_budgeted(va,frame,prot,u64::MAX)
+    }
+
+    pub(super) fn map_page_2m_budgeted(&self,va:u64,frame:PhysFrame,prot:UserProt,available:u64)->Option<()>{
+        if va>=USER_MAX{return None;}
         let _tables = self.inner.page_tables.lock();
         let page = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
+        if self.missing_tables_locked(va,true)?.checked_add(512)? > available{return None;}
         let frame2m = PhysFrame::<Size2MiB>::containing_address(frame.start_address());
         let mut mapper = self.mapper();
         let flags = prot.leaf_flags();
         let mut fa = mm::FRAME_ALLOC.get()?.lock();
         unsafe {
             mapper
-                .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut *fa)
+                .map_to_with_table_flags(page, frame2m, flags, PARENT_FLAGS, &mut TableFrames{allocator:&mut *fa,pages:&self.inner.table_pages})
                 .ok()?.flush();
         }
         self.paginas_suma(512, false);
@@ -686,33 +1027,39 @@ impl AddrSpace {
     }
 
     fn evict_page_locked(&self, va: u64, is_2m: bool) -> bool {
-        // Detach first, then quarantine until all target CPUs acknowledge.
-        // Never hold the allocator lock across IPI delivery.
+        // Retire the payload and newly empty private tables in one batch
+        // after detaching all links. Never hold the allocator lock across
+        // IPI delivery or a mutable mapper across the pruning walk.
         let mut mapper=self.mapper();
-        if is_2m {
+        let detached=if is_2m{
             let page=Page::<Size2MiB>::containing_address(VirtAddr::new(va));
-            if let Ok((frame,flush))=mapper.unmap(page){
-                flush.flush();
-                self.paginas_suma(512,true);
-                crate::mm::reclaim::retire_frame(PhysFrame::containing_address(frame.start_address()),true);
-                return true;
+            match mapper.unmap(page){
+                Ok((frame,flush))=>{flush.flush();PhysFrame::containing_address(frame.start_address())},
+                Err(_)=>return false,
             }
         }else{
             let page=Page::<Size4KiB>::containing_address(VirtAddr::new(va));
-            if let Ok((frame,flush))=mapper.unmap(page){
-                flush.flush();
-                self.paginas_suma(1,true);
-                crate::mm::reclaim::retire_frame(frame,false);
-                return true;
+            match mapper.unmap(page){
+                Ok((frame,flush))=>{flush.flush();frame},
+                Err(_)=>return false,
             }
-        }
-        false
+        };
+        drop(mapper);
+        let mut batch=mm::reclaim::RetirementBatch::new();
+        batch.push(detached,is_2m);
+        self.paginas_suma(if is_2m{512}else{1},true);
+        self.prune_empty_path_locked(va,&mut batch);
+        true
     }
 
     pub fn unmap_range_keep_frames(&self, start: u64, len: u64) {
         let _tables = self.inner.page_tables.lock();
+        let Some(end)=start.checked_add(len) else{return;};
+        if len==0 || end>USER_MAX{return;}
         let n = unmap_keep_frames(self.inner.pml4, start, len);
         self.paginas_suma(n, true);
+        let mut batch=mm::reclaim::RetirementBatch::new();
+        self.prune_empty_range_locked(start,end,&mut batch);
     }
 
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
@@ -721,7 +1068,7 @@ impl AddrSpace {
         const HUGE: u64 = 2 * 1024 * 1024;
         let mut mapper = self.mapper();
         let Some(end) = start.checked_add(len) else { return; };
-        if len == 0 { return; }
+        if len == 0 || end>USER_MAX { return; }
         let mut batch = crate::mm::reclaim::RetirementBatch::new();
         let mut va = start & !0xfff;
         while va < end {
@@ -743,6 +1090,8 @@ impl AddrSpace {
             }
             va += 4096;
         }
+        drop(mapper);
+        self.prune_empty_range_locked(start,end,&mut batch);
     }
 
     /// ¿Está mapeada la página que contiene `va`?
@@ -980,7 +1329,12 @@ impl AddrSpace {
     pub(crate) fn fork_linux_private(&self)->Option<Self>{
         if !self.is_linux_abi() || self.has_elf_tls() ||
             self.inner.inodo_elf.load(Ordering::Acquire)!=0 || self.paginas()>16384 {return None}
-        let (regions,next)=self.with_mmap_mut(|b|(b.regions.clone(),b.next));
+        let (regions,next)=self.with_mmap_mut(|b|{
+            let mut regions=Vec::new();
+            regions.try_reserve_exact(b.regions.len()).ok()?;
+            regions.extend_from_slice(&b.regions);
+            Some((regions,b.next))
+        })?;
         if regions.iter().any(|r|r.inode!=0 || r.shm_id!=0 || r.v12_snapshot){return None}
         let child=Self::new()?;
         // Parent table traversal and physical reads must exclude reclaim.
