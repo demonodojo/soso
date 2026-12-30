@@ -1426,6 +1426,7 @@ pub(crate) fn provision_direct_primary_catalog(
 /// the presence of a copied volume. No generic device consumer escapes.
 #[cfg(feature = "storage-pool-nvme-offline")]
 pub(crate) enum DirectPrimaryPhase{
+    PrepareCatalog{sosofs_permissions:sosofs::layout::InodePermissions},
     Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigrationStep),
     Retention{
         migration:soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration,
@@ -1434,6 +1435,7 @@ pub(crate) enum DirectPrimaryPhase{
 }
 #[cfg(feature = "storage-pool-nvme-offline")]
 pub(crate) enum DirectPrimaryPhaseResult{
+    Catalog(soso_secrets::encrypted_storage::pooled::primary_mount::PreparedDirectCatalog),
     Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration),
     Retention(soso_secrets::encrypted_storage::pooled::relocation::retention::RetainedRoot),
 }
@@ -1465,7 +1467,8 @@ pub(crate) fn provision_direct_primary_phase(
             if migration.commitment(profile)?!=*authorized_migration ||
                 migration.anchor.commitment()?!=*authorized_anchor{return Err(Error::Authentication);}
         },
-        DirectPrimaryPhase::Migration(DirectMigrationStep::Preview{..})=>{},
+        DirectPrimaryPhase::Migration(DirectMigrationStep::Preview{..})|
+        DirectPrimaryPhase::PrepareCatalog{..}=>{},
     }
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
@@ -1482,6 +1485,8 @@ pub(crate) fn provision_direct_primary_phase(
             self.started=true;
             let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page};
             match phase{
+                DirectPrimaryPhase::PrepareCatalog{sosofs_permissions}=>Ok(DirectPrimaryPhaseResult::Catalog(
+                    profile.prepare_direct_catalog(&mut payload,profile.device,authorized,clients,key,sosofs_permissions)?)),
                 DirectPrimaryPhase::Migration(step)=>Ok(DirectPrimaryPhaseResult::Migration(
                     profile.direct_primary_migration(&mut payload,profile.device,authorized,clients,key,step)?)),
                 DirectPrimaryPhase::Retention{migration,authorized_migration,authorized_anchor,copy_memory_bytes}=>
