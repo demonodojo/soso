@@ -32,6 +32,14 @@ pub struct Profile{
     pub transaction:[u8;32],
     pub authorities:[AuthorityPlacement;7],
 }
+/// A signing/authorization candidate, not an authorization. The
+/// trusted caller durably retains the sealed plan before any reservation.
+/// No key or plaintext credential escapes the custody scope.
+pub struct PreparedDirectCatalog{
+    pub plan:CatalogGenesisPlan,
+    pub reservation:[u8;32],
+}
+
 /// Explicit, independently authorized maintenance phase. A reservation
 /// failure is resolved by Inspect, never by creating a second allocation.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -265,6 +273,51 @@ impl Profile{
             }
         }
         Ok(())
+    }
+
+    /// Generate a fresh encrypted plan using the recovered DataKey.
+    /// Only the exact authenticated empty map and unused non-map NV
+    /// selectors permit preparation. No writes or NV advances occur.
+    /// A caller must persist the result and obtain independent approval
+    /// before reservation; do not generate another plan after mutation.
+    pub fn prepare_direct_catalog<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,permissions:layout::InodePermissions)->Result<PreparedDirectCatalog,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        let (expected,_)=self.preview_empty_map()?;
+        let (map_nv,remaining)=clients.split_first_mut().ok_or(Error::InvalidContext)?;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,_regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+            DOMAINS[0],self.authorities[0].definition.binding()?)?,self.device,self.config.pool,
+            self.geometry.data_start(),self.geometry.data_blocks()).map_err(|_|Error::Authentication)?;
+        let pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        if pool.pin().map_err(|_|Error::Authentication)?!=expected{return Err(Error::Authentication);}
+        let g=validate_floor(self.config.request,self.config.floor)?;
+        let mut plan=CatalogGenesisPlan::prepare(key,self.config.request,g.slots(),permissions)?;
+        let (_,_,records)=plan.verify(key,self.config.request,g.slots(),permissions)?;
+        if self.config.floor>g.physical_blocks()-2-g.physical_cost(records)?{
+            return Err(Error::InvalidContext);
+        }
+        let reservation=Relocation::<N,BlockSlots<'_,D>>::prepare_direct_reservation(self.config,&plan)?;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(PreparedDirectCatalog{plan,reservation})
     }
 
     /// Installed-profile direct catalog provisioning, after exact empty
