@@ -127,3 +127,237 @@ impl<D:BlockDevice> Storage<'_,D>{
         })();if result.is_err(){self.fenced=true;}result
     }
 }
+
+
+// The metadata-aware native A2 adapter is intentionally internal. The
+// future privileged inventory coordinator must construct it only after
+// durable application admission; it is not itself that admission.
+use alloc::string::String;
+use soso_update_core::txn::{TxnState,
+    history::{self,Reader,HistoryError},journal::{Journal as A2Journal,Contenido},
+    metadata::NativeMetadata,native_apply::Store};
+
+struct ApplyStore<'s,'d,D,A>{
+    storage:&'s mut Storage<'d,D>,
+    root:&'s mut A,
+    key:&'s DataKey,
+    slots:u64,
+    floor:u64,
+    plan:A2Journal,
+    metadata:NativeMetadata,
+    base:String,
+    fenced:bool,
+}
+impl<'s,'d,D:BlockDevice,A:RootAuthority> ApplyStore<'s,'d,D,A>{
+    fn open(storage:&'s mut Storage<'d,D>,root:&'s mut A,key:&'s DataKey,
+        slots:u64,floor:u64,plan:A2Journal,metadata:NativeMetadata)->Result<Self,Error>{
+        plan.validate_native().map_err(|_|Error::Authentication)?;
+        metadata.validate(&plan).map_err(|_|Error::Authentication)?;
+        if plan.entradas.iter().any(|e|!soso_update_core::es_inventario_nativo(&e.path)){
+            return Err(Error::Authentication);
+        }
+        let base=alloc::format!("{}/{}",history::BASE,plan.id.dir());
+        storage.write_base(root,key,slots)?;
+        Ok(Self{storage,root,key,slots,floor,plan,metadata,base,fenced:false})
+    }
+    fn check(&self)->Result<(),Error>{
+        if self.fenced || self.storage.fenced{return Err(Error::Authentication);}
+        Ok(())
+    }
+    fn read_file(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,Error>{
+        self.check()?;
+        let graph=self.storage.write_base(self.root,self.key,self.slots)?;
+        let items=self.storage.collect_catalog_items(&graph,self.key)?;
+        let (parent,name)=parent_path(&items,path)?;
+        let Some((ino,_,size))=file_at(&items,parent,name)? else{return Ok(None);};
+        let size=usize::try_from(size).map_err(|_|Error::InvalidContext)?;
+        if size>max{return Err(Error::InvalidContext);}
+        let mut bytes=Vec::new();bytes.try_reserve_exact(size).map_err(|_|Error::InvalidContext)?;
+        bytes.resize(size,0);
+        for (i,chunk) in bytes.chunks_mut(BLOCK_SIZE).enumerate(){
+            if self.storage.read_catalog_file(self.root,&graph,self.key,ino,
+                (i as u64)*BLOCK_SIZE as u64,chunk)?!=chunk.len(){
+                return Err(Error::Authentication);
+            }
+        }
+        self.storage.check_catalog(self.root,&graph,self.key)?;
+        Ok(Some(bytes))
+    }
+    fn image(&mut self,path:&str,max:u64)->Result<Option<FileImage>,Error>{
+        self.check()?;
+        let graph=self.storage.write_base(self.root,self.key,self.slots)?;
+        let items=self.storage.collect_catalog_items(&graph,self.key)?;
+        let (parent,name)=parent_path(&items,path)?;
+        let Some((ino,metadata,size))=file_at(&items,parent,name)? else{return Ok(None);};
+        if size>max{return Err(Error::InvalidContext);}
+        let content=self.storage.ota_measure_inode(self.root,&graph,self.key,ino,size)?;
+        Ok(Some(FileImage{content,metadata}))
+    }
+    fn entry(&self,path:&str)->Result<&soso_update_core::txn::journal::Entrada,()>{
+        self.plan.entradas.iter().find(|e|e.path==path).ok_or(())
+    }
+    fn active_path(&self,path:&str)->Result<String,()>{
+        if path!="etc/soso-release"{self.entry(path)?;}
+        if !soso_update_core::txn::journal::ruta_nativa(path) ||
+            !soso_update_core::es_inventario_nativo(path){return Err(());}
+        Ok(alloc::format!("/{path}"))
+    }
+    fn history_path(&self,path:&str)->bool{
+        let Some(rest)=path.strip_prefix(&self.base).and_then(|s|s.strip_prefix('/'))else{return false;};
+        if matches!(rest,"diario.0"|"diario.1"|"punto.rec"|"metadata.native.rec"|
+            "manifest.native.rec"|"metadata.release.rec"|"metadata.release.sha256"){return true;}
+        if let Some(rel)=rest.strip_prefix("etapa/"){
+            return self.entry(rel).is_ok_and(|e|e.nuevo.is_some());
+        }
+        if let Some(rel)=rest.strip_prefix("respaldo/"){
+            return self.entry(rel).is_ok_and(|e|e.respaldo.is_some());
+        }
+        false
+    }
+    fn selected_journal(&mut self)->Result<(A2Journal,[Option<Vec<u8>>;2]),Error>{
+        let a=self.read_file(&alloc::format!("{}/diario.0",self.base),history::MAX_RECORD)?;
+        let b=self.read_file(&alloc::format!("{}/diario.1",self.base),history::MAX_RECORD)?;
+        let j=A2Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|Error::Authentication)?;
+        self.metadata.validate(&j).map_err(|_|Error::Authentication)?;
+        // NativeMetadata binds immutable entries; also keep the exact
+        // versions and both kernels from the admitted transaction.
+        if j.id!=self.plan.id || j.version_anterior!=self.plan.version_anterior ||
+            j.version_nueva!=self.plan.version_nueva || j.kernel_anterior!=self.plan.kernel_anterior ||
+            j.kernel_nuevo!=self.plan.kernel_nuevo{
+            return Err(Error::Authentication);
+        }
+        Ok((j,[a,b]))
+    }
+    fn journal_write(&mut self,path:&str,data:&[u8])->Result<(),Error>{
+        self.check()?;
+        if data.len()>history::MAX_RECORD{return Err(Error::InvalidContext);}
+        let next=A2Journal::parse(data).map_err(|_|Error::Authentication)?;
+        let (_,copies)=self.selected_journal()?;
+        self.metadata.validate(&next).map_err(|_|Error::Authentication)?;
+        if path!=alloc::format!("{}/diario.{}",self.base,next.seq%2) ||
+            next.prepare_native_advance([copies[0].as_deref(),copies[1].as_deref()])
+                .map_err(|_|Error::Authentication)?.as_slice()!=data{
+            return Err(Error::Authentication);
+        }
+        // Only forward application is admitted here. Reversal of an
+        // encrypted root is a restore-as-new-generation operation.
+        if !matches!(next.estado,TxnState::Aplicando|TxnState::Probando){
+            return Err(Error::Authentication);
+        }
+        let graph=self.storage.write_base(self.root,self.key,self.slots)?;
+        let mut items=self.storage.collect_catalog_items(&graph,self.key)?;
+        let mut next_inode=graph.next_inode().ok_or(Error::Authentication)?;
+        let (parent,name)=parent_path(&items,path)?;
+        let (ino,permissions,mtime)=if let Some((ino,meta,_))=file_at(&items,parent,name)?{
+            (ino,layout::InodePermissions{uid:meta.uid,gid:meta.gid,mode:meta.mode},meta.mtime)
+        }else{
+            let ino=next_inode;next_inode=ino.checked_add(1).ok_or(Error::InvalidContext)?;
+            let key=dirent_key(&items,parent,name)?;
+            items.try_reserve(2).map_err(|_|Error::InvalidContext)?;
+            items.push(Item{key,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
+            (ino,layout::InodePermissions{uid:0,gid:0,mode:0o600},0)
+        };
+        items.retain(|i|!(i.key.inode==ino && matches!(&i.value,Value::Inode{..}|Value::Extent(_))));
+        items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type:layout::FT_FILE,
+            size:data.len() as u64,mtime,nlink:1,permissions}});
+        self.storage.commit_catalog_file(self.root,&graph,self.key,items,ino,data,next_inode,
+            self.slots,self.floor)?;
+        let (selected,actual)=self.selected_journal()?;
+        if selected!=next || actual[(next.seq%2) as usize].as_deref()!=Some(data) ||
+            actual[(1-next.seq%2) as usize]!=copies[(1-next.seq%2) as usize]{
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+}
+impl<D:BlockDevice,A:RootAuthority> Reader for ApplyStore<'_,'_,D,A>{
+    fn directories(&mut self)->Result<Vec<String>,HistoryError>{
+        self.check().map_err(|_|HistoryError::Io)?;
+        let graph=self.storage.write_base(self.root,self.key,self.slots).map_err(|_|HistoryError::Io)?;
+        let items=self.storage.collect_catalog_items(&graph,self.key).map_err(|_|HistoryError::Io)?;
+        let (parent,name)=parent_path(&items,history::BASE).map_err(|_|HistoryError::Directory)?;
+        let index=dirent_index(&items,parent,name).ok_or(HistoryError::Directory)?;
+        let Value::Dirent{child,..}=&items[index].value else{return Err(HistoryError::Directory);};
+        require_dir(&items,*child).map_err(|_|HistoryError::Directory)?;
+        let mut out=Vec::new();
+        for item in &items{
+            if item.key.inode!=*child{continue;}
+            match &item.value{
+                Value::Dirent{child,name}=>{
+                    require_dir(&items,*child).map_err(|_|HistoryError::Directory)?;
+                    let name=core::str::from_utf8(name).map_err(|_|HistoryError::Directory)?;
+                    out.try_reserve(1).map_err(|_|HistoryError::Limit)?;
+                    out.push(String::from(name));
+                },
+                Value::Whiteout{..}=>return Err(HistoryError::Directory),
+                _=>{},
+            }
+        }
+        self.storage.check_catalog(self.root,&graph,self.key).map_err(|_|HistoryError::Io)?;
+        Ok(out)
+    }
+    fn read(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,HistoryError>{
+        if !self.history_path(path){return Err(HistoryError::Directory);}
+        self.read_file(path,max).map_err(|_|HistoryError::Io)
+    }
+    fn measure(&mut self,path:&str,max:u64)->Result<Option<Contenido>,HistoryError>{
+        if !self.history_path(path){return Err(HistoryError::Directory);}
+        Ok(self.image(path,max).map_err(|_|HistoryError::Io)?.map(|i|i.content))
+    }
+}
+impl<D:BlockDevice,A:RootAuthority> Store for ApplyStore<'_,'_,D,A>{
+    fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()>{
+        self.read_file(&self.active_path(path)?,max).map_err(|_|())
+    }
+    fn active_image(&mut self,path:&str,max:u64)->Result<Option<FileImage>,()>{
+        self.image(&self.active_path(path)?,max).map_err(|_|())
+    }
+    fn replace_existing(&mut self,_:&str,_:&[u8])->Result<(),()>{Err(())}
+    fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()>{
+        let result=self.journal_write(path,data).map_err(|_|());
+        if result.is_err(){self.fence_uncertain();}
+        result
+    }
+    fn fence_uncertain(&mut self){self.fenced=true;self.storage.fenced=true;}
+    fn publish_image(&mut self,path:&str,expected:Option<&FileImage>,
+        target:Option<(&str,&FileImage)>)->Result<(),()>{
+        let result=(||{
+            self.check().map_err(|_|())?;
+            let active=self.active_path(path)?;
+            let (j,_)=self.selected_journal().map_err(|_|())?;
+            if j.estado!=TxnState::Aplicando{return Err(());}
+            let entry=j.entradas.iter().find(|e|e.path==path).ok_or(())?;
+            let before=entry.respaldo.as_ref().zip(self.metadata.before(path))
+                .map(|(c,m)|FileImage{content:c.clone(),metadata:*m});
+            let after=entry.nuevo.as_ref().zip(self.metadata.after(path))
+                .map(|(c,m)|FileImage{content:c.clone(),metadata:*m});
+            if expected!=before.as_ref() && expected!=after.as_ref(){return Err(());}
+            match (target,after.as_ref()){
+                (Some((from,image)),Some(want)) if image==want &&
+                    from==alloc::format!("{}/etapa/{path}",self.base)=>{},
+                (None,None)=>{},
+                _=>return Err(()),
+            }
+            self.storage.ota_publish_image(self.root,self.key,&active,expected,target,self.slots,self.floor)
+                .map_err(|_|())?;
+            Ok(())
+        })();if result.is_err(){self.fence_uncertain();}result
+    }
+}
+
+impl<D:BlockDevice> Storage<'_,D>{
+    // Intentionally test-only until the privileged coordinator can
+    // bind staged root and immutable plan to the selected inventory
+    // and recover the authorization across root CAS publications.
+    #[cfg(test)]
+    pub(in crate::encrypted_storage) fn ota_apply_fixture<A:RootAuthority>(
+        &mut self,root:&mut A,key:&DataKey,slots:u64,floor:u64,
+        plan:A2Journal,metadata:NativeMetadata,
+        decision:&soso_update_core::txn::bootrec::BootRecord,guid:&str,
+        installed:&Contenido,retained:&Contenido)->Result<A2Journal,Error>{
+        let mut adapter=ApplyStore::open(self,root,key,slots,floor,plan,metadata.clone())?;
+        soso_update_core::txn::native_apply::run_with_metadata(&mut adapter,decision,guid,
+            installed,retained,soso_update_core::txn::native_apply::Direction::Apply,&metadata)
+            .map_err(|_|Error::Authentication)
+    }
+}
