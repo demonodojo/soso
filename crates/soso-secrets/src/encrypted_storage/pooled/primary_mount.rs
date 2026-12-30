@@ -742,6 +742,141 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn primary_ota_inventory_reopens_exact_successor_after_nv_response_loss(){
+        use relocation::inventory::{Inventory,Transaction,Transition,Terminal,Outcome};
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+        open!(inventory,pool,root,location,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().entries().is_empty());
+        });
+        for i in 0..2u8{
+            let id=[100+i*10;32];
+            let (transition,publication,approval)=open!(inventory,pool,root,location,{
+                let live=root.current().unwrap();
+                let anchor=location.ota_anchor(&mut pool,&mut root,&key,id,live).unwrap();
+                let transition=Transition::Begin(Transaction{anchor,release:[120+i;32],
+                    authorities:core::array::from_fn(|j|[101+i*10+j as u8;32])});
+                let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+                (transition,publication,approval)
+            });
+            let before=nv.writes;
+            nv.fail=if i==0{1}else{2};
+            open!(inventory,pool,root,location,{
+                assert!(inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    transition,publication,approval).is_err());
+            });
+            nv.fail=0;
+            open!(inventory,pool,root,location,{
+                let selected=inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    transition,publication,approval).unwrap();
+                assert_eq!(selected.pending().unwrap().transaction.anchor.transaction,id);
+            });
+            assert_eq!(nv.writes,before+1);
+            // Simulate a catalog update, not an actual firmware commit.
+            let (close,publication,approval)=open!(inventory,pool,root,location,{
+                let final_root={
+                    let (mut device,mut root)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+                    let name=if i==0{"first"}else{"second"};
+                    storage.create_catalog_file(&mut root,&key,1,name,permissions,2,b"OTA",slots,0).unwrap();
+                    root.current().unwrap()
+                };
+                let close=Transition::Close{transaction:id,terminal:Terminal{
+                    outcome:if i==0{Outcome::Confirmed}else{Outcome::Reverted},
+                    root:final_root,evidence:[130+i;32]}};
+                let (publication,approval)=inventory.preview(&mut pool,close).unwrap();
+                (close,publication,approval)
+            });
+            nv.fail=2;
+            open!(inventory,pool,root,location,{
+                assert!(inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    close,publication,approval).is_err());
+            });
+            nv.fail=0;
+            let before=nv.writes;
+            open!(inventory,pool,root,location,{
+                let map_before=pool.pin().unwrap();
+                let h=inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    close,publication,approval).unwrap();
+                assert!(h.pending().is_none());assert_eq!(h.entries().len(),usize::from(i)+1);
+                assert_eq!(pool.pin().unwrap(),map_before);
+            });
+            assert_eq!(nv.writes,before);
+        }
+        open!(inventory,pool,root,location,{
+            let h=inventory.current(&mut pool).unwrap();
+            assert_eq!(h.revision(),5);
+            assert_eq!(h.entries()[0].terminal.unwrap().outcome,Outcome::Confirmed);
+            assert_eq!(h.entries()[1].terminal.unwrap().outcome,Outcome::Reverted);
+            assert_eq!(root.current().unwrap(),h.entries()[1].terminal.unwrap().root);
+        });
+    }
+
+    #[test]
     fn direct_reservation_recovers_exact_placement_after_ambiguous_map_publication(){
         let mut p=profile();p.config.source=[0;32];
         let pin=p.commitment().unwrap();
