@@ -638,6 +638,45 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn direct_catalog_preparation_requires_exact_unused_empty_map_without_writes(){
+        let mut p=profile();p.config.source=[0;32];
+        let pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+        assert!(clients.iter().all(|n|n.writes==0));
+        p.initialize_empty_map(&mut disk,p.device,pin,map_genesis,&mut clients).unwrap();
+        let before=disk.clone();
+        let expected=core::array::from_fn::<_,7,_>(|i|clients[i].writes);
+        for i in 1..7{
+            let value=clients[i].value;clients[i].value=[0x88;32];
+            assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+            clients[i].value=value;
+        }
+        let wrong=DataKey::generate([0x99;16],request.binding,request.key_epoch).unwrap();
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&wrong,permissions).is_err());
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).unwrap();
+        assert_eq!(disk.data(),before.data());
+        assert_eq!(core::array::from_fn::<_,7,_>(|i|clients[i].writes),expected);
+        let mut plan=CatalogGenesisPlan::decode(&prepared.plan.encode().unwrap(),
+            prepared.plan.commitment().unwrap()).unwrap();
+        let a=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:prepared.reservation}).unwrap();
+        assert!(matches!(a,DirectCatalogResult::Reserved(_)));
+        let before=disk.clone();
+        let expected=core::array::from_fn::<_,7,_>(|i|clients[i].writes);
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+        assert_eq!(disk.data(),before.data());
+        assert_eq!(core::array::from_fn::<_,7,_>(|i|clients[i].writes),expected);
+    }
+
+    #[test]
     fn direct_catalog_location_is_last_and_recovery_never_mounts_an_unselected_owner(){
         use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
         use crate::encrypted_storage::pooled;
