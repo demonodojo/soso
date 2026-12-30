@@ -11,6 +11,9 @@ use crate::pool_records::Records;
 use alloc::collections::BTreeSet;
 use soso_storage_pool::commit::authenticated::classified::{PoolSelector,RegistryPool};
 
+#[cfg(feature="a2-confirmation")]
+pub mod confirmation;
+
 const MAGIC:&[u8;8]=b"SOSOTI02";
 const HEADER:usize=56;
 const RETAINED_BYTES:usize=248;

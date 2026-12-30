@@ -1,0 +1,166 @@
+//! Positive A2 confirmation from actual historical/live encrypted roots.
+//! Offline read-only verification and inventory CAS only. Not a boot
+//! permit, health accreditation, EFI writer or grant to reclaim history.
+use super::*;
+use crate::encrypted_storage::read_view::ReadView;
+use soso_update_core::{sha256,txn::{
+    TxnState,bootrec::{BoundBootRecord,Decision},kernel_pair::{self,Phase},
+    journal::{Journal as A2Journal,Contenido,Medidor},
+    history::{BASE,MAX_RECORD},
+    native_apply::{NATIVE_MANIFEST_NAME,NATIVE_RELEASE_METADATA_NAME,NATIVE_TRANSACTION_METADATA_NAME},
+    metadata::release::verify_confirmed_inventory,
+}};
+
+/// Bytes must be freshly read under the independently authenticated ESP
+/// and boot leases. Running identity and exclusion come from the trusted
+/// boot/maintenance administrator, not from either disk's self-report.
+pub struct Evidence<'a>{
+    pub boot:&'a [u8],
+    pub pair:&'a [u8],
+    pub esp:[u8;32],
+    pub running:&'a Contenido,
+    pub exclusion:[u8;32],
+}
+
+fn measure(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+    ->Result<(),Error>{
+    if expected.size==0 || expected.size>soso_update_core::UPD_KERNEL_SLOT_SIZE as u64{
+        return Err(Error::Authentication);
+    }
+    let mut meter=Medidor::default();
+    let mut scratch=[0;BLOCK_SIZE];let mut offset=0;
+    while offset<expected.size{
+        let n=(expected.size-offset).min(BLOCK_SIZE as u64) as usize;
+        read(offset,&mut scratch[..n])?;
+        meter.tramo(&scratch[..n]);offset+=n as u64;
+    }
+    if meter.fin()!=*expected{return Err(Error::Authentication);}
+    Ok(())
+}
+
+fn unused<Q:NvDigest,V:Slots>(e:&Entry,
+    journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4])
+    ->Result<(),Error>{
+    let domains=[Domain::OtaRestore,Domain::OtaCoordinator,Domain::OtaRetire,Domain::OtaReclaim];
+    for (i,j) in journals.iter_mut().enumerate(){
+        if j.domain()!=domains[i] || j.binding()!=e.transaction.authorities[i+1]{
+            return Err(Error::Authentication);
+        }
+        // The unused values are independently provisioned and pinned,
+        // never obtained from a failed read or inferred from empty slots.
+        j.check_unused(initials[i])?;
+    }
+    Ok(())
+}
+
+impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
+    /// Reconstruct the terminal confirmed pair; never accept an
+    /// arbitrary digest as a substitute for reading both catalogs.
+    /// All leases remain exclusive. This is post-health evidence:
+    /// the authenticated boot administrator must already have confirmed.
+    pub fn verified_confirmation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<Transition,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.entries.last().ok_or(Error::Authentication)?;
+            let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let decision=bound.decision();
+            let transaction=e.transaction;
+            let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
+            if decision.decision!=Decision::Confirmado || pair.phase!=Phase::Confirmed ||
+                decision.id.0!=transaction.anchor.transaction ||
+                bound.release_metadata_digest()!=transaction.release ||
+                evidence.esp==[0;32] || evidence.exclusion==[0;32] ||
+                evidence.running!=&pair.new_kernel{
+                return Err(Error::Authentication);
+            }
+            let retained=e.retained.ok_or(Error::Authentication)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
+            unused(e,journals,initials)?;
+            let live=root.current()?;
+            if live.generation<=retained.anchor.root.generation{return Err(Error::Authentication);}
+            let anchor=OtaAnchor{root:live,..transaction.anchor};
+            reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
+            let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let before={
+                let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
+                let mut storage=Storage::attach_current(&mut device,&mut historical)?;
+                let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let bytes=view.ota_record("/etc/soso-release",4096).map_err(|_|Error::Authentication)?
+                    .ok_or(Error::Authentication)?;
+                let mut old=decision.clone();old.decision=Decision::Revertido;
+                soso_update_core::boot_guard::native_root_release(Some(&old),&bytes)
+                    .map_err(|_|Error::Authentication)?;
+                view.ota_inventory().map_err(|_|Error::Authentication)?
+            };
+            let journal_digest={
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let base=alloc::format!("{BASE}/{}",decision.dir);
+                let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),MAX_RECORD)
+                    .map_err(|_|Error::Authentication);
+                let a=read("diario.0")?;let b=read("diario.1")?;
+                let j=A2Journal::pick_native([a.as_deref(),b.as_deref()])
+                    .map_err(|_|Error::Authentication)?;
+                if j.estado!=TxnState::Confirmado ||
+                    j.kernel_nuevo.as_ref()!=Some(&pair.new_kernel) ||
+                    j.kernel_anterior.as_ref()!=Some(&pair.old_kernel){
+                    return Err(Error::Authentication);
+                }
+                let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
+                let release=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
+                verify_confirmed_inventory(&bound,&j,&manifest,&release,&metadata,&before,&actual)
+                    .map_err(|_|Error::Authentication)?;
+                sha256(&j.format())
+            };
+            measure(&pair.new_kernel,read_installed)?;
+            measure(&pair.old_kernel,read_retained)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
+            unused(e,journals,initials)?;
+            reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            use sha2::{Digest,Sha256};
+            let mut h=Sha256::new();
+            h.update(b"soso OTA inventory verified confirmed pair v1\0");
+            h.update(evidence.esp);h.update(evidence.exclusion);
+            h.update(sha256(&bound.format().map_err(|_|Error::Authentication)?));
+            h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
+            h.update(journal_digest);h.update(anchor.commitment()?);
+            h.update(digest(&retained.checkpoint(self.context.config,transaction.anchor.transaction)?.payload));
+            for id in transaction.authorities{h.update(id);}
+            for initial in initials{h.update(initial);}
+            let terminal=Terminal{outcome:Outcome::Confirmed,root:live,evidence:h.finalize().into()};
+            if e.terminal.is_some_and(|old|old!=terminal){return Err(Error::Authentication);}
+            Ok(Transition::Close{transaction:transaction.anchor.transaction,terminal})
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Re-measure immediately before the exact independently approved
+    /// inventory CAS, including the lost-response retry path. No root,
+    /// firmware, retention or rollback-authority mutation.
+    pub fn close_confirmed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let transition=self.verified_confirmation(reloc,pool,root,key,retention,journals,
+            initials,evidence,read_installed,read_retained)?;
+        self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
+    }
+}

@@ -437,6 +437,37 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.finish(result)
     }
 
+    /// Read a bounded durable OTA record from this same pinned root.
+    /// No alias or whiteout is treated as an absent record.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_record(&mut self,path:&str,max:usize)
+        ->Result<Option<Vec<u8>>>{
+        let result=(||{
+            if self.root!=1 || !self.mounts.is_empty(){return Err(ViewError::Denied);}
+            let (ino,stat)=match self.resolve(path){
+                Ok(found)=>found,
+                Err(ViewError::NotFound)=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            let size=usize::try_from(stat.size).map_err(|_|ViewError::Limit)?;
+            if stat.file_type!=layout::FT_FILE || size>max{return Err(ViewError::Limit);}
+            let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+                .ok_or(ViewError::Storage(Error::Authentication))?;
+            if !matches!(item.value,Value::Inode{nlink:1,..}){
+                return Err(ViewError::Storage(Error::Authentication));
+            }
+            let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|ViewError::Limit)?;
+            out.resize(size,0);
+            for (i,chunk) in out.chunks_mut(BLOCK_SIZE).enumerate(){
+                if self.read(path,(i as u64)*BLOCK_SIZE as u64,chunk)?!=chunk.len(){
+                    return Err(ViewError::Storage(Error::Authentication));
+                }
+            }
+            if self.stat(path)?!=stat{return Err(ViewError::Storage(Error::Authentication));}
+            Ok(Some(out))
+        })();self.finish(result)
+    }
+
     /// Offline OTA measurement of the entire managed tree in this
     /// authenticated catalog. No overlay, aliases, whiteouts or special
     /// files may represent a managed path. Use the existing native
