@@ -232,7 +232,7 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> ApplyStore<'s,'d,D,A>{
         self.check()?;
         if data.len()>history::MAX_RECORD{return Err(Error::InvalidContext);}
         let next=A2Journal::parse(data).map_err(|_|Error::Authentication)?;
-        let (_,copies)=self.selected_journal()?;
+        let (old,copies)=self.selected_journal()?;
         self.metadata.validate(&next).map_err(|_|Error::Authentication)?;
         if path!=alloc::format!("{}/diario.{}",self.base,next.seq%2) ||
             next.prepare_native_advance([copies[0].as_deref(),copies[1].as_deref()])
@@ -241,8 +241,22 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> ApplyStore<'s,'d,D,A>{
         }
         // Only forward application is admitted here. Reversal of an
         // encrypted root is a restore-as-new-generation operation.
-        if !matches!(next.estado,TxnState::Aplicando|TxnState::Probando){
+        if !matches!(next.estado,TxnState::Armado|TxnState::Aplicando|TxnState::Probando){
             return Err(Error::Authentication);
+        }
+        // Never publish progress ahead of the actual selected image,
+        // even if a future adapter caller tries to skip the file CAS.
+        // On transition to Probando remeasure every changed path.
+        for (prior,entry) in old.entradas.iter().zip(&next.entradas){
+            if next.estado!=TxnState::Probando && prior.progreso==entry.progreso{continue;}
+            if entry.progreso!=soso_update_core::txn::journal::Progreso::Aplicado{
+                return Err(Error::Authentication);
+            }
+            let expected=entry.nuevo.as_ref().zip(self.metadata.after(&entry.path))
+                .map(|(content,metadata)|FileImage{content:content.clone(),metadata:*metadata});
+            let bound=entry.nuevo.iter().chain(&entry.respaldo).map(|c|c.size).max().unwrap_or(0);
+            let path=self.active_path(&entry.path).map_err(|_|Error::Authentication)?;
+            if self.image(&path,bound)?!=expected{return Err(Error::Authentication);}
         }
         let graph=self.storage.write_base(self.root,self.key,self.slots)?;
         let mut items=self.storage.collect_catalog_items(&graph,self.key)?;
@@ -307,10 +321,12 @@ impl<D:BlockDevice,A:RootAuthority> Reader for ApplyStore<'_,'_,D,A>{
 }
 impl<D:BlockDevice,A:RootAuthority> Store for ApplyStore<'_,'_,D,A>{
     fn active(&mut self,path:&str,max:usize)->Result<Option<Vec<u8>>,()>{
-        self.read_file(&self.active_path(path)?,max).map_err(|_|())
+        let path=self.active_path(path)?;
+        self.read_file(&path,max).map_err(|_|())
     }
     fn active_image(&mut self,path:&str,max:u64)->Result<Option<FileImage>,()>{
-        self.image(&self.active_path(path)?,max).map_err(|_|())
+        let path=self.active_path(path)?;
+        self.image(&path,max).map_err(|_|())
     }
     fn replace_existing(&mut self,_:&str,_:&[u8])->Result<(),()>{Err(())}
     fn save_copy(&mut self,path:&str,data:&[u8])->Result<(),()>{
@@ -327,6 +343,7 @@ impl<D:BlockDevice,A:RootAuthority> Store for ApplyStore<'_,'_,D,A>{
             let (j,_)=self.selected_journal().map_err(|_|())?;
             if j.estado!=TxnState::Aplicando{return Err(());}
             let entry=j.entradas.iter().find(|e|e.path==path).ok_or(())?;
+            if entry.progreso!=soso_update_core::txn::journal::Progreso::Respaldado{return Err(());}
             let before=entry.respaldo.as_ref().zip(self.metadata.before(path))
                 .map(|(c,m)|FileImage{content:c.clone(),metadata:*m});
             let after=entry.nuevo.as_ref().zip(self.metadata.after(path))
