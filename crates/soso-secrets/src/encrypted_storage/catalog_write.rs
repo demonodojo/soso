@@ -4,7 +4,7 @@
 use super::*;
 mod overlay_write;
 #[cfg(feature="a2-rollback")]
-mod ota_write;
+pub(super) mod ota_write;
 
 #[cfg(test)]
 fn tree_nodes(items:usize)->Result<usize,Error>{

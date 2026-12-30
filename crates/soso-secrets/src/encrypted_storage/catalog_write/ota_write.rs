@@ -33,7 +33,105 @@ fn file_at(items:&[Item],parent:u64,name:&str)->Result<Option<(u64,FileMetadata,
         mode:permissions.mode,mtime:*mtime},*size)))
 }
 
+/// Preparation may add the one operation subtree, and missing
+/// ancestor directories on its path. Compare all remaining catalog
+/// items, including non-managed files, exact extent references,
+/// negative entries and inode permissions. Existing ancestor mtimes
+/// are the only normalized metadata (directory insertion updates them).
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage) fn verify_staging_scope(
+    historical:&[Item],staged:&[Item],operation:&str)->Result<(),Error>{
+    check_name(operation)?;
+    fn child(items:&[Item],parent:u64,name:&str)->Result<Option<(Key,u64)>,Error>{
+        let Some(i)=dirent_index(items,parent,name) else{return Ok(None);};
+        let item=&items[i];
+        let Value::Dirent{child,..}=&item.value else{return Err(Error::Authentication);};
+        require_dir(items,*child)?;
+        Ok(Some((item.key,*child)))
+    }
+    let mut old_parent=Some(layout::ROOT_INODE);
+    let mut parent=layout::ROOT_INODE;
+    let mut normalized=BTreeSet::new();
+    normalized.insert(parent);
+    let mut omit_keys=BTreeSet::new();
+    let mut new_dirs=BTreeSet::new();
+    for name in ["var","lib","soso-update"]{
+        let old=match old_parent{Some(p)=>child(historical,p,name)?,None=>None};
+        let (key,ino)=child(staged,parent,name)?.ok_or(Error::Authentication)?;
+        if let Some((old_key,old_ino))=old{
+            if key!=old_key || ino!=old_ino{return Err(Error::Authentication);}
+            old_parent=Some(old_ino);
+            normalized.insert(ino);
+        }else{
+            // A new ancestor is only a root-owned, non-shared
+            // directory, with no arbitrary sibling content.
+            if historical.iter().any(|i|i.key.inode==ino){return Err(Error::Authentication);}
+            let Value::Inode{file_type:layout::FT_DIR,nlink:1,permissions,..}=
+                &staged[inode_index(staged,ino)?].value else{return Err(Error::Authentication);};
+            if permissions.uid!=0 || permissions.gid!=0 || permissions.mode&0o022!=0{
+                return Err(Error::Authentication);
+            }
+            omit_keys.insert(key);omit_keys.insert(Key::inode(ino));new_dirs.insert(ino);
+            old_parent=None;
+        }
+        parent=ino;
+    }
+    if let Some(p)=old_parent{
+        if dirent_index(historical,p,operation).is_some(){return Err(Error::Authentication);}
+    }
+    let (key,op)=child(staged,parent,operation)?.ok_or(Error::Authentication)?;
+    omit_keys.insert(key);
+    // Each directory/file in the new subtree must be a new, unaliased
+    // inode. The authenticated graph has already checked reachability.
+    let mut subtree=BTreeSet::new();let mut pending=alloc::vec![op];
+    while let Some(ino)=pending.pop(){
+        if !subtree.insert(ino) || new_dirs.contains(&ino) ||
+            historical.binary_search_by_key(&Key::inode(ino),|i|i.key).is_ok(){
+            return Err(Error::Authentication);
+        }
+        let Value::Inode{file_type,nlink:1,..}=&staged[inode_index(staged,ino)?].value
+            else{return Err(Error::Authentication);};
+        if !matches!(*file_type,layout::FT_DIR|layout::FT_FILE){return Err(Error::Authentication);}
+        let start=staged.partition_point(|i|i.key.inode<ino);
+        let end=staged.partition_point(|i|i.key.inode<=ino);
+        for item in &staged[start..end]{
+            match &item.value{
+                Value::Dirent{child,..}=>{
+                    pending.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                    pending.push(*child);
+                },
+                Value::Inode{..}|Value::Extent(_)=>{},
+                _=>return Err(Error::Authentication),
+            }
+        }
+    }
+    let mut actual=staged.iter().filter(|i|!subtree.contains(&i.key.inode) && !omit_keys.contains(&i.key));
+    for old in historical{
+        let item=actual.next().ok_or(Error::Authentication)?;
+        if old.key!=item.key{return Err(Error::Authentication);}
+        if normalized.contains(&old.key.inode) && old.key==Key::inode(old.key.inode){
+            let mut value=item.value.clone();
+            if let (Value::Inode{file_type:layout::FT_DIR,mtime,..},
+                Value::Inode{file_type:layout::FT_DIR,mtime:previous,..})=(&mut value,&old.value){
+                *mtime=*previous;
+            }else{return Err(Error::Authentication);}
+            if value!=old.value{return Err(Error::Authentication);}
+        }else if item!=old{return Err(Error::Authentication);}
+    }
+    if actual.next().is_some(){return Err(Error::Authentication);}
+    Ok(())
+}
+
 impl<D:BlockDevice> Storage<'_,D>{
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_scope_items(&mut self,authority:&mut impl RootAuthority,
+        key:&DataKey,max_slots:u64)->Result<Vec<Item>,Error>{
+        let graph=self.write_base(authority,key,max_slots)?;
+        let items=self.collect_catalog_items(&graph,key)?;
+        self.check_catalog(authority,&graph,key)?;
+        Ok(items)
+    }
+
     fn ota_measure_inode(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
         key:&DataKey,ino:u64,size:u64)->Result<soso_update_core::txn::journal::Contenido,Error>{
         let mut meter=Medidor::default();

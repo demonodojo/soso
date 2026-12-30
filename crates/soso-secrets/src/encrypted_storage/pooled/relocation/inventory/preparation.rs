@@ -92,9 +92,10 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
             let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
-            let before={
+            let (before,historical_items)={
                 let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
+                let items=if resume{None}else{Some(storage.ota_scope_items(&mut historical,key,slots)?)};
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let bytes=view.ota_record("/etc/soso-release",4096).map_err(|_|Error::Authentication)?
@@ -102,11 +103,16 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let mut old=decision.clone();old.decision=Decision::Revertido;
                 soso_update_core::boot_guard::native_root_release(Some(&old),&bytes)
                     .map_err(|_|Error::Authentication)?;
-                view.ota_inventory().map_err(|_|Error::Authentication)?
+                (view.ota_inventory().map_err(|_|Error::Authentication)?,items)
             };
             let (j,point,changed)={
                 let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
                 let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                if let Some(old)=historical_items.as_ref(){
+                    let actual=storage.ota_scope_items(&mut authority,key,slots)?;
+                    crate::encrypted_storage::catalog_write::ota_write::verify_staging_scope(
+                        old,&actual,&decision.dir)?;
+                }
                 let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let base=alloc::format!("{BASE}/{}",decision.dir);
