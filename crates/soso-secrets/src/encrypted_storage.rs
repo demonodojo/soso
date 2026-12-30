@@ -1987,6 +1987,109 @@ mod tests {
         assert_eq!(graph.next_inode(),Some(4));
     }
 
+    #[cfg(feature="a2-rollback")]
+    #[test]
+    fn catalog_ota_image_publication_is_atomic_across_root_cas_cuts(){
+        use soso_update_core::txn::{native_plan::FileImage,metadata::FileMetadata,journal::Contenido};
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        struct CutRoot{pin:RootPin,fail:u8}
+        impl RootAuthority for CutRoot{
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+            fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=old || self.fail==1{return Err(Error::Authentication);}
+                self.pin=next;
+                if self.fail==2{return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        let image=|data:&[u8],uid:u32,mode:u16,mtime:u64|FileImage{
+            content:Contenido::de(data),metadata:FileMetadata{uid,gid:0,mode,mtime}};
+        let new_bytes=alloc::vec![0x5a;BLOCK_SIZE+37];
+        let old=image(b"old",0,0o644,2);
+        let new=image(&new_bytes,1000,0o755,7);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>510,Layout::Packed=>512};
+            let slots=Geometry::with_layout(blocks,layout).unwrap().slots();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut original=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let mut initial=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let dir=root_permissions();
+            let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+            provision_empty_catalog(&mut original,&mut initial,&key,request,slots,dir).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut original,&mut initial).unwrap();
+                let bin=s.create_catalog_directory(&mut initial,&key,1,"bin",dir,1,slots,0).unwrap().0;
+                s.create_catalog_file(&mut initial,&key,bin,"app",file,2,b"old",slots,0).unwrap();
+                s.create_catalog_file(&mut initial,&key,1,"staged",file,3,&new_bytes,slots,0).unwrap();
+                s.create_catalog_file(&mut initial,&key,1,"keep",file,4,b"untouched",slots,0).unwrap();
+            }
+            let prior=initial.current().unwrap();
+            for fail in [0,1,2]{
+                let mut disk=original.clone();
+                let mut root=CutRoot{pin:prior,fail};
+                {
+                    let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                    let result=s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),
+                        Some(("/staged",&new)),slots,0);
+                    assert_eq!(result.is_ok(),fail==0);
+                }
+                root.fail=0;
+                let selected=root.current().unwrap();
+                assert_eq!(selected.generation,prior.generation+if fail==1{0}else{1});
+                let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                let mut view=ReadView::open(&mut s,&mut root,&key,id,1,slots).unwrap();
+                let stat=view.stat("/bin/app").unwrap();
+                let expected=if fail==1{&old}else{&new};
+                assert_eq!(stat.permissions.uid,expected.metadata.uid);
+                assert_eq!(stat.permissions.mode,expected.metadata.mode);
+                assert_eq!(stat.mtime,expected.metadata.mtime);
+                let mut bytes=alloc::vec![0;new_bytes.len()];
+                let n=view.read("/bin/app",0,&mut bytes).unwrap();
+                assert_eq!(Contenido::de(&bytes[..n]),expected.content);
+                assert_eq!(view.read("/staged",0,&mut bytes).unwrap(),new_bytes.len());
+                assert_eq!(bytes,new_bytes);
+                assert_eq!(view.read("/keep",0,&mut bytes).unwrap(),9);
+                assert_eq!(&bytes[..9],b"untouched");
+                drop(view);
+                if fail==1{
+                    s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),
+                        Some(("/staged",&new)),slots,0).unwrap();
+                }else{
+                    assert_eq!(s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),
+                        Some(("/staged",&new)),slots,0).unwrap(),selected);
+                }
+                s.ota_publish_image(&mut root,&key,"/bin/added",None,
+                    Some(("/staged",&new)),slots,0).unwrap();
+                s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),None,slots,0).unwrap();
+                let mut view=ReadView::open(&mut s,&mut root,&key,id,1,slots).unwrap();
+                assert!(view.stat("/bin/app").is_err());
+                assert_eq!(view.read("/bin/added",0,&mut bytes).unwrap(),new_bytes.len());
+                assert_eq!(bytes,new_bytes);
+            }
+            // A stale preimage, wrong staged digest or missing parent
+            // must fail before any physical write or root publication.
+            for variant in 0..3{
+                let mut disk=original.clone();
+                let mut root=CutRoot{pin:prior,fail:0};
+                let mut wrong=new.clone();wrong.content=Contenido::de(b"forged");
+                {
+                    let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                    let result=match variant{
+                        0=>s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),Some(("/staged",&new)),slots,0),
+                        1=>s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),Some(("/staged",&wrong)),slots,0),
+                        _=>s.ota_publish_image(&mut root,&key,"/missing/app",None,Some(("/staged",&new)),slots,0),
+                    };
+                    assert!(result.is_err());
+                }
+                assert_eq!(root.pin,prior);assert_eq!(disk.data(),original.data());
+            }
+        }
+    }
+
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn catalog_ota_inventory_reads_full_content_and_rejects_external_alias(){
