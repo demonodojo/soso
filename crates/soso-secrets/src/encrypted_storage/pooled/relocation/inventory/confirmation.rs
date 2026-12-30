@@ -209,6 +209,38 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
 mod tests{
     use super::*;
     #[test]
+    fn confirmed_pair_cannot_substitute_prepared_decision_or_exclusion(){
+        use soso_update_core::txn::{TxnId,bootrec::BootRecord,journal::{Entrada,Accion,Progreso}};
+        let id=TxnId::from_manifest(b"fixture");
+        let mut decision=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",7).con_punto(id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let armed=BoundBootRecord::new(decision.clone(),[1;32],[2;32]).unwrap();
+        let root=RootPin{device:[1;16],binding:[2;32],key_epoch:1,generation:10,digest:[3;32]};
+        let p=Prepared{root,sequence:11,decision:sha256(&armed.format().unwrap()),point:[4;32],
+            exclusion:super::super::preparation::exclusion(&super::super::preparation::Evidence{
+                bound:&armed,esp_guid:"esp",exclusion:[5;32]}).unwrap()};
+        decision.decision=Decision::Confirmado;decision.seq+=2;
+        let confirmed=BoundBootRecord::new(decision.clone(),[1;32],[2;32]).unwrap();
+        assert!(check_prepared_decision(p,&confirmed,"esp",[5;32]).is_ok());
+        assert!(check_prepared_decision(p,&confirmed,"other esp",[5;32]).is_err());
+        assert!(check_prepared_decision(p,&confirmed,"esp",[6;32]).is_err());
+        let wrong=BoundBootRecord::new(decision.clone(),[1;32],[9;32]).unwrap();
+        assert!(check_prepared_decision(p,&wrong,"esp",[5;32]).is_err());
+        decision.seq+=1;
+        let wrong=BoundBootRecord::new(decision,[1;32],[2;32]).unwrap();
+        assert!(check_prepared_decision(p,&wrong,"esp",[5;32]).is_err());
+        let mut j=A2Journal::nuevo(id,"1.1.0","1.0.0");
+        j.estado=TxnState::Confirmado;j.seq=16;
+        j.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),nuevo:Some(Contenido::de(b"new")),respaldo:None});
+        let live=RootPin{generation:16,digest:[7;32],..root};
+        assert!(check_confirmed_progress(p,live,&j).is_ok());
+        assert!(check_confirmed_progress(p,RootPin{generation:17,..live},&j).is_err());
+        j.seq+=1;
+        assert!(check_confirmed_progress(p,live,&j).is_err());
+    }
+
+    #[test]
     fn confirmed_kernel_measurement_hashes_exact_payload_and_rejects_substitution(){
         let mut bytes=alloc::vec![0x4b;BLOCK_SIZE+37];
         let expected=Contenido::de(&bytes);

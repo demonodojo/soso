@@ -437,6 +437,14 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.finish(result)
     }
 
+    // Test harness only: emulate the missing privileged terminal
+    // journal publisher without exposing inode identities in Stat.
+    #[cfg(all(test,feature="a2-confirmation"))]
+    pub(super) fn ota_fixture_inode(&mut self,path:&str)->Result<u64>{
+        let result=self.resolve(path).map(|(ino,_)|ino);
+        self.finish(result)
+    }
+
     /// Read a bounded durable OTA record from this same pinned root.
     /// No alias or whiteout is treated as an absent record.
     #[cfg(feature="a2-confirmation")]

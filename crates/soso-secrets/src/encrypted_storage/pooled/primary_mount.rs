@@ -1116,10 +1116,9 @@ mod tests{
             let path=alloc::format!("/var/lib/soso-update/{}/diario.{}",id.dir(),trial.seq%2);
             let ino={
                 let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
-                let stat=view.stat(&path).unwrap();
                 assert_eq!(view.ota_inventory().unwrap(),after);
                 assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
-                stat.inode
+                view.ota_fixture_inode(&path).unwrap()
             };
             storage.replace_catalog_file(&mut authority,&key,ino,2,&trial.format(),slots,0).unwrap();
         });
