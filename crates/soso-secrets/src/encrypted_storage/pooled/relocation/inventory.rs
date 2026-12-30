@@ -367,6 +367,56 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
         })();if result.is_err(){self.fenced=true;}result
     }
 
+    /// Reconstruct the terminal reversal from selected durable A2
+    /// records, the actual installed kernel, receipt and coordinator.
+    /// The caller retains independent exclusive ESP/boot leases and
+    /// authenticates exclusion; neither a CRC nor a hash alone proves it.
+    #[cfg(feature="a2-rollback")]
+    pub fn verified_reversal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,
+        predecessor:RootPin,binding:&super::retention::a2::Binding,restore_approval:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<Transition,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.entries.last().ok_or(Error::Authentication)?;
+            let transaction=binding.transaction_id();
+            self.check_retention(reloc,retention,e,transaction)?;
+            if e.transaction.release!=binding.release_digest() ||
+                receipt.binding()!=e.transaction.authorities[1] ||
+                coordinator.binding()!=e.transaction.authorities[2]{
+                return Err(Error::Authentication);
+            }
+            let expected=e.retained.ok_or(Error::Authentication)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,expected)?;
+            let (record,live,evidence)=retention.verify_inventory_reversal(reloc,pool,root,key,
+                receipt,coordinator,predecessor,binding,restore_approval,exclusion,read_installed)?;
+            let terminal=Terminal{outcome:Outcome::Reverted,root:live,evidence};
+            if record!=expected || e.terminal.is_some_and(|old|old!=terminal) ||
+                self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(Transition::Close{transaction,terminal})
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// The same verified observation must be repeated at publication,
+    /// including when the approved successor was already selected.
+    #[cfg(feature="a2-rollback")]
+    pub fn close_reverted<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,
+        predecessor:RootPin,binding:&super::retention::a2::Binding,restore_approval:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let transition=self.verified_reversal(reloc,pool,root,key,retention,receipt,coordinator,
+            predecessor,binding,restore_approval,exclusion,read_installed)?;
+        self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
+    }
+
     /// Only Begin is accepted without the retention authority.
     /// Terminal paths must independently verify their evidence.
     pub fn publish<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(

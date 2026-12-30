@@ -26,6 +26,8 @@ pub struct Binding{
     commitment:[u8;32],
     phase:Phase,
     state:TxnState,
+    release:[u8;32],
+    terminal:Option<[u8;32]>,
 }
 
 fn verify_image(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
@@ -56,7 +58,8 @@ impl Binding{
         let pair=kernel_pair::pick(pair_image).map_err(|_|Error::Authentication)?;
         pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
         if esp_identity==[0;32] || expected_release==[0;32] ||
-            decision.decision!=Decision::Revertir ||
+            !(decision.decision==Decision::Revertir || (decision.decision==Decision::Revertido &&
+                j.estado==TxnState::Revertido && pair.phase==Phase::Restored)) ||
             !matches!(j.estado,TxnState::Revirtiendo|TxnState::Revertido) ||
             !matches!(pair.phase,Phase::Reverting|Phase::Restored) ||
             j.kernel_anterior.as_ref()!=Some(&pair.old_kernel) ||
@@ -81,10 +84,22 @@ impl Binding{
         for image in [&pair.old_kernel,&pair.new_kernel]{
             h.update(image.size.to_le_bytes());h.update(image.hash.as_bytes());
         }
-        Ok(Self{id:decision.id,kernel:pair.old_kernel,commitment:h.finalize().into(),
-            phase:pair.phase,state:j.estado})
+        let commitment=h.finalize().into();
+        let terminal=if decision.decision==Decision::Revertido{
+            let mut h=Sha256::new();
+            h.update(b"soso A2 selected terminal reversal v1\0");
+            h.update(commitment);
+            h.update(sha256(&bound.format().map_err(|_|Error::Authentication)?));
+            h.update(sha256(&j.format()));
+            h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
+            Some(h.finalize().into())
+        }else{None};
+        Ok(Self{id:decision.id,kernel:pair.old_kernel,commitment,
+            phase:pair.phase,state:j.estado,release:expected_release,terminal})
     }
     pub fn commitment(&self)->[u8;32]{self.commitment}
+    pub(crate) fn release_digest(&self)->[u8;32]{self.release}
+    pub(crate) fn transaction_id(&self)->[u8;32]{self.id.0}
     pub fn authorize(&self,retained:RetainedRoot,config:Config,live:RootPin,
         receipt_binding:[u8;32])->Result<[u8;32],Error>{
         if retained.anchor.transaction!=self.id.0{return Err(Error::Authentication);}
@@ -206,5 +221,19 @@ pub(super) mod tests{
         let after=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
         assert_eq!(after.phase,Phase::Restored);
         assert_eq!(before.commitment(),after.commitment());
+        assert!(after.terminal.is_none());
+        let mut final_boot=boot.clone();
+        let selected=BoundBootRecord::pick(&boot).unwrap();
+        let mut decision=selected.decision().clone();
+        decision.seq+=1;decision.decision=Decision::Revertido;
+        let offset=decision.ranura()*NATIVE_SLOT_SIZE;
+        let record=BoundBootRecord::new(decision,selected.release_metadata_digest(),
+            selected.transaction_metadata_digest()).unwrap().format().unwrap();
+        final_boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(&record);
+        let terminal=bind(&final_boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        assert_eq!(terminal.commitment(),before.commitment());
+        assert!(terminal.terminal.is_some());
+        let (_,unfinished,unrestored,_)=fixture();
+        assert!(bind(&final_boot,&unfinished,&unrestored,&inventory,[7;32],b"old kernel").is_err());
     }
 }

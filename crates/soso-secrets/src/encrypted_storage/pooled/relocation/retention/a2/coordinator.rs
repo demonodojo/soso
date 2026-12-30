@@ -204,6 +204,50 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             Ok((next.stage,observed))
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
+    /// Inventory closure requires a fresh authenticated old-pair
+    /// observation AND the terminal format-4 EFI decision, not merely
+    /// PairVerified while firmware still selects Revertir.
+    /// No grant, tombstone, EFI or root write occurs here.
+    pub(in crate::encrypted_storage::pooled::relocation) fn verify_inventory_reversal<
+        P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],exclusion:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RetainedRoot,RootPin,[u8;32]),Error>{
+        let result=(||{
+            let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+            let terminal=binding.terminal.ok_or(Error::Authentication)?;
+            if exclusion==[0;32]{return Err(Error::Authentication);}
+            let before=coordinator.current()?;
+            let progress=Progress::decode(self.config,&before)?;
+            if progress.intent!=intent || progress.stage!=Stage::PairVerified ||
+                binding.state!=TxnState::Revertido || binding.phase!=Phase::Restored{
+                return Err(Error::Authentication);
+            }
+            let live=progress.successor.ok_or(Error::Authentication)?;
+            let old_receipt=receipt.current()?;
+            if self.recover_a2(reloc,pool,authority,key,receipt,expected,binding,authorized,read_installed)?
+                !=(Recovery::OldPairVerified{root:live}){
+                return Err(Error::Authentication);
+            }
+            let retained=self.selected()?.1;
+            if coordinator.current()?!=before || receipt.current()?!=old_receipt ||
+                authority.current()?!=live{return Err(Error::Authentication);}
+            use sha2::{Digest,Sha256};
+            let mut h=Sha256::new();
+            h.update(b"soso OTA inventory verified reverted pair v1\0");
+            h.update(terminal);h.update(exclusion);
+            for id in [self.journal.binding(),reloc.journal.binding(),receipt.binding(),coordinator.binding()]{
+                h.update(id);
+            }
+            h.update(before.revision.to_le_bytes());h.update(digest(&before.payload));
+            h.update(old_receipt.revision.to_le_bytes());h.update(digest(&old_receipt.payload));
+            h.update(digest(&retained.checkpoint(self.config,self.transaction)?.payload));
+            Ok((retained,live,h.finalize().into()))
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     // Fresh terminal evidence is required before retirement; this is a
     // read-only check, not an implicit advancement of the coordinator.
     // The independent grant must have been provisioned under an
