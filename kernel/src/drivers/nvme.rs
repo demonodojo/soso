@@ -1255,6 +1255,67 @@ impl block_dev::BlockDevice for OfflineCustodyDisk<'_>{
     fn flush(&mut self)->Result<(),block_dev::BlockError>{Err(block_dev::BlockError::Io)}
 }
 
+// Keep the writable custody capability private and separate from the
+// recovery adapter. Only the explicit genesis path below may construct
+// this wrapper; it cannot address the payload or unassigned guard pages.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct ProvisioningCustodyDisk<'a>(OfflineCustodyDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for ProvisioningCustodyDisk<'_>{
+    fn block_count(&self)->u64{self.0.media.blocks}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        self.0.lease.write(self.0.lba(n)?,bytes).map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        self.0.lease.flush().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+/// Explicit offline genesis/resume of the independent custody medium.
+/// The privileged caller supplies an independently authorized placement,
+/// exact genesis plan, keyring, signatures and zeroizing bootstrap secrets.
+/// Both NVMe namespaces must be quiesced and physically authenticated
+/// before entry, as must the TPM. This does not create/reset NV indices,
+/// initialize the payload catalog, or install a boot/VFS caller.
+/// Hold the payload fence even though genesis writes only custody: its
+/// selected mount credentials are authenticated against the real TPM.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_primary_custody_media(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    genesis:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::GenesisPlan)
+    ->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::provision::media::provision_media};
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    // Same physical admission and Identify revalidation as recovery.
+    // Never hold a controller mutex over TPM commands or other I/O.
+    let (_payload,_)=acquire_offline_primary(slot,profile)?;
+    let (custody,per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=super::tpm::StorageTransport::acquire()?;
+    let mut disk=ProvisioningCustodyDisk(OfflineCustodyDisk{lease:&custody,media,per_page});
+    let result=provision_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,genesis);
+    // A failed extend can have reached the TPM. Never reopen the
+    // writable custody namespace in the same boot after an error.
+    // Recovery requires fresh leases after reset and the SAME external
+    // genesis plan, not an ordinary mount or a recreated NV selector.
+    if result.is_err(){
+        if let Some(ctrl)=slot_ctrl(custody_slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
 /// The only kernel-facing offline mount entry. Requires two distinct
 /// NVMe namespace leases, independently pinned placement, hybrid policy
 /// and exact custody envelopes. No default boot caller, no discovery of
