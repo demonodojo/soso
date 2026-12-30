@@ -54,6 +54,14 @@ impl<A:RootAuthority> RootAuthority for PooledAuthority<'_,A>{
     }
 }
 impl<A:GenesisAuthority> GenesisAuthority for PooledAuthority<'_,A>{
+    fn recover_genesis(&mut self,request:GenesisRequest)->Result<Option<RootPin>,Error>{
+        if request!=self.request{return Err(Error::Authentication);}
+        let selected=self.root.recover_genesis(request)?;
+        if selected.is_some_and(|pin|!self.matches_pin(pin) || pin.generation!=1){
+            return Err(Error::Authentication);
+        }
+        Ok(selected)
+    }
     fn authorize_empty(&mut self,request:GenesisRequest)->Result<(),Error>{
         if request!=self.request{return Err(Error::Authentication);}
         self.root.authorize_empty(request)
@@ -86,6 +94,28 @@ pub fn provision<P:EncryptedPool,A:GenesisAuthority>(
     let mut root=PooledAuthority{root:authority,request,allocation};
     let pin=provision_empty_catalog(&mut device,&mut root,key,request,geometry.slots(),permissions)?;
     Ok((allocation,pin))
+}
+
+/// Recover a prepared genesis on an exact, independently authorized
+/// allocation incarnation. The caller must persist the allocation and
+/// plan commitments outside the target, under the exclusive pool lease.
+/// No automatic allocation, reclamation, mount or relocation selection.
+pub fn resume_catalog<P:EncryptedPool,A:GenesisAuthority>(
+    pool:&mut P,authority:&mut A,key:&DataKey,request:GenesisRequest,
+    allocation:EncryptedAllocation,plan:&mut CatalogGenesisPlan,authorized:[u8;32],
+    permissions:layout::InodePermissions)->Result<RootPin,Error>{
+    let binding=pool.selector().map_err(|_|Error::Authentication)?.binding();
+    if allocation.pool!=binding || allocation.owner!=owner(binding,request) ||
+        allocation.blocks!=request.physical_blocks || allocation.guarantee<allocation.floor ||
+        allocation.guarantee>allocation.blocks ||
+        pool.encrypted_allocation(allocation.owner).map_err(|_|Error::Authentication)?!=allocation ||
+        pool.encrypted_role(allocation).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+        return Err(Error::Authentication);
+    }
+    let geometry=validate_floor(request,allocation.floor)?;
+    let mut device=pool.borrow_encrypted(allocation).map_err(|_|Error::Authentication)?;
+    let mut root=PooledAuthority{root:authority,request,allocation};
+    plan.resume(&mut device,&mut root,key,request,geometry.slots(),permissions,authorized)
 }
 
 /// Obtain the exact independently authenticated volume incarnation and
