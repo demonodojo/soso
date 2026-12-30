@@ -86,6 +86,15 @@ fn main(args: &[String]) -> u8 {
                 return 1;
             }
         },
+        OtaPolicy::PrimaryOffline => {
+            if cmd=="estado" {
+                println!("OTA Primary: mantenimiento offline; actualización y arranque OTA aún no habilitados");
+                return 0;
+            }
+            if matches!(cmd,"help"|"--help"|"-h") { print_usage();return 0; }
+            println!("soso-update: Primary requiere un coordinador autenticado; no se usa el actualizador convencional");
+            return 1;
+        },
         OtaPolicy::Disabled | OtaPolicy::Unreadable => {
             if cmd=="estado" {
                 println!("OTA: deshabilitada (raíz protegida o política no disponible)");
@@ -140,7 +149,7 @@ fn main(args: &[String]) -> u8 {
 /// la misma lectura y escribiendo los dos en la misma ranura, con lo que la
 /// vuelta atrás que acabábamos de prometer podía perderse—.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum OtaPolicy { Legacy, Native, Disabled, Unreadable }
+enum OtaPolicy { Legacy, Native, PrimaryOffline, Disabled, Unreadable }
 fn ota_policy() -> OtaPolicy {
     use soso_abi::{UPD_WHICH_POLICY,UPD_POLICY_SIZE};
     let mut bytes=[0;UPD_POLICY_SIZE];
@@ -148,7 +157,7 @@ fn ota_policy() -> OtaPolicy {
     parse_ota_policy(n,&bytes)
 }
 fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
-    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY,UPD_POLICY_NATIVE};
+    use soso_abi::{UPD_POLICY_SIZE,UPD_POLICY_DISABLED,UPD_POLICY_LEGACY,UPD_POLICY_NATIVE,UPD_POLICY_PRIMARY_OFFLINE};
     if n==-(soso_abi::EINVAL as i64) || n==-(soso_abi::ENOTSUP as i64) {
         return OtaPolicy::Legacy; // additive selector on an older kernel
     }
@@ -157,6 +166,7 @@ fn parse_ota_policy(n:i64,bytes:&[u8;soso_abi::UPD_POLICY_SIZE])->OtaPolicy {
     if exact(UPD_POLICY_DISABLED) {OtaPolicy::Disabled}
     else if exact(UPD_POLICY_LEGACY) {OtaPolicy::Legacy}
     else if exact(UPD_POLICY_NATIVE) {OtaPolicy::Native}
+    else if exact(UPD_POLICY_PRIMARY_OFFLINE) {OtaPolicy::PrimaryOffline}
     else {OtaPolicy::Unreadable}
 }
 
@@ -178,6 +188,12 @@ mod a1_policy_tests {
         bytes.fill(0);
         bytes[..soso_abi::UPD_POLICY_NATIVE.len()].copy_from_slice(soso_abi::UPD_POLICY_NATIVE);
         assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Native);
+        bytes.fill(0);
+        let primary=soso_abi::UPD_POLICY_PRIMARY_OFFLINE;
+        bytes[..primary.len()].copy_from_slice(primary);
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::PrimaryOffline);
+        bytes[UPD_POLICY_SIZE-1]=1;
+        assert_eq!(parse_ota_policy(UPD_POLICY_SIZE as i64,&bytes),OtaPolicy::Unreadable);
         assert_eq!(parse_ota_policy(-soso_abi::EIO,&bytes),OtaPolicy::Unreadable);
         assert_eq!(parse_ota_policy(-soso_abi::EINVAL,&bytes),OtaPolicy::Legacy);
     }

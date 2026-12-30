@@ -44,6 +44,9 @@ legacy-qemu-boot = ["legacy-qemu-entropy", "drv-virtio-blk"]
 storage-pool-nvme-test = ["drv-nvme", "dep:soso-storage-pool", "dep:soso-secrets"]
 # Explicit privileged offline Primary mount; no installed boot dispatcher.
 storage-pool-nvme-offline = ["drv-nvme", "dep:soso-storage-pool", "tpm-storage-pool"]
+# Dedicated offline OTA bring-up. Conventional writers stay closed even
+# if v12-ota is also selected. No installed Primary boot or write permit.
+storage-pool-ota-offline = ["storage-pool-nvme-offline", "drv-live-disk"]
 # Only for the disposable secondary-image QEMU migration test.
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.

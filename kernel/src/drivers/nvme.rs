@@ -770,6 +770,7 @@ pub(crate) fn is_ota_guest_fixture() -> bool {
 /// Test builds only accept their emulated disk.
 #[cfg(feature = "v12-ota")]
 pub(crate) fn ota_writer_admitted() -> bool {
+    if cfg!(feature="storage-pool-ota-offline"){return false;}
     #[cfg(feature = "v12-test-ota-guest-write")]
     { is_ota_guest_fixture() }
     #[cfg(not(feature = "v12-test-ota-guest-write"))]
@@ -784,6 +785,7 @@ pub(super) struct OtaNamespaceLease { slot: usize }
 
 #[cfg(feature = "v12-ota")]
 pub(super) fn acquire_ota_namespace(slot: usize) -> Result<OtaNamespaceLease, &'static str> {
+    if cfg!(feature="storage-pool-ota-offline"){return Err("conventional OTA unavailable on offline Primary maintenance image");}
     let mut ctrl = slot_ctrl(slot).ok_or("nvme no init")?.lock();
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
     #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]

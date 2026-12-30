@@ -223,12 +223,13 @@ fn nombre(which: u64) -> &'static str {
 
 /// A1 keeps every public OTA writer closed even if mount/admission fails.
 pub(crate) fn ota_disabled() -> bool {
-    crate::drivers::live_disk::protected_root() || native_layout_detected()
+    cfg!(feature="storage-pool-ota-offline") || crate::drivers::live_disk::protected_root() || native_layout_detected()
         || crate::task::v12_io::root_test()
 }
 
 /// An accredited v12 root whose ESP already has everything A2 needs.
 fn native_ota_ready() -> bool {
+    if cfg!(feature="storage-pool-ota-offline"){return false;}
     #[cfg(feature="v12-ota")]
     {
         native_layout_detected() && crate::task::v12_io::installed_root()
@@ -246,6 +247,7 @@ fn native_ota_ready() -> bool {
 /// The two staging slots of the next kernel, for the owner of the update
 /// exclusion on an installed v12 root. Nothing boots from them until armed.
 pub(crate) fn native_stage_write_allowed(which:u64)->bool {
+    if cfg!(feature="storage-pool-ota-offline"){return false;}
     if !matches!(which,abi::UPD_WHICH_KERNEL_STAGE|abi::UPD_WHICH_KERNEL_STAGE_META) {
         return false;
     }
@@ -359,7 +361,8 @@ pub fn read(which: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
     if which==abi::UPD_WHICH_POLICY {
         if offset!=0 || out.len()!=abi::UPD_POLICY_SIZE {return Err(-abi::EINVAL);}
         out.fill(0);
-        let policy=if native_ota_ready() {abi::UPD_POLICY_NATIVE}
+        let policy=if cfg!(feature="storage-pool-ota-offline") {abi::UPD_POLICY_PRIMARY_OFFLINE}
+            else if native_ota_ready() {abi::UPD_POLICY_NATIVE}
             else if ota_disabled() {abi::UPD_POLICY_DISABLED} else {abi::UPD_POLICY_LEGACY};
         out[..policy.len()].copy_from_slice(policy);
         return Ok(out.len());
