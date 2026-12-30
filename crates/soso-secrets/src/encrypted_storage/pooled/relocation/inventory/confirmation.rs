@@ -164,3 +164,27 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn confirmed_kernel_measurement_hashes_exact_payload_and_rejects_substitution(){
+        let mut bytes=alloc::vec![0x4b;BLOCK_SIZE+37];
+        let expected=Contenido::de(&bytes);
+        let check=|bytes:&[u8]|measure(&expected,|offset,out|{
+            let at=usize::try_from(offset).map_err(|_|Error::Authentication)?;
+            let end=at.checked_add(out.len()).ok_or(Error::Authentication)?;
+            out.copy_from_slice(bytes.get(at..end).ok_or(Error::Authentication)?);
+            Ok(())
+        });
+        assert!(check(&bytes).is_ok());
+        bytes[BLOCK_SIZE]^=1;
+        assert!(check(&bytes).is_err());
+        assert!(measure(&expected,|_,_|Err(Error::Authentication)).is_err());
+        assert!(measure(&Contenido::de(b""),|_,_|panic!("empty kernel read")).is_err());
+        let mut large=expected.clone();
+        large.size=soso_update_core::UPD_KERNEL_SLOT_SIZE as u64+1;
+        assert!(measure(&large,|_,_|panic!("oversized kernel read")).is_err());
+    }
+}

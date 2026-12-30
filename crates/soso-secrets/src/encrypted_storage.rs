@@ -1987,6 +1987,51 @@ mod tests {
         assert_eq!(graph.next_inode(),Some(4));
     }
 
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn catalog_ota_inventory_reads_full_content_and_rejects_external_alias(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(510);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:510};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        let slots=256;
+        let directory=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,slots,directory).unwrap();
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let bin=s.create_catalog_directory(&mut authority,&key,1,"bin",directory,1,slots,0).unwrap().0;
+        s.create_catalog_directory(&mut authority,&key,1,"lib",directory,1,slots,0).unwrap();
+        let etc=s.create_catalog_directory(&mut authority,&key,1,"etc",directory,1,slots,0).unwrap().0;
+        let contents=alloc::vec![0x5a;BLOCK_SIZE+37];
+        let ino=s.create_catalog_file(&mut authority,&key,bin,"app",file,2,&contents,slots,0).unwrap().0;
+        s.create_catalog_file(&mut authority,&key,etc,"soso-release",file,3,
+            b"version=1.0.0\n",slots,0).unwrap();
+        s.create_catalog_file(&mut authority,&key,etc,"wifi.conf",file,4,b"private",slots,0).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let selected=authority.current().unwrap();
+        {
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,1,slots).unwrap();
+            let inventory=view.ota_inventory().unwrap();
+            assert_eq!(inventory.len(),2);
+            assert_eq!(inventory["bin/app"].content,
+                soso_update_core::txn::journal::Contenido::de(&contents));
+            assert_eq!(inventory["bin/app"].metadata.mode,0o644);
+            assert_eq!(inventory["bin/app"].metadata.mtime,2);
+            assert_eq!(view.ota_record("/etc/soso-release",4096).unwrap().unwrap(),b"version=1.0.0\n");
+            assert!(view.ota_record("/etc/soso-release",1).is_err());
+            assert!(view.ota_record("/etc/missing",4096).unwrap().is_none());
+        }
+        assert_eq!(authority.current().unwrap(),selected);
+        // Even an alias outside the managed roots invalidates the
+        // assumption that applying this managed path is independent.
+        s.link_catalog_file(&mut authority,&key,ino,1,"alias",5,slots,0).unwrap();
+        let mut view=ReadView::open(&mut s,&mut authority,&key,id,1,slots).unwrap();
+        assert!(view.ota_inventory().is_err());
+    }
+
     #[test]
     fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
         use super::read_view::{ReadView,ViewError};
