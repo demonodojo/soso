@@ -166,6 +166,18 @@ impl Profile{
                 ResultState::Status{root:current,history}
             },
         };
+        if let ResultState::Status{history,..}=&output{
+            if let Some(last)=history.entries().last(){
+                let floor=last.terminal.map_or(last.transaction.anchor.root,|t|t.root);
+                let actual=location.ota_anchor(&mut pool,&mut root,key,
+                    last.transaction.anchor.transaction,current)?;
+                if actual.location!=last.transaction.anchor.location ||
+                    current.generation<floor.generation ||
+                    (current.generation==floor.generation && current!=floor){
+                    return Err(Error::Authentication);
+                }
+            }
+        }
         verify_baseline!();
         if root.current()?!=current{return Err(Error::Authentication);}
         pool.audit().map_err(|_|Error::Authentication)?;

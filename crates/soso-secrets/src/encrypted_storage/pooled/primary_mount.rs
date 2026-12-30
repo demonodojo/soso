@@ -743,6 +743,101 @@ mod tests{
         fn binding(&self)->[u8;32]{self.binding}
     }
     #[test]
+    fn primary_ota_placement_is_independent_and_genesis_and_begin_resume(){
+        use ota::{Placement,Phase,ResultState};
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+
+        let mut definition=p.authorities[0].definition.clone();
+        definition.domain=Domain::OtaInventory;
+        definition.index+=7;
+        definition.name[2..].fill(42);
+        let placement=Placement{authority:AuthorityPlacement{definition,slot_start:14,initial:[83;32]}};
+        let placement_pin=placement.commitment(&p).unwrap();
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,
+            binding:placement.authority.definition.binding().unwrap(),
+            value:placement.authority.initial,fail:0,writes:0};
+        let mut wrong=placement.clone();wrong.authority.slot_start=12;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.slot_start=16;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.definition.index=p.authorities[1].definition.index;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.definition.tpm_identity=[99;32];
+        assert!(wrong.commitment(&p).is_err());
+        let before=disk.clone();
+        assert!(p.ota_inventory_phase(&mut disk,p.device,profile_pin,&mut clients,&key,
+            &placement,[0;32],&mut nv,Phase::Inspect).is_err());
+        assert_eq!(disk.data(),before.data());
+        macro_rules! phase{
+            ($step:expr)=>{p.ota_inventory_phase(&mut disk,p.device,profile_pin,&mut clients,&key,
+                &placement,placement_pin,&mut nv,$step)}
+        }
+        let ResultState::Genesis(authorized)=phase!(Phase::PreviewGenesis).unwrap()
+            else{panic!("genesis expected");};
+        assert_eq!(disk.data(),before.data());
+        assert!(phase!(Phase::Inspect).is_err());
+        nv.fail=2;
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        nv.fail=0;
+        let selected=disk.clone();
+        let ResultState::Status{root,history}=phase!(Phase::Initialize{authorized}).unwrap()
+            else{panic!("status expected");};
+        assert_eq!(root,initial_root);assert!(history.entries().is_empty());
+        assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
+        let transaction=[90;32];let release=[91;32];
+        let authorities=core::array::from_fn(|i|[100+i as u8;32]);
+        let ResultState::Candidate{transaction,plan,commitment}=phase!(Phase::PreviewBegin{
+            transaction,release,authorities}).unwrap() else{panic!("candidate expected");};
+        assert_eq!(disk.data(),selected.data());
+        nv.fail=2;
+        let begin=Phase::Begin{transaction,plan,authorized:commitment};
+        assert!(phase!(begin).is_err());
+        nv.fail=0;
+        let selected=disk.clone();
+        let ResultState::Status{root,history}=phase!(begin).unwrap()
+            else{panic!("status expected");};
+        assert_eq!(root,initial_root);assert_eq!(history.pending().unwrap().transaction,transaction);
+        assert_eq!(nv.writes,2);assert_eq!(disk.data(),selected.data());
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        assert!(phase!(Phase::PreviewBegin{transaction:[120;32],release:[121;32],
+            authorities:core::array::from_fn(|i|[122+i as u8;32])}).is_err());
+        assert_eq!(phase!(Phase::Inspect).unwrap(),ResultState::Status{root,history});
+        assert_eq!(disk.data(),selected.data());
+    }
+
+    #[test]
     fn primary_ota_inventory_reopens_exact_successor_after_nv_response_loss(){
         use relocation::inventory::{Inventory,Transaction,Transition,Terminal,Outcome};
         use block_dev::MemBlockDevice;
