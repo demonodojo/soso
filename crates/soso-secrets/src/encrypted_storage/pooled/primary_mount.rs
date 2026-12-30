@@ -46,6 +46,43 @@ pub enum DirectCatalogResult{
     Selected(RootPin),
 }
 
+/// Exact, externally retained transition plan for the initially
+/// selected direct catalog. Migrate before capturing retention so the
+/// Primary allocator can create a native typed historical allocation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DirectMigration{
+    pub prior:soso_storage_pool::commit::authenticated::dynamic::LocationPin,
+    pub next:soso_storage_pool::commit::authenticated::dynamic::primary::PrimaryPin,
+    pub anchor:relocation::OtaAnchor,
+}
+impl DirectMigration{
+    pub fn commitment(self,profile:&Profile)->Result<[u8;32],Error>{
+        let p=self.prior;let n=self.next;
+        let r=profile.config.request;let root=self.anchor.root;
+        if root.device!=r.device || root.binding!=r.binding || root.key_epoch!=r.key_epoch ||
+            root.digest==[0;32]{return Err(Error::Authentication);}
+        if !profile.config.is_direct() || self.anchor.transaction!=profile.transaction ||
+            self.anchor.root.generation!=1 || p.device!=profile.device ||
+            p.map.binding!=profile.config.pool || p.start!=profile.geometry.data_start() ||
+            p.blocks!=profile.geometry.data_blocks() || n.device!=p.device || n.pool!=p.map.binding ||
+            n.start!=p.start || n.blocks!=p.blocks || n.metadata_volume!=p.bank_volume ||
+            p.map.generation.checked_add(1)!=Some(n.generation) ||
+            n.migration!=crate::digest(&p.encode().map_err(|_|Error::Authentication)?){
+            return Err(Error::Authentication);
+        }
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();h.update(b"soso installed direct catalog primary migration v1\0");
+        h.update(profile.commitment()?);h.update(self.anchor.commitment()?);
+        h.update(p.encode().map_err(|_|Error::Authentication)?);
+        h.update(n.encode().map_err(|_|Error::Authentication)?);Ok(h.finalize().into())
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectMigrationStep{
+    Preview{root:RootPin},
+    Resume{plan:DirectMigration,authorized:[u8;32]},
+}
+
 impl Profile{
     /// Canonical commitment for independent provisioning. The expected
     /// value must be selected by the trusted boot/maintenance policy,
@@ -225,6 +262,91 @@ impl Profile{
             DirectCatalogStep::Resume{allocation,authorized}=>DirectCatalogResult::Selected(
                 location.resume_direct(&mut pool,&mut root,key,initial,allocation,plan,authorized,permissions)?),
         };
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Explicit migration of an already selected initial direct catalog.
+    /// No retention/role/retirement/reclaim state may yet exist. Use the
+    /// authenticated map format discriminant, never a failed open as
+    /// permission to fall back. Preview is read-only. On a committed
+    /// successor, Resume audits it and the exact catalog without writes.
+    pub fn direct_primary_migration<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,step:DirectMigrationStep)->Result<DirectMigration,Error>{
+        use crate::nv_dynamic::SelectedMap;
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        if let DirectMigrationStep::Resume{plan,authorized}=step{
+            if plan.commitment(self)?!=authorized{return Err(Error::Authentication);}
+        }
+        let [map_nv,root_nv,location_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut rr,mut lr,_,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut rr)?;
+        let mut ls=BlockSlots::new(&mut lr)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let mut map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let result=match map.selected_map().map_err(|_|Error::Authentication)?{
+            SelectedMap::Dynamic(prior)=>{
+                let mut pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+                    self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+                    .map_err(|_|Error::Authentication)?;
+                if pool.pin().map_err(|_|Error::Authentication)?!=prior{return Err(Error::Authentication);}
+                let expected=match step{DirectMigrationStep::Preview{root}=>root,
+                    DirectMigrationStep::Resume{plan,..}=>plan.anchor.root};
+                let anchor=location.ota_anchor(&mut pool,&mut root,key,self.transaction,expected)?;
+                let next=pool.preview_primary_migration().map_err(|_|Error::Authentication)?;
+                let candidate=DirectMigration{prior,next,anchor};
+                candidate.commitment(self)?;
+                if let DirectMigrationStep::Resume{plan,..}=step{
+                    if plan!=candidate{return Err(Error::Authentication);}
+                    if pool.migrate_primary(crate::digest(&next.encode().map_err(|_|Error::Authentication)?))
+                        .map_err(|_|Error::Authentication)?!=next{
+                        return Err(Error::Authentication);
+                    }
+                }
+                candidate
+            },
+            SelectedMap::Primary(current)=>{
+                let DirectMigrationStep::Resume{plan,..}=step else{return Err(Error::Authentication);};
+                if current!=plan.next{return Err(Error::Authentication);}
+                let mut pool=Primary::open_leased(region,map,self.device,self.config.pool,
+                    self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+                    .map_err(|_|Error::Authentication)?;
+                pool.audit().map_err(|_|Error::Authentication)?;
+                if pool.pin().map_err(|_|Error::Authentication)?!=plan.next ||
+                    location.ota_anchor(&mut pool,&mut root,key,self.transaction,plan.anchor.root)?!=plan.anchor{
+                    return Err(Error::Authentication);
+                }
+                plan
+            },
+        };
+        if root.current()?!=result.anchor.root{return Err(Error::Authentication);}
         for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
             if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
                 return Err(Error::Authentication);
