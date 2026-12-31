@@ -335,6 +335,97 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.publish_inner(reloc,pool,root,key,Transition::RecordRestored(j),plan,authorized)
     }
 
+    /// Publish the final EFI Revertido decision from selected detached
+    /// evidence, only after authenticating the restored root, measured
+    /// old kernel and independent coordinator. No terminal inventory
+    /// close, boot permit or reclamation is performed here.
+    /// Caller holds certified exclusive ESP, pair, root and NV leases.
+    pub fn publish_archived_reverted<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,evidence:&ReversalEvidence<'_>,
+        restore_approval:[u8;32],start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        use soso_update_core::txn::{bootrec::BootLayout,native_publish::{BoundPublication,BoundSession}};
+        let result=(||{
+            if start_bytes%4096!=0 || !BootLayout::Native.independent_slots(start_bytes,failure_unit){
+                return Err(Error::Authentication);
+            }
+            let before=io.read_image().map_err(|_|Error::Authentication)?;
+            if before!=evidence.boot{return Err(Error::Authentication);}
+            let history=self.current(pool)?;
+            let e=*history.entries.last().ok_or(Error::Authentication)?;
+            let a=e.archive.ok_or(Error::Authentication)?;
+            let p=e.prepared.ok_or(Error::Authentication)?;
+            let completed=e.restored_journal.ok_or(Error::Authentication)?;
+            let binding=self.recover_archived_binding(pool,key,evidence,&mut read_retained)?;
+            let current=binding.selected_decision().clone();
+            if current.decision().decision==Decision::Revertido{
+                // Read-only retry after response loss, including after
+                // the inventory close, with fresh terminal evidence.
+                self.verified_reversal(reloc,pool,root,key,retention,receipt,coordinator,
+                    a.predecessor,&binding,restore_approval,p.exclusion,&mut read_installed)?;
+                if io.read_image().map_err(|_|Error::Authentication)?!=before ||
+                    self.current(pool)?!=history{return Err(Error::Authentication);}
+                return Ok(current);
+            }
+            if e.terminal.is_some() || current.decision().decision!=Decision::Revertir{
+                return Err(Error::Authentication);
+            }
+            use super::super::super::retention::a2::{coordinator::Stage,Recovery};
+            if self.recover_archived_reversal(reloc,pool,root,key,retention,receipt,coordinator,
+                &binding,restore_approval,&mut read_installed)?
+                !=(Stage::PairVerified,Recovery::OldPairVerified{root:completed.root}){
+                return Err(Error::Authentication);
+            }
+            let plain=load(&self.context,pool,key,&e,a)?;
+            let b=Bundle::decode(&plain)?;
+            let j=b.completed()?;
+            if digest(&j.format())!=completed.digest{return Err(Error::Authentication);}
+            let raw=zeroize::Zeroizing::new(j.format());
+            let mut copies=[None,None];copies[(j.seq%2) as usize]=Some(raw.as_slice());
+            let old=j.kernel_anterior.as_ref().ok_or(Error::Authentication)?;
+            let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+            let certified={
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let release=view.ota_record("/etc/soso-release",MAX_RECORD)
+                    .map_err(|_|Error::Authentication)?.ok_or(Error::Authentication)?;
+                let images=view.ota_inventory().map_err(|_|Error::Authentication)?;
+                let read=|path:&str,max:u64|match images.get(path){
+                    None=>Ok(None),
+                    Some(image) if image.content.size<=max=>Ok(Some(image.clone())),
+                    _=>Err(()),
+                };
+                let plan=BoundPublication::prepare_revert_complete(&before,copies,&current,
+                    b.parts[1],b.parts[2],b.parts[3],&release,old,read,start_bytes,failure_unit)
+                    .map_err(|_|Error::Authentication)?;
+                plan.certify_pair(&release,old,read).map_err(|_|Error::Authentication)?
+            };
+            let next=certified.prospective_record().clone();
+            if root.current()?!=completed.root || self.current(pool)?!=history{return Err(Error::Authentication);}
+            BoundSession::default().publish(&certified,io).map_err(|_|Error::Authentication)?;
+            let after=io.read_image().map_err(|_|Error::Authentication)?;
+            if BoundBootRecord::pick(&after).map_err(|_|Error::Authentication)?!=next{
+                return Err(Error::Authentication);
+            }
+            let fresh=ReversalEvidence{boot:&after,pair:evidence.pair,esp:evidence.esp,
+                esp_guid:evidence.esp_guid,exclusion_policy:evidence.exclusion_policy};
+            let binding=self.recover_archived_binding(pool,key,&fresh,&mut read_retained)?;
+            self.verified_reversal(reloc,pool,root,key,retention,receipt,coordinator,
+                a.predecessor,&binding,restore_approval,p.exclusion,&mut read_installed)?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(next)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
+    }
+
     /// Reconstruct Binding without the original root. Fresh EFI/pair
     /// and retained kernel are required. Only the selected inventory
     /// journal (initial or completed) is reconstructed; the caller
