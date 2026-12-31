@@ -808,6 +808,8 @@ mod tests{
             else{panic!("genesis expected");};
         assert_eq!(disk.data(),before.data());
         assert!(phase!(Phase::Inspect).is_err());
+        assert!(phase!(Phase::InspectRecovery).is_err());
+        assert_eq!(disk.data(),before.data());
         nv.fail=2;
         assert!(phase!(Phase::Initialize{authorized}).is_err());
         nv.fail=0;
@@ -815,6 +817,10 @@ mod tests{
         let ResultState::Status{root,history}=phase!(Phase::Initialize{authorized}).unwrap()
             else{panic!("status expected");};
         assert_eq!(root,initial_root);assert!(history.entries().is_empty());
+        assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
+        use relocation::inventory::recovery::{Action,Status};
+        assert_eq!(phase!(Phase::InspectRecovery).unwrap(),ResultState::Recovery(Status{
+            root:initial_root,revision:1,transaction:None,action:Action::VerifyBaseline}));
         assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
         let transaction=[90;32];let release=[91;32];
         let authorities=core::array::from_fn(|i|[100+i as u8;32]);
@@ -834,6 +840,10 @@ mod tests{
         assert!(phase!(Phase::PreviewBegin{transaction:[120;32],release:[121;32],
             authorities:core::array::from_fn(|i|[122+i as u8;32])}).is_err());
         assert_eq!(phase!(Phase::Inspect).unwrap(),ResultState::Status{root,history});
+        assert_eq!(phase!(Phase::InspectRecovery).unwrap(),ResultState::Recovery(Status{
+            root:initial_root,revision:2,transaction:Some(transaction.anchor.transaction),
+            action:Action::ResumePreparation}));
+        assert_eq!(nv.writes,2);
         assert_eq!(disk.data(),selected.data());
     }
 
