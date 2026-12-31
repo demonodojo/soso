@@ -308,10 +308,12 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 coordinator.binding()!=e.transaction.authorities[2]{return Err(Error::Authentication);}
             let plain=load(&self.context,pool,key,e,a)?;
             let b=Bundle::decode(&plain)?;
-            b.check_binding(e.prepared.ok_or(Error::Authentication)?,binding,false)?;
+            let completed=binding.reversal_journal().estado==TxnState::Revertido;
+            if completed && e.restored_journal.is_none(){return Err(Error::Authentication);}
+            b.check_binding(e.prepared.ok_or(Error::Authentication)?,binding,completed)?;
             self.verify_retention(reloc,pool,root,key,retention,e,e.retained.ok_or(Error::Authentication)?)?;
             let live=retention.verify_inventory_restored_journal(reloc,pool,root,key,receipt,coordinator,
-                a.predecessor,binding,restore_approval,read_installed)?;
+                a.predecessor,binding,restore_approval,completed,read_installed)?;
             let candidate=RestoredJournal{root:live,digest:digest(&b.completed()?.format())};
             if e.restored_journal.is_some_and(|old|old!=candidate) ||
                 self.current(pool)?!=history || root.current()?!=live{return Err(Error::Authentication);}

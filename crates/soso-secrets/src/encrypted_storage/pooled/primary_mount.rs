@@ -1243,7 +1243,19 @@ mod tests{
                 assert!(inventory.publish_restored_journal(&mut location,&mut pool,&mut root,&key,
                     &mut retention,*receipt,*coordinator,&binding,approval,read_old,plan,authorized).is_err());
             });
-            nv.fail=0;
+            nv.fail=0;let writes=nv.writes;
+            // Retry the exact publication using a newly reconstructed
+            // terminal binding, not a pre-cut in-memory journal.
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let h=inventory.publish_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old,plan,authorized).unwrap();
+                assert_eq!(h.pending().unwrap().restored_journal,Some(completed));
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
             // The selected digest is sufficient to reconstruct Revertido;
             // no caller-supplied journal or rootfs staging is used.
             with_txn!(inventory,pool,root,location,retention,journals,{
