@@ -5,10 +5,10 @@ use super::*;
 use super::super::super::retention::a2::Binding;
 use soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE;
 
-const MAGIC:&[u8;8]=b"SOSOAR01";
-const PARTS:usize=8;
+const MAGIC:&[u8;8]=b"SOSOAR02";
+const PARTS:usize=10;
 const HEADER:usize=104+8*PARTS;
-const LIMIT:usize=HEADER+6*MAX_RECORD+NATIVE_BOOTREC_SIZE+kernel_pair::IMAGE_SIZE+68;
+const LIMIT:usize=HEADER+6*MAX_RECORD+2*NATIVE_BOOTREC_SIZE+2*kernel_pair::IMAGE_SIZE+68;
 
 pub struct ReversalEvidence<'a>{
     pub boot:&'a [u8],
@@ -20,7 +20,9 @@ pub struct ReversalEvidence<'a>{
 struct Bundle<'a>{
     esp:[u8;32],policy:[u8;32],binding:[u8;32],
     // journal, manifest, publisher metadata, txn metadata, point,
-    // selected EFI image, selected pair image, ESP GUID.
+    // reversal EFI/pair candidates, ESP GUID, and (for a requested
+    // reversal) the exact observed predecessor EFI and pair images.
+    // Candidate bytes are not evidence of firmware publication.
     parts:[&'a [u8];PARTS],
 }
 impl<'a> Bundle<'a>{
@@ -29,7 +31,11 @@ impl<'a> Bundle<'a>{
             self.parts[..5].iter().any(|b|b.is_empty() || b.len()>MAX_RECORD) ||
             self.parts[5].len()!=NATIVE_BOOTREC_SIZE || self.parts[6].len()!=kernel_pair::IMAGE_SIZE ||
             self.parts[7].is_empty() || self.parts[7].len()>MAX_RECORD ||
-            core::str::from_utf8(self.parts[7]).is_err(){return Err(Error::Authentication);}
+            core::str::from_utf8(self.parts[7]).is_err() ||
+            !((self.parts[8].is_empty() && self.parts[9].is_empty()) ||
+                (self.parts[8].len()==NATIVE_BOOTREC_SIZE && self.parts[9].len()==kernel_pair::IMAGE_SIZE)){
+            return Err(Error::Authentication);
+        }
         Ok(())
     }
     fn encode(&self)->Result<zeroize::Zeroizing<Vec<u8>>,Error>{
@@ -181,9 +187,193 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             return Err(Error::Authentication);
         }
         let bundle=Bundle{esp:evidence.esp,policy:evidence.exclusion_policy,binding:binding.commitment(),
-            parts:[&raw,&manifest,&release,&metadata,&point,evidence.boot,evidence.pair,evidence.esp_guid.as_bytes()]};
+            parts:[&raw,&manifest,&release,&metadata,&point,evidence.boot,evidence.pair,evidence.esp_guid.as_bytes(),&[],&[]]};
         bundle.check_binding(p,&binding,false)?;
         Ok((e,predecessor,bundle.encode()?))
+    }
+
+    /// Construct a prospective Revertir envelope while the actual
+    /// firmware still selects Armado/Probando. The archived Reverting
+    /// pair is likewise a candidate, not an observation of UEFI.
+    /// No Binding derived from these candidate bytes escapes admission.
+    fn observe_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&ReversalEvidence<'_>,running:&Contenido,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(Entry,RootPin,zeroize::Zeroizing<Vec<u8>>),Error>{
+        use soso_update_core::txn::bootrec::{BoundBootPublication,NATIVE_SLOT_SIZE};
+        let history=self.current(pool)?;
+        let e=history.pending().ok_or(Error::Authentication)?;
+        if e.restored_journal.is_some(){return Err(Error::Authentication);}
+        super::super::confirmation::unused(e,journals,initials)?;
+        let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+        if !matches!(selected.decision().decision,Decision::Armado|Decision::Probando){
+            return Err(Error::Authentication);
+        }
+        let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+        pair.validate_for(&selected).map_err(|_|Error::Authentication)?;
+        if pair.phase!=Phase::Booted || running!=&pair.new_kernel{return Err(Error::Authentication);}
+        super::super::confirmation::measure(&pair.new_kernel,&mut read_installed)?;
+        let mut next=selected.decision().clone();
+        next.seq=next.seq.checked_add(1).ok_or(Error::Authentication)?;
+        next.decision=Decision::Revertir;
+        let next=BoundBootRecord::new(next,selected.release_metadata_digest(),selected.transaction_metadata_digest())
+            .map_err(|_|Error::Authentication)?;
+        let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+        let publication=BoundBootPublication::prepare(evidence.boot,offset,&next.format().map_err(|_|Error::Authentication)?)
+            .map_err(|_|Error::Authentication)?;
+        let mut boot=evidence.boot.to_vec();
+        boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(publication.slot());
+        publication.verify(&boot).map_err(|_|Error::Authentication)?;
+        let phase=pair.advance(Phase::Reverting).map_err(|_|Error::Authentication)?;
+        let publication=kernel_pair::Publication::prepare(evidence.pair,phase).map_err(|_|Error::Authentication)?;
+        let mut pair_image=evidence.pair.to_vec();
+        let at=publication.offset();
+        pair_image[at..at+publication.slot().len()].copy_from_slice(publication.slot());
+        publication.verify(&pair_image).map_err(|_|Error::Authentication)?;
+        let prospective=ReversalEvidence{boot:&boot,pair:&pair_image,esp:evidence.esp,
+            esp_guid:evidence.esp_guid,exclusion_policy:evidence.exclusion_policy};
+        let (entry,predecessor,plain)=self.observe_archive(reloc,pool,root,key,retention,&prospective,read_retained)?;
+        let mut b=Bundle::decode(&plain)?;
+        // A selected trial must have completed the forward journal.
+        // For Armado, a cut between the first file CAS and its progress
+        // is admitted by observe_archive's exact inventory projection.
+        let prior=b.initial()?;
+        if selected.decision().decision==Decision::Probando &&
+            prior.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado){
+            return Err(Error::Authentication);
+        }
+        b.parts[8]=evidence.boot;b.parts[9]=evidence.pair;
+        super::super::confirmation::measure(&pair.new_kernel,&mut read_installed)?;
+        super::super::confirmation::unused(e,journals,initials)?;
+        if self.current(pool)?!=history || root.current()?!=predecessor{return Err(Error::Authentication);}
+        Ok((entry,predecessor,b.encode()?))
+    }
+
+    /// Stage an independently verifiable reversal request BEFORE any
+    /// EFI decision changes. Selection remains a separate approved CAS.
+    pub fn stage_reversal_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],
+        initials:[[u8;32];4],evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Archive,Error>{
+        let result=(||{
+            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,journals,
+                initials,evidence,running,read_installed,read_retained)?;
+            if let Some(a)=e.archive{
+                if a.predecessor!=predecessor || load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){
+                    return Err(Error::Authentication);
+                }
+                return Ok(a);
+            }
+            let bytes=crate::block::seal_ota_archive(key,context(&self.context,&e,predecessor)?,&plain)?;
+            let allocation=pool.stage_registry(self.context.archive_owner(e.transaction),&bytes)
+                .map_err(|_|Error::Authentication)?;
+            let a=Archive{allocation,len:u64::try_from(bytes.len()).map_err(|_|Error::InvalidContext)?,
+                digest:digest(&bytes),predecessor};
+            if load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice() ||
+                root.current()?!=predecessor{return Err(Error::Authentication);}
+            Ok(a)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Select the exact encrypted request while EFI is still forward.
+    /// From this CAS onward the forward applicator is fenced, even if
+    /// power fails before the Revertir slot is published.
+    pub fn select_reversal_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],
+        initials:[[u8;32];4],evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        a:Archive,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let result=(||{
+            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,journals,
+                initials,evidence,running,read_installed,read_retained)?;
+            if a.predecessor!=predecessor || e.archive.is_some_and(|old|old!=a) ||
+                load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){
+                return Err(Error::Authentication);
+            }
+            self.publish_inner(reloc,pool,root,key,Transition::ArchiveReversal(a),plan,authorized)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Publish only the already selected request. The archive proves
+    /// the authorized before/after images; actual EFI is read from the
+    /// restricted writer, and an unchanged Booted pair is required.
+    /// UEFI owns the subsequent physical Reverting/Restored phases.
+    /// No kernel-pair mutation or restore is performed here.
+    pub fn publish_archived_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],
+        initials:[[u8;32];4],evidence:&ReversalEvidence<'_>,running:&Contenido,
+        start_bytes:u64,failure_unit:u64,io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        use soso_update_core::txn::bootrec::{BootLayout,BoundBootPublication,NATIVE_SLOT_SIZE};
+        let result=(||{
+            if start_bytes%4096!=0 || !BootLayout::Native.independent_slots(start_bytes,failure_unit){
+                return Err(Error::Authentication);
+            }
+            let history=self.current(pool)?;
+            let e=*history.pending().ok_or(Error::Authentication)?;
+            let a=e.archive.ok_or(Error::Authentication)?;
+            let plain=load(&self.context,pool,key,&e,a)?;
+            let b=Bundle::decode(&plain)?;
+            if b.parts[8].is_empty() || b.parts[9]!=evidence.pair ||
+                b.esp!=evidence.esp || b.policy!=evidence.exclusion_policy ||
+                b.parts[7]!=evidence.esp_guid.as_bytes() || root.current()?!=a.predecessor{
+                return Err(Error::Authentication);
+            }
+            let before=io.read_image().map_err(|_|Error::Authentication)?;
+            if before!=evidence.boot{return Err(Error::Authentication);}
+            // Revalidate the archived prospective request from its
+            // original predecessor, without mistaking it for current EFI.
+            let original=ReversalEvidence{boot:b.parts[8],pair:b.parts[9],esp:evidence.esp,
+                esp_guid:evidence.esp_guid,exclusion_policy:evidence.exclusion_policy};
+            let (_,predecessor,observed)=self.observe_request(reloc,pool,root,key,retention,journals,
+                initials,&original,running,read_installed,read_retained)?;
+            if predecessor!=a.predecessor || observed.as_slice()!=plain.as_slice(){
+                return Err(Error::Authentication);
+            }
+            let next=BoundBootRecord::pick(b.parts[5]).map_err(|_|Error::Authentication)?;
+            let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
+            let old=BoundBootRecord::pick(b.parts[8]).map_err(|_|Error::Authentication)?;
+            let selected=BoundBootRecord::pick(&before).map_err(|_|Error::Authentication)?;
+            if before.as_slice()!=b.parts[5]{
+                if selected!=old || before.len()!=NATIVE_BOOTREC_SIZE{return Err(Error::Authentication);}
+                // A torn ordered slot write may leave old, candidate
+                // or blank bytes in that slot only. Never repair any
+                // other slot or accept a foreign valid decision.
+                for (i,&byte) in before.iter().enumerate(){
+                    if (offset..offset+NATIVE_SLOT_SIZE).contains(&i){
+                        if byte!=b.parts[8][i] && byte!=b.parts[5][i] &&
+                            !matches!(byte,0|b'\n'|0xff){return Err(Error::Authentication);}
+                    }else if byte!=b.parts[8][i]{return Err(Error::Authentication);}
+                }
+                let publication=BoundBootPublication::prepare(&before,offset,
+                    &next.format().map_err(|_|Error::Authentication)?).map_err(|_|Error::Authentication)?;
+                publication.verify(b.parts[5]).map_err(|_|Error::Authentication)?;
+                if io.read_image().map_err(|_|Error::Authentication)?!=before ||
+                    root.current()?!=predecessor || self.current(pool)?!=history{return Err(Error::Authentication);}
+                let slot=publication.slot().try_into().map_err(|_|Error::Authentication)?;
+                io.write_slot(offset/NATIVE_SLOT_SIZE,slot).map_err(|_|Error::Authentication)?;
+                io.flush().map_err(|_|Error::Authentication)?;
+            }else if selected!=next{return Err(Error::Authentication);}
+            let after=io.read_image().map_err(|_|Error::Authentication)?;
+            if after.as_slice()!=b.parts[5] || root.current()?!=predecessor ||
+                self.current(pool)?!=history{return Err(Error::Authentication);}
+            super::super::confirmation::unused(&e,journals,initials)?;
+            Ok(next)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
     }
 
     /// Stage only a verified candidate. Unselected allocations are
@@ -478,7 +668,7 @@ mod tests{
         // Codec test only; zero EFI and pair images are NOT valid
         // evidence and cannot pass check_binding/from_durable.
         let b=Bundle{esp:[1;32],policy:[2;32],binding:[3;32],
-            parts:[&raw,b"manifest",b"publisher",b"metadata",b"point",&boot,&pair,b"esp"]};
+            parts:[&raw,b"manifest",b"publisher",b"metadata",b"point",&boot,&pair,b"esp",&[],&[]]};
         let bytes=b.encode().unwrap();
         let decoded=Bundle::decode(&bytes).unwrap();
         assert_eq!(decoded.initial().unwrap(),journal);
