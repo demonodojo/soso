@@ -126,6 +126,7 @@ impl Binding{
         }
         matched.ok_or(Error::Authentication)
     }
+    pub(in crate::encrypted_storage::pooled::relocation) fn selected_decision(&self)->&BoundBootRecord{&self.bound}
     pub(in crate::encrypted_storage::pooled::relocation) fn reversal_journal(&self)->&A2Journal{
         &self.journal
     }

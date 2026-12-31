@@ -1,6 +1,7 @@
 //! Persistent admission of the prepared root, before application.
 //! No EFI publication or application authority is granted here.
 use super::*;
+pub mod archive;
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
     TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
@@ -190,6 +191,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.pending().ok_or(Error::Authentication)?;
+            if e.archive.is_some(){return Err(Error::Authentication);}
             let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
             let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
             pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
@@ -275,6 +277,9 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let evidence=Evidence{bound:&arm,esp_guid,exclusion:exclusion_policy};
             if exclusion(&evidence)?!=prepared.exclusion{return Err(Error::Authentication);}
             let predecessor=root.current()?;
+            let saved=e.archive.ok_or(Error::Authentication)?;
+            if saved.predecessor!=predecessor{return Err(Error::Authentication);}
+            archive::check_binding(&self.context,pool,key,e,binding,false)?;
             let (_,mut journal)=self.observe_application(reloc,pool,root,key,retention,&evidence,true)?;
             if !matches!(journal.estado,TxnState::Aplicando|TxnState::Probando){
                 return Err(Error::Authentication);

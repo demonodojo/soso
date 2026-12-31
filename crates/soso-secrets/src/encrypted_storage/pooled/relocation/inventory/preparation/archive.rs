@@ -1,0 +1,240 @@
+//! Encrypted recovery evidence selected outside the restored catalog.
+//! No root or EFI write; all caller-supplied device observations must
+//! be authenticated and fresh under the independent exclusive leases.
+use super::*;
+use super::super::super::retention::a2::Binding;
+use soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE;
+
+const MAGIC:&[u8;8]=b"SOSOAR01";
+const PARTS:usize=8;
+const HEADER:usize=104+8*PARTS;
+const LIMIT:usize=HEADER+5*MAX_RECORD+NATIVE_BOOTREC_SIZE+kernel_pair::IMAGE_SIZE+4096+68;
+
+pub struct ReversalEvidence<'a>{
+    pub boot:&'a [u8],
+    pub pair:&'a [u8],
+    pub esp:[u8;32],
+    pub esp_guid:&'a str,
+    pub exclusion_policy:[u8;32],
+}
+struct Bundle<'a>{
+    esp:[u8;32],policy:[u8;32],binding:[u8;32],
+    // journal, manifest, publisher metadata, txn metadata, point,
+    // selected EFI image, selected pair image, ESP GUID.
+    parts:[&'a [u8];PARTS],
+}
+impl<'a> Bundle<'a>{
+    fn check(&self)->Result<(),Error>{
+        if [self.esp,self.policy,self.binding].contains(&[0;32]) ||
+            self.parts[..5].iter().any(|b|b.is_empty() || b.len()>MAX_RECORD) ||
+            self.parts[5].len()!=NATIVE_BOOTREC_SIZE || self.parts[6].len()!=kernel_pair::IMAGE_SIZE ||
+            self.parts[7].is_empty() || self.parts[7].len()>4096 ||
+            core::str::from_utf8(self.parts[7]).is_err(){return Err(Error::Authentication);}
+        Ok(())
+    }
+    fn encode(&self)->Result<zeroize::Zeroizing<Vec<u8>>,Error>{
+        self.check()?;
+        let len=self.parts.iter().try_fold(HEADER,|n,b|n.checked_add(b.len()))
+            .ok_or(Error::InvalidContext)?;
+        let mut bytes=zeroize::Zeroizing::new(Vec::new());
+        bytes.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+        bytes.extend_from_slice(MAGIC);
+        for x in [self.esp,self.policy,self.binding]{bytes.extend_from_slice(&x);}
+        for b in self.parts{bytes.extend_from_slice(&(b.len() as u64).to_le_bytes());}
+        for b in self.parts{bytes.extend_from_slice(b);}
+        Ok(bytes)
+    }
+    fn decode(bytes:&'a [u8])->Result<Self,Error>{
+        if bytes.len()<HEADER || bytes.len()>LIMIT-68 || &bytes[..8]!=MAGIC{return Err(Error::Authentication);}
+        let mut at=HEADER;let mut parts=[&[][..];PARTS];
+        for (i,p) in parts.iter_mut().enumerate(){
+            let n=usize::try_from(u64::from_le_bytes(bytes[104+8*i..112+8*i].try_into().unwrap()))
+                .map_err(|_|Error::Authentication)?;
+            let end=at.checked_add(n).ok_or(Error::Authentication)?;
+            *p=bytes.get(at..end).ok_or(Error::Authentication)?;at=end;
+        }
+        if at!=bytes.len(){return Err(Error::Authentication);}
+        let value=Self{esp:bytes[8..40].try_into().unwrap(),policy:bytes[40..72].try_into().unwrap(),
+            binding:bytes[72..104].try_into().unwrap(),parts};
+        value.check()?;Ok(value)
+    }
+    fn initial(&self)->Result<A2Journal,Error>{
+        let j=A2Journal::parse(self.parts[0]).map_err(|_|Error::Authentication)?;
+        if j.estado!=TxnState::Revirtiendo || j.format()!=self.parts[0]{return Err(Error::Authentication);}
+        j.validate_native().map_err(|_|Error::Authentication)?;Ok(j)
+    }
+    fn check_binding(&self,p:Prepared,binding:&Binding,terminal:bool)->Result<(),Error>{
+        if self.binding!=binding.commitment() || digest(self.parts[4])!=p.point{
+            return Err(Error::Authentication);
+        }
+        let arm=binding.prepared_arm(p.decision)?;
+        let guid=core::str::from_utf8(self.parts[7]).map_err(|_|Error::Authentication)?;
+        if exclusion(&Evidence{bound:&arm,esp_guid:guid,exclusion:self.policy})?!=p.exclusion{
+            return Err(Error::Authentication);
+        }
+        let initial=BoundBootRecord::pick(self.parts[5]).map_err(|_|Error::Authentication)?;
+        if initial.decision().decision!=Decision::Revertir{return Err(Error::Authentication);}
+        let mut expected=initial.decision().clone();
+        let mut journal=self.initial()?;
+        if terminal{
+            expected.seq=expected.seq.checked_add(1).ok_or(Error::Authentication)?;
+            expected.decision=Decision::Revertido;
+            for e in &mut journal.entradas{
+                if !matches!(e.progreso,Progreso::Respaldado|Progreso::Aplicado){return Err(Error::Authentication);}
+                e.progreso=Progreso::Restaurado;
+                journal.seq=journal.seq.checked_add(1).ok_or(Error::Authentication)?;
+            }
+            journal.avanzar(soso_update_core::txn::TxnEvent::ReversionCompleta)
+                .map_err(|_|Error::Authentication)?;
+        }
+        let selected=BoundBootRecord::new(expected,initial.release_metadata_digest(),
+            initial.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
+        if binding.selected_decision()!=&selected || binding.reversal_journal()!=&journal{
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+}
+fn context(c:&Context,e:&Entry,predecessor:RootPin)->Result<[u8;32],Error>{
+    let p=e.prepared.ok_or(Error::Authentication)?;
+    c.config.check_root(predecessor)?;
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso detached rollback archive context v1\0");h.update(c.profile);h.update(c.owner);
+    h.update(e.transaction.anchor.commitment()?);h.update(e.transaction.release);
+    h.update(p.decision);h.update(p.exclusion);h.update(predecessor.generation.to_le_bytes());
+    h.update(predecessor.digest);Ok(h.finalize().into())
+}
+fn load(c:&Context,pool:&mut impl RegistryPool,key:&DataKey,e:&Entry,a:Archive)
+    ->Result<zeroize::Zeroizing<Vec<u8>>,Error>{
+    let len=usize::try_from(a.len).map_err(|_|Error::Authentication)?;
+    if len<68 || len>LIMIT || a.allocation.pool!=c.config.pool ||
+        a.allocation.owner!=c.archive_owner(e.transaction) ||
+        a.allocation.blocks!=a.len.div_ceil(BLOCK_SIZE as u64){return Err(Error::Authentication);}
+    let bytes=pool.read_registry(a.allocation,len).map_err(|_|Error::Authentication)?;
+    if bytes.len()!=len{return Err(Error::Authentication);}
+    crate::block::open_ota_archive(key,context(c,e,a.predecessor)?,a.digest,&bytes)
+}
+pub(in crate::encrypted_storage::pooled::relocation::inventory) fn check_binding(
+    c:&Context,pool:&mut impl RegistryPool,key:&DataKey,e:&Entry,binding:&Binding,terminal:bool)
+    ->Result<(),Error>{
+    let a=e.archive.ok_or(Error::Authentication)?;
+    let plain=load(c,pool,key,e,a)?;
+    Bundle::decode(&plain)?.check_binding(e.prepared.ok_or(Error::Authentication)?,binding,terminal)
+}
+
+impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
+    fn observe_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,evidence:&ReversalEvidence<'_>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(Entry,RootPin,zeroize::Zeroizing<Vec<u8>>),Error>{
+        let history=self.current(pool)?;
+        let e=*history.pending().ok_or(Error::Authentication)?;
+        let p=e.prepared.ok_or(Error::Authentication)?;
+        let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+        if selected.decision().decision!=Decision::Revertir ||
+            selected.decision().id.0!=e.transaction.anchor.transaction ||
+            selected.release_metadata_digest()!=e.transaction.release{return Err(Error::Authentication);}
+        let predecessor=root.current()?;
+        let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+        let (mut journal,manifest,release,metadata,point)={
+            let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+            let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                .map_err(|_|Error::Authentication)?;
+            let base=alloc::format!("{BASE}/{}",selected.decision().dir);
+            let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),MAX_RECORD)
+                .map_err(|_|Error::Authentication);
+            let a=read("diario.0")?;let b=read("diario.1")?;
+            let j=A2Journal::pick_native([a.as_deref(),b.as_deref()]).map_err(|_|Error::Authentication)?;
+            (j,read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?,
+                read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?,
+                read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?,
+                read("punto.rec")?.ok_or(Error::Authentication)?)
+        };
+        if !matches!(journal.estado,TxnState::Aplicando|TxnState::Probando){return Err(Error::Authentication);}
+        let prior=journal.clone();
+        journal.avanzar(soso_update_core::txn::TxnEvent::ReversionSolicitada)
+            .map_err(|_|Error::Authentication)?;
+        let raw=zeroize::Zeroizing::new(journal.format());
+        let mut copies=[None,None];copies[(journal.seq%2) as usize]=Some(raw.as_slice());
+        let binding=Binding::from_durable(evidence.boot,copies,evidence.pair,&manifest,&release,&metadata,
+            evidence.esp,e.transaction.release,read_retained)?;
+        let arm=binding.prepared_arm(p.decision)?;
+        let preparation=Evidence{bound:&arm,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion_policy};
+        let (_,observed)=self.observe_application(reloc,pool,root,key,retention,&preparation,true)?;
+        if observed!=prior || root.current()?!=predecessor || self.current(pool)?!=history{
+            return Err(Error::Authentication);
+        }
+        let bundle=Bundle{esp:evidence.esp,policy:evidence.exclusion_policy,binding:binding.commitment(),
+            parts:[&raw,&manifest,&release,&metadata,&point,evidence.boot,evidence.pair,evidence.esp_guid.as_bytes()]};
+        bundle.check_binding(p,&binding,false)?;
+        Ok((e,predecessor,bundle.encode()?))
+    }
+
+    /// Stage only a verified candidate. Unselected allocations are
+    /// not authority; do not reclaim or reuse their owner implicitly.
+    pub fn stage_reversal_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,evidence:&ReversalEvidence<'_>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Archive,Error>{
+        let result=(||{
+            let (e,predecessor,plain)=self.observe_archive(reloc,pool,root,key,retention,evidence,read_retained)?;
+            if let Some(a)=e.archive{
+                if a.predecessor!=predecessor || load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){
+                    return Err(Error::Authentication);
+                }
+                return Ok(a);
+            }
+            let bytes=crate::block::seal_ota_archive(key,context(&self.context,&e,predecessor)?,&plain)?;
+            let allocation=pool.stage_registry(self.context.archive_owner(e.transaction),&bytes)
+                .map_err(|_|Error::Authentication)?;
+            let a=Archive{allocation,len:u64::try_from(bytes.len()).map_err(|_|Error::InvalidContext)?,
+                digest:digest(&bytes),predecessor};
+            if load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice() ||
+                root.current()?!=predecessor{return Err(Error::Authentication);}
+            Ok(a)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Verify the exact candidate again before selecting its locator.
+    /// After a lost response the same locator is checked, never resealed.
+    pub fn publish_reversal_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,evidence:&ReversalEvidence<'_>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        a:Archive,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let result=(||{
+            let (e,predecessor,plain)=self.observe_archive(reloc,pool,root,key,retention,evidence,read_retained)?;
+            if a.predecessor!=predecessor || e.archive.is_some_and(|old|old!=a) ||
+                load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){return Err(Error::Authentication);}
+            self.publish_inner(reloc,pool,root,key,Transition::ArchiveReversal(a),plan,authorized)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Reconstruct Binding without the original root. Fresh EFI/pair
+    /// and retained kernel are required. Terminal journal bytes must
+    /// be independently durable; this reader does not fabricate them.
+    pub fn recover_archived_binding(&mut self,pool:&mut impl RegistryPool,key:&DataKey,
+        evidence:&ReversalEvidence<'_>,terminal_journal:Option<&[u8]>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Binding,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.entries.last().ok_or(Error::Authentication)?;
+            let plain=load(&self.context,pool,key,e,e.archive.ok_or(Error::Authentication)?)?;
+            let b=Bundle::decode(&plain)?;
+            if b.esp!=evidence.esp || b.policy!=evidence.exclusion_policy ||
+                b.parts[7]!=evidence.esp_guid.as_bytes(){return Err(Error::Authentication);}
+            let raw=terminal_journal.unwrap_or(b.parts[0]);
+            let j=A2Journal::parse(raw).map_err(|_|Error::Authentication)?;
+            let mut copies=[None,None];copies[(j.seq%2) as usize]=Some(raw);
+            let binding=Binding::from_durable(evidence.boot,copies,evidence.pair,b.parts[1],
+                b.parts[2],b.parts[3],b.esp,e.transaction.release,read_retained)?;
+            b.check_binding(e.prepared.ok_or(Error::Authentication)?,&binding,terminal_journal.is_some())?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(binding)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+}

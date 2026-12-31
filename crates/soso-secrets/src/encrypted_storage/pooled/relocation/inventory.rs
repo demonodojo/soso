@@ -491,7 +491,13 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 return Err(Error::Authentication);
             }
             let prepared=e.prepared.ok_or(Error::Authentication)?;
+            let archive=e.archive.ok_or(Error::Authentication)?;
+            if archive.predecessor!=predecessor{return Err(Error::Authentication);}
             binding.prepared_arm(prepared.decision)?;
+            #[cfg(feature="a2-confirmation")]
+            preparation::archive::check_binding(&self.context,pool,key,e,binding,true)?;
+            #[cfg(not(feature="a2-confirmation"))]
+            return Err(Error::Authentication);
             // The caller supplies the independently authenticated
             // preparation exclusion commitment (including ESP GUID),
             // not an arbitrary new policy at terminal closure.
