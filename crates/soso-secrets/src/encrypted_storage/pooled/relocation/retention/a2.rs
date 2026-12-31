@@ -238,6 +238,11 @@ pub(super) mod tests{
     fn a2_binding_rejects_kernel_and_inventory_substitution_and_tracks_restored_phase(){
         let (boot,mut j,mut pair,inventory)=fixture();
         let before=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        let initial=BoundBootRecord::parse(&boot[NATIVE_SLOT_SIZE..2*NATIVE_SLOT_SIZE]).unwrap();
+        let approved=sha256(&initial.format().unwrap());
+        assert_eq!(before.prepared_arm(approved).unwrap(),initial);
+        assert!(before.prepared_arm([0;32]).is_err());
+        assert_eq!(before.reversal_journal(),&j);
         assert_eq!(before.phase,Phase::Reverting);
         assert!(bind(&boot,&j,&pair,&inventory,[7;32],b"bad kernel").is_err());
         assert!(bind(&boot,&j,&pair,b"wrong",[7;32],b"old kernel").is_err());
@@ -262,6 +267,8 @@ pub(super) mod tests{
         let terminal=bind(&final_boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
         assert_eq!(terminal.commitment(),before.commitment());
         assert!(terminal.terminal.is_some());
+        assert_eq!(terminal.prepared_arm(approved).unwrap(),initial);
+        assert!(terminal.prepared_arm([99;32]).is_err());
         let (_,unfinished,unrestored,_)=fixture();
         assert!(bind(&final_boot,&unfinished,&unrestored,&inventory,[7;32],b"old kernel").is_err());
     }
