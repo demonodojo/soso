@@ -694,6 +694,51 @@ mod tests{
     }
 
     #[test]
+    fn detached_archive_and_restored_journal_are_monotonic_and_canonical(){
+        let c=context();let t=begin(&c,20,1,1);
+        let h=c.successor(&empty(),Transition::Begin(t)).unwrap();
+        let h=c.successor(&h,Transition::BindRetention(retained(&c,t))).unwrap();
+        let p=Prepared{root:c.root(2,[2;32]),sequence:7,decision:[40;32],
+            point:[41;32],exclusion:[42;32]};
+        let a=Archive{allocation:soso_storage_pool::commit::authenticated::RegistryAllocation{
+            pool:c.config.pool,owner:c.archive_owner(t),birth:4,volume:9,blocks:2},
+            len:BLOCK_SIZE as u64+1,digest:[50;32],predecessor:c.root(4,[4;32])};
+        let j=RestoredJournal{root:c.root(5,[5;32]),digest:[51;32]};
+        assert!(c.successor(&h,Transition::ArchiveReversal(a)).is_err());
+        let h=c.successor(&h,Transition::Prepare(p)).unwrap();
+        assert!(c.successor(&h,Transition::RecordRestored(j)).is_err());
+        let mut bad=a;bad.allocation.owner=[99;32];
+        assert!(c.successor(&h,Transition::ArchiveReversal(bad)).is_err());
+        bad=a;bad.len=1;
+        assert!(c.successor(&h,Transition::ArchiveReversal(bad)).is_err());
+        bad=a;bad.predecessor=c.root(2,[9;32]);
+        assert!(c.successor(&h,Transition::ArchiveReversal(bad)).is_err());
+        let h=c.successor(&h,Transition::ArchiveReversal(a)).unwrap();
+        assert_eq!(h.revision(),5);
+        assert!(c.successor(&h,Transition::ArchiveReversal(a)).is_err());
+        let end=Terminal{outcome:Outcome::Reverted,root:j.root,evidence:[52;32]};
+        assert!(c.successor(&h,Transition::Close{transaction:t.anchor.transaction,terminal:end}).is_err());
+        let mut bad=j;bad.root=c.root(6,[6;32]);
+        assert!(c.successor(&h,Transition::RecordRestored(bad)).is_err());
+        let h=c.successor(&h,Transition::RecordRestored(j)).unwrap();
+        assert_eq!(h.revision(),6);
+        assert!(c.successor(&h,Transition::RecordRestored(j)).is_err());
+        let confirmed=Terminal{outcome:Outcome::Confirmed,..end};
+        assert!(c.successor(&h,Transition::Close{transaction:t.anchor.transaction,terminal:confirmed}).is_err());
+        let h=c.successor(&h,Transition::Close{transaction:t.anchor.transaction,terminal:end}).unwrap();
+        assert_eq!(h.revision(),7);
+        let bytes=c.encode(&h).unwrap();assert_eq!(c.decode(&bytes).unwrap(),h);
+        let mut bad=bytes.clone();bad[..8].copy_from_slice(b"SOSOTI03");
+        assert!(c.decode(&bad).is_err());
+        let mut bad=bytes.clone();bad[HEADER+RESTORED_OFFSET..HEADER+ENTRY].fill(0);
+        assert!(c.decode(&bad).is_err());
+        let next=begin(&c,60,5,5);
+        let next=c.successor(&h,Transition::Begin(next)).unwrap();
+        assert_eq!(next.entries()[0].archive,Some(a));
+        assert_eq!(next.entries()[0].restored_journal,Some(j));
+    }
+
+    #[test]
     fn inventory_sequences_confirm_and_revert_without_reusing_authorities(){
         let c=context();let h=empty();
         let a=begin(&c,20,1,1);

@@ -8,7 +8,7 @@ use soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE;
 const MAGIC:&[u8;8]=b"SOSOAR01";
 const PARTS:usize=8;
 const HEADER:usize=104+8*PARTS;
-const LIMIT:usize=HEADER+5*MAX_RECORD+NATIVE_BOOTREC_SIZE+kernel_pair::IMAGE_SIZE+4096+68;
+const LIMIT:usize=HEADER+6*MAX_RECORD+NATIVE_BOOTREC_SIZE+kernel_pair::IMAGE_SIZE+68;
 
 pub struct ReversalEvidence<'a>{
     pub boot:&'a [u8],
@@ -28,7 +28,7 @@ impl<'a> Bundle<'a>{
         if [self.esp,self.policy,self.binding].contains(&[0;32]) ||
             self.parts[..5].iter().any(|b|b.is_empty() || b.len()>MAX_RECORD) ||
             self.parts[5].len()!=NATIVE_BOOTREC_SIZE || self.parts[6].len()!=kernel_pair::IMAGE_SIZE ||
-            self.parts[7].is_empty() || self.parts[7].len()>4096 ||
+            self.parts[7].is_empty() || self.parts[7].len()>MAX_RECORD ||
             core::str::from_utf8(self.parts[7]).is_err(){return Err(Error::Authentication);}
         Ok(())
     }
@@ -323,5 +323,57 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(binding)
         })();if result.is_err(){self.fenced=true;}result
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use soso_update_core::txn::{TxnId,journal::{Entrada,Accion}};
+    #[test]
+    fn detached_archive_roundtrips_and_reconstructs_only_canonical_reverted_journal(){
+        let mut journal=A2Journal::nuevo(TxnId::from_manifest(b"fixture"),"1.1.0","1.0.0");
+        journal.estado=TxnState::Revirtiendo;journal.seq=9;
+        journal.kernel_nuevo=Some(Contenido::de(b"new kernel"));
+        journal.kernel_anterior=Some(Contenido::de(b"old kernel"));
+        journal.entradas.push(Entrada{accion:Accion::Crear,progreso:Progreso::Aplicado,
+            path:"bin/app".into(),nuevo:Some(Contenido::de(b"new")),respaldo:None});
+        journal.entradas.push(Entrada{accion:Accion::Borrar,progreso:Progreso::Respaldado,
+            path:"bin/old".into(),nuevo:None,respaldo:Some(Contenido::de(b"old"))});
+        let raw=journal.format();
+        let boot=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        let pair=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        // Codec test only; zero EFI and pair images are NOT valid
+        // evidence and cannot pass check_binding/from_durable.
+        let b=Bundle{esp:[1;32],policy:[2;32],binding:[3;32],
+            parts:[&raw,b"manifest",b"publisher",b"metadata",b"point",&boot,&pair,b"esp"]};
+        let bytes=b.encode().unwrap();
+        let decoded=Bundle::decode(&bytes).unwrap();
+        assert_eq!(decoded.initial().unwrap(),journal);
+        assert_eq!(decoded.encode().unwrap().as_slice(),bytes.as_slice());
+        let completed=decoded.completed().unwrap();
+        assert_eq!(completed.estado,TxnState::Revertido);
+        assert_eq!(completed.seq,12);
+        assert!(completed.entradas.iter().all(|e|e.progreso==Progreso::Restaurado));
+        assert_eq!(completed.kernel_nuevo,journal.kernel_nuevo);
+        assert!(Bundle::decode(&bytes[..bytes.len()-1]).is_err());
+        let mut bad=bytes.to_vec();bad[104..112].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Bundle::decode(&bad).is_err());
+        bad=bytes.to_vec();bad.push(0);
+        assert!(Bundle::decode(&bad).is_err());
+        let key=DataKey::generate([4;16],[5;32],1).unwrap();
+        let other=DataKey::generate([4;16],[5;32],1).unwrap();
+        let ctx=[6;32];
+        let ciphertext=crate::block::seal_ota_archive(&key,ctx,&bytes).unwrap();
+        let hash=digest(&ciphertext);
+        let reopened=crate::block::open_ota_archive(&key,ctx,hash,&ciphertext).unwrap();
+        assert_eq!(reopened.as_slice(),bytes.as_slice());
+        assert!(crate::block::open_ota_archive(&other,ctx,hash,&ciphertext).is_err());
+        assert!(crate::block::open_ota_archive(&key,[7;32],hash,&ciphertext).is_err());
+        let mut forged=ciphertext.clone();forged[52]^=1;
+        assert!(crate::block::open_ota_archive(&key,ctx,hash,&forged).is_err());
+        assert!(crate::block::open_ota_archive(&key,ctx,digest(&forged),&forged).is_err());
+        let fresh=crate::block::seal_ota_archive(&key,ctx,&bytes).unwrap();
+        assert_ne!(fresh,ciphertext);
     }
 }

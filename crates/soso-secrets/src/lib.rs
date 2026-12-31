@@ -970,7 +970,7 @@ pub mod block {
     pub(crate) fn open_ota_archive(key:&DataKey,context:[u8;32],expected:[u8;32],bytes:&[u8])
         ->Result<Zeroizing<alloc::vec::Vec<u8>>,Error>{
         use alloc::vec::Vec;
-        if bytes.len()<68 || &bytes[..8]!=b"SOSOAE01" || digest(bytes)!=expected{
+        if bytes.len()<68 || &bytes[..8]!=b"SOSOAE01" || expected==[0;32] || digest(bytes)!=expected{
             return Err(Error::Authentication);
         }
         let derived=ota_archive_key(key,context,&bytes[8..40])?;
