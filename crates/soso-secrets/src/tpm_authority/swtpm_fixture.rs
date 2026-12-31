@@ -747,42 +747,6 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         assert_eq!(fs::read(&payload_path).unwrap(),selected);
         fs::copy(&payload_path,dir.join("media-primary-before-write.img")).unwrap();
     }
-    let mut check=Check{dir:&dir,create,calls:0};
-    media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
-        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut check).unwrap();
-    assert_eq!(check.calls,1);
-    // Exact genesis replay after successful selection is a read-only
-    // confirmation. A prior image cannot use the newer TPM selection.
-    media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
-        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
-    disk.flush().unwrap();
-    assert_eq!(fs::read(&path).unwrap(),image);
-    // Roll back only the payload namespace, leaving custody and TPM
-    // current. Keep this failure in a fresh transport session.
-    struct Rollback<'a>{dir:&'a Path}
-    impl AuthorizedConsumer<Socket> for Rollback<'_>{
-        type Output=();
-        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,Socket>>;7],
-            key:&DataKey)->Result<(),Error>{
-            use crate::{block::journal::RootAuthority,
-                encrypted_storage::{Storage,pooled::primary_mount::Consumer}};
-            struct NeverMount;
-            impl Consumer for NeverMount{
-                type Output=();
-                fn consume<D:BlockDevice,A:RootAuthority>(&mut self,_:&mut Storage<'_,D>,_:&mut A,
-                    _:&DataKey,_:u64)->Result<(),Error>{panic!("rollback payload reached mount consumer")}
-            }
-            let mut old=Image::open(&self.dir.join("media-primary-before-write.img"),
-                p.geometry.device_blocks(),false);
-            p.with_mount(&mut old,p.device,pin,clients,key,&mut NeverMount)
-        }
-    }
-    assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
-        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Rollback{dir:&dir}).is_err());
-    let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
-    assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
-        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
-
     // Extend an already selected policy without touching the seven
     // mount selectors, policy or any baseline custody slot.
     use crate::encrypted_storage::pooled::primary_mount::ota::Placement;
@@ -826,6 +790,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             protector:Zeroizing::new(bytes32(&dir,"media-protector-9")))}};
     let plan=||extension_media::GenesisPlan{authorized:bytes32(&dir,"ota-extension-genesis-pin"),
         custodian:Genesis{root:root(),pin,record}};
+    use crate::encrypted_storage::pooled::{primary_mount::ota::{Phase,ResultState},relocation::inventory::recovery::Action};
     struct InspectInventory{calls:usize}
     impl<T:Transport> AuthorizedConsumer<T> for InspectInventory{
         type Output=();
@@ -838,7 +803,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             p.check(p.device,authorized,clients)?;
             placement.check(p,pin,inventory)?;
             use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
-            assert_eq!(inventory.read_authenticated().map_err(|_|Error::Authentication)?,placement.authority.initial);
+            if inventory.read_authenticated().map_err(|_|Error::Authentication)?==[0;32]{return Err(Error::Authentication);}
             self.calls+=1;Ok(())
         }
     }
@@ -885,8 +850,15 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     }
     let selected=fs::read(&path).unwrap();
     let payload_before=fs::read(dir.join("media-primary.img")).unwrap();
-    extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
-        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).unwrap();
+    if create{
+        extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).unwrap();
+    }else{
+        // Inventory has advanced; even the exact custody genesis must
+        // not run again. Ordinary credential recovery remains valid.
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+    }
     assert_eq!(fs::read(&path).unwrap(),selected);
     let mut inspect=InspectInventory{calls:0};
     extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
@@ -907,4 +879,108 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     assert!(extension_media::with_ota_media(&media,&profile,&mut old,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
     assert_eq!(inspect.calls,0);
+
+    // Drive the real Primary inventory boundary using only the
+    // recovered inventory credential. Payload I/O is on the isolated
+    // fixture image, not the kernel NVMe adapter.
+    struct InventoryPhase<'a>{dir:&'a Path,phase:Phase,old:bool}
+    impl<T:Transport> AuthorizedConsumer<T> for InventoryPhase<'_>{
+        type Output=ResultState;
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],_:&DataKey)
+            ->Result<ResultState,Error>{Err(Error::Authentication)}
+        fn consume_with_inventory(&mut self,p:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey,placement:&Placement,pin:[u8;32],
+            inventory:&mut Client<Channel<'_,T>>)->Result<ResultState,Error>{
+            let path=self.dir.join(if self.old{"primary-before-inventory.img"}else{"media-primary.img"});
+            let mut payload=Image::open(&path,p.geometry.device_blocks(),false);
+            p.ota_inventory_phase(&mut payload,p.device,authorized,clients,key,
+                placement,pin,inventory,self.phase)
+        }
+    }
+    macro_rules! ota_phase{
+        ($transport:expr,$phase:expr,$old:expr)=>{
+            extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,$transport,
+                secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),
+                &mut InventoryPhase{dir:&dir,phase:$phase,old:$old})
+        }
+    }
+    let payload_path=dir.join("media-primary.img");
+    if create{
+        // Baseline must still be the retained root, before ordinary
+        // mounted writes. Persist the candidate independently.
+        fs::copy(&payload_path,dir.join("primary-before-inventory.img")).unwrap();
+        let ResultState::Genesis(candidate)=ota_phase!(socket(),Phase::PreviewGenesis,false).unwrap()
+            else{panic!("expected inventory genesis");};
+        persist(&dir,"ota-inventory-genesis",&candidate).unwrap();
+        assert_eq!(fs::read(&payload_path).unwrap(),payload_before);
+        assert!(ota_phase!(socket(),Phase::InspectRecovery,false).is_err());
+        assert!(ota_phase!(socket(),Phase::Initialize{authorized:[0;32]},false).is_err());
+        assert_eq!(fs::read(&payload_path).unwrap(),payload_before);
+        let hit=core::cell::Cell::new(false);
+        let transport=LostExtend{inner:socket(),index:extension.inventory.authority.definition.index,hit:&hit};
+        assert!(ota_phase!(transport,Phase::Initialize{authorized:candidate},false).is_err());
+        assert!(hit.get(),"inventory NV response not lost");
+        let selected_payload=fs::read(&payload_path).unwrap();
+        let ResultState::Status{root,history}=ota_phase!(socket(),Phase::Initialize{authorized:candidate},false).unwrap()
+            else{panic!("expected selected genesis");};
+        assert_eq!(history.revision(),1);assert!(history.entries().is_empty());
+        assert_eq!(ota_phase!(socket(),Phase::PreviewGenesis,false).unwrap(),ResultState::Genesis(candidate));
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+        let ResultState::Recovery(status)=ota_phase!(socket(),Phase::InspectRecovery,false).unwrap()
+            else{panic!("expected baseline recovery");};
+        assert_eq!(status.root,root);assert_eq!(status.action,Action::VerifyBaseline);
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+        // Save the post-inventory, pre-root-write image for the old
+        // root rollback test; the separate pre-inventory image is kept.
+        fs::copy(&payload_path,dir.join("media-primary-before-write.img")).unwrap();
+    }else{
+        let selected_payload=fs::read(&payload_path).unwrap();
+        let ResultState::Recovery(status)=ota_phase!(socket(),Phase::InspectRecovery,false).unwrap()
+            else{panic!("expected selected inventory after restart");};
+        assert_eq!(status.revision,1);assert_eq!(status.action,Action::VerifyBaseline);
+        assert!(ota_phase!(socket(),Phase::Initialize{
+            authorized:bytes32(&dir,"ota-inventory-genesis")},false).is_err());
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+    }
+    let old_payload=fs::read(dir.join("primary-before-inventory.img")).unwrap();
+    assert!(ota_phase!(socket(),Phase::InspectRecovery,true).is_err());
+    assert_eq!(fs::read(dir.join("primary-before-inventory.img")).unwrap(),old_payload);
+    assert_eq!(fs::read(&path).unwrap(),selected);
+
+    let mut check=Check{dir:&dir,create,calls:0};
+    media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut check).unwrap();
+    assert_eq!(check.calls,1);
+    // Exact genesis replay after successful selection is a read-only
+    // confirmation. A prior image cannot use the newer TPM selection.
+    media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
+    disk.flush().unwrap();
+    assert_eq!(fs::read(&path).unwrap(),selected);
+    // Roll back only the payload namespace, leaving custody and TPM
+    // current. Keep this failure in a fresh transport session.
+    struct Rollback<'a>{dir:&'a Path}
+    impl AuthorizedConsumer<Socket> for Rollback<'_>{
+        type Output=();
+        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,Socket>>;7],
+            key:&DataKey)->Result<(),Error>{
+            use crate::{block::journal::RootAuthority,
+                encrypted_storage::{Storage,pooled::primary_mount::Consumer}};
+            struct NeverMount;
+            impl Consumer for NeverMount{
+                type Output=();
+                fn consume<D:BlockDevice,A:RootAuthority>(&mut self,_:&mut Storage<'_,D>,_:&mut A,
+                    _:&DataKey,_:u64)->Result<(),Error>{panic!("rollback payload reached mount consumer")}
+            }
+            let mut old=Image::open(&self.dir.join("media-primary-before-write.img"),
+                p.geometry.device_blocks(),false);
+            p.with_mount(&mut old,p.device,pin,clients,key,&mut NeverMount)
+        }
+    }
+    assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Rollback{dir:&dir}).is_err());
+    let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
+    assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+
 }
