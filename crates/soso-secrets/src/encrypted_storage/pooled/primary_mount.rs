@@ -1230,32 +1230,29 @@ mod tests{
             // Preserve the formerly valid forward firmware bytes to
             // prove that even replaying them cannot resume application.
             let forward_boot=boot.clone();let forward_pair=pair_image.clone();
-            armed.seq+=1;armed.decision=Decision::Revertir;
-            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
-            let at=armed.ranura()*NATIVE_SLOT_SIZE;
-            boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
-            pair=pair.advance(Phase::Reverting).unwrap();
-            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
-            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
-            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            // The archive must be selected BEFORE EFI Revertir or any
+            // kernel-pair phase advance. Preserve the actual old slots.
+            let request=ReversalEvidence{boot:&forward_boot,pair:&forward_pair,esp:[89;32],
                 esp_guid:"esp",exclusion_policy:[88;32]};
             let (archive,plan,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
-                let archive=inventory.stage_reversal_archive(&mut location,&mut pool,&mut root,&key,
-                    &mut retention,&reversal,read_old).unwrap();
+                let archive=inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old).unwrap();
                 assert_eq!(archive.predecessor,predecessor);
                 let (plan,approval)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
                 (archive,plan,approval)
             });
             nv.fail=2;
             with_txn!(inventory,pool,root,location,retention,journals,{
-                assert!(inventory.publish_reversal_archive(&mut location,&mut pool,&mut root,&key,
-                    &mut retention,&reversal,read_old,archive,plan,approval).is_err());
+                assert!(inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,approval).is_err());
             });
             nv.fail=0;let writes=nv.writes;
             with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
-                let h=inventory.publish_reversal_archive(&mut location,&mut pool,&mut root,&key,
-                    &mut retention,&reversal,read_old,archive,plan,approval).unwrap();
+                let h=inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,approval).unwrap();
                 assert_eq!(h.pending().unwrap().archive,Some(archive));
                 assert_eq!(h.revision(),5);
                 assert_eq!(pool.pin().unwrap(),map);
@@ -1272,6 +1269,50 @@ mod tests{
                 assert_eq!(pool.pin().unwrap(),map);
             });
             assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(boot,forward_boot);
+            assert_eq!(pair_image,forward_pair);
+            // The selected prospective bytes alone cannot become a
+            // durable rollback Binding while actual EFI is Armado.
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&request,read_old).is_err());
+            });
+            // Simulate the invalidated commit sector of the ordered
+            // EFI slot write. Its predecessor remains selected.
+            let mut candidate=armed.clone();candidate.seq+=1;candidate.decision=Decision::Revertir;
+            let at=candidate.ranura()*NATIVE_SLOT_SIZE;
+            boot[at..at+512].fill(b'\n');
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision(),&armed);
+            for lose in [true,false]{
+                let observed=boot.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let map=pool.pin().unwrap();
+                    let result=inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision(),&candidate);}
+                    assert_eq!(root.current().unwrap(),predecessor);
+                    assert_eq!(pool.pin().unwrap(),map);
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            assert_eq!(clients[1].writes,root_writes);
+            // Only the actual UEFI phase advance now permits Binding
+            // recovery. A Booted pair is not Reverting evidence.
+            let reversing=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&reversing,read_old).is_err());
+            });
+            armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
+            pair=pair.advance(Phase::Reverting).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
             let wrong_esp=ReversalEvidence{esp:[90;32],..reversal};
             with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.recover_archived_binding(&mut pool,&key,&wrong_esp,read_old).is_err());
