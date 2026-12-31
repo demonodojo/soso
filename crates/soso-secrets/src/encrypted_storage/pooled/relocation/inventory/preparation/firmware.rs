@@ -14,7 +14,102 @@ pub(super) fn trial_predecessor(selected:&BoundBootRecord)->Result<BoundBootReco
         .map_err(|_|Error::Authentication)
 }
 
+/// Observations of the existing EFI decision file and the independently
+/// staged kernel pair. The prospective bound decision is the one
+/// already selected by Prepared; it is not an arbitrary new approval.
+pub struct ArmEvidence<'a>{
+    pub boot:&'a [u8],
+    pub pair:&'a [u8],
+    pub prepared:&'a Evidence<'a>,
+    pub running:&'a Contenido,
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
+    /// Initial arm under the exact selected preparation. No writes to
+    /// the catalog, pair file or kernel payload: the current kernel
+    /// must still be the old one and the staged pair must be Staged.
+    /// Caller certifies exact file lengths/padding, ESP and slot
+    /// geometry and holds exclusive leases throughout.
+    pub fn publish_prepared_arm<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&ArmEvidence<'_>,start_bytes:u64,failure_unit:u64,io:&mut impl DecisionIo,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut read_staged:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        let result=(||{
+            use soso_update_core::txn::bootrec::BootLayout;
+            if start_bytes%4096!=0 || !BootLayout::Native.independent_slots(start_bytes,failure_unit){
+                return Err(Error::Authentication);
+            }
+            let before=io.read_image().map_err(|_|Error::Authentication)?;
+            if before!=evidence.boot{return Err(Error::Authentication);}
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let selected=e.prepared.ok_or(Error::Authentication)?;
+            if e.archive.is_some(){return Err(Error::Authentication);}
+            super::super::confirmation::unused(e,journals,initials)?;
+            let (p,j)=self.observe_application(reloc,pool,root,key,retention,evidence.prepared,false)?;
+            if p!=selected || root.current()?!=p.root{return Err(Error::Authentication);}
+            let bound=evidence.prepared.bound;
+            let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            pair.validate_for(bound).map_err(|_|Error::Authentication)?;
+            if pair.phase!=Phase::Staged || pair.seq!=1 ||
+                j.kernel_anterior.as_ref()!=Some(&pair.old_kernel) ||
+                j.kernel_nuevo.as_ref()!=Some(&pair.new_kernel) || evidence.running!=&pair.old_kernel{
+                return Err(Error::Authentication);
+            }
+            super::super::confirmation::measure(&pair.old_kernel,&mut read_installed)?;
+            super::super::confirmation::measure(&pair.new_kernel,&mut read_staged)?;
+            let already=BoundBootRecord::pick(&before).is_ok_and(|r|&r==bound);
+            if !already{
+                let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+                let certified={
+                    let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                    let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                    let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                    let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                        .map_err(|_|Error::Authentication)?;
+                    let base=alloc::format!("{BASE}/{}",bound.decision().dir);
+                    let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),MAX_RECORD)
+                        .map_err(|_|Error::Authentication);
+                    let a=read("diario.0")?;let b=read("diario.1")?;
+                    let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
+                    let publisher=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                    let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                    let plan=BoundPublication::prepare_arm_from_prepared(&before,[a.as_deref(),b.as_deref()],
+                        &manifest,&publisher,bound.release_metadata_digest(),&metadata,start_bytes,
+                        failure_unit,p.decision).map_err(|_|Error::Authentication)?;
+                    if plan.prospective_record()!=bound || plan.journal()!=&j{return Err(Error::Authentication);}
+                    let release=view.ota_record("/etc/soso-release",MAX_RECORD)
+                        .map_err(|_|Error::Authentication)?.ok_or(Error::Authentication)?;
+                    let images=view.ota_inventory().map_err(|_|Error::Authentication)?;
+                    plan.certify_pair(&release,evidence.running,|path,max|match images.get(path){
+                        None=>Ok(None),
+                        Some(image) if image.content.size<=max=>Ok(Some(image.clone())),
+                        _=>Err(()),
+                    }).map_err(|_|Error::Authentication)?
+                };
+                if root.current()?!=p.root || self.current(pool)?!=history{return Err(Error::Authentication);}
+                BoundSession::default().publish(&certified,io).map_err(|_|Error::Authentication)?;
+            }
+            let after=io.read_image().map_err(|_|Error::Authentication)?;
+            if BoundBootRecord::pick(&after).map_err(|_|Error::Authentication)?!=*bound ||
+                (already && after!=before){return Err(Error::Authentication);}
+            if self.observe_application(reloc,pool,root,key,retention,evidence.prepared,false)?!=(p,j){
+                return Err(Error::Authentication);
+            }
+            super::super::confirmation::measure(&pair.old_kernel,&mut read_installed)?;
+            super::super::confirmation::measure(&pair.new_kernel,&mut read_staged)?;
+            super::super::confirmation::unused(e,journals,initials)?;
+            if self.current(pool)?!=history || root.current()?!=p.root{return Err(Error::Authentication);}
+            Ok(bound.clone())
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
+    }
+
+
     /// Publish Probando only for the exact prepared inventory whose
     /// entire forward application has completed. After response loss,
     /// read the actual selected EFI image, reconstruct its Armado
