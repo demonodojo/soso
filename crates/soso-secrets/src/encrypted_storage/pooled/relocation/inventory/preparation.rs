@@ -195,7 +195,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
 
     // Only the EFI trial publisher may re-observe an already selected
     // Probando decision. The forward applicator remains Armado-only.
-    fn verify_forward_observation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+    pub(super) fn verify_forward_observation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
         R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         retention:&mut Retention<'_,R,U>,
