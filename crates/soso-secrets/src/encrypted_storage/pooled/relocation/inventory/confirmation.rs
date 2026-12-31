@@ -304,6 +304,81 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Publish Confirmado in EFI only after the healthy trial's root
+    /// journal is durably selected. The boot-shim still owns the
+    /// subsequent physical kernel-pair confirmation. No close or
+    /// retirement grant follows from the prospective record alone.
+    pub fn publish_healthy_confirmed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        use soso_update_core::txn::{bootrec::BootLayout,native_publish::{BoundPublication,BoundSession}};
+        let result=(||{
+            if start_bytes%4096!=0 || !BootLayout::Native.independent_slots(start_bytes,failure_unit){
+                return Err(Error::Authentication);
+            }
+            let before=io.read_image().map_err(|_|Error::Authentication)?;
+            if before!=evidence.boot{return Err(Error::Authentication);}
+            let history=self.current(pool)?;
+            let e=history.entries.last().ok_or(Error::Authentication)?;
+            let live=root.current()?;
+            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+                evidence,&mut read_installed,&mut read_retained,false)?;
+            let current=BoundBootRecord::pick(&before).map_err(|_|Error::Authentication)?;
+            if current.decision().decision==Decision::Confirmado{
+                if io.read_image().map_err(|_|Error::Authentication)?!=before ||
+                    root.current()?!=live || self.current(pool)?!=history{return Err(Error::Authentication);}
+                return Ok(current);
+            }
+            if e.terminal.is_some() || current.decision().decision!=Decision::Probando{
+                return Err(Error::Authentication);
+            }
+            let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+            let certified={
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let base=alloc::format!("{BASE}/{}",current.decision().dir);
+                let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),MAX_RECORD)
+                    .map_err(|_|Error::Authentication);
+                let a=read("diario.0")?;let b=read("diario.1")?;
+                let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
+                let publisher=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let plan=BoundPublication::prepare_confirm(&before,[a.as_deref(),b.as_deref()],&current,
+                    &manifest,&publisher,&metadata,start_bytes,failure_unit).map_err(|_|Error::Authentication)?;
+                let release=view.ota_record("/etc/soso-release",MAX_RECORD)
+                    .map_err(|_|Error::Authentication)?.ok_or(Error::Authentication)?;
+                let images=view.ota_inventory().map_err(|_|Error::Authentication)?;
+                plan.certify_pair(&release,evidence.running,|path,max|match images.get(path){
+                    None=>Ok(None),
+                    Some(image) if image.content.size<=max=>Ok(Some(image.clone())),
+                    _=>Err(()),
+                }).map_err(|_|Error::Authentication)?
+            };
+            let next=certified.prospective_record().clone();
+            if root.current()?!=live || self.current(pool)?!=history{return Err(Error::Authentication);}
+            BoundSession::default().publish(&certified,io).map_err(|_|Error::Authentication)?;
+            let after=io.read_image().map_err(|_|Error::Authentication)?;
+            if BoundBootRecord::pick(&after).map_err(|_|Error::Authentication)?!=next{
+                return Err(Error::Authentication);
+            }
+            let fresh=Evidence{boot:&after,pair:evidence.pair,esp:evidence.esp,
+                esp_guid:evidence.esp_guid,running:evidence.running,exclusion:evidence.exclusion};
+            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+                &fresh,&mut read_installed,&mut read_retained,false)?;
+            if root.current()?!=live || self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(next)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
+    }
+
     /// Re-measure immediately before the exact independently approved
     /// inventory CAS, including the lost-response retry path. No root,
     /// firmware, retention or rollback-authority mutation.
