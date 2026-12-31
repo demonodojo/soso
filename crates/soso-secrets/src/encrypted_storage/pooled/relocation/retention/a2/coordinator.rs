@@ -151,7 +151,11 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             }
             receipt.check_unused(receipt_initial)?;
             let checkpoint=Progress::initial(intent).checkpoint(self.config)?;
-            coordinator.initialize(initial,&checkpoint)?;
+            match coordinator.current_or_unused(initial)?{
+                None=>coordinator.initialize(initial,&checkpoint)?,
+                Some(selected) if selected==checkpoint=>{},
+                Some(_)=>return Err(Error::Authentication),
+            }
             if coordinator.current()?!=checkpoint || authority.current()?!=expected{return Err(Error::Authentication);}
             Ok(())
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
@@ -170,10 +174,16 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
             let before=coordinator.current()?;
             let progress=Progress::decode(self.config,&before)?;
-            if progress!=Progress::initial(intent){return Err(Error::Authentication);}
-            let restored=self.restore_a2(reloc,pool,authority,key,receipt,receipt_initial,expected,binding,authorized)?;
+            if progress.intent!=intent || progress.stage>Stage::RootPublished ||
+                binding.state!=TxnState::Revirtiendo{return Err(Error::Authentication);}
+            let restored=match receipt.current_or_unused(receipt_initial)?{
+                None if progress.stage==Stage::Intent=>
+                    self.restore_a2(reloc,pool,authority,key,receipt,receipt_initial,expected,binding,authorized)?,
+                Some(_)=>self.resume_recorded(reloc,pool,authority,key,receipt,expected,binding.commitment,authorized)?,
+                None=>return Err(Error::Authentication),
+            };
             let next=progress.observe(Recovery::RestoreKernel{root:restored.successor})?.checkpoint(self.config)?;
-            coordinator.compare_exchange(&before,&next)?;
+            if next!=before{coordinator.compare_exchange(&before,&next)?;}
             if coordinator.current()?!=next || authority.current()?!=restored.successor{return Err(Error::Authentication);}
             Ok(restored)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
