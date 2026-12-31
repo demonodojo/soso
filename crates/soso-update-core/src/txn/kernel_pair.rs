@@ -363,6 +363,76 @@ mod tests {
             }
         }
     }
+    struct StageDisk{
+        pair:Vec<u8>,stage:Vec<u8>,cut:u8,
+        data_writes:usize,pair_writes:usize,fenced:bool,
+    }
+    impl StageIo for StageDisk{
+        fn read_pair(&mut self)->Result<Vec<u8>,()>{Ok(self.pair.clone())}
+        fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>{
+            let at=usize::try_from(offset).map_err(|_|())?;
+            out.copy_from_slice(self.stage.get(at..at+out.len()).ok_or(())?);Ok(())
+        }
+        fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>{
+            if self.fenced || offset%4096!=0 || bytes.len()!=4096{return Err(());}
+            let at=offset as usize;
+            self.stage.get_mut(at..at+bytes.len()).ok_or(())?.copy_from_slice(bytes);
+            self.data_writes+=1;
+            if self.cut==1{Err(())}else{Ok(())}
+        }
+        fn write_pair_slot(&mut self,index:usize,bytes:&[u8;SLOT_SIZE])->Result<(),()>{
+            if self.fenced{return Err(());}
+            let at=index*SLOT_SIZE;
+            let n=if self.cut==3{512}else{SLOT_SIZE};
+            self.pair[at..at+n].copy_from_slice(&bytes[..n]);self.pair_writes+=1;
+            if matches!(self.cut,3|4){Err(())}else{Ok(())}
+        }
+        fn flush(&mut self)->Result<(),()>{if self.cut==2{Err(())}else{Ok(())}}
+        fn fence_uncertain(&mut self){self.fenced=true;}
+    }
+    #[test]
+    fn first_kernel_staging_recovers_data_and_pair_cuts_without_overwriting_selected_bytes(){
+        let bytes:Vec<u8>=(0..5001).map(|i|(i%251) as u8).collect();
+        let mut next=fixture();next.new_kernel=Contenido::de(&bytes);
+        let source=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;
+            out.copy_from_slice(&bytes[at..at+out.len()]);Ok(())
+        };
+        for cut in 0..=4{
+            let mut disk=StageDisk{pair:Record::format_empty(),stage:vec![0xa5;8192],
+                cut,data_writes:0,pair_writes:0,fenced:false};
+            let result=stage_first(&next,&mut disk,source);
+            if cut!=0{
+                assert!(result.is_err());assert!(disk.fenced);
+                if cut<=2{assert!(matches!(pick(&disk.pair),Err(Error::Empty)));}
+                // New lease over the durable media, not resetting the
+                // fenced writer. Interrupted pair publication is exact.
+                disk=StageDisk{pair:disk.pair,stage:disk.stage,cut:0,
+                    data_writes:disk.data_writes,pair_writes:disk.pair_writes,fenced:false};
+                stage_first(&next,&mut disk,source).unwrap();
+            }else{result.unwrap();}
+            assert_eq!(pick(&disk.pair).unwrap(),next);
+            assert_eq!(&disk.stage[..bytes.len()],bytes.as_slice());
+            assert!(disk.stage[bytes.len()..].iter().all(|&b|b==0));
+            let counts=(disk.data_writes,disk.pair_writes);
+            stage_first(&next,&mut disk,source).unwrap();
+            assert_eq!((disk.data_writes,disk.pair_writes),counts);
+            disk.stage[0]^=1;
+            assert!(stage_first(&next,&mut disk,source).is_err());
+            assert_eq!((disk.data_writes,disk.pair_writes),counts);
+        }
+        let mut disk=StageDisk{pair:Record::format_empty(),stage:vec![0;8192],
+            cut:0,data_writes:0,pair_writes:0,fenced:false};
+        let wrong=|_:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+        assert!(stage_first(&next,&mut disk,wrong).is_err());
+        assert_eq!((disk.data_writes,disk.pair_writes),(0,0));
+        let foreign=Publication::prepare_first(&Record::format_empty(),fixture()).unwrap();
+        let mut disk=StageDisk{pair:foreign.image,stage:vec![0;8192],
+            cut:0,data_writes:0,pair_writes:0,fenced:false};
+        assert!(stage_first(&next,&mut disk,source).is_err());
+        assert_eq!((disk.data_writes,disk.pair_writes),(0,0));
+    }
+
     #[test]
     fn four_slot_pair_metadata_survives_torn_latest_publication() {
         let empty=Record::format_empty();
