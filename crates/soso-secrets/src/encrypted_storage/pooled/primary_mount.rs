@@ -1110,6 +1110,20 @@ mod tests{
             fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
             fn fence_uncertain(&mut self){self.fenced=true;}
         }
+        // Prepared is not a completed trial. The publisher must fail
+        // before any EFI write even with a valid Armado and kernel pair.
+        {
+            let observed=boot.clone();let mut trial_image=observed.clone();
+            let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
+                esp_guid:"esp",exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut trial_image,lose:false,writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            });
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(trial_image,observed);
+        }
         let count=j.entradas.len();
         // Reopen after every successful root NV_Extend whose response
         // was lost, including the final root journal Probando.
@@ -1244,6 +1258,22 @@ mod tests{
             assert_eq!(clients[1].writes,root_writes);
             assert_eq!(auxiliary[0].writes,receipt_writes);
             assert_eq!(restored.generation,predecessor.generation+1);
+            // The root restore alone must not publish the terminal
+            // EFI decision: RecordRestored is not yet selected.
+            {
+                let observed=boot.clone();let mut terminal_image=observed.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut terminal_image,lose:false,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let [receipt,coordinator,_,_]=&mut journals;
+                    assert!(inventory.publish_archived_reverted(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,*receipt,*coordinator,&evidence,approval,4096,4096,&mut io,
+                        read_old,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+                assert_eq!(terminal_image,observed);
+            }
             // The original operation directory no longer exists.
             open!(inventory,pool,root,location,{
                 let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
