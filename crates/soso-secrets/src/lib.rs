@@ -928,6 +928,62 @@ pub mod block {
         }
     }
 
+    // Separately domain-separated AEAD for small immutable OTA
+    // metadata bundles stored outside the encrypted catalog. Selection
+    // and freshness are supplied by the independently selected inventory.
+    // No raw key export, no reuse of the filesystem block key domain.
+    #[cfg(feature="a2-confirmation")]
+    fn ota_archive_key(key:&DataKey,context:[u8;32],salt:&[u8])
+        ->Result<Zeroizing<[u8;32]>,Error>{
+        if context==[0;32]{return Err(Error::InvalidContext);}
+        let mut derived=Zeroizing::new([0;32]);
+        Hkdf::<Sha256>::new(Some(salt),&key.secret[..])
+            .expand_multi_info(&[b"soso encrypted OTA evidence v1",&key.device,&key.binding,
+                &key.epoch.to_le_bytes(),&context],&mut derived[..])
+            .map_err(|_|Error::Authentication)?;
+        Ok(derived)
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    pub(crate) fn seal_ota_archive(key:&DataKey,context:[u8;32],plain:&[u8])
+        ->Result<alloc::vec::Vec<u8>,Error>{
+        use alloc::vec::Vec;
+        // Envelope overhead is 8-byte magic, 32-byte salt, 12-byte
+        // nonce, 16-byte tag. Bound payload lengths at the typed caller.
+        let mut out=Vec::new();
+        out.try_reserve_exact(plain.len().checked_add(68).ok_or(Error::InvalidContext)?)
+            .map_err(|_|Error::InvalidContext)?;
+        let mut header=[0;52];header[..8].copy_from_slice(b"SOSOAE01");
+        random(&mut header[8..40])?;random(&mut header[40..52])?;
+        let derived=ota_archive_key(key,context,&header[8..40])?;
+        let cipher=Aes256Gcm::new_from_slice(&derived[..]).map_err(|_|Error::Authentication)?;
+        let mut payload=Zeroizing::new(Vec::new());
+        payload.try_reserve_exact(plain.len()).map_err(|_|Error::InvalidContext)?;
+        payload.extend_from_slice(plain);
+        let tag=cipher.encrypt_in_place_detached(Nonce::from_slice(&header[40..52]),
+            &header,&mut payload[..]).map_err(|_|Error::Authentication)?;
+        out.extend_from_slice(&header);out.extend_from_slice(&payload);out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    pub(crate) fn open_ota_archive(key:&DataKey,context:[u8;32],expected:[u8;32],bytes:&[u8])
+        ->Result<Zeroizing<alloc::vec::Vec<u8>>,Error>{
+        use alloc::vec::Vec;
+        if bytes.len()<68 || &bytes[..8]!=b"SOSOAE01" || digest(bytes)!=expected{
+            return Err(Error::Authentication);
+        }
+        let derived=ota_archive_key(key,context,&bytes[8..40])?;
+        let cipher=Aes256Gcm::new_from_slice(&derived[..]).map_err(|_|Error::Authentication)?;
+        let end=bytes.len()-16;
+        let mut plain=Zeroizing::new(Vec::new());
+        plain.try_reserve_exact(end-52).map_err(|_|Error::InvalidContext)?;
+        plain.extend_from_slice(&bytes[52..end]);
+        cipher.decrypt_in_place_detached(Nonce::from_slice(&bytes[40..52]),&bytes[..52],
+            &mut plain[..],Tag::from_slice(&bytes[end..])).map_err(|_|Error::Authentication)?;
+        Ok(plain)
+    }
+
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     #[repr(u8)]
     pub enum Kind { Data=1, Tree=2, Bitmap=3 }
