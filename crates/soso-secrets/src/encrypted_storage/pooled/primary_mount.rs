@@ -1094,6 +1094,22 @@ mod tests{
         let read_old=|offset:u64,out:&mut [u8]|{
             let at=offset as usize;out.copy_from_slice(&old_kernel[at..at+out.len()]);Ok(())
         };
+        // Model the restricted physical EFI writer, including a write
+        // which succeeds on the medium but loses its response. Reopen
+        // after any error; never clear a live session's fence.
+        struct EfiIo<'a>{image:&'a mut Vec<u8>,lose:bool,writes:usize,fenced:bool}
+        impl soso_update_core::txn::native_publish::DecisionIo for EfiIo<'_>{
+            fn read_image(&mut self)->Result<Vec<u8>,()>{Ok(self.image.clone())}
+            fn write_slot(&mut self,index:usize,bytes:&[u8;NATIVE_SLOT_SIZE])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=index.checked_mul(NATIVE_SLOT_SIZE).ok_or(())?;
+                self.image.get_mut(at..at+NATIVE_SLOT_SIZE).ok_or(())?.copy_from_slice(bytes);
+                self.writes+=1;
+                if self.lose{Err(())}else{Ok(())}
+            }
+            fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
+            fn fence_uncertain(&mut self){self.fenced=true;}
+        }
         let count=j.entradas.len();
         // Reopen after every successful root NV_Extend whose response
         // was lost, including the final root journal Probando.
@@ -1320,10 +1336,24 @@ mod tests{
                     (Stage::PairVerified,Recovery::OldPairVerified{root:restored}));
             });
             assert_eq!(auxiliary[1].writes,coordinator_writes);
-            armed.seq+=1;armed.decision=Decision::Revertido;
-            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
-            let at=armed.ranura()*NATIVE_SLOT_SIZE;
-            boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+            // Exercise the real format-4 writer, not a manual terminal
+            // mutation. Response loss leaves the selected terminal slot
+            // intact; recovery must validate it without another write.
+            for lose in [true,false]{
+                let observed=boot.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let [receipt,coordinator,_,_]=&mut journals;
+                    let result=inventory.publish_archived_reverted(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,*receipt,*coordinator,&evidence,approval,4096,4096,&mut io,
+                        read_old,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertido);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
             let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
                 esp_guid:"esp",exclusion_policy:[88;32]};
             let (transition,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
@@ -1372,8 +1402,26 @@ mod tests{
         assert_eq!(clients[1].writes,writes);
         assert_eq!(trial.estado,TxnState::Probando);
         assert_eq!(live.generation,prepared.root.generation+2*count as u64+3);
-        // Fixture-only health/EFI progression. The actual kernel
-        // dispatcher remains absent; verify the real terminal reader.
+        // Publish the actual trial decision with the restricted writer,
+        // then reopen after a lost response. Root journal stays Probando.
+        for lose in [true,false]{
+            let observed=boot.clone();
+            let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
+                esp_guid:"esp",exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Probando);
+                    assert_eq!(pool.pin().unwrap(),map);}
+            });
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
+        // Fixture-only health progression. The actual kernel dispatcher
+        // remains absent; verify the real terminal reader.
         trial.avanzar(TxnEvent::PruebaSuperada).unwrap();
         open!(inventory,pool,root,location,{
             let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
@@ -1388,7 +1436,7 @@ mod tests{
             };
             storage.replace_catalog_file(&mut authority,&key,ino,2,&trial.format(),slots,0).unwrap();
         });
-        for state in [Decision::Probando,Decision::Confirmado]{
+        for state in [Decision::Confirmado]{
             armed.seq+=1;armed.decision=state;
             let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
             let offset=armed.ranura()*NATIVE_SLOT_SIZE;
