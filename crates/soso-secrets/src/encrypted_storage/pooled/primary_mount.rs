@@ -1120,6 +1120,9 @@ mod tests{
                 assert_eq!(pin.generation,prepared.root.generation+3);
                 pin
             });
+            // Preserve the formerly valid forward firmware bytes to
+            // prove that even replaying them cannot resume application.
+            let forward_boot=boot.clone();let forward_pair=pair_image.clone();
             armed.seq+=1;armed.decision=Decision::Revertir;
             let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
             let at=armed.ranura()*NATIVE_SLOT_SIZE;
@@ -1151,6 +1154,21 @@ mod tests{
                 assert_eq!(pool.pin().unwrap(),map);
             });
             assert_eq!(nv.writes,writes);
+            let stale=preparation::ApplyEvidence{boot:&forward_boot,pair:&forward_pair,
+                running:&running,esp_guid:"esp",exclusion:[88;32]};
+            let root_writes=clients[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&stale,read_new,read_old).is_err());
+                assert_eq!(root.current().unwrap(),predecessor);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(clients[1].writes,root_writes);
+            let wrong_esp=ReversalEvidence{esp:[90;32],..reversal};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&wrong_esp,read_old).is_err());
+            });
             let approval=with_txn!(inventory,pool,root,location,retention,journals,{
                 let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                 let retained=inventory.current(&mut pool).unwrap().pending().unwrap().retained.unwrap();
@@ -1225,6 +1243,31 @@ mod tests{
             pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
             let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
                 esp_guid:"esp",exclusion_policy:[88;32]};
+            // Pair Restored on disk is insufficient if actual installed
+            // bytes disagree. Nor can RecordRestored skip KernelMeasured.
+            let wrong_kernel=|_offset:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+            let coordinator_writes=auxiliary[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.verified_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,wrong_kernel).is_err());
+            });
+            assert_eq!(auxiliary[1].writes,coordinator_writes);
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            auxiliary[1].fail=0;assert_eq!(auxiliary[1].writes,coordinator_writes+1);
             let (completed,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
                 let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                 let [receipt,coordinator,_,_]=&mut journals;
@@ -1236,6 +1279,7 @@ mod tests{
                 let (plan,authorized)=inventory.preview(&mut pool,Transition::RecordRestored(completed)).unwrap();
                 (completed,plan,authorized)
             });
+            assert_eq!(auxiliary[1].writes,coordinator_writes+1);
             nv.fail=2;
             with_txn!(inventory,pool,root,location,retention,journals,{
                 let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
@@ -1258,6 +1302,14 @@ mod tests{
             assert_eq!(nv.writes,writes);
             // The selected digest is sufficient to reconstruct Revertido;
             // no caller-supplied journal or rootfs staging is used.
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            auxiliary[1].fail=0;let coordinator_writes=auxiliary[1].writes;
             with_txn!(inventory,pool,root,location,retention,journals,{
                 let h=inventory.current(&mut pool).unwrap();
                 assert_eq!(h.pending().unwrap().restored_journal,Some(completed));
@@ -1267,6 +1319,7 @@ mod tests{
                     &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap(),
                     (Stage::PairVerified,Recovery::OldPairVerified{root:restored}));
             });
+            assert_eq!(auxiliary[1].writes,coordinator_writes);
             armed.seq+=1;armed.decision=Decision::Revertido;
             let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
             let at=armed.ranura()*NATIVE_SLOT_SIZE;
