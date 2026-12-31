@@ -394,6 +394,9 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> ApplyStore<'s,'d,D,A>{
         Ok((j,[a,b]))
     }
     fn journal_write(&mut self,path:&str,data:&[u8])->Result<(),Error>{
+        self.journal_write_checked(path,data,false)
+    }
+    fn journal_write_checked(&mut self,path:&str,data:&[u8],confirm:bool)->Result<(),Error>{
         self.check()?;
         if data.len()>history::MAX_RECORD{return Err(Error::InvalidContext);}
         let next=A2Journal::parse(data).map_err(|_|Error::Authentication)?;
@@ -406,14 +409,15 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> ApplyStore<'s,'d,D,A>{
         }
         // Only forward application is admitted here. Reversal of an
         // encrypted root is a restore-as-new-generation operation.
-        if !matches!(next.estado,TxnState::Armado|TxnState::Aplicando|TxnState::Probando){
+        if if confirm{old.estado!=TxnState::Probando || next.estado!=TxnState::Confirmado}
+            else{!matches!(next.estado,TxnState::Armado|TxnState::Aplicando|TxnState::Probando)}{
             return Err(Error::Authentication);
         }
         // Never publish progress ahead of the actual selected image,
         // even if a future adapter caller tries to skip the file CAS.
         // On transition to Probando remeasure every changed path.
         for (prior,entry) in old.entradas.iter().zip(&next.entradas){
-            if next.estado!=TxnState::Probando && prior.progreso==entry.progreso{continue;}
+            if !matches!(next.estado,TxnState::Probando|TxnState::Confirmado) && prior.progreso==entry.progreso{continue;}
             if entry.progreso!=soso_update_core::txn::journal::Progreso::Aplicado{
                 return Err(Error::Authentication);
             }
@@ -555,6 +559,43 @@ impl<D:BlockDevice> Storage<'_,D>{
             native_apply::run_bound_with_release(&mut adapter,bound,guid,installed,retained,
                 native_apply::Direction::Apply,&manifest,&release,&raw)
                 .map_err(|_|Error::Authentication)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Only the inventory health coordinator may call this restricted
+    /// terminal step. The general apply adapter remains unable to
+    /// publish Confirmado. Preserve the alternating predecessor copy.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_confirm_health<A:RootAuthority>(
+        &mut self,root:&mut A,key:&DataKey,slots:u64,floor:u64,
+        plan:A2Journal,bound:&soso_update_core::txn::bootrec::BoundBootRecord,
+        expected_trial:[u8;32])->Result<A2Journal,Error>{
+        let result=(||{
+            if plan.estado!=TxnState::Probando ||
+                crate::digest(&plan.format())!=expected_trial ||
+                bound.decision().decision!=soso_update_core::txn::bootrec::Decision::Probando{
+                return Err(Error::Authentication);
+            }
+            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+            let raw={
+                let mut view=super::super::read_view::ReadView::open(self,root,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let path=alloc::format!("{}/{}/{}",history::BASE,plan.id.dir(),
+                    soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME);
+                view.ota_record(&path,history::MAX_RECORD).map_err(|_|Error::Authentication)?
+                    .ok_or(Error::Authentication)?
+            };
+            let metadata=bound.verify_inventory(&plan,&raw).map_err(|_|Error::Authentication)?;
+            let mut adapter=ApplyStore::open(self,root,key,slots,floor,plan.clone(),metadata)?;
+            let (actual,copies)=adapter.selected_journal()?;
+            if actual!=plan{return Err(Error::Authentication);}
+            let mut next=plan;
+            next.avanzar(soso_update_core::txn::TxnEvent::PruebaSuperada).map_err(|_|Error::Authentication)?;
+            let bytes=next.prepare_native_advance([copies[0].as_deref(),copies[1].as_deref()])
+                .map_err(|_|Error::Authentication)?;
+            let path=alloc::format!("{}/diario.{}",adapter.base,next.seq%2);
+            adapter.journal_write_checked(&path,&bytes,true)?;
+            Ok(next)
         })();if result.is_err(){self.fenced=true;}result
     }
 

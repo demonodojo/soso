@@ -98,17 +98,52 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<Transition,Error>{
+        self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+            evidence,read_installed,read_retained,true)
+    }
+
+    // In the intermediate phase the root journal is already confirmed,
+    // but firmware may still select Probando and the pair Booted.
+    // Prospective terminal records are used only to verify the exact
+    // successor; a Close transition is never returned to the caller
+    // unless actual terminal firmware/pair evidence has been observed.
+    fn observe_confirmed_root<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,terminal_only:bool)
+        ->Result<Transition,Error>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.entries.last().ok_or(Error::Authentication)?;
             if e.archive.is_some(){return Err(Error::Authentication);}
             let trial=e.trial.ok_or(Error::Authentication)?;
             let health=e.health.ok_or(Error::Authentication)?;
-            let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let observed=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let actual_pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            actual_pair.validate_for(&observed).map_err(|_|Error::Authentication)?;
+            if terminal_only && (observed.decision().decision!=Decision::Confirmado ||
+                actual_pair.phase!=Phase::Confirmed){return Err(Error::Authentication);}
+            let bound=match observed.decision().decision{
+                Decision::Confirmado=>observed,
+                Decision::Probando if actual_pair.phase==Phase::Booted=>{
+                    let mut next=observed.decision().clone();
+                    next.seq=next.seq.checked_add(1).ok_or(Error::Authentication)?;
+                    next.decision=Decision::Confirmado;
+                    BoundBootRecord::new(next,observed.release_metadata_digest(),observed.transaction_metadata_digest())
+                        .map_err(|_|Error::Authentication)?
+                },
+                _=>return Err(Error::Authentication),
+            };
+            let pair=match actual_pair.phase{
+                Phase::Confirmed=>actual_pair,
+                Phase::Booted=>actual_pair.advance(Phase::Confirmed).map_err(|_|Error::Authentication)?,
+                _=>return Err(Error::Authentication),
+            };
             let decision=bound.decision();
             let transaction=e.transaction;
-            let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
-            pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
             if decision.decision!=Decision::Confirmado || pair.phase!=Phase::Confirmed ||
                 decision.id.0!=transaction.anchor.transaction ||
                 bound.release_metadata_digest()!=transaction.release ||
@@ -221,6 +256,52 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             if e.terminal.is_some_and(|old|old!=terminal){return Err(Error::Authentication);}
             Ok(Transition::Close{transaction:transaction.anchor.transaction,terminal})
         })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Publish the single root journal confirmation authorized by the
+    /// independently selected health record. After response loss, verify
+    /// the exact successor without another root CAS. No EFI write.
+    pub fn publish_healthy_journal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let t=e.trial.ok_or(Error::Authentication)?;
+            if e.health.is_none() || e.archive.is_some() || t.esp!=evidence.esp{
+                return Err(Error::Authentication);
+            }
+            let current=root.current()?;
+            if current==t.root{
+                let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+                let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+                if bound.decision().decision!=Decision::Probando || pair.phase!=Phase::Booted ||
+                    sha256(&bound.format().map_err(|_|Error::Authentication)?)!=t.decision ||
+                    sha256(&pair.format_slot().map_err(|_|Error::Authentication)?)!=t.pair{
+                    return Err(Error::Authentication);
+                }
+                let apply=super::preparation::ApplyEvidence{boot:evidence.boot,pair:evidence.pair,
+                    running:evidence.running,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
+                let (live,j)=self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,
+                    &apply,&mut read_installed,&mut read_retained,true)?;
+                if live!=t.root || sha256(&j.format())!=t.journal || self.current(pool)?!=history{
+                    return Err(Error::Authentication);
+                }
+                let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                if authority.current()?!=t.root{return Err(Error::Authentication);}
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                storage.ota_confirm_health(&mut authority,key,slots,self.context.config.floor,j,&bound,t.journal)?;
+            }
+            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+                evidence,&mut read_installed,&mut read_retained,false)?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            root.current()
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
     /// Re-measure immediately before the exact independently approved
