@@ -840,17 +840,23 @@ mod tests{
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_prepared_ota_applies_and_recovers_every_selected_root(){
-        primary_prepared_ota_fixture(false);
+        primary_prepared_ota_fixture(false,false);
     }
 
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_prepared_ota_reverts_partial_apply_from_detached_archive(){
-        primary_prepared_ota_fixture(true);
+        primary_prepared_ota_fixture(true,false);
     }
 
     #[cfg(feature="a2-confirmation")]
-    fn primary_prepared_ota_fixture(revert:bool){
+    #[test]
+    fn primary_trial_response_loss_never_reissues_launch_permit(){
+        primary_prepared_ota_fixture(false,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool){
         use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome};
         use crate::encrypted_storage::read_view::ReadView;
         use block_dev::MemBlockDevice;
@@ -1559,7 +1565,7 @@ mod tests{
             return;
         }
         let writes=clients[1].writes;
-        let (live,mut trial)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (live,trial)=with_txn!(inventory,pool,root,location,retention,journals,{
             let before=pool.pin().unwrap();
             let result=inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&apply,read_new,read_old).unwrap();
@@ -1587,28 +1593,111 @@ mod tests{
             assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
         }
         armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
-        // Fixture-only health progression. The actual kernel dispatcher
-        // remains absent; verify the real terminal reader.
-        trial.avanzar(TxnEvent::PruebaSuperada).unwrap();
-        open!(inventory,pool,root,location,{
-            let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
-            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
-            let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
-            let path=alloc::format!("/var/lib/soso-update/{}/diario.{}",id.dir(),trial.seq%2);
-            let ino={
-                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
-                assert_eq!(view.ota_inventory().unwrap(),after);
-                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
-                view.ota_fixture_inode(&path).unwrap()
-            };
-            storage.replace_catalog_file(&mut authority,&key,ino,2,&trial.format(),slots,0).unwrap();
+        use relocation::inventory::{trial as trial_admission,Health};
+        // Trial consumption is independent of root publication.
+        // Session/health accreditation are fixture-only trusted inputs;
+        // the actual kernel dispatcher and health service remain absent.
+        let application=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+            esp_guid:"esp",exclusion:[88;32]};
+        let observed=trial_admission::Evidence{application:&application,session:[91;32],esp:[89;32]};
+        let (attempt,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+            let attempt=inventory.verified_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,read_new,read_old).unwrap();
+            assert_eq!(attempt.root,live);
+            let (plan,authorized)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
+            (attempt,plan,authorized)
         });
-        for state in [Decision::Confirmado]{
-            armed.seq+=1;armed.decision=state;
-            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
-            let offset=armed.ranura()*NATIVE_SLOT_SIZE;
-            boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+        if lose_trial{nv.fail=2;}
+        let result=with_txn!(inventory,pool,root,location,retention,journals,{
+            inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,read_new,read_old,plan,authorized)
+        });
+        nv.fail=0;let writes=nv.writes;
+        // Identical and different session requests must both fail after
+        // consumption, including a lost response after NV_Extend.
+        for session in [[91;32],[92;32]]{
+            let replay=trial_admission::Evidence{application:&application,session,esp:[89;32]};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().trial,Some(attempt));
+                assert!(inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&replay,read_new,read_old,plan,authorized).is_err());
+            });
         }
+        assert_eq!(nv.writes,writes);
+        let health=Health{report:[93;32],policy:[94;32]};
+        let (health_plan,health_approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+            inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap()
+        });
+        let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&evidence,read_new,read_old).is_err());
+            assert_eq!(root.current().unwrap(),live);
+        });
+        if lose_trial{
+            assert!(result.is_err());
+            return;
+        }
+        let permit=result.unwrap();
+        assert_eq!(permit.session(),[91;32]);
+        // Simulate health approval and lose the response of the
+        // authenticated selection. Permit was consumed, not reconstructed.
+        nv.fail=2;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.accredit_health(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,permit,health,read_new,read_old,
+                health_plan,health_approval).is_err());
+        });
+        nv.fail=0;
+        // An already healthy trial is still not an EFI confirmation.
+        {
+            let bytes=boot.clone();let mut premature=bytes.clone();
+            let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",running:&running,exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut premature,lose:false,writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            });
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(premature,bytes);
+        }
+        clients[1].fail=2;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&mut journals,initials,&evidence,read_new,read_old).is_err());
+        });
+        clients[1].fail=0;let root_writes=clients[1].writes;
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            let map=pool.pin().unwrap();
+            let confirmed=inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&mut journals,initials,&evidence,read_new,read_old).unwrap();
+            assert_eq!(confirmed.generation,live.generation+1);
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(clients[1].writes,root_writes);
+        for lose in [true,false]{
+            let bytes=boot.clone();
+            let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",running:&running,exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let result=inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Confirmado);}
+            });
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        // Physical pair confirmation is still owned by UEFI.
+        let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&evidence,read_new,read_old).is_err());
+        });
         pair=pair.advance(Phase::Confirmed).unwrap();
         let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
         pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
@@ -1633,7 +1722,7 @@ mod tests{
             let terminal=h.entries()[0].terminal.unwrap();
             assert_eq!(terminal.outcome,Outcome::Confirmed);
             assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
-            assert_eq!(h.revision(),5);assert!(h.pending().is_none());
+            assert_eq!(h.revision(),7);assert!(h.pending().is_none());
             assert_eq!(pool.pin().unwrap(),map);
         });
         assert_eq!(nv.writes,writes);
