@@ -845,6 +845,18 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     if create{
         disk.flush().unwrap();
         fs::copy(&path,dir.join("custody-before-ota.img")).unwrap();
+        let mut invalid=plan();invalid.authorized=[0;32];
+        let before=fs::read(&path).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
+        // A different root with the approved pin/record cannot decrypt
+        // the selected seed, and is not an alternate genesis.
+        let mut invalid=plan();
+        invalid.custodian.root=Root::import(Zeroizing::new(bytes32(&dir,"media-root-0"))).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
         let mut inspect=InspectInventory{calls:0};
         assert!(extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
             secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
@@ -872,6 +884,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         assert!(hit.get());
     }
     let selected=fs::read(&path).unwrap();
+    let payload_before=fs::read(dir.join("media-primary.img")).unwrap();
     extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).unwrap();
     assert_eq!(fs::read(&path).unwrap(),selected);
@@ -880,6 +893,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).unwrap();
     assert_eq!(inspect.calls,1);
     assert_eq!(fs::read(&path).unwrap(),selected);
+    assert_eq!(fs::read(dir.join("media-primary.img")).unwrap(),payload_before);
     let before=fs::read(dir.join("custody-before-ota.img")).unwrap();
     for n in 0..media.blocks as usize{
         if !(43..47).contains(&n){
