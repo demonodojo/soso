@@ -41,6 +41,66 @@ fn file_at(items:&[Item],parent:u64,name:&str)->Result<Option<(u64,FileMetadata,
 #[cfg(feature="a2-confirmation")]
 pub(in crate::encrypted_storage) fn verify_staging_scope(
     historical:&[Item],staged:&[Item],operation:&str)->Result<(),Error>{
+    verify_application_scope(historical,staged,operation,core::iter::empty::<&str>())
+}
+
+/// Only images already authenticated against the exact release and
+/// progress may be excluded from this comparison. An existing image
+/// keeps its inode and dirent identity; a creation must have a fresh
+/// inode and a deletion must have removed that inode entirely.
+/// Everything else, including local files and directory metadata,
+/// remains subject to the original staging comparison.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage) fn verify_application_scope<'p>(
+    historical:&[Item],staged:&[Item],operation:&str,changed:impl IntoIterator<Item=&'p str>)
+    ->Result<(),Error>{
+    let mut old_inodes=BTreeSet::new();let mut new_inodes=BTreeSet::new();
+    let mut old_keys=BTreeSet::new();let mut new_keys=BTreeSet::new();
+    let mut paths=BTreeSet::new();
+    for relative in changed{
+        if !soso_update_core::es_inventario_nativo(relative) || !paths.insert(relative){
+            return Err(Error::Authentication);
+        }
+        let path=alloc::format!("/{relative}");
+        let (op,on)=parent_path(historical,&path)?;
+        let (np,nn)=parent_path(staged,&path)?;
+        if op!=np || on!=nn{return Err(Error::Authentication);}
+        let old=file_at(historical,op,on)?;
+        let new=file_at(staged,np,nn)?;
+        let old_key=dirent_index(historical,op,on).map(|i|historical[i].key);
+        let new_key=dirent_index(staged,np,nn).map(|i|staged[i].key);
+        match (old,new){
+            (Some((a,_,_)),Some((b,_,_)))=>{
+                if a!=b || old_key!=new_key{return Err(Error::Authentication);}
+            },
+            (None,Some((b,_,_)))=>{
+                if historical.binary_search_by_key(&Key::inode(b),|i|i.key).is_ok(){
+                    return Err(Error::Authentication);
+                }
+            },
+            (Some((a,_,_)),None)=>{
+                if staged.binary_search_by_key(&Key::inode(a),|i|i.key).is_ok(){
+                    return Err(Error::Authentication);
+                }
+            },
+            (None,None)=>return Err(Error::Authentication),
+        }
+        if let Some((ino,_,_))=old{
+            if !old_inodes.insert(ino){return Err(Error::Authentication);}
+            old_keys.insert(old_key.ok_or(Error::Authentication)?);
+        }
+        if let Some((ino,_,_))=new{
+            if !new_inodes.insert(ino){return Err(Error::Authentication);}
+            new_keys.insert(new_key.ok_or(Error::Authentication)?);
+        }
+    }
+    compare_staging_scope(historical,staged,operation,&old_inodes,&new_inodes,&old_keys,&new_keys)
+}
+
+#[cfg(feature="a2-confirmation")]
+fn compare_staging_scope(historical:&[Item],staged:&[Item],operation:&str,
+    old_images:&BTreeSet<u64>,new_images:&BTreeSet<u64>,
+    old_image_keys:&BTreeSet<Key>,new_image_keys:&BTreeSet<Key>)->Result<(),Error>{
     check_name(operation)?;
     fn child(items:&[Item],parent:u64,name:&str)->Result<Option<(Key,u64)>,Error>{
         let Some(i)=dirent_index(items,parent,name) else{return Ok(None);};
@@ -105,8 +165,15 @@ pub(in crate::encrypted_storage) fn verify_staging_scope(
             }
         }
     }
-    let mut actual=staged.iter().filter(|i|!subtree.contains(&i.key.inode) && !omit_keys.contains(&i.key));
-    for old in historical{
+    if subtree.iter().any(|ino|new_images.contains(ino)) ||
+        new_dirs.iter().any(|ino|new_images.contains(ino)){
+        return Err(Error::Authentication);
+    }
+    let mut actual=staged.iter().filter(|i|!subtree.contains(&i.key.inode) &&
+        !omit_keys.contains(&i.key) && !new_images.contains(&i.key.inode) &&
+        !new_image_keys.contains(&i.key));
+    for old in historical.iter().filter(|i|!old_images.contains(&i.key.inode) &&
+        !old_image_keys.contains(&i.key)){
         let item=actual.next().ok_or(Error::Authentication)?;
         if old.key!=item.key{return Err(Error::Authentication);}
         if normalized.contains(&old.key.inode) && old.key==Key::inode(old.key.inode){
