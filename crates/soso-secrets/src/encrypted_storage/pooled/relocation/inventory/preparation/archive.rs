@@ -160,6 +160,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let history=self.current(pool)?;
         let e=*history.pending().ok_or(Error::Authentication)?;
         let p=e.prepared.ok_or(Error::Authentication)?;
+        if e.health.is_some() || e.restored_journal.is_some(){return Err(Error::Authentication);}
         let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
         if selected.decision().decision!=Decision::Revertir ||
             selected.decision().id.0!=e.transaction.anchor.transaction ||
@@ -184,6 +185,43 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         };
         if !matches!(journal.estado,TxnState::Aplicando|TxnState::Probando){return Err(Error::Authentication);}
         let prior=journal.clone();
+        if let Some(trial)=e.trial{
+            // A consumed trial may be reverted only from the precise
+            // tested root and the consecutive firmware successor.
+            // Session loss is not authority to substitute another pair.
+            if predecessor!=trial.root || prior.estado!=TxnState::Probando ||
+                digest(&prior.format())!=trial.journal || evidence.esp!=trial.esp{
+                return Err(Error::Authentication);
+            }
+            let mut decision=selected.decision().clone();
+            decision.seq=decision.seq.checked_sub(1).ok_or(Error::Authentication)?;
+            decision.decision=Decision::Probando;
+            let decision=BoundBootRecord::new(decision,selected.release_metadata_digest(),
+                selected.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
+            if digest(&decision.format().map_err(|_|Error::Authentication)?)!=trial.decision{
+                return Err(Error::Authentication);
+            }
+            let actual=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
+            let mut old=actual.clone();
+            let reverting=match actual.phase{
+                Phase::Reverting=>actual.clone(),
+                Phase::Restored=>{
+                    old.phase=Phase::Reverting;
+                    old.seq=old.seq.checked_sub(1).ok_or(Error::Authentication)?;
+                    if old.advance(Phase::Restored).map_err(|_|Error::Authentication)?!=actual{
+                        return Err(Error::Authentication);
+                    }
+                    old.clone()
+                },
+                _=>return Err(Error::Authentication),
+            };
+            old=reverting.clone();old.phase=Phase::Booted;
+            old.seq=old.seq.checked_sub(1).ok_or(Error::Authentication)?;
+            if old.advance(Phase::Reverting).map_err(|_|Error::Authentication)?!=reverting ||
+                digest(&old.format_slot().map_err(|_|Error::Authentication)?)!=trial.pair{
+                return Err(Error::Authentication);
+            }
+        }
         journal.avanzar(soso_update_core::txn::TxnEvent::ReversionSolicitada)
             .map_err(|_|Error::Authentication)?;
         let raw=zeroize::Zeroizing::new(journal.format());
@@ -218,7 +256,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         use soso_update_core::txn::bootrec::{BoundBootPublication,NATIVE_SLOT_SIZE};
         let history=self.current(pool)?;
         let e=history.pending().ok_or(Error::Authentication)?;
-        if e.restored_journal.is_some(){return Err(Error::Authentication);}
+        if e.health.is_some() || e.restored_journal.is_some(){return Err(Error::Authentication);}
         super::super::confirmation::unused(e,journals,initials)?;
         let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
         if !matches!(selected.decision().decision,Decision::Armado|Decision::Probando){
@@ -227,6 +265,14 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
         pair.validate_for(&selected).map_err(|_|Error::Authentication)?;
         if pair.phase!=Phase::Booted || running!=&pair.new_kernel{return Err(Error::Authentication);}
+        if let Some(t)=e.trial{
+            if selected.decision().decision!=Decision::Probando || root.current()?!=t.root ||
+                evidence.esp!=t.esp ||
+                digest(&selected.format().map_err(|_|Error::Authentication)?)!=t.decision ||
+                digest(&pair.format_slot().map_err(|_|Error::Authentication)?)!=t.pair{
+                return Err(Error::Authentication);
+            }
+        }
         super::super::confirmation::measure(&pair.new_kernel,&mut read_installed)?;
         let mut next=selected.decision().clone();
         next.seq=next.seq.checked_add(1).ok_or(Error::Authentication)?;
