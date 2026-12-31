@@ -127,6 +127,15 @@ pub trait AuthorizedConsumer<T:Transport>{
     type Output;
     fn consume(&mut self,profile:&Profile,authorized:[u8;32],
         clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>;
+
+    /// Opt in explicitly to the independently pinned inventory extension.
+    /// The default cannot fall back to an ordinary mount consumer.
+    fn consume_with_inventory(&mut self,_profile:&Profile,_authorized:[u8;32],
+        _clients:&mut [Client<Channel<'_,T>>;7],_key:&DataKey,
+        _placement:&super::ota::Placement,_placement_pin:[u8;32],
+        _inventory:&mut Client<Channel<'_,T>>)->Result<Self::Output,Error>{
+        Err(Error::Authentication)
+    }
 }
 
 /// Open only an already selected immutable policy. Before secret

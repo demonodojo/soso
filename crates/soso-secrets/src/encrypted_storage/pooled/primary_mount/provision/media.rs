@@ -4,6 +4,7 @@
 //! the policy selector without depending on the policy it selects.
 //! No root, protector, seed or authValue is persisted here in plaintext.
 use super::*;
+pub mod ota;
 use crate::{independent_custody::{self,BlockCustodySlots,Provider},
     nv_checkpoint::BlockSlots};
 use zeroize::Zeroizing;
@@ -227,7 +228,7 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     consumer:&mut C)->Result<C::Output,Error>{
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,None,consumer)
+        bundles,bootstrap,signature,None,None,consumer)
 }
 
 /// Explicit initialization/resume of the external custody medium only.
@@ -254,19 +255,30 @@ pub fn provision_media<D:BlockDevice,T:Transport>(
         }
     }
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,Some(genesis),&mut Confirm)
+        bundles,bootstrap,signature,Some(genesis),None,&mut Confirm)
 }
 
 fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     media:&Media,profile:&Profile,device:&mut D,observed:[u8;32],authorized:[u8;32],
     transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
-    genesis:Option<GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
+    genesis:Option<GenesisPlan>,extension:Option<ota::Recovery<'_,'_>>,consumer:&mut C)->Result<C::Output,Error>{
     media.check(profile,observed,authorized,keys,trusted_keyring,bundles,bootstrap,signature)?;
     distinct_secrets(&secrets)?;
     let recovered=genesis.as_ref().map(|plan|
         plan.check(media,profile,authorized,&secrets,bundles,bootstrap)).transpose()?;
-    let transport=TransportSet::new(transport,media.definitions(profile)?)?;
+    let mut definitions=media.definitions(profile)?;
+    let mut ranges=media.ranges().to_vec();
+    if let Some(extra)=&extension{
+        if genesis.is_some(){return Err(Error::Authentication);}
+        extra.check(media,profile,authorized,keys,&secrets)?;
+        definitions.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+        definitions.push(extra.extension.inventory.authority.definition.clone());
+        definitions.push(extra.extension.custody.definition.clone());
+        ranges.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+        ranges.extend(extra.extension.ranges());
+    }
+    let transport=TransportSet::new(transport,definitions)?;
     let policy_observed=if let Some(recovered)=recovered{
         for (i,p) in profile.authorities.iter().enumerate(){
             // The mount indices may already select a catalog. Prove
@@ -280,8 +292,9 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         Some(value)
     }else{None};
     let mut lease=DeviceLease::new(device,media.blocks).map_err(|_|Error::Authentication)?;
-    let mut regions=lease.split_local(&media.ranges()).map_err(|_|Error::Authentication)?;
-    let (policy_region,others)=regions.split_at_mut(1);
+    let mut regions=lease.split_local(&ranges).map_err(|_|Error::Authentication)?;
+    let (baseline_regions,extra_regions)=regions.split_at_mut(19);
+    let (policy_region,others)=baseline_regions.split_at_mut(1);
     let (provider_regions,seed_regions)=others.split_at_mut(9);
     let mut clients=Vec::new();
     let mut protectors=Vec::new();
@@ -360,8 +373,23 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         }
     }
     let mount=mount.try_into().map_err(|_|Error::InvalidContext)?;
-    with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
-        trusted_keyring,bundles,mount,&transport,consumer)
+    if let Some(extra)=extension{
+        let [provider_region,seed_region]=extra_regions else{return Err(Error::Authentication);};
+        let cfg=extra.extension.config(profile)?;
+        let mut client=transport.independent_custodian(&extra.extension.custody.definition,extra.secrets.auth)?;
+        let mut slots=BlockSlots::new(provider_region)?;
+        let provider_journal=Journal::new(&mut client,&mut slots,Domain::Custody,cfg.provider_binding)?;
+        let mut provider=Provider::new(provider_journal,cfg,extra.secrets.protector)?;
+        let mut seed=BlockCustodySlots::new(seed_region)?;
+        let mut manager=Manager::new(&mut provider,&mut seed,cfg.device,cfg.provisioning)?;
+        let mut scoped=ota::Scoped{extension:extra.extension,bundle:extra.bundle,
+            manager:&mut manager,transport:&transport,consumer};
+        with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
+            trusted_keyring,bundles,mount,&transport,&mut scoped)
+    }else{
+        with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
+            trusted_keyring,bundles,mount,&transport,consumer)
+    }
 }
 
 // Genesis publishes bootstrap (8), then mount providers (0..8),
