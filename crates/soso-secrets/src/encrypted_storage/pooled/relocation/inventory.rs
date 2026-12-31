@@ -461,6 +461,17 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
         let bytes=self.context.encode(&History{revision:1,entries:Vec::new()})?;
         Ok(self.records.genesis_digest(&bytes,&[]))
     }
+    /// Read-only candidate, admitted only for unused NV or the exact
+    /// already selected empty inventory. Never preview erased history.
+    pub fn preview_genesis(&mut self,pool:&mut impl RegistryPool,initial:[u8;32])
+        ->Result<[u8;32],Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{
+            self.context.check_pool(pool)?;
+            let bytes=self.context.encode(&History{revision:1,entries:Vec::new()})?;
+            self.records.preview_initialize(pool,initial,&bytes,&[])
+        })();if result.is_err(){self.fenced=true;}result
+    }
     /// Explicit separately provisioned empty inventory. This does not
     /// initialize any per-transaction index or retire the baseline.
     pub fn initialize(&mut self,pool:&mut impl RegistryPool,initial:[u8;32],authorized:[u8;32])

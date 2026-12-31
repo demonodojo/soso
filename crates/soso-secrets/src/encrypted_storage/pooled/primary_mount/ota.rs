@@ -77,7 +77,7 @@ impl Profile{
     /// Open the exact Primary map, the baseline guarded catalog and
     /// the separately approved inventory placement under one disjoint
     /// DeviceLease. The new client is recovered independently from the
-    /// baseline seven (the custody extension is not implemented here).
+    /// baseline seven by the independently authorized custody extension.
     pub fn ota_inventory_phase<D:BlockDevice,N:NvDigest,I:NvDigest>(
         &self,device:&mut D,observed_device:[u8;32],authorized_profile:[u8;32],
         clients:&mut [N;7],key:&DataKey,placement:&Placement,authorized_placement:[u8;32],
@@ -144,7 +144,7 @@ impl Profile{
                 // never reconstructed after OTA history is lost.
                 let saved=baseline.recover(&mut location,&mut pool,&mut root,key)?;
                 if saved.anchor.root!=current{return Err(Error::Authentication);}
-                let expected=inventory.genesis_commitment()?;
+                let expected=inventory.preview_genesis(&mut pool,p.initial)?;
                 match phase{
                     Phase::PreviewGenesis=>ResultState::Genesis(expected),
                     Phase::Initialize{authorized}=>{
