@@ -773,6 +773,47 @@ mod tests{
     }
 
     #[test]
+    fn trial_consumption_and_health_are_monotonic_and_exclude_reversal(){
+        let c=context();let t=begin(&c,20,1,1);
+        let h=c.successor(&empty(),Transition::Begin(t)).unwrap();
+        let h=c.successor(&h,Transition::BindRetention(retained(&c,t))).unwrap();
+        let p=Prepared{root:c.root(2,[2;32]),sequence:7,decision:[40;32],
+            point:[41;32],exclusion:[42;32]};
+        let h=c.successor(&h,Transition::Prepare(p)).unwrap();
+        let trial=Trial{root:c.root(7,[7;32]),journal:[50;32],decision:[51;32],
+            pair:[52;32],session:[53;32],esp:[54;32]};
+        let health=Health{report:[55;32],policy:[56;32]};
+        let terminal=Terminal{outcome:Outcome::Confirmed,root:c.root(8,[8;32]),evidence:[57;32]};
+        let close=Transition::Close{transaction:t.anchor.transaction,terminal};
+        assert!(c.successor(&h,Transition::AccreditHealth(health)).is_err());
+        assert!(c.successor(&h,close).is_err());
+        let mut wrong=trial;wrong.root=p.root;
+        assert!(c.successor(&h,Transition::ConsumeTrial(wrong)).is_err());
+        wrong=trial;wrong.session=t.authorities[0];
+        assert!(c.successor(&h,Transition::ConsumeTrial(wrong)).is_err());
+        let h=c.successor(&h,Transition::ConsumeTrial(trial)).unwrap();
+        assert_eq!(h.revision(),5);
+        assert!(c.successor(&h,Transition::ConsumeTrial(trial)).is_err());
+        assert!(c.successor(&h,close).is_err());
+        let archive=Archive{allocation:soso_storage_pool::commit::authenticated::RegistryAllocation{
+            pool:c.config.pool,owner:c.archive_owner(t),birth:4,volume:9,blocks:2},
+            len:BLOCK_SIZE as u64+1,digest:[58;32],predecessor:trial.root};
+        let reversing=c.successor(&h,Transition::ArchiveReversal(archive)).unwrap();
+        assert!(c.successor(&reversing,Transition::AccreditHealth(health)).is_err());
+        let h=c.successor(&h,Transition::AccreditHealth(health)).unwrap();
+        assert_eq!(h.revision(),6);
+        assert!(c.successor(&h,Transition::AccreditHealth(health)).is_err());
+        assert!(c.successor(&h,Transition::ArchiveReversal(archive)).is_err());
+        let h=c.successor(&h,close).unwrap();
+        assert_eq!(h.revision(),7);
+        let bytes=c.encode(&h).unwrap();assert_eq!(c.decode(&bytes).unwrap(),h);
+        let mut bad=bytes.clone();bad[..8].copy_from_slice(b"SOSOTI04");
+        assert!(c.decode(&bad).is_err());
+        let mut bad=bytes.clone();bad[HEADER+HEALTH_OFFSET..HEADER+ENTRY].fill(0);
+        assert!(c.decode(&bad).is_err());
+    }
+
+    #[test]
     fn detached_archive_and_restored_journal_are_monotonic_and_canonical(){
         let c=context();let t=begin(&c,20,1,1);
         let h=c.successor(&empty(),Transition::Begin(t)).unwrap();
