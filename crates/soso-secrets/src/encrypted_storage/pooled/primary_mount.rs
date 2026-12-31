@@ -1280,6 +1280,25 @@ mod tests{
             // EFI slot write. Its predecessor remains selected.
             let mut candidate=armed.clone();candidate.seq+=1;candidate.decision=Decision::Revertir;
             let at=candidate.ranura()*NATIVE_SLOT_SIZE;
+            // Do not repair unrelated EFI bytes even if pick still
+            // identifies the old record. The selected archive commits
+            // every byte outside the one authorized successor slot.
+            {
+                let mut unrelated=boot.clone();
+                let other=(at+NATIVE_SLOT_SIZE)%NATIVE_BOOTREC_SIZE;
+                unrelated[other+NATIVE_SLOT_SIZE-1]^=1;
+                let observed=unrelated.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut unrelated,lose:false,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    assert!(inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+                assert_eq!(unrelated,observed);
+            }
             boot[at..at+512].fill(b'\n');
             assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision(),&armed);
             for lose in [true,false]{

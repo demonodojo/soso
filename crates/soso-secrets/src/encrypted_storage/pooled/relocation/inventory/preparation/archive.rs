@@ -687,6 +687,17 @@ mod tests{
         let decoded=Bundle::decode(&bytes).unwrap();
         assert_eq!(decoded.initial().unwrap(),journal);
         assert_eq!(decoded.encode().unwrap().as_slice(),bytes.as_slice());
+        let mut candidate=Bundle::decode(&bytes).unwrap();
+        candidate.parts[8]=&boot;
+        assert!(candidate.encode().is_err());
+        candidate.parts[9]=&pair;
+        let prospective=candidate.encode().unwrap();
+        let recovered=Bundle::decode(&prospective).unwrap();
+        assert_eq!(recovered.parts[8],boot.as_slice());
+        assert_eq!(recovered.parts[9],pair.as_slice());
+        let mut incompatible=prospective.to_vec();
+        incompatible[..8].copy_from_slice(b"SOSOAR01");
+        assert!(Bundle::decode(&incompatible).is_err());
         let completed=decoded.completed().unwrap();
         assert_eq!(completed.estado,TxnState::Revertido);
         assert_eq!(completed.seq,12);
