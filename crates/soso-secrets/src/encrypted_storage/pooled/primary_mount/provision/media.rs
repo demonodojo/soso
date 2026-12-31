@@ -228,7 +228,7 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     consumer:&mut C)->Result<C::Output,Error>{
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,None,None,consumer)
+        bundles,bootstrap,signature,None,None,None,consumer)
 }
 
 /// Explicit initialization/resume of the external custody medium only.
@@ -255,14 +255,15 @@ pub fn provision_media<D:BlockDevice,T:Transport>(
         }
     }
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,Some(genesis),None,&mut Confirm)
+        bundles,bootstrap,signature,Some(genesis),None,None,&mut Confirm)
 }
 
 fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     media:&Media,profile:&Profile,device:&mut D,observed:[u8;32],authorized:[u8;32],
     transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
-    genesis:Option<GenesisPlan>,extension:Option<ota::Recovery<'_,'_>>,consumer:&mut C)->Result<C::Output,Error>{
+    genesis:Option<GenesisPlan>,extension:Option<ota::Recovery<'_,'_>>,
+    extension_genesis:Option<ota::GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
     media.check(profile,observed,authorized,keys,trusted_keyring,bundles,bootstrap,signature)?;
     distinct_secrets(&secrets)?;
     let recovered=genesis.as_ref().map(|plan|
@@ -278,7 +279,18 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         ranges.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
         ranges.extend(extra.extension.ranges());
     }
+    let extension_secret=match (&extension,&extension_genesis){
+        (Some(extra),Some(plan))=>Some(plan.check(profile,extra,&secrets)?),
+        (_,None)=>None,
+        _=>return Err(Error::Authentication),
+    };
     let transport=TransportSet::new(transport,definitions)?;
+    if let (Some(extra),Some(secret))=(&extension,&extension_secret){
+        let authority=&extra.extension.inventory.authority;
+        if transport.probe_genesis(&authority.definition,secret)?!=authority.initial{
+            return Err(Error::Authentication);
+        }
+    }
     let policy_observed=if let Some(recovered)=recovered{
         for (i,p) in profile.authorities.iter().enumerate(){
             // The mount indices may already select a catalog. Prove
@@ -372,6 +384,20 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
             },
         }
     }
+    // In explicit extension genesis the base policy must already be
+    // selected. Compare new material against every selected baseline
+    // root and credential before the first new custody write.
+    if let (Some(extra),Some(plan),Some(secret))=(&extension,&extension_genesis,&extension_secret){
+        let policy=Policy::prepare(profile,&media.selector,&custody,keys,bundles)?;
+        policy.verify(&journal,signature,keys,trusted_keyring)?;
+        if journal.current()?!=policy.checkpoint()?{return Err(Error::Authentication);}
+        let bootstrap_pair=Zeroizing::new([*extra.secrets.auth,*extra.secrets.protector]);
+        for (manager,bundle) in mount.iter_mut().zip(bundles){
+            manager.check_disjoint_genesis(bundle,&plan.custodian,secret,&bootstrap_pair)?;
+        }
+        boot[0].check_disjoint_genesis(bootstrap,&plan.custodian,secret,&bootstrap_pair)?;
+    }
+    drop(extension_secret);
     let mount=mount.try_into().map_err(|_|Error::InvalidContext)?;
     if let Some(extra)=extension{
         let [provider_region,seed_region]=extra_regions else{return Err(Error::Authentication);};
@@ -383,7 +409,7 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         let mut seed=BlockCustodySlots::new(seed_region)?;
         let mut manager=Manager::new(&mut provider,&mut seed,cfg.device,cfg.provisioning)?;
         let mut scoped=ota::Scoped{extension:extra.extension,bundle:extra.bundle,
-            manager:&mut manager,transport:&transport,consumer};
+            manager:&mut manager,transport:&transport,consumer,genesis:extension_genesis};
         with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
             trusted_keyring,bundles,mount,&transport,&mut scoped)
     }else{

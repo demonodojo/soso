@@ -662,6 +662,26 @@ pub mod custody {
                 result
             }
 
+            /// Compare a new independent custodian with this selected
+            /// custodian without exporting either root or credential.
+            /// Used only during extension provisioning preflight.
+            pub(crate) fn check_disjoint_genesis(&mut self,bundle:&SignedEnvelope<'_>,
+                candidate:&Genesis,secret:&[u8;32],bootstrap:&[[u8;32];2])->Result<(),Error>{
+                let result=(||{
+                    let (root,pin)=self.current()?;
+                    let record=self.selected(pin)?;
+                    let existing=verify(&root,pin,&record,bundle)?;
+                    if candidate.root_matches(&root.0) || candidate.root_matches(&existing) ||
+                        &*root.0==secret || &*existing==secret ||
+                        bootstrap.iter().any(|b|b==&*root.0 || b==&*existing){
+                        return Err(Error::Authentication);
+                    }
+                    Ok(())
+                })();
+                if result.is_err(){self.fenced=true;}
+                result
+            }
+
             /// Explicit genesis, using root and pin already authorized by
             /// independent provisioning. Never called by normal recovery.
             pub fn provision(&mut self, root: Root, pin: BootstrapPin,

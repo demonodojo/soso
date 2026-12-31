@@ -1,7 +1,7 @@
 //! Independently pinned addition to an existing signed Primary policy.
 //! This does not change SOSOMP01 or rotate the baseline providers.
-//! Recovery requires an already provisioned extra custodian. No
-//! initialization, raw NV credential import, or mount fallback.
+//! Recovery requires an already provisioned extra custodian. Explicit
+//! genesis is separate. No raw NV credential import or mount fallback.
 use super::*;
 use crate::encrypted_storage::pooled::primary_mount::ota::Placement;
 
@@ -102,7 +102,74 @@ pub fn with_ota_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     extra:Recovery<'_,'_>,consumer:&mut C)->Result<C::Output,Error>{
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,None,Some(extra),consumer)
+        bundles,bootstrap,signature,None,Some(extra),None,consumer)
+}
+
+/// Separate one-time approval. The extension pin already binds the
+/// exact genesis pin, physical ranges and both NV definitions.
+pub fn genesis_commitment(extension_pin:[u8;32])->Result<[u8;32],Error>{
+    if extension_pin==[0;32]{return Err(Error::Authentication);}
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso independent Primary OTA custody genesis v1\0");
+    h.update(extension_pin);Ok(h.finalize().into())
+}
+
+pub struct GenesisPlan{
+    pub authorized:[u8;32],
+    pub custodian:Genesis,
+}
+impl GenesisPlan{
+    pub(super) fn check(&self,profile:&Profile,extra:&Recovery<'_,'_>,
+        baseline:&[BootstrapSecrets;9])->Result<Zeroizing<[u8;32]>,Error>{
+        let cfg=extra.extension.config(profile)?;
+        let g=&self.custodian;
+        if self.authorized!=genesis_commitment(extra.authorized)? ||
+            digest(&g.pin.encode()?)!=cfg.genesis_pin_digest ||
+            g.pin.binding.context.device!=cfg.device ||
+            g.pin.binding.context.purpose!=cfg.purpose ||
+            g.pin.binding.provisioning!=cfg.provisioning{return Err(Error::Authentication);}
+        let secret=g.verify(extra.bundle)?;
+        if secret[..]==[0;32] || g.root_matches(&secret) ||
+            [&extra.secrets].into_iter().chain(baseline.iter()).any(|s|
+                g.root_matches(&s.auth) || g.root_matches(&s.protector) ||
+                *secret==*s.auth || *secret==*s.protector){
+            return Err(Error::Authentication);
+        }
+        Ok(secret)
+    }
+}
+
+/// Explicit provisioning of the tenth custodian only. The base policy
+/// and all nine baseline custodians must already be selected, and the
+/// inventory NV must still select its independently provisioned initial
+/// digest. No definition, reset or inventory initialization occurs.
+/// Reopen with the identical authorized plan after any uncertain result.
+pub fn provision_ota_media<D:BlockDevice,T:Transport>(
+    media:&Media,profile:&Profile,device:&mut D,observed:[u8;32],authorized:[u8;32],
+    transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
+    extra:Recovery<'_,'_>,genesis:GenesisPlan)->Result<(),Error>{
+    struct Confirm;
+    impl<T:Transport> AuthorizedConsumer<T> for Confirm{
+        type Output=();
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],
+            _:&DataKey)->Result<(),Error>{Err(Error::Authentication)}
+        fn consume_with_inventory(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey,
+            placement:&Placement,pin:[u8;32],inventory:&mut Client<Channel<'_,T>>)
+            ->Result<(),Error>{
+            profile.check(profile.device,authorized,clients)?;
+            placement.check(profile,pin,inventory)?;
+            use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+            if inventory.read_authenticated().map_err(|_|Error::Authentication)?!=placement.authority.initial{
+                return Err(Error::Authentication);
+            }
+            Ok(())
+        }
+    }
+    with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
+        bundles,bootstrap,signature,None,Some(extra),Some(genesis),&mut Confirm)
 }
 
 pub(super) struct Scoped<'a,'b,'m,T,P,S,C>{
@@ -111,6 +178,7 @@ pub(super) struct Scoped<'a,'b,'m,T,P,S,C>{
     pub manager:&'a mut Manager<'m,P,S>,
     pub transport:&'a TransportSet<T>,
     pub consumer:&'a mut C,
+    pub genesis:Option<GenesisPlan>,
 }
 impl<T:Transport,P:RootProvider,S:CustodySlots,C:AuthorizedConsumer<T>> AuthorizedConsumer<T>
     for Scoped<'_,'_,'_,T,P,S,C>{
@@ -119,6 +187,11 @@ impl<T:Transport,P:RootProvider,S:CustodySlots,C:AuthorizedConsumer<T>> Authoriz
         clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
         let placement=&self.extension.inventory;
         let pin=placement.commitment(profile)?;
+        if let Some(plan)=self.genesis.take(){
+            // The base callback is reached only after the selected
+            // policy and all baseline credentials have been recovered.
+            self.manager.resume_genesis(plan.custodian,self.bundle)?;
+        }
         let mut inventory=self.transport.from_custody(&placement.authority.definition,self.manager,self.bundle)?;
         placement.check(profile,pin,&inventory)?;
         use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
