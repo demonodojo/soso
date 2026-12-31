@@ -30,6 +30,7 @@ pub struct Binding{
     terminal:Option<[u8;32]>,
     bound:BoundBootRecord,
     journal:A2Journal,
+    pair:kernel_pair::Record,
 }
 
 fn verify_image(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
@@ -96,8 +97,8 @@ impl Binding{
             h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
             Some(h.finalize().into())
         }else{None};
-        Ok(Self{id:decision.id,kernel:pair.old_kernel,commitment,
-            phase:pair.phase,state:j.estado,release:expected_release,terminal,bound,journal:j})
+        Ok(Self{id:decision.id,kernel:pair.old_kernel.clone(),commitment,
+            phase:pair.phase,state:j.estado,release:expected_release,terminal,bound,journal:j,pair})
     }
     pub fn commitment(&self)->[u8;32]{self.commitment}
     pub(crate) fn release_digest(&self)->[u8;32]{self.release}
@@ -127,6 +128,7 @@ impl Binding{
         matched.ok_or(Error::Authentication)
     }
     pub(in crate::encrypted_storage::pooled::relocation) fn selected_decision(&self)->&BoundBootRecord{&self.bound}
+    pub(in crate::encrypted_storage::pooled::relocation) fn selected_pair(&self)->&kernel_pair::Record{&self.pair}
     pub(in crate::encrypted_storage::pooled::relocation) fn reversal_journal(&self)->&A2Journal{
         &self.journal
     }

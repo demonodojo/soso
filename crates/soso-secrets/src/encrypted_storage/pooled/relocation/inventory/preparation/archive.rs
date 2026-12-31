@@ -1,6 +1,7 @@
 //! Encrypted recovery evidence selected outside the restored catalog.
-//! No root or EFI write; all caller-supplied device observations must
-//! be authenticated and fresh under the independent exclusive leases.
+//! Root restoration and EFI writes are separate gated operations.
+//! All caller-supplied observations must be authenticated and fresh
+//! under the independent exclusive leases.
 use super::*;
 use super::super::super::retention::a2::Binding;
 use soso_update_core::txn::bootrec::NATIVE_BOOTREC_SIZE;
@@ -110,6 +111,15 @@ impl<'a> Bundle<'a>{
         if binding.selected_decision()!=&selected || binding.reversal_journal()!=&journal{
             return Err(Error::Authentication);
         }
+        let initial_pair=kernel_pair::pick(self.parts[6]).map_err(|_|Error::Authentication)?;
+        let observed=binding.selected_pair();
+        if initial_pair.phase==Phase::Reverting{
+            let restored=initial_pair.advance(Phase::Restored).map_err(|_|Error::Authentication)?;
+            if observed!=&initial_pair && observed!=&restored{return Err(Error::Authentication);}
+        }else if initial_pair.phase!=Phase::Restored || observed!=&initial_pair{
+            return Err(Error::Authentication);
+        }
+        if terminal && observed.phase!=Phase::Restored{return Err(Error::Authentication);}
         Ok(())
     }
 }
@@ -243,9 +253,13 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         // For Armado, a cut between the first file CAS and its progress
         // is admitted by observe_archive's exact inventory projection.
         let prior=b.initial()?;
-        if selected.decision().decision==Decision::Probando &&
-            prior.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado){
-            return Err(Error::Authentication);
+        if selected.decision().decision==Decision::Probando{
+            let p=entry.prepared.ok_or(Error::Authentication)?;
+            let count=u64::try_from(prior.entradas.len()).map_err(|_|Error::InvalidContext)?;
+            if prior.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado) ||
+                p.sequence.checked_add(count).and_then(|n|n.checked_add(4))!=Some(prior.seq){
+                return Err(Error::Authentication);
+            }
         }
         b.parts[8]=evidence.boot;b.parts[9]=evidence.pair;
         super::super::confirmation::measure(&pair.new_kernel,&mut read_installed)?;
