@@ -2,6 +2,7 @@
 //! No EFI publication or application authority is granted here.
 use super::*;
 pub mod archive;
+pub mod firmware;
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
     TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
@@ -188,20 +189,40 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<(RootPin,A2Journal),Error>{
+        self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,evidence,
+            read_installed,read_retained,false)
+    }
+
+    // Only the EFI trial publisher may re-observe an already selected
+    // Probando decision. The forward applicator remains Armado-only.
+    fn verify_forward_observation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,trial:bool)
+        ->Result<(RootPin,A2Journal),Error>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.pending().ok_or(Error::Authentication)?;
             if e.archive.is_some(){return Err(Error::Authentication);}
-            let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
+            let bound=if trial && selected.decision().decision==Decision::Probando{
+                firmware::trial_predecessor(&selected)?
+            }else{selected.clone()};
             let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
-            pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
+            pair.validate_for(&selected).map_err(|_|Error::Authentication)?;
             if bound.decision().decision!=Decision::Armado ||
+                (trial && pair.phase!=Phase::Booted) ||
                 !matches!(pair.phase,Phase::Installed|Phase::Booted) ||
                 evidence.running!=&pair.new_kernel{return Err(Error::Authentication);}
             super::confirmation::unused(e,journals,initials)?;
             let prepared=Evidence{bound:&bound,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
             let live=root.current()?;
             let (_,j)=self.observe_application(reloc,pool,root,key,retention,&prepared,true)?;
+            if trial && j.estado!=TxnState::Probando{return Err(Error::Authentication);}
             if j.kernel_nuevo.as_ref()!=Some(&pair.new_kernel) ||
                 j.kernel_anterior.as_ref()!=Some(&pair.old_kernel){return Err(Error::Authentication);}
             super::confirmation::measure(&pair.new_kernel,read_installed)?;
