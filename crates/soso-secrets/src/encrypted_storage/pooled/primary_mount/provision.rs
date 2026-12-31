@@ -339,6 +339,62 @@ mod tests{
         assert!(media.commitment(&p,&keys,&bundles,&bundles[0]).is_err());
         let bad_bootstrap=SignedEnvelope{manifest:&manifest,signature:&bootstrap_sig[..64],envelope:&envelope,keys:&keys};
         assert!(media.check(&p,media.device,media_pin,&keys,trusted,&bundles,&bad_bootstrap,&sig).is_err());
+        // OTA extension is independently pinned without changing the
+        // existing signed policy format. Use a direct Primary profile.
+        {
+            use super::media::ota::{Extension,Recovery,with_ota_media};
+            let mut direct=p.clone();direct.config.source=[0;32];
+            let direct_policy=Policy::prepare(&direct,&selector,&custody,&keys,&bundles).unwrap();
+            let direct_sig=sign(&soso_firma::primary_mount_policy_message(&direct_policy.encode().unwrap()).unwrap());
+            let base_pin=media.commitment(&direct,&keys,&bundles,&bootstrap).unwrap();
+            let inventory=super::super::ota::Placement{authority:AuthorityPlacement{
+                definition:definition(17,Domain::OtaInventory,request.device),
+                slot_start:14,initial:[0xa1;32]}};
+            let extension=Extension{inventory,custody:CustodyPlacement{
+                definition:definition(18,Domain::Custody,request.device),
+                provider_slot:43,seed_slot:45,initial:[0xa2;32],genesis_pin_digest:[0xa3;32]}};
+            let seed=[0xa4;crate::SEED_BYTES];
+            let public=crate::public_key(&seed).unwrap();
+            let context=Context{device:request.device,recipient:digest(&public),
+                revision:1,purpose:Purpose::TpmNvAuth};
+            let envelope=crate::seal(&public,context,&[0xa5;32]).unwrap();
+            let manifest=Manifest::for_envelope(context,
+                extension.inventory.authority.definition.binding().unwrap(),&envelope)
+                .unwrap().encode().unwrap();
+            let signature=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+            let bundle=SignedEnvelope{manifest:&manifest,signature:&signature,envelope:&envelope,keys:&keys};
+            let pin=extension.commitment(&media,&direct,base_pin,&keys,&bundle).unwrap();
+            assert_ne!(extension.commitment(&media,&direct,[0xa6;32],&keys,&bundle).unwrap(),pin);
+            assert!(extension.commitment(&media,&p,base_pin,&keys,&bundle).is_err());
+            assert!(extension.commitment(&media,&direct,base_pin,&keys,&bundles[0]).is_err());
+            let bad=SignedEnvelope{signature:&signature[..64],..bundle};
+            assert!(extension.commitment(&media,&direct,base_pin,&keys,&bad).is_err());
+            let mut changed=extension.clone();changed.custody.provider_slot=media.policy_slot;
+            assert!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).is_err());
+            changed=extension.clone();changed.custody.seed_slot=changed.custody.provider_slot;
+            assert!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).is_err());
+            changed=extension.clone();changed.custody.seed_slot=u64::MAX;
+            assert!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).is_err());
+            changed=extension.clone();changed.custody.definition.index=media.selector.index;
+            assert!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).is_err());
+            changed=extension.clone();changed.custody.definition.tpm_identity=[0xa7;32];
+            assert!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).is_err());
+            changed=extension.clone();changed.custody.seed_slot=47;
+            assert_ne!(changed.commitment(&media,&direct,base_pin,&keys,&bundle).unwrap(),pin);
+            for (extra,approval,reuse) in [(&extension,[0;32],false),(&changed,pin,false),(&extension,pin,true)]{
+                let baseline=core::array::from_fn(|i|BootstrapSecrets{
+                    auth:Zeroizing::new([0x10+i as u8;32]),protector:Zeroizing::new([0x20+i as u8;32])});
+                let recovery=Recovery{extension:extra,authorized:approval,bundle:&bundle,
+                    secrets:BootstrapSecrets{auth:Zeroizing::new([if reuse{0x10}else{0xb1};32]),
+                        protector:Zeroizing::new([0xb2;32])}};
+                let mut disk=MemBlockDevice::new(media.blocks);disk.data_mut().fill(0xa5);
+                let mut refused=Check{calls:0};
+                assert!(with_ota_media(&media,&direct,&mut disk,media.device,base_pin,NoWire,baseline,
+                    &keys,trusted,&bundles,&bootstrap,&direct_sig,recovery,&mut refused).is_err());
+                assert_eq!(refused.calls,0);assert!(disk.data().iter().all(|&b|b==0xa5));
+            }
+        }
+
         // Valid public metadata but reused independent protector must
         // fail before TPM or disk IO (NoWire panics on any exchange).
         let mut media_disk=MemBlockDevice::new(media.blocks);
