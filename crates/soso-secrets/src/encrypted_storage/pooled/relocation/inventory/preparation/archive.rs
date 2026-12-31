@@ -63,6 +63,21 @@ impl<'a> Bundle<'a>{
         if j.estado!=TxnState::Revirtiendo || j.format()!=self.parts[0]{return Err(Error::Authentication);}
         j.validate_native().map_err(|_|Error::Authentication)?;Ok(j)
     }
+    // Deterministic canonical projection; not evidence by itself.
+    // The independently selected RestoredJournal authorizes exactly
+    // this projection after the old root and kernel have been measured.
+    fn completed(&self)->Result<A2Journal,Error>{
+        let mut journal=self.initial()?;
+        for e in &mut journal.entradas{
+            if !matches!(e.progreso,Progreso::Respaldado|Progreso::Aplicado){return Err(Error::Authentication);}
+            e.progreso=Progreso::Restaurado;
+            journal.seq=journal.seq.checked_add(1).ok_or(Error::Authentication)?;
+        }
+        journal.avanzar(soso_update_core::txn::TxnEvent::ReversionCompleta)
+            .map_err(|_|Error::Authentication)?;
+        journal.validate_native().map_err(|_|Error::Authentication)?;
+        Ok(journal)
+    }
     fn check_binding(&self,p:Prepared,binding:&Binding,terminal:bool)->Result<(),Error>{
         if self.binding!=binding.commitment() || digest(self.parts[4])!=p.point{
             return Err(Error::Authentication);
@@ -75,18 +90,15 @@ impl<'a> Bundle<'a>{
         let initial=BoundBootRecord::pick(self.parts[5]).map_err(|_|Error::Authentication)?;
         if initial.decision().decision!=Decision::Revertir{return Err(Error::Authentication);}
         let mut expected=initial.decision().clone();
-        let mut journal=self.initial()?;
-        if terminal{
-            expected.seq=expected.seq.checked_add(1).ok_or(Error::Authentication)?;
-            expected.decision=Decision::Revertido;
-            for e in &mut journal.entradas{
-                if !matches!(e.progreso,Progreso::Respaldado|Progreso::Aplicado){return Err(Error::Authentication);}
-                e.progreso=Progreso::Restaurado;
-                journal.seq=journal.seq.checked_add(1).ok_or(Error::Authentication)?;
+        let journal=if terminal{
+            // The coordinator consumes the durable completed journal
+            // while EFI still says Revertir, then may publish Revertido.
+            if binding.selected_decision().decision().decision==Decision::Revertido{
+                expected.seq=expected.seq.checked_add(1).ok_or(Error::Authentication)?;
+                expected.decision=Decision::Revertido;
             }
-            journal.avanzar(soso_update_core::txn::TxnEvent::ReversionCompleta)
-                .map_err(|_|Error::Authentication)?;
-        }
+            self.completed()?
+        }else{self.initial()?};
         let selected=BoundBootRecord::new(expected,initial.release_metadata_digest(),
             initial.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
         if binding.selected_decision()!=&selected || binding.reversal_journal()!=&journal{
@@ -214,11 +226,80 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Resume the root-only restore under the exact selected archive.
+    /// No new rollback candidate can replace an already selected receipt.
+    pub fn restore_archived<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        receipt_initial:[u8;32],coordinator:&mut nv_checkpoint::Journal<'_,C,W>,
+        binding:&Binding,restore_approval:[u8;32])->Result<super::super::super::retention::RestoreReceipt,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let a=e.archive.ok_or(Error::Authentication)?;
+            self.check_retention(reloc,retention,e,binding.transaction_id())?;
+            if e.restored_journal.is_some() || receipt.binding()!=e.transaction.authorities[1] ||
+                coordinator.binding()!=e.transaction.authorities[2]{return Err(Error::Authentication);}
+            check_binding(&self.context,pool,key,e,binding,false)?;
+            let retained=e.retained.ok_or(Error::Authentication)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
+            let restored=retention.restore_a2_coordinated(reloc,pool,root,key,receipt,receipt_initial,
+                coordinator,a.predecessor,binding,restore_approval)?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(restored)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// The caller first advances the independent rollback coordinator
+    /// to KernelMeasured using a fresh Revirtiendo binding, then obtains
+    /// independent approval for this exact inventory transition.
+    pub fn verified_restored_journal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,binding:&Binding,restore_approval:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RestoredJournal,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let a=e.archive.ok_or(Error::Authentication)?;
+            self.check_retention(reloc,retention,e,binding.transaction_id())?;
+            if receipt.binding()!=e.transaction.authorities[1] ||
+                coordinator.binding()!=e.transaction.authorities[2]{return Err(Error::Authentication);}
+            let plain=load(&self.context,pool,key,e,a)?;
+            let b=Bundle::decode(&plain)?;
+            b.check_binding(e.prepared.ok_or(Error::Authentication)?,binding,false)?;
+            self.verify_retention(reloc,pool,root,key,retention,e,e.retained.ok_or(Error::Authentication)?)?;
+            let live=retention.verify_inventory_restored_journal(reloc,pool,root,key,receipt,coordinator,
+                a.predecessor,binding,restore_approval,read_installed)?;
+            let candidate=RestoredJournal{root:live,digest:digest(&b.completed()?.format())};
+            if e.restored_journal.is_some_and(|old|old!=candidate) ||
+                self.current(pool)?!=history || root.current()?!=live{return Err(Error::Authentication);}
+            Ok(candidate)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Select the canonical terminal journal outside the restored root.
+    /// Repeat the independent measurement and exact proof at the CAS.
+    pub fn publish_restored_journal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,binding:&Binding,restore_approval:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let j=self.verified_restored_journal(reloc,pool,root,key,retention,receipt,coordinator,
+            binding,restore_approval,read_installed)?;
+        self.publish_inner(reloc,pool,root,key,Transition::RecordRestored(j),plan,authorized)
+    }
+
     /// Reconstruct Binding without the original root. Fresh EFI/pair
-    /// and retained kernel are required. Terminal journal bytes must
-    /// be independently durable; this reader does not fabricate them.
+    /// and retained kernel are required. Only the selected inventory
+    /// journal (initial or completed) is reconstructed; the caller
+    /// cannot supply terminal journal bytes.
     pub fn recover_archived_binding(&mut self,pool:&mut impl RegistryPool,key:&DataKey,
-        evidence:&ReversalEvidence<'_>,terminal_journal:Option<&[u8]>,
+        evidence:&ReversalEvidence<'_>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Binding,Error>{
         let result=(||{
             let history=self.current(pool)?;
@@ -227,12 +308,18 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let b=Bundle::decode(&plain)?;
             if b.esp!=evidence.esp || b.policy!=evidence.exclusion_policy ||
                 b.parts[7]!=evidence.esp_guid.as_bytes(){return Err(Error::Authentication);}
-            let raw=terminal_journal.unwrap_or(b.parts[0]);
-            let j=A2Journal::parse(raw).map_err(|_|Error::Authentication)?;
+            let terminal=e.restored_journal.is_some();
+            let j=if let Some(selected)=e.restored_journal{
+                let j=b.completed()?;
+                if digest(&j.format())!=selected.digest{return Err(Error::Authentication);}
+                j
+            }else{b.initial()?};
+            let bytes=zeroize::Zeroizing::new(j.format());
+            let raw=bytes.as_slice();
             let mut copies=[None,None];copies[(j.seq%2) as usize]=Some(raw);
             let binding=Binding::from_durable(evidence.boot,copies,evidence.pair,b.parts[1],
                 b.parts[2],b.parts[3],b.esp,e.transaction.release,read_retained)?;
-            b.check_binding(e.prepared.ok_or(Error::Authentication)?,&binding,terminal_journal.is_some())?;
+            b.check_binding(e.prepared.ok_or(Error::Authentication)?,&binding,terminal)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(binding)
         })();if result.is_err(){self.fenced=true;}result
