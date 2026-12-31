@@ -698,7 +698,10 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let image=fs::read(&path).unwrap();
     let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
     for n in 0..media.blocks as usize{
-        if n!=media.policy_slot as usize{
+        // The extra custodian is provisioned after baseline tests and
+        // survives the emulator restart; its four pages are checked
+        // separately below.
+        if n!=media.policy_slot as usize && (create || !(43..47).contains(&n)){
             assert_eq!(&image[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
         }
     }
@@ -779,4 +782,115 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
     assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+
+    // Extend an already selected policy without touching the seven
+    // mount selectors, policy or any baseline custody slot.
+    use crate::encrypted_storage::pooled::primary_mount::ota::Placement;
+    use media::ota::{self as extension_media,Extension,Recovery};
+    let authority=AuthorityPlacement{definition:definition(0x01501271,Domain::OtaInventory,identity),
+        slot_start:14,initial:initial(&dir,"init-m17")};
+    let seed:Zeroizing<[u8;crate::SEED_BYTES]>=Zeroizing::new(fs::read(dir.join("media-seed-9")).unwrap().try_into().unwrap());
+    let root=||Root::import(Zeroizing::new(bytes32(&dir,"media-root-9"))).unwrap();
+    let public=crate::public_key(&seed).unwrap();
+    let context=Context{device:request.device,recipient:digest(&public),revision:1,purpose:Purpose::TpmNvAuth};
+    let binding=authority.definition.binding().unwrap();
+    let custody_binding=Binding{context,provisioning:binding,root_epoch:1};
+    if create{
+        let secret=Zeroizing::new(bytes32(&dir,"auth-m17"));
+        let envelope=crate::seal(&public,context,&secret).unwrap();
+        let manifest=Manifest::for_envelope(context,binding,&envelope).unwrap().encode().unwrap();
+        let signature=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+        let record=custody::seal_seed(&root(),custody_binding,&seed).unwrap();
+        persist(&dir,"ota-custody-envelope",&envelope).unwrap();
+        persist(&dir,"ota-custody-manifest",&manifest).unwrap();
+        persist(&dir,"ota-custody-signature",&signature).unwrap();
+        persist(&dir,"ota-custody-wrapped",&record).unwrap();
+    }
+    let raw=fs::read(dir.join("ota-custody-manifest")).unwrap();
+    let sig=fs::read(dir.join("ota-custody-signature")).unwrap();
+    let envelope=fs::read(dir.join("ota-custody-envelope")).unwrap();
+    let record:[u8;RECORD_BYTES]=fs::read(dir.join("ota-custody-wrapped")).unwrap().try_into().unwrap();
+    let pin=BootstrapPin{binding:custody_binding,manifest_digest:digest(&raw),custody_digest:digest(&record)};
+    let bundle=SignedEnvelope{manifest:&raw,signature:&sig,envelope:&envelope,keys:&keys};
+    let extension=Extension{inventory:Placement{authority},custody:CustodyPlacement{
+        definition:definition(0x01501272,Domain::Custody,identity),
+        provider_slot:43,seed_slot:45,initial:initial(&dir,"init-m18"),
+        genesis_pin_digest:digest(&pin.encode().unwrap())}};
+    if create{
+        let candidate=extension.commitment(&media,&profile,authorized,&keys,&bundle).unwrap();
+        persist(&dir,"ota-extension-pin",&candidate).unwrap();
+        persist(&dir,"ota-extension-genesis-pin",&extension_media::genesis_commitment(candidate).unwrap()).unwrap();
+    }
+    let extra=||Recovery{extension:&extension,authorized:bytes32(&dir,"ota-extension-pin"),bundle:&bundle,
+        secrets:BootstrapSecrets{auth:Zeroizing::new(bytes32(&dir,"auth-m18")),
+            protector:Zeroizing::new(bytes32(&dir,"media-protector-9")))}};
+    let plan=||extension_media::GenesisPlan{authorized:bytes32(&dir,"ota-extension-genesis-pin"),
+        custodian:Genesis{root:root(),pin,record}};
+    struct InspectInventory{calls:usize}
+    impl<T:Transport> AuthorizedConsumer<T> for InspectInventory{
+        type Output=();
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],_:&DataKey)->Result<(),Error>{
+            panic!("OTA extension fell back to ordinary consumer")
+        }
+        fn consume_with_inventory(&mut self,p:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey,placement:&Placement,pin:[u8;32],
+            inventory:&mut Client<Channel<'_,T>>)->Result<(),Error>{
+            p.check(p.device,authorized,clients)?;
+            placement.check(p,pin,inventory)?;
+            use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+            assert_eq!(inventory.read_authenticated().map_err(|_|Error::Authentication)?,placement.authority.initial);
+            self.calls+=1;Ok(())
+        }
+    }
+    if create{
+        disk.flush().unwrap();
+        fs::copy(&path,dir.join("custody-before-ota.img")).unwrap();
+        let mut inspect=InspectInventory{calls:0};
+        assert!(extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
+        assert_eq!(inspect.calls,0);
+        // Before the base policy is selected the extension may not
+        // initialize, even with its correct independent genesis plan.
+        let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
+        let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut old,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+        assert_eq!(fs::read(dir.join("custody-before-policy.img")).unwrap(),before);
+        for target in [extension.custody.seed_slot,extension.custody.provider_slot]{
+            for flush_cut in [false,true]{
+                let mut cut=Cut{disk:&mut disk,target,flush_cut,armed:false,hit:false};
+                assert!(extension_media::provision_ota_media(&media,&profile,&mut cut,media.device,authorized,socket(),
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+                assert!(cut.hit);
+                disk.flush().unwrap();
+            }
+        }
+        let hit=core::cell::Cell::new(false);
+        let transport=LostExtend{inner:socket(),index:extension.custody.definition.index,hit:&hit};
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,transport,
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+        assert!(hit.get());
+    }
+    let selected=fs::read(&path).unwrap();
+    extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(),selected);
+    let mut inspect=InspectInventory{calls:0};
+    extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).unwrap();
+    assert_eq!(inspect.calls,1);
+    assert_eq!(fs::read(&path).unwrap(),selected);
+    let before=fs::read(dir.join("custody-before-ota.img")).unwrap();
+    for n in 0..media.blocks as usize{
+        if !(43..47).contains(&n){
+            assert_eq!(&selected[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
+        }
+    }
+    // A replay of the custody disk before the extra selector was
+    // published cannot recover the newer selected root.
+    let mut old=Image::open(&dir.join("custody-before-ota.img"),media.blocks,false);
+    let mut inspect=InspectInventory{calls:0};
+    assert!(extension_media::with_ota_media(&media,&profile,&mut old,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
+    assert_eq!(inspect.calls,0);
 }
