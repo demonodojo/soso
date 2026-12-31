@@ -810,6 +810,17 @@ mod tests{
         assert!(phase!(Phase::Inspect).is_err());
         assert!(phase!(Phase::InspectRecovery).is_err());
         assert_eq!(disk.data(),before.data());
+        assert!(phase!(Phase::Initialize{authorized:[0;32]}).is_err());
+        assert_eq!(disk.data(),before.data());
+        // A failed extend before selection leaves staged registry
+        // bytes, not authority to replace any selected history.
+        nv.fail=1;
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        assert_eq!(nv.writes,0);
+        nv.fail=0;
+        let staged=disk.clone();
+        assert_eq!(phase!(Phase::PreviewGenesis).unwrap(),ResultState::Genesis(authorized));
+        assert_eq!(disk.data(),staged.data());
         nv.fail=2;
         assert!(phase!(Phase::Initialize{authorized}).is_err());
         nv.fail=0;
@@ -818,6 +829,8 @@ mod tests{
             else{panic!("status expected");};
         assert_eq!(root,initial_root);assert!(history.entries().is_empty());
         assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
+        assert_eq!(phase!(Phase::PreviewGenesis).unwrap(),ResultState::Genesis(authorized));
+        assert_eq!(disk.data(),selected.data());
         use relocation::inventory::recovery::{Action,Status};
         assert_eq!(phase!(Phase::InspectRecovery).unwrap(),ResultState::Recovery(Status{
             root:initial_root,revision:1,transaction:None,action:Action::VerifyBaseline}));
@@ -837,6 +850,7 @@ mod tests{
         assert_eq!(root,initial_root);assert_eq!(history.pending().unwrap().transaction,transaction);
         assert_eq!(nv.writes,2);assert_eq!(disk.data(),selected.data());
         assert!(phase!(Phase::Initialize{authorized}).is_err());
+        assert!(phase!(Phase::PreviewGenesis).is_err());
         assert!(phase!(Phase::PreviewBegin{transaction:[120;32],release:[121;32],
             authorities:core::array::from_fn(|i|[122+i as u8;32])}).is_err());
         assert_eq!(phase!(Phase::Inspect).unwrap(),ResultState::Status{root,history});
