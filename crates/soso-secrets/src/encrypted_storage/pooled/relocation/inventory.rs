@@ -15,15 +15,20 @@ use soso_storage_pool::commit::authenticated::classified::{PoolSelector,Registry
 pub mod confirmation;
 
 #[cfg(feature="a2-confirmation")]
+pub mod trial;
+
+#[cfg(feature="a2-confirmation")]
 pub mod preparation;
 
-const MAGIC:&[u8;8]=b"SOSOTI04";
+const MAGIC:&[u8;8]=b"SOSOTI05";
 const HEADER:usize=56;
 const RETAINED_BYTES:usize=248;
 const PREPARED_OFFSET:usize=376+RETAINED_BYTES;
 const ARCHIVE_OFFSET:usize=PREPARED_OFFSET+144;
 const RESTORED_OFFSET:usize=ARCHIVE_OFFSET+136;
-const ENTRY:usize=RESTORED_OFFSET+72;
+const TRIAL_OFFSET:usize=RESTORED_OFFSET+72;
+const HEALTH_OFFSET:usize=TRIAL_OFFSET+200;
+const ENTRY:usize=HEALTH_OFFSET+64;
 
 /// Ordered independent bindings for retention, restore receipt,
 /// rollback coordinator, retirement grant and reclaim receipt.
@@ -69,6 +74,22 @@ pub struct RestoredJournal{
     pub root:RootPin,
     pub digest:[u8;32],
 }
+/// Durable consumption of one trial for one measured boot session.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Trial{
+    pub root:RootPin,
+    pub journal:[u8;32],
+    pub decision:[u8;32],
+    pub pair:[u8;32],
+    pub session:[u8;32],
+    pub esp:[u8;32],
+}
+/// Independently approved health report and policy commitments.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Health{
+    pub report:[u8;32],
+    pub policy:[u8;32],
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Entry{
     pub transaction:Transaction,
@@ -76,6 +97,8 @@ pub struct Entry{
     pub prepared:Option<Prepared>,
     pub archive:Option<Archive>,
     pub restored_journal:Option<RestoredJournal>,
+    pub trial:Option<Trial>,
+    pub health:Option<Health>,
     pub terminal:Option<Terminal>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -95,6 +118,8 @@ pub enum Transition{
     Prepare(Prepared),
     ArchiveReversal(Archive),
     RecordRestored(RestoredJournal),
+    ConsumeTrial(Trial),
+    AccreditHealth(Health),
     Close{transaction:[u8;32],terminal:Terminal},
 }
 
@@ -186,6 +211,19 @@ impl Context{
                 }
                 revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
             }
+            if let Some(trial)=e.trial{
+                let p=e.prepared.ok_or(Error::Authentication)?;
+                self.config.check_root(trial.root)?;
+                if trial.root.generation<p.root.generation.checked_add(3).ok_or(Error::InvalidContext)? ||
+                    [trial.journal,trial.decision,trial.pair,trial.session,trial.esp].contains(&[0;32]) ||
+                    !used.insert(trial.session){return Err(Error::Authentication);}
+                revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            }
+            if let Some(health)=e.health{
+                if e.trial.is_none() || e.archive.is_some() ||
+                    [health.report,health.policy].contains(&[0;32]){return Err(Error::Authentication);}
+                revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            }
             if let Some(a)=e.archive{
                 let p=e.prepared.ok_or(Error::Authentication)?;
                 self.config.check_root(a.predecessor)?;
@@ -193,7 +231,8 @@ impl Context{
                     (a.predecessor.generation==p.root.generation && a.predecessor!=p.root) ||
                     a.allocation.pool!=self.config.pool || a.allocation.owner!=self.archive_owner(t) ||
                     !used.insert(a.allocation.owner) || a.allocation.birth==0 || a.allocation.volume==0 ||
-                    a.len<68 || a.allocation.blocks!=a.len.div_ceil(BLOCK_SIZE as u64) || a.digest==[0;32]{
+                    a.len<68 || a.allocation.blocks!=a.len.div_ceil(BLOCK_SIZE as u64) || a.digest==[0;32] ||
+                    e.trial.is_some_and(|trial|trial.root!=a.predecessor){
                     return Err(Error::Authentication);
                 }
                 revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -215,6 +254,10 @@ impl Context{
                     }
                     if e.archive.is_some() && (end.outcome!=Outcome::Reverted ||
                         e.restored_journal.is_none_or(|j|j.root!=end.root)){
+                        return Err(Error::Authentication);
+                    }
+                    if e.trial.is_some() && end.outcome==Outcome::Confirmed &&
+                        (e.health.is_none() || e.trial.and_then(|t|t.root.generation.checked_add(1))!=Some(end.root.generation)){
                         return Err(Error::Authentication);
                     }
                     previous=Some(end.root);
@@ -263,6 +306,12 @@ impl Context{
                 b.extend_from_slice(&j.root.generation.to_le_bytes());b.extend_from_slice(&j.root.digest);
                 b.extend_from_slice(&j.digest);
             }else{b.extend_from_slice(&[0;72]);}
+            if let Some(t)=e.trial{
+                b.extend_from_slice(&t.root.generation.to_le_bytes());b.extend_from_slice(&t.root.digest);
+                for x in [t.journal,t.decision,t.pair,t.session,t.esp]{b.extend_from_slice(&x);}
+            }else{b.extend_from_slice(&[0;200]);}
+            if let Some(h)=e.health{b.extend_from_slice(&h.report);b.extend_from_slice(&h.policy);}
+            else{b.extend_from_slice(&[0;64]);}
         }
         if b.len()!=len{return Err(Error::InvalidContext);}
         Ok(b)
@@ -305,12 +354,21 @@ impl Context{
                     volume:n(q,40),blocks:n(q,48)},len:n(q,56),digest:q[64..96].try_into().unwrap(),
                     predecessor:self.root(n(q,96),q[104..136].try_into().unwrap())})
             };
-            let q=&p[RESTORED_OFFSET..];
+            let q=&p[RESTORED_OFFSET..TRIAL_OFFSET];
             let restored_journal=if q.iter().all(|&x|x==0){None}else{
                 Some(RestoredJournal{root:self.root(n(q,0),q[8..40].try_into().unwrap()),
                     digest:q[40..72].try_into().unwrap()})
             };
-            entries.push(Entry{transaction:t,retained,prepared,archive,restored_journal,terminal});
+            let q=&p[TRIAL_OFFSET..HEALTH_OFFSET];
+            let trial=if q.iter().all(|&x|x==0){None}else{Some(Trial{
+                root:self.root(n(q,0),q[8..40].try_into().unwrap()),
+                journal:q[40..72].try_into().unwrap(),decision:q[72..104].try_into().unwrap(),
+                pair:q[104..136].try_into().unwrap(),session:q[136..168].try_into().unwrap(),
+                esp:q[168..200].try_into().unwrap()})};
+            let q=&p[HEALTH_OFFSET..];
+            let health=if q.iter().all(|&x|x==0){None}else{Some(Health{
+                report:q[..32].try_into().unwrap(),policy:q[32..64].try_into().unwrap()})};
+            entries.push(Entry{transaction:t,retained,prepared,archive,restored_journal,trial,health,terminal});
         }
         let h=History{revision:n(b,40),entries};
         if self.encode(&h)?.as_slice()!=b{return Err(Error::Authentication);}
@@ -326,7 +384,7 @@ impl Context{
         match transition{
             Transition::Begin(t)=>{
                 if old.pending().is_some(){return Err(Error::Authentication);}
-                entries.push(Entry{transaction:t,retained:None,prepared:None,archive:None,restored_journal:None,terminal:None});
+                entries.push(Entry{transaction:t,retained:None,prepared:None,archive:None,restored_journal:None,trial:None,health:None,terminal:None});
             },
             Transition::BindRetention(record)=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
@@ -355,6 +413,20 @@ impl Context{
                 }
                 e.restored_journal=Some(j);
             },
+            Transition::ConsumeTrial(t)=>{
+                let e=entries.last_mut().ok_or(Error::Authentication)?;
+                if e.prepared.is_none() || e.archive.is_some() || e.trial.is_some() || e.terminal.is_some(){
+                    return Err(Error::Authentication);
+                }
+                e.trial=Some(t);
+            },
+            Transition::AccreditHealth(h)=>{
+                let e=entries.last_mut().ok_or(Error::Authentication)?;
+                if e.trial.is_none() || e.health.is_some() || e.archive.is_some() || e.terminal.is_some(){
+                    return Err(Error::Authentication);
+                }
+                e.health=Some(h);
+            },
             Transition::Close{transaction,terminal}=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
                 if e.transaction.anchor.transaction!=transaction || e.terminal.is_some() || e.retained.is_none(){
@@ -370,7 +442,7 @@ impl Context{
     fn authorization(&self,plan:TransitionPlan)->[u8;32]{
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
-        h.update(b"soso OTA inventory transition v4\0");
+        h.update(b"soso OTA inventory transition v5\0");
         h.update(self.owner);h.update(self.profile);h.update(plan.prior);h.update(plan.next);
         h.finalize().into()
     }
@@ -615,6 +687,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                     Transition::Prepare(p) if e.prepared==Some(p) && e.terminal.is_none() && e.archive.is_none()=>OtaAnchor{root:p.root,..e.transaction.anchor},
                     Transition::ArchiveReversal(a) if e.archive==Some(a) && e.terminal.is_none() && e.restored_journal.is_none()=>OtaAnchor{root:a.predecessor,..e.transaction.anchor},
                     Transition::RecordRestored(j) if e.restored_journal==Some(j) && e.terminal.is_none()=>OtaAnchor{root:j.root,..e.transaction.anchor},
+                    Transition::ConsumeTrial(t) if e.trial==Some(t) && e.health.is_none() && e.archive.is_none() && e.terminal.is_none()=>OtaAnchor{root:t.root,..e.transaction.anchor},
+                    Transition::AccreditHealth(h) if e.health==Some(h) && e.archive.is_none() && e.terminal.is_none()=>OtaAnchor{root:e.trial.ok_or(Error::Authentication)?.root,..e.transaction.anchor},
                     Transition::Close{transaction,terminal} if e.transaction.anchor.transaction==transaction &&
                         e.terminal==Some(terminal)=>OtaAnchor{root:terminal.root,..e.transaction.anchor},
                     _=>return Err(Error::Authentication),
@@ -633,6 +707,11 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 Transition::Prepare(p)=>OtaAnchor{root:p.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
                 Transition::ArchiveReversal(a)=>OtaAnchor{root:a.predecessor,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
                 Transition::RecordRestored(j)=>OtaAnchor{root:j.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
+                Transition::ConsumeTrial(t)=>OtaAnchor{root:t.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
+                Transition::AccreditHealth(_)=>{
+                    let e=old.pending().ok_or(Error::Authentication)?;
+                    OtaAnchor{root:e.trial.ok_or(Error::Authentication)?.root,..e.transaction.anchor}
+                },
                 Transition::Close{terminal,..}=>{
                     let t=old.pending().ok_or(Error::Authentication)?.transaction;
                     OtaAnchor{root:terminal.root,..t.anchor}
