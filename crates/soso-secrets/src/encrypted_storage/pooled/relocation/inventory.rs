@@ -436,6 +436,16 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 coordinator.binding()!=e.transaction.authorities[2]{
                 return Err(Error::Authentication);
             }
+            let prepared=e.prepared.ok_or(Error::Authentication)?;
+            binding.prepared_arm(prepared.decision)?;
+            // The caller supplies the independently authenticated
+            // preparation exclusion commitment (including ESP GUID),
+            // not an arbitrary new policy at terminal closure.
+            if exclusion!=prepared.exclusion ||
+                predecessor.generation<prepared.root.generation ||
+                (predecessor.generation==prepared.root.generation && predecessor!=prepared.root){
+                return Err(Error::Authentication);
+            }
             let expected=e.retained.ok_or(Error::Authentication)?;
             self.verify_retention(reloc,pool,root,key,retention,e,expected)?;
             let (record,live,evidence)=retention.verify_inventory_reversal(reloc,pool,root,key,

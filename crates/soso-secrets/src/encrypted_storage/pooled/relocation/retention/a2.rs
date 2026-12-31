@@ -28,6 +28,8 @@ pub struct Binding{
     state:TxnState,
     release:[u8;32],
     terminal:Option<[u8;32]>,
+    bound:BoundBootRecord,
+    journal:A2Journal,
 }
 
 fn verify_image(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
@@ -95,11 +97,38 @@ impl Binding{
             Some(h.finalize().into())
         }else{None};
         Ok(Self{id:decision.id,kernel:pair.old_kernel,commitment,
-            phase:pair.phase,state:j.estado,release:expected_release,terminal})
+            phase:pair.phase,state:j.estado,release:expected_release,terminal,bound,journal:j})
     }
     pub fn commitment(&self)->[u8;32]{self.commitment}
     pub(crate) fn release_digest(&self)->[u8;32]{self.release}
     pub(crate) fn transaction_id(&self)->[u8;32]{self.id.0}
+    /// Only a reversal directly from Armado or Probando is admitted
+    /// by the pending prepared inventory. A later reversal of an
+    /// already closed Confirmado transaction requires another policy.
+    pub(in crate::encrypted_storage::pooled::relocation) fn prepared_arm(
+        &self,approved:[u8;32])->Result<BoundBootRecord,Error>{
+        let selected=self.bound.decision();
+        let terminal=match selected.decision{
+            Decision::Revertir=>0,
+            Decision::Revertido=>1,
+            _=>return Err(Error::Authentication),
+        };
+        let mut matched=None;
+        for delta in [1+terminal,2+terminal]{
+            let Some(sequence)=selected.seq.checked_sub(delta) else{continue;};
+            if sequence==0{continue;}
+            let mut arm=selected.clone();arm.seq=sequence;arm.decision=Decision::Armado;
+            let arm=BoundBootRecord::new(arm,self.bound.release_metadata_digest(),
+                self.bound.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
+            if sha256(&arm.format().map_err(|_|Error::Authentication)?)==approved{
+                if matched.replace(arm).is_some(){return Err(Error::Authentication);}
+            }
+        }
+        matched.ok_or(Error::Authentication)
+    }
+    pub(in crate::encrypted_storage::pooled::relocation) fn reversal_journal(&self)->&A2Journal{
+        &self.journal
+    }
     pub fn authorize(&self,retained:RetainedRoot,config:Config,live:RootPin,
         receipt_binding:[u8;32])->Result<[u8;32],Error>{
         if retained.anchor.transaction!=self.id.0{return Err(Error::Authentication);}

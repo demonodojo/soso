@@ -248,6 +248,49 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Admit rollback of an authenticated partially applied or trial
+    /// root before restoring it. The caller must durably retain the
+    /// independent Revirtiendo journal, publisher and kernel evidence
+    /// OUTSIDE this catalog, since restore removes the staging subtree.
+    /// No evidence is written to EFI by this function.
+    pub fn begin_prepared_reversal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        receipt_initial:[u8;32],coordinator:&mut nv_checkpoint::Journal<'_,C,W>,
+        coordinator_initial:[u8;32],binding:&super::super::retention::a2::Binding,
+        esp_guid:&str,exclusion_policy:[u8;32],restore_approval:[u8;32])
+        ->Result<RootPin,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let prepared=e.prepared.ok_or(Error::Authentication)?;
+            self.check_retention(reloc,retention,e,binding.transaction_id())?;
+            if binding.release_digest()!=e.transaction.release ||
+                receipt.binding()!=e.transaction.authorities[1] ||
+                coordinator.binding()!=e.transaction.authorities[2]{
+                return Err(Error::Authentication);
+            }
+            let arm=binding.prepared_arm(prepared.decision)?;
+            let evidence=Evidence{bound:&arm,esp_guid,exclusion:exclusion_policy};
+            if exclusion(&evidence)?!=prepared.exclusion{return Err(Error::Authentication);}
+            let predecessor=root.current()?;
+            let (_,mut journal)=self.observe_application(reloc,pool,root,key,retention,&evidence,true)?;
+            if !matches!(journal.estado,TxnState::Aplicando|TxnState::Probando){
+                return Err(Error::Authentication);
+            }
+            journal.avanzar(soso_update_core::txn::TxnEvent::ReversionSolicitada)
+                .map_err(|_|Error::Authentication)?;
+            if &journal!=binding.reversal_journal() ||
+                root.current()?!=predecessor || self.current(pool)?!=history{
+                return Err(Error::Authentication);
+            }
+            retention.begin_a2_coordinated(reloc,pool,root,key,receipt,receipt_initial,
+                coordinator,coordinator_initial,predecessor,binding,restore_approval)?;
+            Ok(predecessor)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Re-run the observation at publication, under the same exclusive
     /// leases. Requires separate authorization of the exact inventory
     /// successor. An already selected identical record is read-only.
