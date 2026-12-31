@@ -22,7 +22,8 @@ const HEADER:usize=56;
 const RETAINED_BYTES:usize=248;
 const PREPARED_OFFSET:usize=376+RETAINED_BYTES;
 const ARCHIVE_OFFSET:usize=PREPARED_OFFSET+144;
-const ENTRY:usize=ARCHIVE_OFFSET+136;
+const RESTORED_OFFSET:usize=ARCHIVE_OFFSET+136;
+const ENTRY:usize=RESTORED_OFFSET+72;
 
 /// Ordered independent bindings for retention, restore receipt,
 /// rollback coordinator, retirement grant and reclaim receipt.
@@ -61,12 +62,20 @@ pub struct Archive{
     pub digest:[u8;32],
     pub predecessor:RootPin,
 }
+/// Digest of the deterministic terminal root journal, selected only
+/// after the independent coordinator measures the restored old pair.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RestoredJournal{
+    pub root:RootPin,
+    pub digest:[u8;32],
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Entry{
     pub transaction:Transaction,
     pub retained:Option<RetainedRoot>,
     pub prepared:Option<Prepared>,
     pub archive:Option<Archive>,
+    pub restored_journal:Option<RestoredJournal>,
     pub terminal:Option<Terminal>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -85,6 +94,7 @@ pub enum Transition{
     BindRetention(RetainedRoot),
     Prepare(Prepared),
     ArchiveReversal(Archive),
+    RecordRestored(RestoredJournal),
     Close{transaction:[u8;32],terminal:Terminal},
 }
 
@@ -188,6 +198,13 @@ impl Context{
                 }
                 revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
             }
+            if let Some(j)=e.restored_journal{
+                let a=e.archive.ok_or(Error::Authentication)?;
+                self.config.check_root(j.root)?;
+                if a.predecessor.generation.checked_add(1)!=Some(j.root.generation) ||
+                    j.digest==[0;32]{return Err(Error::Authentication);}
+                revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            }
             match e.terminal{
                 None if i+1==h.entries.len()=>{},
                 Some(end)=>{
@@ -196,8 +213,8 @@ impl Context{
                         e.prepared.is_some_and(|p|end.root.generation<=p.root.generation){
                         return Err(Error::Authentication);
                     }
-                    if e.archive.is_some_and(|a|end.outcome!=Outcome::Reverted ||
-                        a.predecessor.generation.checked_add(1)!=Some(end.root.generation)){
+                    if e.archive.is_some() && (end.outcome!=Outcome::Reverted ||
+                        e.restored_journal.is_none_or(|j|j.root!=end.root)){
                         return Err(Error::Authentication);
                     }
                     previous=Some(end.root);
@@ -242,6 +259,10 @@ impl Context{
                 b.extend_from_slice(&a.digest);
                 b.extend_from_slice(&a.predecessor.generation.to_le_bytes());b.extend_from_slice(&a.predecessor.digest);
             }else{b.extend_from_slice(&[0;136]);}
+            if let Some(j)=e.restored_journal{
+                b.extend_from_slice(&j.root.generation.to_le_bytes());b.extend_from_slice(&j.root.digest);
+                b.extend_from_slice(&j.digest);
+            }else{b.extend_from_slice(&[0;72]);}
         }
         if b.len()!=len{return Err(Error::InvalidContext);}
         Ok(b)
@@ -277,14 +298,19 @@ impl Context{
                     sequence:n(q,40),decision:q[48..80].try_into().unwrap(),
                     point:q[80..112].try_into().unwrap(),exclusion:q[112..144].try_into().unwrap()})
             };
-            let q=&p[ARCHIVE_OFFSET..];
+            let q=&p[ARCHIVE_OFFSET..RESTORED_OFFSET];
             let archive=if q.iter().all(|&x|x==0){None}else{
                 Some(Archive{allocation:soso_storage_pool::commit::authenticated::RegistryAllocation{
                     pool:self.config.pool,owner:q[..32].try_into().unwrap(),birth:n(q,32),
                     volume:n(q,40),blocks:n(q,48)},len:n(q,56),digest:q[64..96].try_into().unwrap(),
                     predecessor:self.root(n(q,96),q[104..136].try_into().unwrap())})
             };
-            entries.push(Entry{transaction:t,retained,prepared,archive,terminal});
+            let q=&p[RESTORED_OFFSET..];
+            let restored_journal=if q.iter().all(|&x|x==0){None}else{
+                Some(RestoredJournal{root:self.root(n(q,0),q[8..40].try_into().unwrap()),
+                    digest:q[40..72].try_into().unwrap()})
+            };
+            entries.push(Entry{transaction:t,retained,prepared,archive,restored_journal,terminal});
         }
         let h=History{revision:n(b,40),entries};
         if self.encode(&h)?.as_slice()!=b{return Err(Error::Authentication);}
@@ -300,7 +326,7 @@ impl Context{
         match transition{
             Transition::Begin(t)=>{
                 if old.pending().is_some(){return Err(Error::Authentication);}
-                entries.push(Entry{transaction:t,retained:None,prepared:None,archive:None,terminal:None});
+                entries.push(Entry{transaction:t,retained:None,prepared:None,archive:None,restored_journal:None,terminal:None});
             },
             Transition::BindRetention(record)=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
@@ -321,6 +347,13 @@ impl Context{
                     return Err(Error::Authentication);
                 }
                 e.archive=Some(a);
+            },
+            Transition::RecordRestored(j)=>{
+                let e=entries.last_mut().ok_or(Error::Authentication)?;
+                if e.archive.is_none() || e.restored_journal.is_some() || e.terminal.is_some(){
+                    return Err(Error::Authentication);
+                }
+                e.restored_journal=Some(j);
             },
             Transition::Close{transaction,terminal}=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
@@ -471,7 +504,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
     /// records, the actual installed kernel, receipt and coordinator.
     /// The caller retains independent exclusive ESP/boot leases and
     /// authenticates exclusion; neither a CRC nor a hash alone proves it.
-    #[cfg(feature="a2-rollback")]
+    #[cfg(feature="a2-confirmation")]
     pub fn verified_reversal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
         R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
@@ -494,10 +527,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             let archive=e.archive.ok_or(Error::Authentication)?;
             if archive.predecessor!=predecessor{return Err(Error::Authentication);}
             binding.prepared_arm(prepared.decision)?;
-            #[cfg(feature="a2-confirmation")]
             preparation::archive::check_binding(&self.context,pool,key,e,binding,true)?;
-            #[cfg(not(feature="a2-confirmation"))]
-            return Err(Error::Authentication);
+            let completed=e.restored_journal.ok_or(Error::Authentication)?;
             // The caller supplies the independently authenticated
             // preparation exclusion commitment (including ESP GUID),
             // not an arbitrary new policy at terminal closure.
@@ -511,7 +542,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
             let (record,live,evidence)=retention.verify_inventory_reversal(reloc,pool,root,key,
                 receipt,coordinator,predecessor,binding,restore_approval,exclusion,read_installed)?;
             let terminal=Terminal{outcome:Outcome::Reverted,root:live,evidence};
-            if record!=expected || e.terminal.is_some_and(|old|old!=terminal) ||
+            if record!=expected || completed.root!=live || completed.digest!=digest(&binding.reversal_journal().format()) ||
+                e.terminal.is_some_and(|old|old!=terminal) ||
                 self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(Transition::Close{transaction,terminal})
         })();if result.is_err(){self.fenced=true;}result
@@ -519,7 +551,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
 
     /// The same verified observation must be repeated at publication,
     /// including when the approved successor was already selected.
-    #[cfg(feature="a2-rollback")]
+    #[cfg(feature="a2-confirmation")]
     pub fn close_reverted<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
         R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
@@ -581,7 +613,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                     Transition::Begin(t) if e.transaction==t && e.terminal.is_none() && e.retained.is_none()=>t.anchor,
                     Transition::BindRetention(record) if e.retained==Some(record) && e.terminal.is_none() && e.prepared.is_none()=>record.anchor,
                     Transition::Prepare(p) if e.prepared==Some(p) && e.terminal.is_none() && e.archive.is_none()=>OtaAnchor{root:p.root,..e.transaction.anchor},
-                    Transition::ArchiveReversal(a) if e.archive==Some(a) && e.terminal.is_none()=>OtaAnchor{root:a.predecessor,..e.transaction.anchor},
+                    Transition::ArchiveReversal(a) if e.archive==Some(a) && e.terminal.is_none() && e.restored_journal.is_none()=>OtaAnchor{root:a.predecessor,..e.transaction.anchor},
+                    Transition::RecordRestored(j) if e.restored_journal==Some(j) && e.terminal.is_none()=>OtaAnchor{root:j.root,..e.transaction.anchor},
                     Transition::Close{transaction,terminal} if e.transaction.anchor.transaction==transaction &&
                         e.terminal==Some(terminal)=>OtaAnchor{root:terminal.root,..e.transaction.anchor},
                     _=>return Err(Error::Authentication),
@@ -599,6 +632,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 Transition::BindRetention(record)=>record.anchor,
                 Transition::Prepare(p)=>OtaAnchor{root:p.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
                 Transition::ArchiveReversal(a)=>OtaAnchor{root:a.predecessor,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
+                Transition::RecordRestored(j)=>OtaAnchor{root:j.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
                 Transition::Close{terminal,..}=>{
                     let t=old.pending().ok_or(Error::Authentication)?.transaction;
                     OtaAnchor{root:terminal.root,..t.anchor}

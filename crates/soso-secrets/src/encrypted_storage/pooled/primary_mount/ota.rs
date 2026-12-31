@@ -168,7 +168,9 @@ impl Profile{
         };
         if let ResultState::Status{history,..}=&output{
             if let Some(last)=history.entries().last(){
-                let floor=last.terminal.map_or(last.prepared.map_or(last.transaction.anchor.root,|p|p.root),|t|t.root);
+                let floor=last.terminal.map_or_else(||last.restored_journal.map_or_else(
+                    ||last.archive.map_or(last.prepared.map_or(last.transaction.anchor.root,|p|p.root),|a|a.predecessor),
+                    |j|j.root),|t|t.root);
                 let actual=location.ota_anchor(&mut pool,&mut root,key,
                     last.transaction.anchor.transaction,current)?;
                 if actual.location!=last.transaction.anchor.location ||

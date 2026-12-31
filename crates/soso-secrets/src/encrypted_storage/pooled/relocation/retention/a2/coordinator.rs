@@ -214,6 +214,34 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             Ok((next.stage,observed))
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
+    /// Read-only gate for publishing the detached terminal journal.
+    /// The coordinator must already have selected KernelMeasured;
+    /// a prospective journal is not itself proof of restored bytes.
+    pub(in crate::encrypted_storage::pooled::relocation) fn verify_inventory_restored_journal<
+        P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        let result=(||{
+            let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+            let before=coordinator.current()?;
+            let progress=Progress::decode(self.config,&before)?;
+            if progress.intent!=intent || progress.stage!=Stage::KernelMeasured ||
+                binding.state!=TxnState::Revirtiendo || binding.phase!=Phase::Restored{
+                return Err(Error::Authentication);
+            }
+            let live=progress.successor.ok_or(Error::Authentication)?;
+            let recorded=receipt.current()?;
+            if self.recover_a2(reloc,pool,authority,key,receipt,expected,binding,authorized,read_installed)?
+                !=(Recovery::FinishJournal{root:live}) || coordinator.current()?!=before ||
+                receipt.current()?!=recorded || authority.current()?!=live{
+                return Err(Error::Authentication);
+            }
+            Ok(live)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Inventory closure requires a fresh authenticated old-pair
     /// observation AND the terminal format-4 EFI decision, not merely
     /// PairVerified while firmware still selects Revertir.
