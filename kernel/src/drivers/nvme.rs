@@ -1578,6 +1578,70 @@ pub(crate) fn with_provisioned_primary_mount<
 }
 
 
+/// Explicit genesis can write only the two newly authorized custody
+/// regions. The base policy, its custodians and all guard pages remain
+/// read-only, even if a future library change attempts a base write.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct ProvisioningOtaCustodyDisk<'a>(OfflineCustodyDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for ProvisioningOtaCustodyDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        if !self.0.extra.is_some_and(|ranges|ranges.iter().any(|&(s,len)|n>=s && n-s<len)){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        self.0.lease.write(self.0.lba(n)?,bytes).map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        self.0.lease.flush().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+/// Explicit offline genesis of the inventory custodian only. Hold
+/// the payload namespace lease without opening it for any I/O. The
+/// new credential must authenticate the still-initial inventory NV.
+/// No production caller, TPM reset or inventory selection.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_primary_ota_custody(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>,
+    genesis:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::GenesisPlan)
+    ->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::provision::media::ota};
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    if extension.extension.commitment(media,profile,authorized_media,keys,extension.bundle)?!=extension.authorized ||
+        genesis.authorized!=ota::genesis_commitment(extension.authorized)?{
+        return Err(Error::Authentication);
+    }
+    let payload_extra=(extension.extension.inventory.authority.slot_start,2);
+    let custody_extra=extension.extension.ranges();
+    let (_payload,_)=acquire_offline_primary_extra(slot,profile,Some(payload_extra))?;
+    let (custody,per_page)=acquire_custody_media_extra(custody_slot,media,&custody_extra)?;
+    let transport=super::tpm::StorageTransport::acquire()?;
+    let mut disk=ProvisioningOtaCustodyDisk(OfflineCustodyDisk{
+        lease:&custody,media,per_page,extra:Some(custody_extra)});
+    let result=ota::provision_ota_media(media,profile,&mut disk,media.device,authorized_media,
+        transport,secrets,keys,trusted_keyring,bundles,bootstrap,signature,extension,genesis);
+    if result.is_err(){
+        // No subsequent ordinary access to an ambiguously changed
+        // custody namespace in this driver session.
+        if let Some(ctrl)=slot_ctrl(custody_slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
 /// Physical read-only capability for inventory inspection. Even an
 /// accidental call to a write/flush path cannot mutate this namespace.
 #[cfg(feature = "storage-pool-nvme-offline")]
