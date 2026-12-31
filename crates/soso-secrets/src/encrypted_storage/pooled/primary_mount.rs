@@ -963,19 +963,13 @@ mod tests{
         armed.elevar_suelo("1.0.0").unwrap();
         let bound=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
         let mut boot=alloc::vec![0;NATIVE_BOOTREC_SIZE];
-        let at=armed.ranura()*NATIVE_SLOT_SIZE;
-        boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&bound.format().unwrap());
-        assert_eq!(BoundBootRecord::pick(&boot).unwrap(),bound);
+        // The approved bound record is prospective until the EFI
+        // publisher observes the selected prepared root.
         let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
             Contenido::de(new_kernel),Contenido::de(old_kernel)).unwrap();
         let mut pair_image=alloc::vec![0;kernel_pair::IMAGE_SIZE];
         let first=kernel_pair::Publication::prepare_first(&pair_image,pair.clone()).unwrap();
         pair_image[first.offset()..first.offset()+first.slot().len()].copy_from_slice(first.slot());
-        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted]{
-            pair=pair.advance(phase).unwrap();
-            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
-            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
-        }
         let transaction=open!(inventory,pool,root,location,{
             let approval=inventory.genesis_commitment().unwrap();
             inventory.initialize(&mut pool,[81;32],approval).unwrap();
@@ -1086,8 +1080,6 @@ mod tests{
         });
         assert_eq!(nv.writes,nv_writes);
         let running=Contenido::de(new_kernel);
-        let apply=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
-            esp_guid:"esp",exclusion:[88;32]};
         let read_new=|offset:u64,out:&mut [u8]|{
             let at=offset as usize;out.copy_from_slice(&new_kernel[at..at+out.len()]);Ok(())
         };
@@ -1110,6 +1102,46 @@ mod tests{
             fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
             fn fence_uncertain(&mut self){self.fenced=true;}
         }
+        let running_old=Contenido::de(old_kernel);
+        // Reject a substituted staged kernel without any EFI write.
+        {
+            let observed=boot.clone();
+            let evidence=preparation::firmware::ArmEvidence{boot:&observed,pair:&pair_image,
+                prepared:&evidence,running:&running_old};
+            let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
+            let wrong=|_:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,wrong).is_err());
+            });
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(boot,observed);
+        }
+        let root_writes=clients[1].writes;
+        for lose in [true,false]{
+            let observed=boot.clone();
+            let evidence=preparation::firmware::ArmEvidence{boot:&observed,pair:&pair_image,
+                prepared:&evidence,running:&running_old};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,read_new);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
+            });
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        assert_eq!(clients[1].writes,root_writes);
+        assert_eq!(BoundBootRecord::pick(&boot).unwrap(),bound);
+        // Only now emulate the existing UEFI kernel installation.
+        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted]{
+            pair=pair.advance(phase).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+        }
+        let apply=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+            esp_guid:"esp",exclusion:[88;32]};
         // Prepared is not a completed trial. The publisher must fail
         // before any EFI write even with a valid Armado and kernel pair.
         {
