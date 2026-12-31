@@ -776,8 +776,11 @@ mod tests{
 
     #[test]
     fn trial_consumption_and_health_are_monotonic_and_exclude_reversal(){
+        use recovery::{route,Action};
         let c=context();let t=begin(&c,20,1,1);
+        assert_eq!(route(&empty(),t.anchor.root).unwrap(),Action::VerifyBaseline);
         let h=c.successor(&empty(),Transition::Begin(t)).unwrap();
+        assert_eq!(route(&h,t.anchor.root).unwrap(),Action::ResumePreparation);
         let h=c.successor(&h,Transition::BindRetention(retained(&c,t))).unwrap();
         let p=Prepared{root:c.root(2,[2;32]),sequence:7,decision:[40;32],
             point:[41;32],exclusion:[42;32]};
@@ -786,6 +789,8 @@ mod tests{
             pair:[52;32],session:[53;32],esp:[54;32]};
         let health=Health{report:[55;32],policy:[56;32]};
         let terminal=Terminal{outcome:Outcome::Confirmed,root:c.root(8,[8;32]),evidence:[57;32]};
+        assert_eq!(route(&h,trial.root).unwrap(),Action::ReconcileForward);
+        assert!(route(&h,t.anchor.root).is_err());
         let close=Transition::Close{transaction:t.anchor.transaction,terminal};
         assert!(c.successor(&h,Transition::AccreditHealth(health)).is_err());
         assert!(c.successor(&h,close).is_err());
@@ -795,6 +800,9 @@ mod tests{
         assert!(c.successor(&h,Transition::ConsumeTrial(wrong)).is_err());
         let h=c.successor(&h,Transition::ConsumeTrial(trial)).unwrap();
         assert_eq!(h.revision(),5);
+        assert_eq!(route(&h,trial.root).unwrap(),Action::RequestReversal);
+        assert!(route(&h,terminal.root).is_err());
+        assert!(route(&h,c.root(7,[99;32])).is_err());
         assert!(c.successor(&h,Transition::ConsumeTrial(trial)).is_err());
         assert!(c.successor(&h,close).is_err());
         let archive=Archive{allocation:soso_storage_pool::commit::authenticated::RegistryAllocation{
@@ -802,12 +810,26 @@ mod tests{
             len:BLOCK_SIZE as u64+1,digest:[58;32],predecessor:trial.root};
         let reversing=c.successor(&h,Transition::ArchiveReversal(archive)).unwrap();
         assert!(c.successor(&reversing,Transition::AccreditHealth(health)).is_err());
+        assert_eq!(route(&reversing,trial.root).unwrap(),Action::ResumeReversal);
+        assert_eq!(route(&reversing,terminal.root).unwrap(),Action::VerifyRestoredSuccessor);
+        assert!(route(&reversing,c.root(9,[9;32])).is_err());
+        let restored=RestoredJournal{root:terminal.root,digest:[59;32]};
+        let reversed=c.successor(&reversing,Transition::RecordRestored(restored)).unwrap();
+        assert_eq!(route(&reversed,restored.root).unwrap(),Action::CompleteReversal);
+        assert!(route(&reversed,trial.root).is_err());
+        assert!(route(&reversed,c.root(8,[99;32])).is_err());
         let h=c.successor(&h,Transition::AccreditHealth(health)).unwrap();
         assert_eq!(h.revision(),6);
+        assert_eq!(route(&h,trial.root).unwrap(),Action::CompleteHealthyJournal);
+        assert_eq!(route(&h,terminal.root).unwrap(),Action::VerifyHealthySuccessor);
+        assert!(route(&h,c.root(9,[9;32])).is_err());
         assert!(c.successor(&h,Transition::AccreditHealth(health)).is_err());
         assert!(c.successor(&h,Transition::ArchiveReversal(archive)).is_err());
         let h=c.successor(&h,close).unwrap();
         assert_eq!(h.revision(),7);
+        assert_eq!(route(&h,terminal.root).unwrap(),Action::VerifyClosed(Outcome::Confirmed));
+        assert_eq!(route(&h,c.root(9,[9;32])).unwrap(),Action::VerifyClosed(Outcome::Confirmed));
+        assert!(route(&h,trial.root).is_err());
         let bytes=c.encode(&h).unwrap();assert_eq!(c.decode(&bytes).unwrap(),h);
         let mut bad=bytes.clone();bad[..8].copy_from_slice(b"SOSOTI04");
         assert!(c.decode(&bad).is_err());

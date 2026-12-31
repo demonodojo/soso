@@ -1638,6 +1638,60 @@ mod tests{
         });
         if lose_trial{
             assert!(result.is_err());
+            use relocation::inventory::recovery::Action;
+            use preparation::archive::ReversalEvidence;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::RequestReversal);
+                assert_eq!(status.root,live);assert_eq!(status.transaction,Some(id.0));
+                assert_eq!(status.revision,5);assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            // Recover from a consumed trial with no volatile permit:
+            // select a reversal request from the exact Probando pair.
+            let request=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let wrong=ReversalEvidence{esp:[99;32],..request};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&wrong,&running,read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            let (archive,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let archive=inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
+                (archive,plan,authorized)
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let history=inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,authorized).unwrap();
+                assert_eq!(history.revision(),6);
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::ResumeReversal);
+                assert_eq!(status.root,live);
+            });
+            // The archive-first route is now selected, but no EFI
+            // write has happened. Use the existing restricted writer.
+            for lose in [true,false]{
+                let bytes=boot.clone();
+                let evidence=ReversalEvidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let result=inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertir);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
             return;
         }
         let permit=result.unwrap();

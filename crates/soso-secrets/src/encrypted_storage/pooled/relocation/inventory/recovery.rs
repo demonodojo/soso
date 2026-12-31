@@ -49,7 +49,7 @@ fn at_or_after(current:RootPin,floor:RootPin)->bool{
 fn exact_successor(current:RootPin,prior:RootPin)->bool{
     at_or_after(current,prior) && prior.generation.checked_add(1)==Some(current.generation)
 }
-fn route(history:&History,current:RootPin)->Result<Action,Error>{
+pub(super) fn route(history:&History,current:RootPin)->Result<Action,Error>{
     let Some(e)=history.entries.last()else{return Ok(Action::VerifyBaseline);};
     if let Some(end)=e.terminal{
         if !at_or_after(current,end.root){return Err(Error::Authentication);}
