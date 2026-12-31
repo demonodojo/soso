@@ -721,6 +721,40 @@ mod tests {
     }
 
     #[test]
+    fn prepared_arm_requires_exact_approved_decision_and_preserves_legacy_gate(){
+        let f=a2_fixture();
+        let mut j=f.journal.clone();
+        j.estado=TxnState::Preparado;j.seq=3;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata=f.metadata.format(&j).unwrap();
+        let publisher=crate::sha256(&f.release_raw);
+        let blank=alloc::vec![0;BootLayout::Native.size()];
+        let mut arm=BootRecord::nuevo(Decision::Armado,j.id,&j.version_nueva,&j.version_anterior,1)
+            .con_punto(j.id);
+        arm.elevar_suelo(&j.version_anterior).unwrap();
+        let expected=BoundBootRecord::new(arm,publisher,crate::sha256(&metadata)).unwrap();
+        let approval=crate::sha256(&expected.format().unwrap());
+        let raw=j.format();
+        let copies=[None,Some(raw.as_slice())];
+        assert!(BoundPublication::prepare_arm(&blank,copies,&f.manifest,&f.release_raw,publisher,
+            &metadata,4096,4096).is_err());
+        let prepare=|image:&[u8],approved|BoundPublication::prepare_arm_from_prepared(image,copies,
+            &f.manifest,&f.release_raw,publisher,&metadata,4096,4096,approved);
+        assert!(prepare(&blank,[0;32]).is_err());
+        assert!(prepare(&blank,[99;32]).is_err());
+        let plan=prepare(&blank,approval).unwrap();
+        assert_eq!(plan.prospective_record(),&expected);
+        assert_eq!(plan.journal(),&j);
+        assert!(prepare(&blank,approval).unwrap().certify_pair(&f.new_release,&f.old_kernel,
+            |p,m|a2_read(&f,false,p,m)).is_err());
+        let plan=plan.certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+        let mut disk=Disk{image:blank,writes:0,fail:0,fenced:false};
+        BoundSession::default().publish(&plan,&mut disk).unwrap();
+        assert_eq!(BoundBootRecord::pick(&disk.image).unwrap(),expected);
+        assert!(prepare(&disk.image,approval).is_err());
+    }
+
+    #[test]
     fn first_a2_arm_preserves_legacy_decision_and_certifies_the_old_root() {
         use alloc::collections::BTreeMap;
         use super::super::{bootrec::BootRecord,metadata::{NativeMetadata,FileMetadata},
