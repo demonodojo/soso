@@ -95,7 +95,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let (before,historical_items)={
                 let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
-                let items=if resume{None}else{Some(storage.ota_scope_items(&mut historical,key,slots)?)};
+                let items=storage.ota_scope_items(&mut historical,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let bytes=view.ota_record("/etc/soso-release",4096).map_err(|_|Error::Authentication)?
@@ -108,11 +108,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let (j,point,changed)={
                 let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
                 let mut storage=Storage::attach_current(&mut device,&mut authority)?;
-                if let Some(old)=historical_items.as_ref(){
-                    let actual=storage.ota_scope_items(&mut authority,key,slots)?;
-                    crate::encrypted_storage::catalog_write::ota_write::verify_staging_scope(
-                        old,&actual,&decision.dir)?;
-                }
+                let current_items=storage.ota_scope_items(&mut authority,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let base=alloc::format!("{BASE}/{}",decision.dir);
@@ -135,6 +131,9 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
                 verify_application_inventory(bound,&j,&manifest,&release,&metadata,&before,&actual)
                     .map_err(|_|Error::Authentication)?;
+                crate::encrypted_storage::catalog_write::ota_write::verify_application_scope(
+                    &historical_items,&current_items,&decision.dir,j.entradas.iter().filter(|entry|
+                        before.get(&entry.path)!=actual.get(&entry.path)).map(|entry|entry.path.as_str()))?;
                 // All expected bytes are checked against the journal;
                 // do not treat arbitrary stage filenames as authorization.
                 for entry in &j.entradas{

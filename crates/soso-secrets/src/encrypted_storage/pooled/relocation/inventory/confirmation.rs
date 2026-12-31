@@ -124,9 +124,10 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
             let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
-            let before={
+            let (before,historical_items)={
                 let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
+                let items=storage.ota_scope_items(&mut historical,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let bytes=view.ota_record("/etc/soso-release",4096).map_err(|_|Error::Authentication)?
@@ -134,11 +135,12 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let mut old=decision.clone();old.decision=Decision::Revertido;
                 soso_update_core::boot_guard::native_root_release(Some(&old),&bytes)
                     .map_err(|_|Error::Authentication)?;
-                view.ota_inventory().map_err(|_|Error::Authentication)?
+                (view.ota_inventory().map_err(|_|Error::Authentication)?,items)
             };
             let journal_digest={
                 let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
                 let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                let current_items=storage.ota_scope_items(&mut authority,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
                     .map_err(|_|Error::Authentication)?;
                 let base=alloc::format!("{BASE}/{}",decision.dir);
@@ -163,6 +165,9 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
                 verify_confirmed_inventory(&bound,&j,&manifest,&release,&metadata,&before,&actual)
                     .map_err(|_|Error::Authentication)?;
+                crate::encrypted_storage::catalog_write::ota_write::verify_application_scope(
+                    &historical_items,&current_items,&decision.dir,j.entradas.iter().filter(|entry|
+                        before.get(&entry.path)!=actual.get(&entry.path)).map(|entry|entry.path.as_str()))?;
                 sha256(&j.format())
             };
             measure(&pair.new_kernel,read_installed)?;
