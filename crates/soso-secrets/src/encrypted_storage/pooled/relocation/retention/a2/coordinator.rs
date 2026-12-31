@@ -629,9 +629,41 @@ mod tests{
                 authorized=binding.authorize(retained,config,expected,receipt.binding()).unwrap();
                 retention.begin_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,&mut receipt,INITIAL,
                     &mut coordinator,INITIAL,expected,&binding,authorized).unwrap();
+                // Exercise receipt publication failure before and after
+                // the extend, then reopen the independent journals.
+                drop(receipt);drop(rs);
+                receipt_nv.cut=cut;
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                let first=retention.restore_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,&mut coordinator,expected,&binding,authorized);
+                if cut!=0{
+                    assert!(first.is_err());
+                    assert_eq!(root.current().unwrap(),expected);
+                    drop(receipt);drop(rs);
+                    drop(coordinator);drop(cs);
+                    drop(retention);drop(ts);
+                    drop(reloc);drop(ls);
+                    receipt_nv.cut=0;
+                }else{assert!(first.is_ok());}
+            }
+            {
+                receipt_nv.cut=0;
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                open!(coordinator_nv,cd,cs,coordinator,OtaCoordinator,24);
+                let selected=receipt.current_or_unused(INITIAL).unwrap();
+                let map_before=pool.pin().unwrap();
                 let restored=retention.restore_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,INITIAL,&mut coordinator,expected,&binding,authorized).unwrap();
+                if let Some(selected)=selected{
+                    assert_eq!(receipt.current().unwrap(),selected);
+                    assert_eq!(pool.pin().unwrap(),map_before);
+                }
                 live=restored.successor;
+                assert_eq!(root.current().unwrap(),live);
                 let next=kernel_pair::pick(&pair).unwrap().advance(Phase::Restored).unwrap();
                 let at=soso_update_core::record::ranura(next.seq,kernel_pair::SLOTS)*kernel_pair::SLOT_SIZE;
                 pair[at..at+kernel_pair::SLOT_SIZE].copy_from_slice(&next.format_slot().unwrap());
