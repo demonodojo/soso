@@ -62,6 +62,7 @@ pub enum Phase{
     PreviewGenesis,
     Initialize{authorized:[u8;32]},
     Inspect,
+    InspectRecovery,
     PreviewBegin{transaction:[u8;32],release:[u8;32],authorities:[[u8;32];5]},
     Begin{transaction:Transaction,plan:TransitionPlan,authorized:[u8;32]},
 }
@@ -69,6 +70,7 @@ pub enum Phase{
 pub enum ResultState{
     Genesis([u8;32]),
     Status{root:RootPin,history:History},
+    Recovery(relocation::inventory::recovery::Status),
     Candidate{transaction:Transaction,plan:TransitionPlan,commitment:[u8;32]},
 }
 impl Profile{
@@ -154,6 +156,8 @@ impl Profile{
                 }
             },
             Phase::Inspect=>ResultState::Status{root:current,history:inventory.current(&mut pool)?},
+            Phase::InspectRecovery=>ResultState::Recovery(inventory.recovery_status(
+                &mut location,&mut pool,&mut root,key)?),
             Phase::PreviewBegin{transaction,release,authorities}=>{
                 let anchor=location.ota_anchor(&mut pool,&mut root,key,transaction,current)?;
                 let transaction=Transaction{anchor,release,authorities};

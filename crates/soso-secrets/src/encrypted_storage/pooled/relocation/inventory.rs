@@ -17,6 +17,8 @@ pub mod confirmation;
 #[cfg(feature="a2-confirmation")]
 pub mod trial;
 
+pub mod recovery;
+
 #[cfg(feature="a2-confirmation")]
 pub mod preparation;
 
