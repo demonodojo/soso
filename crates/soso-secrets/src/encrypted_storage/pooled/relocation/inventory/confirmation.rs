@@ -101,6 +101,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.entries.last().ok_or(Error::Authentication)?;
+            if e.archive.is_some(){return Err(Error::Authentication);}
             let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
             let decision=bound.decision();
             let transaction=e.transaction;

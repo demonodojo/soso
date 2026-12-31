@@ -251,6 +251,45 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Recover coordinator progress using only the selected detached
+    /// evidence. Before RecordRestored, the journal remains Revirtiendo;
+    /// after its NV selection, the canonical Revertido journal may
+    /// advance PairVerified. Neither observation grants a boot permit.
+    pub fn recover_archived_reversal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots,C:NvDigest,W:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,receipt:&mut nv_checkpoint::Journal<'_,Q,V>,
+        coordinator:&mut nv_checkpoint::Journal<'_,C,W>,binding:&Binding,restore_approval:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(super::super::super::retention::a2::coordinator::Stage,
+            super::super::super::retention::a2::Recovery),Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let a=e.archive.ok_or(Error::Authentication)?;
+            self.check_retention(reloc,retention,e,binding.transaction_id())?;
+            if receipt.binding()!=e.transaction.authorities[1] ||
+                coordinator.binding()!=e.transaction.authorities[2]{return Err(Error::Authentication);}
+            check_binding(&self.context,pool,key,e,binding,e.restored_journal.is_some())?;
+            if let Some(selected)=e.restored_journal{
+                if selected.root!=root.current()? || selected.digest!=digest(&binding.reversal_journal().format()){
+                    return Err(Error::Authentication);
+                }
+            }
+            self.verify_retention(reloc,pool,root,key,retention,e,e.retained.ok_or(Error::Authentication)?)?;
+            let observed=retention.recover_a2_coordinated(reloc,pool,root,key,receipt,coordinator,
+                a.predecessor,binding,restore_approval,read_installed)?;
+            use super::super::super::retention::a2::{coordinator::Stage,Recovery};
+            match e.restored_journal{
+                Some(j) if observed==(Stage::PairVerified,Recovery::OldPairVerified{root:j.root})=>{},
+                None if observed.0<Stage::PairVerified=>{},
+                _=>return Err(Error::Authentication),
+            }
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(observed)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// The caller first advances the independent rollback coordinator
     /// to KernelMeasured using a fresh Revirtiendo binding, then obtains
     /// independent approval for this exact inventory transition.
