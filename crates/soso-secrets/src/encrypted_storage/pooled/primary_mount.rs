@@ -968,8 +968,6 @@ mod tests{
         let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
             Contenido::de(new_kernel),Contenido::de(old_kernel)).unwrap();
         let mut pair_image=alloc::vec![0;kernel_pair::IMAGE_SIZE];
-        let first=kernel_pair::Publication::prepare_first(&pair_image,pair.clone()).unwrap();
-        pair_image[first.offset()..first.offset()+first.slot().len()].copy_from_slice(first.slot());
         let transaction=open!(inventory,pool,root,location,{
             let approval=inventory.genesis_commitment().unwrap();
             inventory.initialize(&mut pool,[81;32],approval).unwrap();
@@ -1103,6 +1101,53 @@ mod tests{
             fn fence_uncertain(&mut self){self.fenced=true;}
         }
         let running_old=Contenido::de(old_kernel);
+        struct StageDisk<'a>{pair:&'a mut Vec<u8>,stage:&'a mut [u8],
+            lose:bool,data_writes:usize,pair_writes:usize,fenced:bool}
+        impl kernel_pair::StageIo for StageDisk<'_>{
+            fn read_pair(&mut self)->Result<Vec<u8>,()>{Ok(self.pair.clone())}
+            fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>{
+                let at=offset as usize;out.copy_from_slice(self.stage.get(at..at+out.len()).ok_or(())?);Ok(())
+            }
+            fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=offset as usize;
+                self.stage.get_mut(at..at+bytes.len()).ok_or(())?.copy_from_slice(bytes);
+                self.data_writes+=1;Ok(())
+            }
+            fn write_pair_slot(&mut self,index:usize,bytes:&[u8;kernel_pair::SLOT_SIZE])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=index*kernel_pair::SLOT_SIZE;
+                self.pair[at..at+kernel_pair::SLOT_SIZE].copy_from_slice(bytes);
+                self.pair_writes+=1;
+                if self.lose{Err(())}else{Ok(())}
+            }
+            fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
+            fn fence_uncertain(&mut self){self.fenced=true;}
+        }
+        let mut staged=[0xa5;4096];
+        let root_writes=clients[1].writes;
+        for lose in [true,false]{
+            let mut io=StageDisk{pair:&mut pair_image,stage:&mut staged,lose,
+                data_writes:0,pair_writes:0,fenced:false};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.stage_prepared_kernel(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,&running_old,
+                    4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_new);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),pair);assert_eq!(pool.pin().unwrap(),map);}
+            });
+            assert_eq!(io.data_writes,if lose{1}else{0});
+            assert_eq!(io.pair_writes,if lose{1}else{0});
+            assert_eq!(io.fenced,lose);
+        }
+        assert_eq!(clients[1].writes,root_writes);
+        assert!(boot.iter().all(|&b|b==0));
+        assert_eq!(kernel_pair::pick(&pair_image).unwrap(),pair);
+        assert_eq!(&staged[..new_kernel.len()],new_kernel);
+        let read_staged=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&staged[at..at+out.len()]);Ok(())
+        };
         // Reject a substituted staged kernel without any EFI write.
         {
             let observed=boot.clone();
@@ -1126,7 +1171,7 @@ mod tests{
             with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
                 let result=inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
-                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,read_new);
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,read_staged);
                 if lose{assert!(result.is_err());}
                 else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
             });
