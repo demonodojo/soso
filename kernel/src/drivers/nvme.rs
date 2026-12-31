@@ -1578,6 +1578,22 @@ pub(crate) fn with_provisioned_primary_mount<
 }
 
 
+/// Physical read-only capability for inventory inspection. Even an
+/// accidental call to a write/flush path cannot mutate this namespace.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct OfflinePrimaryInspectDisk<'a>(OfflinePrimaryDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for OfflinePrimaryInspectDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,_:u64,_:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        Err(block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{Err(block_dev::BlockError::Io)}
+}
+
 /// Offline inspection using the extra custody-backed OTA selector.
 /// This is intentionally not an automatic boot admission or a generic
 /// privileged dispatch. No payload mutation, EFI write or NV extend.
@@ -1625,7 +1641,8 @@ pub(crate) fn inspect_provisioned_primary_ota(
             self.started=true;
             profile.check(profile.device,authorized,clients)?;
             placement.check(profile,pin,inventory)?;
-            let mut disk=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page,extra:Some(self.extra)};
+            let mut disk=OfflinePrimaryInspectDisk(OfflinePrimaryDisk{
+                lease:self.lease,profile,per_page:self.per_page,extra:Some(self.extra)});
             match profile.ota_inventory_phase(&mut disk,profile.device,authorized,clients,key,
                 placement,pin,inventory,Phase::InspectRecovery)?{
                 ResultState::Recovery(status)=>Ok(status),
