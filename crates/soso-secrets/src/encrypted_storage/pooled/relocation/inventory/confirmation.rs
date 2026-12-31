@@ -102,6 +102,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let history=self.current(pool)?;
             let e=history.entries.last().ok_or(Error::Authentication)?;
             if e.archive.is_some(){return Err(Error::Authentication);}
+            let trial=e.trial.ok_or(Error::Authentication)?;
+            let health=e.health.ok_or(Error::Authentication)?;
             let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
             let decision=bound.decision();
             let transaction=e.transaction;
@@ -116,11 +118,24 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             }
             let prepared=e.prepared.ok_or(Error::Authentication)?;
             check_prepared_decision(prepared,&bound,evidence.esp_guid,evidence.exclusion)?;
+            let mut trial_record=decision.clone();
+            trial_record.seq=trial_record.seq.checked_sub(1).ok_or(Error::Authentication)?;
+            trial_record.decision=Decision::Probando;
+            let trial_record=BoundBootRecord::new(trial_record,bound.release_metadata_digest(),
+                bound.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
+            let mut trial_pair=pair.clone();
+            trial_pair.seq=trial_pair.seq.checked_sub(1).ok_or(Error::Authentication)?;
+            trial_pair.phase=Phase::Booted;
+            if trial_pair.advance(Phase::Confirmed).map_err(|_|Error::Authentication)?!=pair ||
+                sha256(&trial_pair.format_slot().map_err(|_|Error::Authentication)?)!=trial.pair ||
+                sha256(&trial_record.format().map_err(|_|Error::Authentication)?)!=trial.decision ||
+                trial.esp!=evidence.esp{return Err(Error::Authentication);}
             let retained=e.retained.ok_or(Error::Authentication)?;
             self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
             unused(e,journals,initials)?;
             let live=root.current()?;
-            if live.generation<=retained.anchor.root.generation{return Err(Error::Authentication);}
+            if live.generation<=retained.anchor.root.generation ||
+                trial.root.generation.checked_add(1)!=Some(live.generation){return Err(Error::Authentication);}
             let anchor=OtaAnchor{root:live,..transaction.anchor};
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
@@ -163,6 +178,16 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 Punto::parse(&point).map_err(|_|Error::Authentication)?
                     .validar_inventario_nativo(&j,evidence.esp_guid).map_err(|_|Error::Authentication)?;
                 check_confirmed_progress(prepared,live,&j)?;
+                let prior=if j.seq%2==0{b.as_deref()}else{a.as_deref()}
+                    .ok_or(Error::Authentication)?;
+                let prior=A2Journal::parse(prior).map_err(|_|Error::Authentication)?;
+                if prior.estado!=TxnState::Probando || sha256(&prior.format())!=trial.journal{
+                    return Err(Error::Authentication);
+                }
+                let mut expected=prior.clone();
+                expected.avanzar(soso_update_core::txn::TxnEvent::PruebaSuperada)
+                    .map_err(|_|Error::Authentication)?;
+                if expected!=j{return Err(Error::Authentication);}
                 let actual=view.ota_inventory().map_err(|_|Error::Authentication)?;
                 verify_confirmed_inventory(&bound,&j,&manifest,&release,&metadata,&before,&actual)
                     .map_err(|_|Error::Authentication)?;
@@ -182,6 +207,10 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             h.update(b"soso OTA inventory verified confirmed pair v1\0");
             h.update(evidence.esp);h.update(evidence.exclusion);
             h.update(prepared.decision);h.update(prepared.point);h.update(prepared.exclusion);
+            h.update(trial.root.generation.to_le_bytes());h.update(trial.root.digest);
+            h.update(trial.journal);h.update(trial.decision);h.update(trial.pair);
+            h.update(trial.session);h.update(trial.esp);
+            h.update(health.report);h.update(health.policy);
             h.update(sha256(&bound.format().map_err(|_|Error::Authentication)?));
             h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
             h.update(journal_digest);h.update(anchor.commitment()?);

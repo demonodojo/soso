@@ -256,7 +256,7 @@ impl Context{
                         e.restored_journal.is_none_or(|j|j.root!=end.root)){
                         return Err(Error::Authentication);
                     }
-                    if e.trial.is_some() && end.outcome==Outcome::Confirmed &&
+                    if e.prepared.is_some() && end.outcome==Outcome::Confirmed &&
                         (e.health.is_none() || e.trial.and_then(|t|t.root.generation.checked_add(1))!=Some(end.root.generation)){
                         return Err(Error::Authentication);
                     }

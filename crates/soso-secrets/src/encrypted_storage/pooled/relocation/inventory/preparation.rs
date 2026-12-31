@@ -207,7 +207,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.pending().ok_or(Error::Authentication)?;
-            if e.archive.is_some(){return Err(Error::Authentication);}
+            if e.archive.is_some() || (!trial && e.trial.is_some()){return Err(Error::Authentication);}
             let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
             let bound=if trial && selected.decision().decision==Decision::Probando{
                 firmware::trial_predecessor(&selected)?
