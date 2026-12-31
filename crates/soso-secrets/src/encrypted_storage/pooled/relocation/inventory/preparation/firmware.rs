@@ -25,6 +25,102 @@ pub struct ArmEvidence<'a>{
 }
 
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
+    /// Stage only the exact kernel named by the selected Prepared
+    /// inventory, while the actual EFI decision is still closed.
+    /// No replacement of an earlier transaction's pair is allowed:
+    /// retiring a foreign pair requires a separate lifecycle protocol.
+    ///
+    /// The caller certifies source length, immutable source/ESP leases,
+    /// physical placement and independent failure units for both EFI
+    /// files. The read_boot callback observes the real decision file,
+    /// not a copy supplied by the release publisher.
+    pub fn stage_prepared_kernel<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut Retention<'_,R,U>,
+        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,running:&Contenido,
+        decision_start:u64,pair_start:u64,failure_unit:u64,
+        mut read_boot:impl FnMut()->Result<Vec<u8>,Error>,
+        io:&mut impl kernel_pair::StageIo,
+        mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        mut source:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<kernel_pair::Record,Error>{
+        let result=(||{
+            use soso_update_core::txn::bootrec::BootLayout;
+            if decision_start%4096!=0 || pair_start%4096!=0 ||
+                !BootLayout::Native.independent_slots(decision_start,failure_unit) ||
+                !BootLayout::Native.independent_slots(pair_start,failure_unit){
+                return Err(Error::Authentication);
+            }
+            let decision_end=decision_start.checked_add(BootLayout::Native.size() as u64)
+                .ok_or(Error::InvalidContext)?;
+            let pair_end=pair_start.checked_add(kernel_pair::IMAGE_SIZE as u64)
+                .ok_or(Error::InvalidContext)?;
+            if decision_start<pair_end && pair_start<decision_end{return Err(Error::Authentication);}
+            let before=read_boot()?;
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let selected=e.prepared.ok_or(Error::Authentication)?;
+            if e.archive.is_some(){return Err(Error::Authentication);}
+            super::super::confirmation::unused(e,journals,initials)?;
+            let (p,j)=self.observe_application(reloc,pool,root,key,retention,evidence,false)?;
+            if p!=selected || root.current()?!=p.root{return Err(Error::Authentication);}
+            let next=kernel_pair::Record::new(j.id,&j.version_nueva,&j.version_anterior,
+                j.kernel_nuevo.clone().ok_or(Error::Authentication)?,
+                j.kernel_anterior.clone().ok_or(Error::Authentication)?)
+                .map_err(|_|Error::Authentication)?;
+            next.validate_for(evidence.bound).map_err(|_|Error::Authentication)?;
+            if running!=&next.old_kernel{return Err(Error::Authentication);}
+            super::super::confirmation::measure(&next.old_kernel,&mut read_installed)?;
+            // Reconstruct the exact authorized successor from the
+            // closed decision. This is certification only, not a write.
+            let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
+            {
+                let (mut device,mut authority)=reloc.attach_pooled(pool,root)?;
+                let mut storage=Storage::attach_current(&mut device,&mut authority)?;
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,key,identity,1,slots)
+                    .map_err(|_|Error::Authentication)?;
+                let base=alloc::format!("{BASE}/{}",evidence.bound.decision().dir);
+                let mut read=|name:&str|view.ota_record(&alloc::format!("{base}/{name}"),MAX_RECORD)
+                    .map_err(|_|Error::Authentication);
+                let a=read("diario.0")?;let b=read("diario.1")?;
+                let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
+                let publisher=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                let plan=BoundPublication::prepare_arm_from_prepared(&before,[a.as_deref(),b.as_deref()],
+                    &manifest,&publisher,evidence.bound.release_metadata_digest(),&metadata,
+                    decision_start,failure_unit,p.decision).map_err(|_|Error::Authentication)?;
+                if plan.prospective_record()!=evidence.bound || plan.journal()!=&j{
+                    return Err(Error::Authentication);
+                }
+                let release=view.ota_record("/etc/soso-release",MAX_RECORD)
+                    .map_err(|_|Error::Authentication)?.ok_or(Error::Authentication)?;
+                let images=view.ota_inventory().map_err(|_|Error::Authentication)?;
+                plan.certify_pair(&release,running,|path,max|match images.get(path){
+                    None=>Ok(None),
+                    Some(image) if image.content.size<=max=>Ok(Some(image.clone())),
+                    _=>Err(()),
+                }).map_err(|_|Error::Authentication)?;
+            }
+            if read_boot()?!=before || root.current()?!=p.root ||
+                self.current(pool)?!=history{return Err(Error::Authentication);}
+            kernel_pair::stage_first(&next,io,|offset,out|source(offset,out).map_err(|_|()))
+                .map_err(|_|Error::Authentication)?;
+            if kernel_pair::pick(&io.read_pair().map_err(|_|Error::Authentication)?)
+                .map_err(|_|Error::Authentication)?!=next ||
+                read_boot()?!=before{return Err(Error::Authentication);}
+            super::super::confirmation::measure(&next.old_kernel,&mut read_installed)?;
+            super::super::confirmation::unused(e,journals,initials)?;
+            if self.observe_application(reloc,pool,root,key,retention,evidence,false)?!=(p,j) ||
+                self.current(pool)?!=history || root.current()?!=p.root{
+                return Err(Error::Authentication);
+            }
+            Ok(next)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
+    }
+
     /// Initial arm under the exact selected preparation. No writes to
     /// the catalog, pair file or kernel payload: the current kernel
     /// must still be the old one and the staged pair must be Staged.
