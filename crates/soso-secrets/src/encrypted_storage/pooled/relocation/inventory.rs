@@ -17,11 +17,12 @@ pub mod confirmation;
 #[cfg(feature="a2-confirmation")]
 pub mod preparation;
 
-const MAGIC:&[u8;8]=b"SOSOTI03";
+const MAGIC:&[u8;8]=b"SOSOTI04";
 const HEADER:usize=56;
 const RETAINED_BYTES:usize=248;
 const PREPARED_OFFSET:usize=376+RETAINED_BYTES;
-const ENTRY:usize=PREPARED_OFFSET+144;
+const ARCHIVE_OFFSET:usize=PREPARED_OFFSET+144;
+const ENTRY:usize=ARCHIVE_OFFSET+136;
 
 /// Ordered independent bindings for retention, restore receipt,
 /// rollback coordinator, retirement grant and reclaim receipt.
@@ -52,11 +53,20 @@ pub struct Prepared{
     pub point:[u8;32],
     pub exclusion:[u8;32],
 }
+/// Immutable encrypted rollback bundle in an independent pool registry.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Archive{
+    pub allocation:soso_storage_pool::commit::authenticated::RegistryAllocation,
+    pub len:u64,
+    pub digest:[u8;32],
+    pub predecessor:RootPin,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Entry{
     pub transaction:Transaction,
     pub retained:Option<RetainedRoot>,
     pub prepared:Option<Prepared>,
+    pub archive:Option<Archive>,
     pub terminal:Option<Terminal>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -74,6 +84,7 @@ pub enum Transition{
     Begin(Transaction),
     BindRetention(RetainedRoot),
     Prepare(Prepared),
+    ArchiveReversal(Archive),
     Close{transaction:[u8;32],terminal:Terminal},
 }
 
@@ -121,6 +132,13 @@ impl Context{
         let r=self.config.request;
         RootPin{device:r.device,binding:r.binding,key_epoch:r.key_epoch,generation,digest}
     }
+    fn archive_owner(&self,t:Transaction)->[u8;32]{
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(b"soso detached OTA rollback registry owner v1\0");
+        h.update(self.owner);h.update(self.profile);h.update(t.anchor.transaction);
+        h.finalize().into()
+    }
     fn check(&self,h:&History)->Result<(),Error>{
         let mut used=BTreeSet::new();
         used.extend(self.reserved.iter().copied());
@@ -158,12 +176,28 @@ impl Context{
                 }
                 revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
             }
+            if let Some(a)=e.archive{
+                let p=e.prepared.ok_or(Error::Authentication)?;
+                self.config.check_root(a.predecessor)?;
+                if a.predecessor.generation<p.root.generation ||
+                    (a.predecessor.generation==p.root.generation && a.predecessor!=p.root) ||
+                    a.allocation.pool!=self.config.pool || a.allocation.owner!=self.archive_owner(t) ||
+                    !used.insert(a.allocation.owner) || a.allocation.birth==0 || a.allocation.volume==0 ||
+                    a.len<68 || a.allocation.blocks!=a.len.div_ceil(BLOCK_SIZE as u64) || a.digest==[0;32]{
+                    return Err(Error::Authentication);
+                }
+                revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            }
             match e.terminal{
                 None if i+1==h.entries.len()=>{},
                 Some(end)=>{
                     self.config.check_root(end.root)?;
                     if end.evidence==[0;32] || end.root.generation<=t.anchor.root.generation ||
                         e.prepared.is_some_and(|p|end.root.generation<=p.root.generation){
+                        return Err(Error::Authentication);
+                    }
+                    if e.archive.is_some_and(|a|end.outcome!=Outcome::Reverted ||
+                        a.predecessor.generation.checked_add(1)!=Some(end.root.generation)){
                         return Err(Error::Authentication);
                     }
                     previous=Some(end.root);
@@ -202,6 +236,12 @@ impl Context{
                 b.extend_from_slice(&p.sequence.to_le_bytes());
                 for x in [p.decision,p.point,p.exclusion]{b.extend_from_slice(&x);}
             }else{b.extend_from_slice(&[0;144]);}
+            if let Some(a)=e.archive{
+                b.extend_from_slice(&a.allocation.owner);
+                for n in [a.allocation.birth,a.allocation.volume,a.allocation.blocks,a.len]{b.extend_from_slice(&n.to_le_bytes());}
+                b.extend_from_slice(&a.digest);
+                b.extend_from_slice(&a.predecessor.generation.to_le_bytes());b.extend_from_slice(&a.predecessor.digest);
+            }else{b.extend_from_slice(&[0;136]);}
         }
         if b.len()!=len{return Err(Error::InvalidContext);}
         Ok(b)
@@ -231,13 +271,20 @@ impl Context{
                 Some(RetainedRoot::decode(self.config,t.anchor.transaction,
                     &Checkpoint{revision:1,payload:p[376..PREPARED_OFFSET].to_vec()})?)
             };
-            let q=&p[PREPARED_OFFSET..];
+            let q=&p[PREPARED_OFFSET..ARCHIVE_OFFSET];
             let prepared=if q.iter().all(|&x|x==0){None}else{
                 Some(Prepared{root:self.root(n(q,0),q[8..40].try_into().unwrap()),
                     sequence:n(q,40),decision:q[48..80].try_into().unwrap(),
                     point:q[80..112].try_into().unwrap(),exclusion:q[112..144].try_into().unwrap()})
             };
-            entries.push(Entry{transaction:t,retained,prepared,terminal});
+            let q=&p[ARCHIVE_OFFSET..];
+            let archive=if q.iter().all(|&x|x==0){None}else{
+                Some(Archive{allocation:soso_storage_pool::commit::authenticated::RegistryAllocation{
+                    pool:self.config.pool,owner:q[..32].try_into().unwrap(),birth:n(q,32),
+                    volume:n(q,40),blocks:n(q,48)},len:n(q,56),digest:q[64..96].try_into().unwrap(),
+                    predecessor:self.root(n(q,96),q[104..136].try_into().unwrap())})
+            };
+            entries.push(Entry{transaction:t,retained,prepared,archive,terminal});
         }
         let h=History{revision:n(b,40),entries};
         if self.encode(&h)?.as_slice()!=b{return Err(Error::Authentication);}
@@ -253,7 +300,7 @@ impl Context{
         match transition{
             Transition::Begin(t)=>{
                 if old.pending().is_some(){return Err(Error::Authentication);}
-                entries.push(Entry{transaction:t,retained:None,prepared:None,terminal:None});
+                entries.push(Entry{transaction:t,retained:None,prepared:None,archive:None,terminal:None});
             },
             Transition::BindRetention(record)=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
@@ -267,6 +314,13 @@ impl Context{
                     return Err(Error::Authentication);
                 }
                 e.prepared=Some(p);
+            },
+            Transition::ArchiveReversal(a)=>{
+                let e=entries.last_mut().ok_or(Error::Authentication)?;
+                if e.prepared.is_none() || e.archive.is_some() || e.terminal.is_some(){
+                    return Err(Error::Authentication);
+                }
+                e.archive=Some(a);
             },
             Transition::Close{transaction,terminal}=>{
                 let e=entries.last_mut().ok_or(Error::Authentication)?;
@@ -283,7 +337,7 @@ impl Context{
     fn authorization(&self,plan:TransitionPlan)->[u8;32]{
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
-        h.update(b"soso OTA inventory transition v3\0");
+        h.update(b"soso OTA inventory transition v4\0");
         h.update(self.owner);h.update(self.profile);h.update(plan.prior);h.update(plan.next);
         h.finalize().into()
     }
@@ -520,7 +574,8 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 let anchor=match transition{
                     Transition::Begin(t) if e.transaction==t && e.terminal.is_none() && e.retained.is_none()=>t.anchor,
                     Transition::BindRetention(record) if e.retained==Some(record) && e.terminal.is_none() && e.prepared.is_none()=>record.anchor,
-                    Transition::Prepare(p) if e.prepared==Some(p) && e.terminal.is_none()=>OtaAnchor{root:p.root,..e.transaction.anchor},
+                    Transition::Prepare(p) if e.prepared==Some(p) && e.terminal.is_none() && e.archive.is_none()=>OtaAnchor{root:p.root,..e.transaction.anchor},
+                    Transition::ArchiveReversal(a) if e.archive==Some(a) && e.terminal.is_none()=>OtaAnchor{root:a.predecessor,..e.transaction.anchor},
                     Transition::Close{transaction,terminal} if e.transaction.anchor.transaction==transaction &&
                         e.terminal==Some(terminal)=>OtaAnchor{root:terminal.root,..e.transaction.anchor},
                     _=>return Err(Error::Authentication),
@@ -537,6 +592,7 @@ impl<'a,N:NvDigest,S:Slots> Inventory<'a,N,S>{
                 Transition::Begin(t)=>t.anchor,
                 Transition::BindRetention(record)=>record.anchor,
                 Transition::Prepare(p)=>OtaAnchor{root:p.root,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
+                Transition::ArchiveReversal(a)=>OtaAnchor{root:a.predecessor,..old.pending().ok_or(Error::Authentication)?.transaction.anchor},
                 Transition::Close{terminal,..}=>{
                     let t=old.pending().ok_or(Error::Authentication)?.transaction;
                     OtaAnchor{root:terminal.root,..t.anchor}
