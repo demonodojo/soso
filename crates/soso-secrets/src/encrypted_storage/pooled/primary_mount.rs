@@ -840,6 +840,17 @@ mod tests{
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_prepared_ota_applies_and_recovers_every_selected_root(){
+        primary_prepared_ota_fixture(false);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_prepared_ota_reverts_partial_apply_from_detached_archive(){
+        primary_prepared_ota_fixture(true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn primary_prepared_ota_fixture(revert:bool){
         use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome};
         use crate::encrypted_storage::read_view::ReadView;
         use block_dev::MemBlockDevice;
@@ -1086,7 +1097,7 @@ mod tests{
         let count=j.entradas.len();
         // Reopen after every successful root NV_Extend whose response
         // was lost, including the final root journal Probando.
-        for _ in 0..2*count+3{
+        for _ in 0..if revert{3}else{2*count+3}{
             clients[1].fail=2;let writes=clients[1].writes;
             with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
@@ -1094,6 +1105,196 @@ mod tests{
             });
             assert_eq!(clients[1].writes,writes+1);
             clients[1].fail=0;
+        }
+        if revert{
+            use relocation::retention::a2::{Recovery,coordinator::Stage};
+            use preparation::archive::ReversalEvidence;
+            // Cut exactly after the first changed image was selected,
+            // before its journal progress. No further apply is allowed
+            // once the detached archive is selected.
+            let predecessor=with_txn!(inventory,pool,root,location,retention,journals,{
+                let (pin,partial)=inventory.verify_resumable_application(&mut location,&mut pool,
+                    &mut root,&key,&mut retention,&mut journals,initials,&apply,read_new,read_old).unwrap();
+                assert_eq!(partial.estado,TxnState::Aplicando);
+                assert!(partial.entradas.iter().all(|e|e.progreso==Progreso::Respaldado));
+                assert_eq!(pin.generation,prepared.root.generation+3);
+                pin
+            });
+            armed.seq+=1;armed.decision=Decision::Revertir;
+            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
+            let at=armed.ranura()*NATIVE_SLOT_SIZE;
+            boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+            pair=pair.advance(Phase::Reverting).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let (archive,plan,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let archive=inventory.stage_reversal_archive(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&reversal,read_old).unwrap();
+                assert_eq!(archive.predecessor,predecessor);
+                let (plan,approval)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
+                (archive,plan,approval)
+            });
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_reversal_archive(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&reversal,read_old,archive,plan,approval).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let h=inventory.publish_reversal_archive(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&reversal,read_old,archive,plan,approval).unwrap();
+                assert_eq!(h.pending().unwrap().archive,Some(archive));
+                assert_eq!(h.revision(),5);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            let approval=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let retained=inventory.current(&mut pool).unwrap().pending().unwrap().retained.unwrap();
+                binding.authorize(retained,p.config,predecessor,transaction.authorities[1]).unwrap()
+            });
+            // Every operation below reopens pool, root and NV journals.
+            // Retained kernel bytes/EFI decisions are fixture images.
+            macro_rules! begin_reverse{
+                ($inv:ident,$pool:ident,$root:ident,$loc:ident,$ret:ident,$js:ident)=>{{
+                    let binding=$inv.recover_archived_binding(&mut $pool,&key,&reversal,read_old).unwrap();
+                    let [receipt,coordinator,_,_]=&mut $js;
+                    $inv.begin_prepared_reversal(&mut $loc,&mut $pool,&mut $root,&key,&mut $ret,
+                        *receipt,initials[0],*coordinator,initials[1],&binding,"esp",[88;32],approval)
+                }}
+            }
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(begin_reverse!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[1].fail=0;let writes=auxiliary[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert_eq!(begin_reverse!(inventory,pool,root,location,retention,journals).unwrap(),predecessor);
+            });
+            assert_eq!(auxiliary[1].writes,writes);
+            macro_rules! restore{
+                ($inv:ident,$pool:ident,$root:ident,$loc:ident,$ret:ident,$js:ident)=>{{
+                    let binding=$inv.recover_archived_binding(&mut $pool,&key,&reversal,read_old).unwrap();
+                    let [receipt,coordinator,_,_]=&mut $js;
+                    $inv.restore_archived(&mut $loc,&mut $pool,&mut $root,&key,&mut $ret,
+                        *receipt,initials[0],*coordinator,&binding,approval)
+                }}
+            }
+            // Receipt selected, then root selected, then coordinator
+            // selected: lose each response in turn, not the state.
+            auxiliary[0].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[0].fail=0;let receipt_writes=auxiliary[0].writes;
+            clients[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            clients[1].fail=0;let root_writes=clients[1].writes;
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[1].fail=0;
+            let restored=with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let restored=restore!(inventory,pool,root,location,retention,journals).unwrap();
+                assert_eq!(pool.pin().unwrap(),map);
+                assert_eq!(root.current().unwrap(),restored.successor);
+                restored.successor
+            });
+            assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(auxiliary[0].writes,receipt_writes);
+            assert_eq!(restored.generation,predecessor.generation+1);
+            // The original operation directory no longer exists.
+            open!(inventory,pool,root,location,{
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                assert!(view.stat("/var/lib/soso-update").is_err());
+                assert_eq!(view.ota_inventory().unwrap(),before);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            pair=pair.advance(Phase::Restored).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let (completed,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert_eq!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap(),
+                    (Stage::KernelMeasured,Recovery::FinishJournal{root:restored}));
+                let completed=inventory.verified_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::RecordRestored(completed)).unwrap();
+                (completed,plan,authorized)
+            });
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.publish_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old,plan,authorized).is_err());
+            });
+            nv.fail=0;
+            // The selected digest is sufficient to reconstruct Revertido;
+            // no caller-supplied journal or rootfs staging is used.
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().restored_journal,Some(completed));
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert_eq!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap(),
+                    (Stage::PairVerified,Recovery::OldPairVerified{root:restored}));
+            });
+            armed.seq+=1;armed.decision=Decision::Revertido;
+            let record=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
+            let at=armed.ranura()*NATIVE_SLOT_SIZE;
+            boot[at..at+NATIVE_SLOT_SIZE].copy_from_slice(&record.format().unwrap());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let (transition,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let transition=inventory.verified_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,transition).unwrap();
+                (transition,plan,authorized)
+            });
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.close_reverted(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    *receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old,
+                    plan,authorized).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let h=inventory.close_reverted(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    *receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old,
+                    plan,authorized).unwrap();
+                let terminal=h.entries()[0].terminal.unwrap();
+                assert_eq!(terminal.outcome,Outcome::Reverted);
+                assert_eq!(terminal.root,restored);
+                assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+                assert_eq!(h.revision(),7);assert!(h.pending().is_none());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            assert_eq!(auxiliary[2].writes,0);assert_eq!(auxiliary[3].writes,0);
+            return;
         }
         let writes=clients[1].writes;
         let (live,mut trial)=with_txn!(inventory,pool,root,location,retention,journals,{
