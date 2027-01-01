@@ -330,10 +330,7 @@ impl OverlayMountTable {
         // Recheck the invariant at the authority boundary, before any
         // reservation or descriptor is published.
         if let Some(total)=self.partitioned_logical_limit {
-            if self.logical_quota()?!=Some(total) ||
-                self.mounts.iter().any(|(_,t)|t.shared_volume && !t.upper.read_only) {
-                return Err(AuthorizationError::Denied);
-            }
+            if self.logical_quota()?!=Some(total) {return Err(AuthorizationError::Denied);}
         }
         let mut live=Vec::new();
         live.try_reserve(external.len()).map_err(|_|FsError::NoSpace)?;
@@ -3441,7 +3438,9 @@ impl DescriptorTable{
         }
         install_image_guards(fs,&guards)?;
         fs.physical_limits=limits;
-        self.overlays.insert_reserved(namespace,LiveOverlay{table,retired:false,descriptor_limit:None,descriptor_count:0});
+        // Delegated outputs reach the namespace before its admission.
+        let descriptor_count=self.entries.values().filter(|e|e.owner.namespace==namespace).count();
+        self.overlays.insert_reserved(namespace,LiveOverlay{table,retired:false,descriptor_limit:None,descriptor_count});
         self.last_overlay_id=namespace;
         Ok(())
     }

@@ -6326,13 +6326,11 @@ mod tests {
         table.add("/data",data).unwrap();
         assert!(table.partition_logical_quota(1).is_err());
         assert_eq!(table.logical_quota().unwrap(),None);
-        // A shared writable volume cannot be partitioned into per-root
-        // shares; rejection must preserve the whole original candidate.
+        // A shared writable volume takes no share of the quota.
         let mut shared=table.clone();
         shared.add("/shared",fs.prepare_shared_volume(id,"/shared",false).unwrap()).unwrap();
-        let before=shared.clone();
-        assert!(shared.partition_logical_quota(9).is_err());
-        assert_eq!(shared,before);
+        shared.partition_logical_quota(9).unwrap();
+        assert_eq!(shared.logical_quota().unwrap(),Some(9));
 
         table.partition_logical_quota(9).unwrap();
         assert_eq!(table.logical_quota().unwrap(),Some(9));
