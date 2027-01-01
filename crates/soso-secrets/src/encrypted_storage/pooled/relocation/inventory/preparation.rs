@@ -156,7 +156,7 @@ impl<R:NvDigest,U:Slots> RequestEvidence for MultiplexedRequest<'_,'_,R,U>{
     }
 }
 
-fn next_attempt(entries:&[Entry],manifest:&[u8])->(u64,TxnId){
+pub(super) fn next_attempt(entries:&[Entry],manifest:&[u8])->(u64,TxnId){
     TxnId::next_attempt(manifest,|id|entries.iter().any(|e|e.transaction.anchor.transaction==id.0))
 }
 

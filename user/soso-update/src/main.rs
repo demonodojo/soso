@@ -1493,9 +1493,6 @@ fn native_retire_operation(name:&str,ino:u64)->Result<(),String> {
     let manifest=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_MANIFEST_NAME),
         soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar el manifiesto del historial A2 no armado"))?;
-    if TxnId::from_manifest(&manifest)!=journal.id {
-        return Err("el manifiesto no autentica el identificador del historial A2".into());
-    }
     let release_raw=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_RELEASE_METADATA_NAME),
         soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar metadata.release.rec en el historial A2 no armado"))?;
@@ -1510,8 +1507,10 @@ fn native_retire_operation(name:&str,ino:u64)->Result<(),String> {
     let native_raw=native_read_verified(&format!("{base}/{}",soso_update_core::txn::native_apply::NATIVE_TRANSACTION_METADATA_NAME),
         soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar metadata.native.rec en el historial A2 no armado"))?;
-    let _native=soso_update_core::txn::metadata::NativeMetadata::parse(&native_raw,&journal)
+    let native=soso_update_core::txn::metadata::NativeMetadata::parse(&native_raw,&journal)
         .map_err(|e|format!("metadata.native.rec del historial no armado inválida: {e:?}"))?;
+    native.verify_manifest(&manifest)
+        .map_err(|_|String::from("el manifiesto no autentica el identificador del historial A2"))?;
 
     let point_raw=native_read_verified(&format!("{base}/punto.rec"),soso_update_core::txn::history::MAX_RECORD)
         .map_err(|_|String::from("falta o no se puede verificar punto.rec en el historial A2 no armado"))?;
@@ -1636,8 +1635,7 @@ fn native_stage_rootfs(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,base:&str,
     ->Result<String,String> {
     let etapa=format!("{base}/etapa");
     crear_arbol(&etapa);
-    let id=TxnId::from_manifest(man_bytes.as_bytes());
-    let etapa_rec=Etapa::nueva(id,man_bytes,man.pack_size).format();
+    let etapa_rec=Etapa::nueva(plan.journal.id,man_bytes,man.pack_size).format();
     native_write_verified(&format!("{base}/etapa.rec"),&etapa_rec)?;
 
     let download_paths:alloc::collections::BTreeSet<String>=plan.changes.iter()
@@ -1691,7 +1689,7 @@ fn native_stage_rootfs(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,base:&str,
     Ok(etapa)
 }
 
-fn native_stage_kernel(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,old_kernel:&Contenido,
+fn native_stage_kernel(fuente:Fuente<'_>,man:&Manifest,id:TxnId,old_kernel:&Contenido,
     version_old:&str)->Result<(),String> {
     if man.kernel_size==0 || man.kernel_size>soso_abi::UPD_KERNEL_SLOT_SIZE as u64 {
         return Err("tamaño del kernel nuevo fuera del slot A2".into());
@@ -1742,7 +1740,7 @@ fn native_stage_kernel(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,old_kernel
 
     let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
     let pair=soso_update_core::txn::kernel_pair::Record::new(
-        TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,version_old,
+        id,&man.version_raw,version_old,
         new_kernel,old_kernel.clone()).map_err(|e|format!("metadatos de pareja kernel inválidos: {e:?}"))?;
     let empty=soso_update_core::txn::kernel_pair::Record::format_empty();
     let n=sys::upd_write(UPD_WHICH_KERNEL_STAGE_META,0,&empty);
@@ -1832,7 +1830,9 @@ fn native_check_space(plan:&soso_update_core::txn::native_plan::Plan,
 fn native_prepare_and_arm_a2(opts:&Opts,man:&Manifest,man_bytes:&str)->Result<(),String> {
     if opts.sin_kernel {return Err("--sin-kernel no está permitido en A2".into());}
     let current_op=native_decision_closed()?;
-    if current_op==Some(TxnId::from_manifest(man_bytes.as_bytes())) {
+    // Con inventario cifrado lo decide el kernel: una release revertida se
+    // puede repetir como otro intento.
+    if current_op==Some(TxnId::from_manifest(man_bytes.as_bytes())) && !native_has_inventory() {
         return Err("esta misma release ya es la última operación A2 de esta máquina".into());
     }
     native_retire_unnamed(current_op)?;
@@ -1850,6 +1850,28 @@ fn native_retire_unnamed(current_op:Option<TxnId>)->Result<(),String> {
     native_cleanup_orphan_staging()?;
     native_retire_history(current_op)?;
     native_cleanup_orphan_staging()
+}
+
+fn native_has_inventory()->bool {
+    sys::txn_admit(&[],&[0;32],&mut soso_abi::TxnAdmission::default())!=-soso_abi::ENOSYS
+}
+
+/// Número de intento de esta operación. En una raíz cifrada el kernel la
+/// registra, con su copia, antes de escribir nada; en las demás es siempre el
+/// primero. Sólo `ENOSYS` significa «las demás»: otro error no deja seguir.
+fn native_admit(man_bytes:&str,release_raw:&[u8])->Result<u64,String> {
+    let mut out=soso_abi::TxnAdmission::default();
+    let n=sys::txn_admit(man_bytes.as_bytes(),&soso_update_core::sha256(release_raw),&mut out);
+    if n==-soso_abi::ENOSYS {return Ok(0);}
+    if n==-soso_abi::EEXIST {return Err("esta release ya es la que está instalada".into());}
+    if n==-soso_abi::EBUSY {return Err("hay otra actualización sin cerrar; reinicia para que termine o se deshaga".into());}
+    if n!=core::mem::size_of::<soso_abi::TxnAdmission>() as i64 {
+        return Err(format!("el kernel no admitió la actualización (errno {})",-n));
+    }
+    if TxnId::admitted(man_bytes.as_bytes(),out.attempt,out.transaction).is_none() {
+        return Err("el kernel admitió otra operación distinta de la pedida".into());
+    }
+    Ok(out.attempt)
 }
 
 /// `before` es el inventario medido del sistema activo. El kernel vuelve a
@@ -1874,10 +1896,11 @@ fn native_stage_and_arm(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,
         return Err("kernel medido no coincide con etc/soso-release".into());
     }
     let new_kernel=Contenido{size:man.kernel_size,hash:man.kernel_hash.clone()};
-    let mut plan=soso_update_core::txn::native_plan::build(
-        TxnId::from_manifest(man_bytes.as_bytes()),&man.version_raw,&current.version,
-        new_kernel,old_kernel.clone(),&before,&after)
-        .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"))?;
+    let build=|attempt| soso_update_core::txn::native_plan::build_attempt(
+        man_bytes.as_bytes(),attempt,&man.version_raw,&current.version,
+        new_kernel.clone(),old_kernel.clone(),&before,&after)
+        .map_err(|e|format!("no se pudo construir el plan A2: {e:?}"));
+    let mut plan=build(0)?;
 
     let mut retained_total=0u64;
     for change in &plan.changes {
@@ -1887,6 +1910,10 @@ fn native_stage_and_arm(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,
         }
     }
     native_check_space(&plan,&before,&after,retained_total)?;
+    // Lo último antes de escribir: lo que se pueda rechazar sin dejar una
+    // operación abierta ya está comprobado. El intento sólo cambia la identidad.
+    let attempt=native_admit(man_bytes,release_raw)?;
+    if attempt!=0 {plan=build(attempt)?;}
     println!("soso-update: inventario activo ({} ficheros); plan A2 +{} -{} contenido {} metadatos {}",
         before.len(),plan.added(),plan.removed(),plan.content_changed(),plan.metadata_changed());
 
@@ -1903,7 +1930,7 @@ fn native_stage_and_arm(fuente:Fuente<'_>,man:&Manifest,man_bytes:&str,
 
     native_save_backups(&base_tmp,&before,&plan.journal)?;
     native_stage_rootfs(fuente,man,man_bytes,&base_tmp,&plan,&before,&after)?;
-    native_stage_kernel(fuente,man,man_bytes,&old_kernel,&current.version)?;
+    native_stage_kernel(fuente,man,plan.journal.id,&old_kernel,&current.version)?;
 
     let (j0_bytes,j1_bytes,j2_bytes,metadata_native)=native_journal_bytes(&mut plan)?;
     if j0_bytes!=j0.format() {return Err("el diario inicial cambió durante la preparación".into());}

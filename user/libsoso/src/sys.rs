@@ -1129,6 +1129,17 @@ pub fn txn_arm_a2() -> i64 {
     syscall4(abi::SYS_TXN_ARM_A2,0,0,0,0)
 }
 
+/// Ver `SYS_TXN_ADMIT`. Con un manifiesto vacío sólo pregunta.
+pub fn txn_admit(manifest: &[u8], release: &[u8; 32], out: &mut abi::TxnAdmission) -> i64 {
+    syscall4(
+        abi::SYS_TXN_ADMIT,
+        manifest.as_ptr() as u64,
+        manifest.len() as u64,
+        release.as_ptr() as u64,
+        out as *mut abi::TxnAdmission as u64,
+    )
+}
+
 /// Exclusión de escritores de la actualización: `op` es una de las
 /// `abi::TXN_LOCK_*`. `reserva` sólo lo mira `TOMAR`, en bloques de sosofs.
 pub fn txn_lock(op: u64, reserva: u64) -> i64 {

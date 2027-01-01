@@ -24,6 +24,9 @@ pub mod auxiliary;
 pub mod preparation;
 
 #[cfg(feature="a2-confirmation")]
+pub mod admission;
+
+#[cfg(feature="a2-confirmation")]
 pub mod retirement;
 
 const MAGIC:&[u8;8]=b"SOSOTI05";

@@ -365,7 +365,7 @@ fn host_device_syscall(nr: u64) -> Option<HostDevice> {
         abi::SYS_WIFI_SCAN | abi::SYS_WIFI_STATUS | abi::SYS_WIFI_CONNECT => Some(HostDevice::Wifi),
         abi::SYS_DISK_LIST | abi::SYS_DISK_READ => Some(HostDevice::DiskRead),
         abi::SYS_DISK_WRITE | abi::SYS_DISK_FLUSH | abi::SYS_DISK_RETIRE | abi::SYS_FS_RESIZE => Some(HostDevice::DiskWrite),
-        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 => Some(HostDevice::Firmware),
+        abi::SYS_BOOTREQ_READ | abi::SYS_BOOTREQ_WRITE | abi::SYS_UPD_READ | abi::SYS_UPD_WRITE | abi::SYS_TXN_LOCK | abi::SYS_TXN_CONFIRM | abi::SYS_TXN_ARM_A2 | abi::SYS_TXN_ADMIT => Some(HostDevice::Firmware),
         abi::SYS_HALT => Some(HostDevice::Shutdown),
         abi::SYS_SOM_BEGIN | abi::SYS_SOM_PUT | abi::SYS_SOM_COMMIT | abi::SYS_SOM_ABORT | abi::SYS_SOM_SCRATCH_ALLOC | abi::SYS_SOM_SCRATCH_WRITE | abi::SYS_SOM_SCRATCH_READ | abi::SYS_SOM_SCRATCH_FREE | abi::SYS_SOM_REMOVE => Some(HostDevice::ModelStore),
         abi::SYS_NETCFG => Some(HostDevice::GlobalNetwork),
@@ -727,6 +727,7 @@ extern "C" fn dispatch(f: &mut SyscallFrame) -> i64 {
         abi::SYS_FSINFO => sys_fsinfo(a1),
         abi::SYS_TXN_CONFIRM => sys_txn_confirm(),
         abi::SYS_TXN_ARM_A2 => sys_txn_arm_a2(),
+        abi::SYS_TXN_ADMIT => sys_txn_admit(),
         abi::SYS_PING => sys_ping(a1, a2),
         abi::SYS_TXN_LOCK => sys_txn_lock(a1, a2),
         abi::SYS_PSLIST => sys_pslist(a1, a2),
@@ -5883,6 +5884,14 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
         abi::TXN_LOCK_ESTADO => Ok(lock::estado(pid)),
         _ => Err(-abi::EINVAL),
     }
+}
+
+/// No kernel mounts an encrypted Primary root yet, so none has an inventory to
+/// admit into. `ENOSYS` is what sends the updater down the ordinary path: a
+/// kernel built for encrypted roots must never answer it.
+fn sys_txn_admit() -> Result<u64, i64> {
+    if cfg!(feature = "storage-pool-ota-offline") {return Err(-abi::EROFS);}
+    Err(-abi::ENOSYS)
 }
 
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.

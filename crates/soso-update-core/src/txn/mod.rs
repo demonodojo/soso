@@ -212,6 +212,12 @@ impl TxnId {
         }
     }
 
+    /// Identidad que ha asignado el kernel. Su número de intento tiene que dar
+    /// exactamente esa identidad para este manifiesto.
+    pub fn admitted(manifest: &[u8], attempt: u64, transaction: Hash256) -> Option<Self> {
+        Some(Self::for_attempt(manifest, attempt)).filter(|id| id.0 == transaction)
+    }
+
     pub fn from_hex(hex: &str) -> Option<Self> {
         decode_hex_sha256(hex).map(TxnId)
     }
@@ -363,6 +369,12 @@ mod attempt_tests {
     fn each_attempt_has_its_own_identity_and_the_first_is_unchanged() {
         let m = b"release";
         assert_eq!(TxnId::for_attempt(m, 0), TxnId::from_manifest(m));
+        for n in 0..3 {
+            let id = TxnId::for_attempt(m, n);
+            assert_eq!(TxnId::admitted(m, n, id.0), Some(id));
+            assert_eq!(TxnId::admitted(m, n + 1, id.0), None);
+            assert_eq!(TxnId::admitted(b"otro", n, id.0), None);
+        }
         let ids: [TxnId; 4] = core::array::from_fn(|n| TxnId::for_attempt(m, n as u64));
         for (i, a) in ids.iter().enumerate() {
             assert!(ids[..i].iter().all(|b| b != a && b.dir() != a.dir()));

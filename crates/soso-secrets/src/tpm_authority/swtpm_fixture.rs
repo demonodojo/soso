@@ -703,10 +703,10 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let image=fs::read(&path).unwrap();
     let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
     for n in 0..media.blocks as usize{
-        // The extra custodian is provisioned after baseline tests and
-        // survives the emulator restart; its four pages are checked
+        // The two extra custodians are provisioned after baseline tests
+        // and survive the emulator restart; their eight pages are checked
         // separately below.
-        if n!=media.policy_slot as usize && (create || !(43..47).contains(&n)){
+        if n!=media.policy_slot as usize && (create || !(43..51).contains(&n)){
             assert_eq!(&image[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
         }
     }

@@ -1835,3 +1835,18 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** pendiente de CI.
 
 **Pendiente:** dispatcher real y conexión con SystemUpdate/soso-update, incluidos el adaptador NVMe y el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima primera iteración, admisión de la actualización desde soso-update
+
+- `inventory::admission::Coordinator` es el primer tramo del dispatcher. Dentro de `with_ota_session` calcula el número de intento, registra la transacción (`Begin`), la inscribe en el selector, copia la raíz actual y enlaza la copia. Cada paso se deduce de lo ya seleccionado: repetir la petición tras un corte continúa donde quedó. Aprueba sus propios planes, porque la autoridad es quien lo llama, con el permiso de actualizar, el candado de la transacción y la raíz quieta.
+- `Request::Resume` termina una copia interrumpida sin conocer la release. El arranque tiene que pedirlo **antes** de montar la raíz para escribir: una escritura intermedia dejaría la copia sin poder completarse, y todavía no hay forma de abandonar esa transacción.
+- Respuestas: `Admitted` con intento e identidad, `Resumed`, `Idle`, `Busy` (otra abierta, o ésta ya preparada) e `Installed` (ya es la última confirmada).
+- `SYS_TXN_ADMIT` (145) lleva la petición de `soso-update` al kernel. Ningún kernel monta aún una raíz cifrada: todos contestan `ENOSYS` y la actualización sigue como siempre; `storage-pool-ota-offline` contesta `EROFS`. Sólo `ENOSYS` permite seguir sin admisión.
+- `soso-update` pide la admisión después de comprobar el plan y el espacio y antes de escribir nada, comprueba que el intento da la identidad recibida y la usa en diario, metadatos, etapa y pareja de kernel. Sin inventario cifrado el intento es siempre 0, la identidad no cambia y sigue negándose a repetir la última release.
+- Prueba `swtpm_ota_admission_resumes_after_every_cut`: respuesta perdida en cada una de las cuatro selecciones, con un reinicio del emulador en medio; otra release rechazada mientras hay una abierta; reintento tras revertir como intento 1; rechazo de la ya confirmada y admisión de la siguiente. Los cierres de la prueba son simulados.
+- **Límites:** el coordinador no está conectado a la syscall. Para eso hacen falta un kernel que arranque desde la raíz cifrada, una fuente de los once secretos de arranque y los slots nuevos en el adaptador NVMe.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** decidir de dónde salen los secretos de arranque; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.

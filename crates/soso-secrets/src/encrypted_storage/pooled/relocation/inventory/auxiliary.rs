@@ -311,6 +311,19 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         let result=(||{let (_,s,_)=self.current(pool)?;self.scope.observe(self.scope.entry(&s,id)?,domain)})();
         if result.is_err(){self.fenced=true;}result
     }
+    /// Whether this exact transaction already has its logical records.
+    /// The same transaction under another identity is never a plain no.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn enrolled(&mut self,pool:&mut impl RegistryPool,id:Identity)->Result<bool,Error>{
+        let result=(||{
+            let (_,s,_)=self.current(pool)?;
+            match s.entries.binary_search_by_key(&id.transaction,|e|e.id.transaction){
+                Ok(at) if s.entries[at].id==id=>Ok(true),
+                Ok(_)=>Err(Error::Authentication),
+                Err(_)=>Ok(false),
+            }
+        })();if result.is_err(){self.fenced=true;}result
+    }
     // Do not admit an arbitrary caller-supplied History snapshot.
     // Reopen the independently selected inventory under the same pool
     // lease. The physical selector bindings must be different.

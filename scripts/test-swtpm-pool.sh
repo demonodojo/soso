@@ -46,10 +46,11 @@ done
 for i in {0..20}; do
     for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-m$i"; done
 done
-# Mount, inventory and auxiliary selector of an OTA session.
-for i in {0..8}; do
-    for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-x$i"; done
-done
+# Mount, inventory and auxiliary selector of an OTA session, for each of
+# the two tests which open one (x: selector, y: admission).
+for set in x y; do for i in {0..8}; do
+    for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-$set$i"; done
+done; done
 for i in {0..10}; do
     for kind in root protector; do head -c 32 /dev/urandom > "$dir/media-$kind-$i"; done
     head -c 64 /dev/urandom > "$dir/media-seed-$i"
@@ -79,17 +80,18 @@ for i in {0..20}; do
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-m$i" "$index"
 done
-for i in {0..8}; do
-    index=$(printf '0x%08x' "$((0x01501280+i))")
-    auth="hex:$(od -An -v -tx1 "$dir/auth-x$i" | tr -d ' \n')"
+for set in x y; do for i in {0..8}; do
+    case "$set" in x) base=0x01501280;; y) base=0x01501290;; esac
+    index=$(printf '0x%08x' "$((base+i))")
+    auth="hex:$(od -An -v -tx1 "$dir/auth-$set$i" | tr -d ' \n')"
     tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
-    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-x$i" "$index"
-done
+    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-$set$i" "$index"
+done; done
 export SOSO_SWTPM_FIXTURE_DIR="$dir"
-SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm \
+SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm,a2-confirmation \
     swtpm_ -- --ignored --test-threads=1
 stop
 start
-SOSO_SWTPM_FIXTURE_PHASE=recover cargo test --locked -p soso-secrets --features host-tpm \
+SOSO_SWTPM_FIXTURE_PHASE=recover cargo test --locked -p soso-secrets --features host-tpm,a2-confirmation \
     swtpm_ -- --ignored --test-threads=1

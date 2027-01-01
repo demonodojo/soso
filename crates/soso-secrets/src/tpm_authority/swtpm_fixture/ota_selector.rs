@@ -3,6 +3,8 @@
 //! which the TPM selected and whose response was lost; the recover phase
 //! settles it after the restart with the very same approved plan.
 extern crate std;
+#[cfg(feature="a2-confirmation")]
+mod admission;
 use super::*;
 use crate::{block::{DataKey,Layout,RootPin,journal::RootAuthority},
     encrypted_storage::{GenesisRequest,pooled::{
@@ -103,19 +105,20 @@ impl SessionConsumer for Step{
 }
 
 struct Fixture{
-    dir:PathBuf,key:DataKey,
+    dir:PathBuf,prefix:&'static str,image:&'static str,key:DataKey,
     profile:Profile,profile_pin:[u8;32],
     inventory:Placement,inventory_pin:[u8;32],
     selector:Selector,selector_pin:[u8;32],
 }
 impl Fixture{
-    fn new(dir:PathBuf)->Self{
+    /// Each test owns nine indices, their files and its disk image.
+    fn new(dir:PathBuf,index:u32,prefix:&'static str,image:&'static str)->Self{
         let identity=bytes32(&dir,"identity");
         let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
             layout:Layout::Pairs,physical_blocks:64};
         let authority=|i:u32,domain:Domain,slot_start:u64|AuthorityPlacement{
-            definition:definition(INDEX+i,domain,identity),slot_start,
-            initial:initial(&dir,&std::format!("init-x{i}"))};
+            definition:definition(index+i,domain,identity),slot_start,
+            initial:initial(&dir,&std::format!("init-{prefix}{i}"))};
         let profile=Profile{device:bytes32(&dir,"pool-device"),
             geometry:DynamicGeometry::new(PAGES,(16,2048),(0,2)).unwrap(),
             config:Config{source:[0;32],pool:[5;32],request,guarantee:64,floor:0},
@@ -128,7 +131,7 @@ impl Fixture{
         let profile_pin=profile.commitment().unwrap();
         let inventory_pin=inventory.commitment(&profile).unwrap();
         let selector_pin=selector.commitment(&profile,&inventory,inventory_pin).unwrap();
-        Self{dir,key,profile,profile_pin,inventory,inventory_pin,selector,selector_pin}
+        Self{dir,prefix,image,key,profile,profile_pin,inventory,inventory_pin,selector,selector_pin}
     }
     fn socket(&self)->Socket{Socket{path:self.dir.join("tpm.sock"),fenced:false}}
     fn set<T:Transport>(&self,transport:T)->TransportSet<T>{
@@ -140,10 +143,12 @@ impl Fixture{
     fn client<'s,T:Transport>(&self,set:&'s TransportSet<T>,i:usize)->Client<Channel<'s,T>>{
         let p=match i{7=>&self.inventory.authority,8=>&self.selector.authority,_=>&self.profile.authorities[i]};
         let (channel,definition)=set.take(&p.definition).unwrap();
-        Client::new(channel,definition,Zeroizing::new(bytes32(&self.dir,&std::format!("auth-x{i}")))).unwrap()
+        Client::new(channel,definition,Zeroizing::new(bytes32(&self.dir,&std::format!("auth-{}{i}",self.prefix)))).unwrap()
     }
     fn session<T:Transport>(&self,transport:T,image:&str,selector:&Selector,selector_pin:[u8;32],
-        mut step:Step)->Result<Out,Error>{
+        mut step:Step)->Result<Out,Error>{self.drive(transport,image,selector,selector_pin,&mut step)}
+    fn drive<T:Transport,C:SessionConsumer>(&self,transport:T,image:&str,selector:&Selector,
+        selector_pin:[u8;32],step:&mut C)->Result<C::Output,Error>{
         let set=self.set(transport);
         let mut clients=core::array::from_fn(|i|self.client(&set,i));
         let mut inventory=self.client(&set,7);
@@ -151,33 +156,33 @@ impl Fixture{
         let mut disk=Image::open(&self.dir.join(image),PAGES,false);
         let result=self.profile.with_ota_session(&mut disk,self.profile.device,self.profile_pin,
             &mut clients,&self.key,&self.inventory,self.inventory_pin,&mut inventory,
-            selector,selector_pin,&mut auxiliary,&mut step);
+            selector,selector_pin,&mut auxiliary,step);
         result
     }
     fn on(&self,image:&str,step:Step)->Result<Out,Error>{
         self.session(self.socket(),image,&self.selector,self.selector_pin,step)
     }
-    fn run(&self,step:Step)->Out{self.on("selector.img",step).unwrap()}
-    fn bytes(&self)->Vec<u8>{fs::read(self.dir.join("selector.img")).unwrap()}
+    fn run(&self,step:Step)->Out{self.on(self.image,step).unwrap()}
+    fn bytes(&self)->Vec<u8>{fs::read(self.dir.join(self.image)).unwrap()}
     /// Runs without changing a byte: a preview, a readback or a retry.
     fn settled(&self,step:Step)->Out{
         let before=self.bytes();let out=self.run(step);
         assert!(self.bytes()==before,"the settled step wrote to the disk");out
     }
     fn refused(&self,step:Step){
-        let before=self.bytes();assert!(self.on("selector.img",step).is_err());
+        let before=self.bytes();assert!(self.on(self.image,step).is_err());
         assert!(self.bytes()==before,"the refused step wrote to the disk");
     }
     /// The TPM extends the index, and its response never arrives.
     fn lose(&self,step:Step,index:u32){
         let hit=core::cell::Cell::new(false);
         let transport=LostExtend{inner:self.socket(),index,hit:&hit};
-        assert!(self.session(transport,"selector.img",&self.selector,self.selector_pin,step).is_err());
+        assert!(self.session(transport,self.image,&self.selector,self.selector_pin,step).is_err());
         assert!(hit.get(),"no response was lost at {index:#x}");
     }
     fn provision(&self){
         let p=&self.profile;let pin=self.profile_pin;let key=&self.key;
-        let mut disk=Image::open(&self.dir.join("selector.img"),PAGES,true);
+        let mut disk=Image::open(&self.dir.join(self.image),PAGES,true);
         let set=self.set(self.socket());
         let mut clients=core::array::from_fn(|i|self.client(&set,i));
         let mut nv=self.client(&set,7);
@@ -223,7 +228,8 @@ impl Fixture{
 #[test]
 #[ignore="requires isolated swtpm restart fixture; use scripts/test-swtpm-pool.sh"]
 fn swtpm_ota_selector_survives_restart(){
-    let f=Fixture::new(PathBuf::from(env::var_os("SOSO_SWTPM_FIXTURE_DIR").expect("isolated fixture directory")));
+    let f=Fixture::new(PathBuf::from(env::var_os("SOSO_SWTPM_FIXTURE_DIR").expect("isolated fixture directory")),
+        INDEX,"x","selector.img");
     match env::var("SOSO_SWTPM_FIXTURE_PHASE").unwrap().as_str(){
         "write"=>write(&f),"recover"=>recover(&f),_=>panic!("invalid fixture phase"),
     }

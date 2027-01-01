@@ -457,6 +457,20 @@ pub const SYS_DISK_RETIRE: u64 = 144;
 /// La nota va en el segundo bloque, tras su primer sector.
 pub const DISK_RETIRE_NOTE_AT: usize = 4096 + 512;
 pub const DISK_RETIRE_NOTE_MAX: usize = 4096 - 512;
+/// Registra una actualización en el inventario de la raíz cifrada, con una
+/// copia de la raíz actual, antes de preparar nada:
+/// `(manifiesto, len, *digest_de_metadata.release[32], *mut TxnAdmission) →
+/// bytes escritos`. Repetir la petición continúa la que se quedara a medias.
+///
+/// `ENOSYS`: esta raíz no lleva inventario cifrado y la actualización sigue
+/// por el camino de siempre. Cualquier otro error significa que **no** está
+/// admitida: `EBUSY` si hay otra sin cerrar, `EEXIST` si ya es la instalada.
+/// Con `len == 0` sólo se pregunta si existe el inventario (`EINVAL` si lo hay).
+pub const SYS_TXN_ADMIT: u64 = 145;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxnAdmission { pub attempt: u64, pub transaction: [u8; 32] }
+const _: [(); 40] = [(); core::mem::size_of::<TxnAdmission>()];
 /// Tomarla para este proceso. `-EBUSY` si ya la tiene otro.
 pub const TXN_LOCK_TOMAR: u64 = 1;
 /// La operación quedó **armada**: la exclusión deja de tener dueño y dura
