@@ -1806,7 +1806,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - El inventario conserva el localizador y el digest como historia. `recover_archived_binding` deja de funcionar para esa transacción. Los bloques no se borran físicamente.
 - Pruebas: rechazo antes de cada paso del retiro y con otra exclusión; corte antes del CAS (no se libera nada) y respuesta perdida (se libera todo, sin segunda escritura); un candidato abandonado; transacción confirmada sin archivo; después se reinstala la misma release y la siguiente. Falta el caso de un candidato abandonado en una transacción que acaba confirmada.
 
-**Validación:** pendiente de CI.
+**Validación:** `ota-confirmation-host` en verde en CI sobre `f6b11f731` (ejecución 53161676822).
 
 **Pendiente:** layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
 
