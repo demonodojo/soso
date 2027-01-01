@@ -362,6 +362,45 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         super::super::retention::verify_retained_copy(config,pool,key,record)?;
         Ok(c)
     }
+    /// Verify the selected logical retention receipt against the
+    /// inventory and all four unused logical auxiliaries, even after
+    /// the live root advances. No invented NvDigest or historical
+    /// RootAuthority that can mutate the live root.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        let result=(||{
+            if context.owner!=self.scope.inventory || context.profile!=self.scope.context.profile ||
+                context.config!=self.scope.context.config || reloc.config!=context.config ||
+                reloc.journal.binding()!=context.location_binding || e.terminal.is_some() ||
+                e.archive.is_some(){return Err(Error::Authentication);}
+            let t=e.transaction;
+            let id=Identity::new(t.anchor,t.release)?;
+            if self.authorities(id)?!=t.authorities{return Err(Error::Authentication);}
+            let (_,state,before)=self.current(pool)?;
+            let cell=self.scope.entry(&state,id)?;
+            let record=e.retained.ok_or(Error::Authentication)?;
+            let c=Self::verify_capture(context.config,pool,key,t,record)?;
+            if self.scope.observe(cell,Domain::OtaRetention)?.checkpoint!=Some(c){
+                return Err(Error::Authentication);
+            }
+            for d in DOMAINS.into_iter().skip(1){
+                let o=self.scope.observe(cell,d)?;
+                if o.pin.revision!=0 || o.checkpoint.is_some(){return Err(Error::Authentication);}
+            }
+            let live=root.current()?;
+            if live.generation<record.anchor.root.generation ||
+                (live.generation==record.anchor.root.generation && live!=record.anchor.root){
+                return Err(Error::Authentication);
+            }
+            let anchor=reloc.ota_anchor(pool,root,key,id.transaction,live)?;
+            if anchor.location!=record.anchor.location || self.current(pool)?.2!=before ||
+                root.current()?!=live{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     fn retention_change(&self,id:Identity,c:Checkpoint)->Change{
         Change::Advance{identity:id,domain:Domain::OtaRetention,
             expected:LogicalPin{binding:self.scope.binding(id,Domain::OtaRetention),

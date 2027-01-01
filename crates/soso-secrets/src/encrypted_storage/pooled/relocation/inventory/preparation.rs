@@ -61,6 +61,54 @@ fn verify_progress(p:Prepared,live:RootPin,j:&A2Journal,changed:u64)->Result<(),
     Ok(())
 }
 
+// Private evidence interface: only the real physical Retention or
+// the authenticated multiplex registry can satisfy it. Public APIs
+// remain concrete; no caller-provided verifier is accepted.
+trait RetentionEvidence{
+    fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>;
+}
+impl<R:NvDigest,U:Slots> RetentionEvidence for Retention<'_,R,U>{
+    fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        inventory.verify_retention(reloc,pool,root,key,self,e,e.retained.ok_or(Error::Authentication)?)
+    }
+}
+impl<R:NvDigest,U:Slots> RetentionEvidence for auxiliary::Auxiliary<'_,R,U>{
+    fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_forward(&inventory.context,e,reloc,pool,root,key)
+    }
+}
+trait ForwardEvidence:RetentionEvidence{
+    fn unused(&mut self,e:&Entry)->Result<(),Error>;
+}
+struct PhysicalForward<'a,'r,'b,'q,R,U,Q,V>{
+    retention:&'a mut Retention<'r,R,U>,
+    journals:&'a mut [&'b mut nv_checkpoint::Journal<'q,Q,V>;4],
+    initials:[[u8;32];4],
+}
+impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> RetentionEvidence for PhysicalForward<'_,'_,'_,'_,R,U,Q,V>{
+    fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.retention.verify(inventory,e,reloc,pool,root,key)
+    }
+}
+impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> ForwardEvidence for PhysicalForward<'_,'_,'_,'_,R,U,Q,V>{
+    fn unused(&mut self,e:&Entry)->Result<(),Error>{
+        super::confirmation::unused(e,self.journals,self.initials)
+    }
+}
+impl<R:NvDigest,U:Slots> ForwardEvidence for auxiliary::Auxiliary<'_,R,U>{
+    // verify_forward above reads all five cells from the SAME selected
+    // snapshot, before and after each catalog/firmware observation.
+    fn unused(&mut self,_:&Entry)->Result<(),Error>{Ok(())}
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// Reconstruct the historical inventory from the selected retained
     /// allocation, and inspect the actual staged root. Before admitting
@@ -73,9 +121,25 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.observe_application(reloc,pool,root,key,retention,evidence,false).map(|(p,_)|p)
     }
 
-    fn observe_application<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+    /// Multiplex-aware preparation. Checks the same historical/live
+    /// inventory, with an authenticated logical retention receipt and
+    /// four unused auxiliary domains.
+    pub fn verified_preparation_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
-        retention:&mut Retention<'_,R,U>,evidence:&Evidence<'_>,resume:bool)
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&Evidence<'_>)->Result<Prepared,Error>{
+        self.observe_application(reloc,pool,root,key,auxiliary,evidence,false).map(|(p,_)|p)
+    }
+    pub fn publish_preparation_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&Evidence<'_>,
+        plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let p=self.verified_preparation_multiplexed(reloc,pool,root,key,auxiliary,evidence)?;
+        self.publish_inner(reloc,pool,root,key,Transition::Prepare(p),plan,authorized)
+    }
+
+    fn observe_application<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl RetentionEvidence,evidence:&Evidence<'_>,resume:bool)
         ->Result<(Prepared,A2Journal),Error>{
         let result=(||{
             let history=self.current(pool)?;
@@ -87,7 +151,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 return Err(Error::Authentication);
             }
             let retained=e.retained.ok_or(Error::Authentication)?;
-            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
+            if retention.verify(self,e,reloc,pool,root,key)?!=retained{return Err(Error::Authentication);}
             let live=root.current()?;
             if live.generation<=retained.anchor.root.generation{return Err(Error::Authentication);}
             let anchor=OtaAnchor{root:live,..transaction.anchor};
@@ -95,7 +159,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
             let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
             let (before,historical_items)={
-                let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
+                let (mut device,mut historical)=super::super::retention::open_verified_retained(self.context.config,pool,retained)?;
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
                 let items=storage.ota_scope_items(&mut historical,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
@@ -170,7 +234,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 if e.prepared.is_some_and(|old|old!=candidate){return Err(Error::Authentication);}
                 candidate
             };
-            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
+            if retention.verify(self,e,reloc,pool,root,key)?!=retained{return Err(Error::Authentication);}
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok((p,j))
@@ -204,6 +268,17 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,trial:bool)
         ->Result<(RootPin,A2Journal),Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.observe_forward(reloc,pool,root,key,&mut gate,evidence,read_installed,read_retained,trial)
+    }
+
+    fn observe_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,trial:bool)
+        ->Result<(RootPin,A2Journal),Error>{
         let result=(||{
             let history=self.current(pool)?;
             let e=history.pending().ok_or(Error::Authentication)?;
@@ -218,7 +293,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 (trial && pair.phase!=Phase::Booted) ||
                 !matches!(pair.phase,Phase::Installed|Phase::Booted) ||
                 evidence.running!=&pair.new_kernel{return Err(Error::Authentication);}
-            super::confirmation::unused(e,journals,initials)?;
+            retention.unused(e)?;
             let prepared=Evidence{bound:&bound,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
             let live=root.current()?;
             let (_,j)=self.observe_application(reloc,pool,root,key,retention,&prepared,true)?;
@@ -227,7 +302,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 j.kernel_anterior.as_ref()!=Some(&pair.old_kernel){return Err(Error::Authentication);}
             super::confirmation::measure(&pair.new_kernel,read_installed)?;
             super::confirmation::measure(&pair.old_kernel,read_retained)?;
-            super::confirmation::unused(e,journals,initials)?;
+            retention.unused(e)?;
             if self.current(pool)?!=history || root.current()?!=live{return Err(Error::Authentication);}
             Ok((live,j))
         })();if result.is_err(){self.fenced=true;}result
@@ -244,12 +319,35 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         retention:&mut Retention<'_,R,U>,
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
         evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RootPin,A2Journal),Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.apply_with_evidence(reloc,pool,root,key,&mut gate,evidence,read_installed,read_retained)
+    }
+
+    /// Same checked CoW applicator, with logical auxiliary evidence.
+    pub fn apply_prepared_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RootPin,A2Journal),Error>{
+        self.apply_with_evidence(reloc,pool,root,key,retention,evidence,read_installed,read_retained)
+    }
+
+    fn apply_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&ApplyEvidence<'_>,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<(RootPin,A2Journal),Error>{
         let result=(||{
-            let (initial,j)=self.verify_resumable_application(reloc,pool,root,key,retention,journals,
-                initials,evidence,&mut read_installed,&mut read_retained)?;
+            let (initial,j)=self.observe_forward(reloc,pool,root,key,retention,
+                evidence,&mut read_installed,&mut read_retained,false)?;
             if j.estado==TxnState::Probando{return Ok((initial,j));}
             let bound=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
             let pair=kernel_pair::pick(evidence.pair).map_err(|_|Error::Authentication)?;
@@ -262,8 +360,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 storage.ota_apply_bound(&mut authority,key,slots,floor,j,&bound,evidence.esp_guid,
                     &pair.new_kernel,&pair.old_kernel)?
             };
-            let (live,actual)=self.verify_resumable_application(reloc,pool,root,key,retention,journals,
-                initials,evidence,&mut read_installed,&mut read_retained)?;
+            let (live,actual)=self.observe_forward(reloc,pool,root,key,retention,
+                evidence,&mut read_installed,&mut read_retained,false)?;
             if expected!=actual || actual.estado!=TxnState::Probando || live.generation<=initial.generation{
                 return Err(Error::Authentication);
             }

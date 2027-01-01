@@ -258,6 +258,14 @@ pub(super) fn stage_retained_copy<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:S
     Ok(record)
 }
 
+/// Borrow the already authenticated historical allocation read-only.
+/// Internal caller must verify the selected retention receipt first.
+pub(super) fn open_verified_retained<'p,P:EncryptedPool+'p>(config:Config,pool:&'p mut P,
+    record:RetainedRoot)->Result<(ReadOnly<P::Device<'p>>,HistoricalRoot),Error>{
+    let device=pool.borrow_encrypted(record.allocation).map_err(|_|Error::Authentication)?;
+    Ok((ReadOnly{device},HistoricalRoot{pin:record.anchor.root,config}))
+}
+
 /// Verify the historical ciphertext graph, never select it as live.
 pub(super) fn verify_retained_copy<P:EncryptedPool>(config:Config,pool:&mut P,key:&DataKey,record:RetainedRoot)->Result<(),Error>{
     if pool.encrypted_allocation(record.allocation.owner).map_err(|_|Error::Authentication)?!=record.allocation{
