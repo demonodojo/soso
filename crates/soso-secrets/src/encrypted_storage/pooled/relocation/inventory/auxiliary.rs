@@ -370,10 +370,25 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     pub(super) fn verify_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
         pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_forward_inner(context,e,reloc,pool,root,key,false)
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_confirmation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_forward_inner(context,e,reloc,pool,root,key,true)
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn verify_forward_inner<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,terminal_readback:bool)->Result<RetainedRoot,Error>{
         let result=(||{
             if context.owner!=self.scope.inventory || context.profile!=self.scope.context.profile ||
                 context.config!=self.scope.context.config || reloc.config!=context.config ||
-                reloc.journal.binding()!=context.location_binding || e.terminal.is_some() ||
+                reloc.journal.binding()!=context.location_binding ||
+                e.terminal.is_some_and(|t|!terminal_readback || t.outcome!=Outcome::Confirmed) ||
                 e.archive.is_some(){return Err(Error::Authentication);}
             let t=e.transaction;
             let id=Identity::new(t.anchor,t.release)?;
@@ -390,7 +405,8 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
                 if o.pin.revision!=0 || o.checkpoint.is_some(){return Err(Error::Authentication);}
             }
             let live=root.current()?;
-            if live.generation<record.anchor.root.generation ||
+            if e.terminal.is_some_and(|t|t.root!=live) ||
+                live.generation<record.anchor.root.generation ||
                 (live.generation==record.anchor.root.generation && live!=record.anchor.root){
                 return Err(Error::Authentication);
             }
@@ -406,10 +422,23 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     #[cfg(feature="a2-confirmation")]
     pub(super) fn verify_unused_forward(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
         ->Result<(),Error>{
+        self.unused_initials(pool,e,false).map(|_|())
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn confirmation_initials(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
+        ->Result<[[u8;32];4],Error>{
+        self.unused_initials(pool,e,true)
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn unused_initials(&mut self,pool:&mut impl RegistryPool,e:&super::Entry,terminal_readback:bool)
+        ->Result<[[u8;32];4],Error>{
         let result=(||{
             let t=e.transaction;
             let id=Identity::new(t.anchor,t.release)?;
-            if self.authorities(id)?!=t.authorities || e.archive.is_some() || e.terminal.is_some(){
+            if self.authorities(id)?!=t.authorities || e.archive.is_some() ||
+                e.terminal.is_some_and(|t|!terminal_readback || t.outcome!=Outcome::Confirmed){
                 return Err(Error::Authentication);
             }
             let (_,state,_)=self.current(pool)?;
@@ -423,7 +452,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
                 let o=self.scope.observe(cell,d)?;
                 if o.pin.revision!=0 || o.checkpoint.is_some(){return Err(Error::Authentication);}
             }
-            Ok(())
+            Ok(core::array::from_fn(|i|self.scope.initial(id,DOMAINS[i+1])))
         })();if result.is_err(){self.fenced=true;}result
     }
 

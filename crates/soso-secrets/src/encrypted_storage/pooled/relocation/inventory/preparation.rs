@@ -64,7 +64,7 @@ fn verify_progress(p:Prepared,live:RootPin,j:&A2Journal,changed:u64)->Result<(),
 // Private evidence interface: only the real physical Retention or
 // the authenticated multiplex registry can satisfy it. Public APIs
 // remain concrete; no caller-provided verifier is accepted.
-trait RetentionEvidence{
+pub(super) trait RetentionEvidence{
     fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
         &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
         pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>;
@@ -83,13 +83,22 @@ impl<R:NvDigest,U:Slots> RetentionEvidence for auxiliary::Auxiliary<'_,R,U>{
         self.verify_forward(&inventory.context,e,reloc,pool,root,key)
     }
 }
-trait ForwardEvidence:RetentionEvidence{
+pub(super) trait ForwardEvidence:RetentionEvidence{
     fn unused(&mut self,_pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>;
+    // Terminal readback has a separate gate; forward application
+    // must not use it to reopen a completed transaction.
+    fn verify_terminal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify(inventory,e,reloc,pool,root,key)
+    }
+    fn terminal_initials(&mut self,pool:&mut impl RegistryPool,e:&Entry)
+        ->Result<[[u8;32];4],Error>;
 }
-struct PhysicalForward<'a,'r,'b,'q,R,U,Q,V>{
-    retention:&'a mut Retention<'r,R,U>,
-    journals:&'a mut [&'b mut nv_checkpoint::Journal<'q,Q,V>;4],
-    initials:[[u8;32];4],
+pub(super) struct PhysicalForward<'a,'r,'b,'q,R,U,Q,V>{
+    pub(super) retention:&'a mut Retention<'r,R,U>,
+    pub(super) journals:&'a mut [&'b mut nv_checkpoint::Journal<'q,Q,V>;4],
+    pub(super) initials:[[u8;32];4],
 }
 impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> RetentionEvidence for PhysicalForward<'_,'_,'_,'_,R,U,Q,V>{
     fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
@@ -102,10 +111,21 @@ impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> ForwardEvidence for PhysicalForward<
     fn unused(&mut self,_pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
         super::confirmation::unused(e,self.journals,self.initials)
     }
+    fn terminal_initials(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<[[u8;32];4],Error>{
+        self.unused(pool,e)?;Ok(self.initials)
+    }
 }
 impl<R:NvDigest,U:Slots> ForwardEvidence for auxiliary::Auxiliary<'_,R,U>{
     fn unused(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
         self.verify_unused_forward(pool,e)
+    }
+    fn verify_terminal<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_confirmation(&inventory.context,e,reloc,pool,root,key)
+    }
+    fn terminal_initials(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<[[u8;32];4],Error>{
+        self.confirmation_initials(pool,e)
     }
 }
 
@@ -304,7 +324,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.observe_forward(reloc,pool,root,key,&mut gate,evidence,read_installed,read_retained,trial)
     }
 
-    fn observe_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+    pub(super) fn observe_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         retention:&mut impl ForwardEvidence,
         evidence:&ApplyEvidence<'_>,
