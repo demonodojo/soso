@@ -27,8 +27,9 @@ pub struct ArmEvidence<'a>{
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// Stage only the exact kernel named by the selected Prepared
     /// inventory, while the actual EFI decision is still closed.
-    /// No replacement of an earlier transaction's pair is allowed:
-    /// retiring a foreign pair requires a separate lifecycle protocol.
+    /// The pair of the immediately preceding transaction is replaced only
+    /// when this inventory records it as closed with the outcome that the
+    /// EFI decision still selects. Any other foreign pair is refused.
     ///
     /// The caller certifies source length, immutable source/ESP leases,
     /// physical placement and independent failure units for both EFI
@@ -134,8 +135,20 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             }
             if read_boot()?!=before || root.current()?!=p.root ||
                 self.current(pool)?!=history{return Err(Error::Authentication);}
-            kernel_pair::stage_first(&next,io,|offset,out|source(offset,out).map_err(|_|()))
-                .map_err(|_|Error::Authentication)?;
+            let closed=match BoundBootRecord::pick(&before){
+                Ok(b) if history.entries.iter().rev().nth(1).is_some_and(|old|
+                    old.transaction.anchor.transaction==b.decision().id.0 &&
+                    old.transaction.release==b.release_metadata_digest() &&
+                    old.terminal.is_some_and(|t|matches!((t.outcome,b.decision().decision),
+                        (Outcome::Confirmed,Decision::Confirmado)|(Outcome::Reverted,Decision::Revertido))))
+                    =>Some(b),
+                _=>None,
+            };
+            let read=|offset:u64,out:&mut [u8]|source(offset,out).map_err(|_|());
+            match &closed{
+                Some(b)=>kernel_pair::stage_successor(&next,b,io,read),
+                None=>kernel_pair::stage_first(&next,io,read),
+            }.map_err(|_|Error::Authentication)?;
             if kernel_pair::pick(&io.read_pair().map_err(|_|Error::Authentication)?)
                 .map_err(|_|Error::Authentication)?!=next ||
                 read_boot()?!=before{return Err(Error::Authentication);}

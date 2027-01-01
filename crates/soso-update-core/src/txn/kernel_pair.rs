@@ -256,13 +256,69 @@ fn initial_publication(before:&[u8],next:&Record)->Result<Publication,Error>{
 /// coordinator must check the closed predecessor, Prepared root and
 /// independently measured installed kernel before entering this API.
 pub fn stage_first(next:&Record,io:&mut impl StageIo,
+    source:impl FnMut(u64,&mut [u8])->Result<(),()>)->Result<(),Error>{
+    stage(next,None,io,source)
+}
+
+/// Stage over the finished pair of the previous transaction. `closed` is
+/// the selected EFI decision, and the caller must have authenticated that
+/// its transaction is terminal: from here on its pair is unrecoverable.
+pub fn stage_successor(next:&Record,closed:&BoundBootRecord,io:&mut impl StageIo,
+    source:impl FnMut(u64,&mut [u8])->Result<(),()>)->Result<(),Error>{
+    stage(next,Some(closed),io,source)
+}
+
+/// Slots to erase, in order, so that the pair of a closed transaction can
+/// be replaced. The newest record goes last: after any cut the image still
+/// selects the terminal phase, or nothing. Any other order could select an
+/// older phase, and under Confirmado a surviving Reverting slot would ask
+/// the shim for a rollback. An unreadable slot is a torn write; no boot
+/// reads the pair for recovery under a closed decision (`superseded`).
+fn retirement_order(before:&[u8],next:&Record,closed:&BoundBootRecord)->Result<Vec<usize>,Error>{
+    let decision=closed.decision();
+    let terminal=match decision.decision{
+        Decision::Confirmado=>Phase::Confirmed,
+        Decision::Revertido=>Phase::Restored,
+        _=>return Err(Error::Decision),
+    };
+    if decision.id==next.id{return Err(Error::Identity);}
+    match pick(before){
+        Ok(r)=>{
+            r.validate_for(closed)?;
+            if r.phase!=terminal{return Err(Error::Transition);}
+        },
+        Err(Error::Corrupt|Error::Empty)=>{},
+        Err(e)=>return Err(e),
+    }
+    let mut slots:Vec<(u64,usize)>=Vec::new();
+    for (index,raw) in before.chunks_exact(SLOT_SIZE).enumerate(){
+        match Record::parse_slot(raw){
+            Ok(r)=>slots.push((r.seq,index)),
+            _ if raw.iter().all(|&b|b==b'\n')=>{},
+            _=>slots.push((0,index)),
+        }
+    }
+    slots.sort_unstable();
+    Ok(slots.into_iter().map(|(_,index)|index).collect())
+}
+
+fn stage(next:&Record,closed:Option<&BoundBootRecord>,io:&mut impl StageIo,
     mut source:impl FnMut(u64,&mut [u8])->Result<(),()>)->Result<(),Error>{
     use super::journal::Medidor;
     const PAGE:usize=4096;
     let result=(||{
         next.validate()?;
-        let before=io.read_pair().map_err(|_|Error::Corrupt)?;
-        let publication=initial_publication(&before,next)?;
+        let mut before=io.read_pair().map_err(|_|Error::Corrupt)?;
+        // A blank image, this candidate or its own torn first slot need
+        // no retirement.
+        let (publication,retire)=match (initial_publication(&before,next),closed){
+            (Ok(p),_)=>(p,Vec::new()),
+            (Err(_),Some(closed))=>{
+                let order=retirement_order(&before,next,closed)?;
+                (initial_publication(&Record::format_empty(),next)?,order)
+            },
+            (Err(e),None)=>return Err(e),
+        };
         let selected=pick(&before).is_ok_and(|r|r==*next);
         let size=next.new_kernel.size;
         let mut page=[0;PAGE];let mut actual=[0;PAGE];
@@ -273,6 +329,16 @@ pub fn stage_first(next:&Record,io:&mut impl StageIo,
             meter.tramo(&page[..n]);offset+=n as u64;
         }
         if meter.fin()!=next.new_kernel{return Err(Error::Kernel);}
+        // Only after the new source is known to be good, and before its
+        // bytes replace the ones the retired pair names.
+        if !retire.is_empty(){
+            for index in retire{
+                io.write_pair_slot(index,&[b'\n';SLOT_SIZE]).map_err(|_|Error::Corrupt)?;
+                io.flush().map_err(|_|Error::Corrupt)?;
+            }
+            before=io.read_pair().map_err(|_|Error::Corrupt)?;
+            if before!=Record::format_empty(){return Err(Error::Corrupt);}
+        }
         // An already selected pair is read-only. Even a damaged staged
         // image must not be silently repaired behind that selection.
         offset=0;let mut meter=Medidor::default();
@@ -485,5 +551,107 @@ mod tests {
         assert_eq!(shim_action(Decision::Revertir,Phase::Booted),Ok(ShimAction::RestoreOld));
         assert_eq!(shim_action(Decision::Revertido,Phase::Restored),Ok(ShimAction::KeepOld));
         assert!(shim_action(Decision::Confirmado,Phase::Restored).is_err());
+    }
+    fn closed_pair(terminal:Phase)->(BoundBootRecord,Record,Vec<u8>){
+        use crate::txn::bootrec::BootRecord;
+        let mut pair=fixture();
+        let mut image=Record::format_empty();
+        let put=|image:&mut Vec<u8>,p:&Publication|
+            image[p.offset()..p.offset()+SLOT_SIZE].copy_from_slice(p.slot());
+        put(&mut image,&Publication::prepare_first(&Record::format_empty(),pair.clone()).unwrap());
+        let phases:&[Phase]=if terminal==Phase::Confirmed{
+            &[Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted,Phase::Confirmed]
+        }else{&[Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted,
+            Phase::Reverting,Phase::Restored]};
+        for phase in phases{
+            pair=pair.advance(*phase).unwrap();
+            let p=Publication::prepare(&image,pair.clone()).unwrap();put(&mut image,&p);
+        }
+        let decision=if terminal==Phase::Confirmed{Decision::Confirmado}else{Decision::Revertido};
+        let mut r=BootRecord::nuevo(decision,pair.id,"1.1.0","1.0.0",5).con_punto(pair.id);
+        r.elevar_suelo("1.0.0").unwrap();
+        (BoundBootRecord::new(r,[1;32],[2;32]).unwrap(),pair,image)
+    }
+    /// Loses power at the n-th durable write, whole or after one sector.
+    struct CutDisk{pair:Vec<u8>,stage:Vec<u8>,left:usize,torn:bool,fenced:bool}
+    impl CutDisk{
+        fn put(&mut self,pair:bool,at:usize,bytes:&[u8])->Result<(),()>{
+            if self.fenced{return Err(());}
+            let cut=self.left==0;
+            let n=if cut{if self.torn{512}else{0}}else{bytes.len()};
+            let target=if pair{&mut self.pair}else{&mut self.stage};
+            target[at..at+n].copy_from_slice(&bytes[..n]);
+            if cut{return Err(());}
+            self.left-=1;Ok(())
+        }
+    }
+    impl StageIo for CutDisk{
+        fn read_pair(&mut self)->Result<Vec<u8>,()>{Ok(self.pair.clone())}
+        fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>{
+            let at=offset as usize;out.copy_from_slice(self.stage.get(at..at+out.len()).ok_or(())?);Ok(())
+        }
+        fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>{self.put(false,offset as usize,bytes)}
+        fn write_pair_slot(&mut self,index:usize,bytes:&[u8;SLOT_SIZE])->Result<(),()>{
+            self.put(true,index*SLOT_SIZE,bytes)
+        }
+        fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
+        fn fence_uncertain(&mut self){self.fenced=true;}
+    }
+    #[test]
+    fn every_cut_while_replacing_a_closed_pair_boots_and_recovers(){
+        let bytes:Vec<u8>=(0..5001).map(|i|(i%251) as u8).collect();
+        let source=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&bytes[at..at+out.len()]);Ok(())
+        };
+        for terminal in [Phase::Confirmed,Phase::Restored]{
+            let (closed,old,image)=closed_pair(terminal);
+            assert_eq!(pick(&image).unwrap(),old);
+            let next=Record::new(TxnId::from_manifest(b"successor"),"1.2.0",closed.decision().version_efectiva(),
+                Contenido::de(&bytes),if terminal==Phase::Confirmed{old.new_kernel.clone()}
+                    else{old.old_kernel.clone()}).unwrap();
+            // Four retired slots, two kernel pages and the first slot.
+            for cut in 0..=7{for torn in [false,true]{
+                let mut disk=CutDisk{pair:image.clone(),stage:vec![0xa5;8192],left:cut,torn,fenced:false};
+                let result=stage_successor(&next,&closed,&mut disk,source);
+                assert_eq!(result.is_ok(),cut==7,"{terminal:?} {cut} {torn} {result:?}");
+                // The shim keeps the installed kernel after every cut.
+                let seen=pick(&disk.pair);
+                if !superseded(&closed,&seen){
+                    let action=shim_action(closed.decision().decision,seen.unwrap().phase).unwrap();
+                    assert!(matches!(action,ShimAction::KeepNew|ShimAction::KeepOld),"{action:?}");
+                }
+                let mut disk=CutDisk{pair:disk.pair,stage:disk.stage,left:99,torn:false,fenced:false};
+                stage_successor(&next,&closed,&mut disk,source).unwrap();
+                assert_eq!(pick(&disk.pair).unwrap(),next);
+                assert_eq!(&disk.stage[..bytes.len()],bytes.as_slice());
+                let left=disk.left;
+                stage_successor(&next,&closed,&mut disk,source).unwrap();
+                assert_eq!(disk.left,left);
+            }}
+            let refuse=|next:&Record,closed:&BoundBootRecord,pair:&Vec<u8>,good:bool|{
+                let mut disk=CutDisk{pair:pair.clone(),stage:vec![0xa5;8192],left:99,torn:false,fenced:false};
+                assert!(stage_successor(next,closed,&mut disk,|offset,out:&mut [u8]|
+                    if good{source(offset,out)}else{out.fill(0);Ok(())}).is_err());
+                assert!(disk.fenced);assert_eq!(disk.left,99);assert_eq!(&disk.pair,pair);
+            };
+            // A bad source, an open decision, another closed transaction
+            // and a pair which is not finished leave everything in place.
+            refuse(&next,&closed,&image,false);
+            for decision in [Decision::Armado,Decision::Probando,Decision::Revertir]{
+                let mut r=closed.decision().clone();r.decision=decision;
+                refuse(&next,&BoundBootRecord::new(r,[1;32],[2;32]).unwrap(),&image,true);
+            }
+            let mut r=closed.decision().clone();
+            r.id=TxnId::from_manifest(b"foreign");r.dir=r.id.dir();r.punto=Some(r.id);
+            refuse(&next,&BoundBootRecord::new(r,[1;32],[2;32]).unwrap(),&image,true);
+            let mut open=image.clone();
+            let at=record::ranura(old.seq,SLOTS)*SLOT_SIZE;
+            open[at..at+SLOT_SIZE].fill(b'\n');
+            refuse(&next,&closed,&open,true);
+            // The plain entry point never replaces a pair.
+            let mut disk=CutDisk{pair:image.clone(),stage:vec![0xa5;8192],left:99,torn:false,fenced:false};
+            assert!(stage_first(&next,&mut disk,source).is_err());
+            assert_eq!(disk.pair,image);
+        }
     }
 }

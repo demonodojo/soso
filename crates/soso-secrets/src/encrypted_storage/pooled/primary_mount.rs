@@ -897,6 +897,20 @@ mod tests{
         primary_prepared_ota_fixture(true,false,true);
     }
 
+    /// Directory `name` of `parent`, created only when it does not exist:
+    /// a second operation shares the parents of the first one.
+    #[cfg(feature="a2-confirmation")]
+    fn fixture_directory<D:block_dev::BlockDevice>(storage:&mut Storage<'_,D>,authority:&mut impl RootAuthority,
+        key:&DataKey,parent:u64,name:&str,slots:u64)->u64{
+        use sosofs::encrypted_catalog::Value;
+        let found=storage.ota_scope_items(authority,key,slots).unwrap().iter().find_map(|i|match &i.value{
+            Value::Dirent{child,name:n} if i.key.inode==parent && n.as_slice()==name.as_bytes()=>Some(*child),
+            _=>None,
+        });
+        found.unwrap_or_else(||storage.create_catalog_directory(authority,key,parent,name,
+            layout::InodePermissions{uid:0,gid:0,mode:0o755},1,slots,0).unwrap().0)
+    }
+
     #[cfg(feature="a2-confirmation")]
     fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
         // Every scenario is expanded in one unoptimized function, whose
@@ -1358,15 +1372,15 @@ mod tests{
         }
         // Retire the retained copy of the closed transaction and release
         // its blocks. Every selector is reopened after each cut.
-        macro_rules! multiplexed_retire{($outcome:expr)=>{{
+        macro_rules! multiplexed_retire{($id:expr,$index:expr,$outcome:expr)=>{{
             use relocation::inventory::{recovery::Action,retirement::{Retirement,Step}};
             let exclusion=[90;32];
             let (inventory_writes,root_writes,logical_writes)=(nv.writes,clients[1].writes,logical_nv.writes);
             let (retained,live)=with_mux!(inventory,pool,root,location,logical,{
-                let retained=inventory.current(&mut pool).unwrap().entries()[0].retained.unwrap().allocation;
+                let retained=inventory.current(&mut pool).unwrap().entries()[$index].retained.unwrap().allocation;
                 assert_eq!(pool.encrypted_allocation(retained.owner).unwrap(),retained);
                 assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                    &mut logical,id.0,exclusion).unwrap(),Retirement::Unstarted);
+                    &mut logical,$id,exclusion).unwrap(),Retirement::Unstarted);
                 (retained,root.current().unwrap())
             });
             for (n,step) in [Step::Grant,Step::Intent,Step::Receipt].into_iter().enumerate(){
@@ -1374,7 +1388,7 @@ mod tests{
                 for early in [Step::Intent,Step::Receipt].into_iter().skip(n){
                     with_mux!(inventory,pool,root,location,logical,{
                         assert!(inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion,early).is_err());
+                            &mut logical,$id,exclusion,early).is_err());
                     });
                 }
                 if step==Step::Receipt{
@@ -1382,23 +1396,23 @@ mod tests{
                     // retry sees the copy gone and writes nothing.
                     with_mux!(inventory,pool,root,location,logical,{
                         assert!(inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion,step).is_err());
+                            &mut logical,$id,exclusion,step).is_err());
                     });
                     let map_writes=clients[0].writes;
                     clients[0].fail=2;
                     with_mux!(inventory,pool,root,location,logical,{
                         assert!(inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion).is_err());
+                            &mut logical,$id,exclusion).is_err());
                     });
                     clients[0].fail=0;
                     assert_eq!(clients[0].writes,map_writes+1);
                     with_mux!(inventory,pool,root,location,logical,{
                         let blocks=inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion).unwrap();
+                            &mut logical,$id,exclusion).unwrap();
                         assert!(blocks>0 && blocks<=retained.blocks);
                         assert!(pool.encrypted_allocation(retained.owner).is_err());
                         assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion).unwrap(),Retirement::Released{blocks});
+                            &mut logical,$id,exclusion).unwrap(),Retirement::Released{blocks});
                     });
                     assert_eq!(clients[0].writes,map_writes+1);
                 }else{
@@ -1406,14 +1420,14 @@ mod tests{
                     with_mux!(inventory,pool,root,location,logical,{
                         let map=pool.pin().unwrap();
                         assert!(inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion).is_err());
+                            &mut logical,$id,exclusion).is_err());
                         assert_eq!(pool.pin().unwrap(),map);
                     });
                 }
                 let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
                     let map=pool.pin().unwrap();
                     let plan=inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                        &mut logical,id.0,exclusion,step).unwrap();
+                        &mut logical,$id,exclusion,step).unwrap();
                     assert_eq!(pool.pin().unwrap(),map);
                     plan
                 });
@@ -1421,22 +1435,22 @@ mod tests{
                     logical_nv.fail=if lose{2}else{0};
                     with_mux!(inventory,pool,root,location,logical,{
                         assert_eq!(inventory.select_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,id.0,exclusion,step,plan,authorized).is_ok(),!lose);
+                            &mut logical,$id,exclusion,step,plan,authorized).is_ok(),!lose);
                     });
                     assert_eq!(logical_nv.writes,logical_writes+n+1);
                 }
                 // The grant fixes the exclusion policy.
                 with_mux!(inventory,pool,root,location,logical,{
                     assert!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                        &mut logical,id.0,[91;32]).is_err());
+                        &mut logical,$id,[91;32]).is_err());
                 });
             }
             with_mux!(inventory,pool,root,location,logical,{
                 let map=pool.pin().unwrap();
                 let blocks=inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
-                    &mut logical,id.0,exclusion).unwrap();
+                    &mut logical,$id,exclusion).unwrap();
                 assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
-                    &mut logical,id.0,exclusion).unwrap(),Retirement::Completed{blocks});
+                    &mut logical,$id,exclusion).unwrap(),Retirement::Completed{blocks});
                 assert_eq!(pool.pin().unwrap(),map);
                 let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
                 assert_eq!(status.action,Action::VerifyClosed($outcome));
@@ -1444,6 +1458,231 @@ mod tests{
                 pool.audit().unwrap();
             });
             assert_eq!(nv.writes,inventory_writes);assert_eq!(clients[1].writes,root_writes);
+        }}}
+        // A complete second update from the state which a closed one
+        // leaves behind: same selectors, EFI files and kernel slots.
+        macro_rules! second_update{($from:expr,$before:expr,$installed:expr,$pair:ident)=>{{
+            use relocation::inventory::{trial as second_trial,Health};
+            use soso_update_core::txn::kernel_pair::ShimAction;
+            let old_kernel:&[u8]=$installed;
+            let next_kernel:&[u8]=b"next kernel";
+            let before:BTreeMap<alloc::string::String,FileImage>=$before.clone();
+            let kh=hex_sha256(next_kernel);let app=hex_sha256(b"newer");
+            let manifest=alloc::format!("SOSOREL v1\nversion=1.2.0\nbuild=test\nfecha=now\nkernel {kh} 11\npack {app} 5\nf {app} 0 5 bin/app\n");
+            let identity=alloc::format!("version=1.2.0\nbuild=test\nfecha=now\nkernel={kh}\n");
+            let after:BTreeMap<alloc::string::String,FileImage>=BTreeMap::from([
+                ("bin/app".into(),image(b"newer",0o755,4)),
+                ("bin/empty".into(),before["bin/empty"].clone()),
+                ("etc/soso-release".into(),image(identity.as_bytes(),0o644,2))]);
+            let release_raw=ReleaseMetadata::new(manifest.as_bytes(),after.iter()
+                .filter(|(path,_)|path.as_str()!="bin/empty")
+                .map(|(path,img)|(path.clone(),img.metadata)).collect()).unwrap()
+                .format(manifest.as_bytes()).unwrap();
+            let release=sha256(&release_raw);
+            let id=TxnId::from_manifest(manifest.as_bytes());
+            let plan=native_plan::build(id,"1.2.0",$from,Contenido::de(next_kernel),
+                Contenido::de(old_kernel),&before,&after).unwrap();
+            let mut j=plan.journal;j.estado=TxnState::Preparado;j.seq=1;
+            for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+            let metadata_raw=plan.metadata.format(&j).unwrap();
+            let mut entries=j.entradas.clone();
+            for e in &mut entries{e.nuevo=None;}
+            let point=Punto::nuevo(id,$from,"fixture","esp",Contenido::de(old_kernel),entries);
+            let closed=BoundBootRecord::pick(&boot).unwrap();
+            let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.2.0",$from,closed.decision().seq+1).con_punto(id);
+            armed.elevar_suelo("1.0.0").unwrap();
+            let bound=BoundBootRecord::new(armed,release,sha256(&metadata_raw)).unwrap();
+            let read_next=|offset:u64,out:&mut [u8]|{
+                let at=offset as usize;out.copy_from_slice(&next_kernel[at..at+out.len()]);Ok(())
+            };
+            let read_old=|offset:u64,out:&mut [u8]|{
+                let at=offset as usize;out.copy_from_slice(&old_kernel[at..at+out.len()]);Ok(())
+            };
+            let logical_writes=logical_nv.writes;
+            let (first,revision,logical_id)=with_mux!(inventory,pool,root,location,logical,{
+                let history=inventory.current(&mut pool).unwrap();
+                let first=history.entries()[0];
+                let live=root.current().unwrap();
+                // The closed release cannot be begun again.
+                let stale=Transition::Begin(first.transaction);
+                assert!(inventory.preview(&mut pool,stale).is_err());
+                let anchor=location.ota_anchor(&mut pool,&mut root,&key,id.0,live).unwrap();
+                let logical_id=LogicalIdentity::new(anchor,release).unwrap();
+                let transition=Transition::Begin(Transaction{anchor,release,
+                    authorities:logical.authorities(logical_id).unwrap()});
+                let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
+                inventory.publish(&mut location,&mut pool,&mut root,&key,transition,plan,approval).unwrap();
+                (first,history.revision(),logical_id)
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                let (plan,approval)=logical.preview_enrollment(&mut pool,&mut inventory,logical_id).unwrap();
+                logical.select_enrollment(&mut pool,&mut inventory,logical_id,plan,approval).unwrap();
+                let record=logical.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,logical_id.anchor,8*BLOCK_SIZE).unwrap();
+                let (plan,approval)=logical.preview_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record).unwrap();
+                logical.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+                logical.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+            });
+            open!(inventory,pool,root,location,{
+                let _=&mut inventory;
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+                let mut base=1;
+                for name in ["var","lib","soso-update"]{
+                    base=fixture_directory(&mut storage,&mut authority,&key,base,name,slots);
+                }
+                let op=fixture_directory(&mut storage,&mut authority,&key,base,&id.dir(),slots);
+                let point_raw=point.format();let journal_raw=j.format();
+                for (name,bytes) in [("diario.1",&journal_raw[..]),("punto.rec",&point_raw[..]),
+                    ("manifest.native.rec",manifest.as_bytes()),("metadata.release.rec",&release_raw[..]),
+                    ("metadata.native.rec",&metadata_raw[..])]{
+                    storage.create_catalog_file(&mut authority,&key,op,name,file,2,bytes,slots,0).unwrap();
+                }
+                let known:[&[u8];7]=[b"old",b"new",b"added",b"remove",b"newer",
+                    release_identity.as_bytes(),identity.as_bytes()];
+                let bytes_of=|want:&Contenido|known.iter().copied().chain([&old_release[..]])
+                    .find(|b|Contenido::de(b)==*want).unwrap();
+                for e in &j.entradas{
+                    for (area,want) in [("etapa",e.nuevo.as_ref()),("respaldo",e.respaldo.as_ref())]{
+                        let Some(want)=want else{continue;};
+                        let (dir,name)=e.path.split_once('/').unwrap();
+                        let area=fixture_directory(&mut storage,&mut authority,&key,op,area,slots);
+                        let dir=fixture_directory(&mut storage,&mut authority,&key,area,dir,slots);
+                        storage.create_catalog_file(&mut authority,&key,dir,name,file,2,bytes_of(want),slots,0).unwrap();
+                    }
+                }
+            });
+            let evidence=preparation::Evidence{bound:&bound,esp_guid:"esp",exclusion:[88;32]};
+            let running_old=Contenido::de(old_kernel);let running=Contenido::de(next_kernel);
+            let prepared=with_mux!(inventory,pool,root,location,logical,{
+                let prepared=inventory.verified_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&evidence).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
+                inventory.publish_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&evidence,plan,approval).unwrap();
+                prepared
+            });
+            // The pair file is full with the closed transaction. Lose the
+            // response of each of its four erasures and of the new slot.
+            let mut pair=kernel_pair::Record::new(id,"1.2.0",$from,
+                Contenido::de(next_kernel),Contenido::de(old_kernel)).unwrap();
+            for attempt in 0..6{
+                let lose=attempt<5;
+                let mut io=StageDisk{pair:&mut $pair,stage:&mut staged,lose,
+                    data_writes:0,pair_writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let result=inventory.stage_prepared_kernel_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&evidence,&running_old,
+                        4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_next);
+                    if lose{assert!(result.is_err());}else{assert_eq!(result.unwrap(),pair);}
+                });
+                assert_eq!((io.pair_writes,io.data_writes,io.fenced),
+                    (usize::from(lose),usize::from(attempt==4),lose));
+                // After each cut the shim still keeps the installed kernel.
+                let seen=kernel_pair::pick(&$pair);
+                if !kernel_pair::superseded(&closed,&seen){
+                    assert!(matches!(kernel_pair::shim_action(closed.decision().decision,seen.unwrap().phase),
+                        Ok(ShimAction::KeepNew|ShimAction::KeepOld)));
+                }
+            }
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap(),closed);
+            let kernel=staged;
+            let read_staged=|offset:u64,out:&mut [u8]|{
+                let at=offset as usize;out.copy_from_slice(&kernel[at..at+out.len()]);Ok(())
+            };
+            {
+                let observed=boot.clone();
+                let arm=preparation::firmware::ArmEvidence{boot:&observed,pair:&$pair,
+                    prepared:&evidence,running:&running_old};
+                let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    assert_eq!(inventory.publish_prepared_arm_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&arm,4096,4096,&mut io,read_old,read_staged).unwrap(),bound);
+                });
+            }
+            for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted]{
+                pair=pair.advance(phase).unwrap();
+                let next=kernel_pair::Publication::prepare(&$pair,pair.clone()).unwrap();
+                $pair[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            }
+            {
+                let observed=boot.clone();
+                let apply=preparation::ApplyEvidence{boot:&observed,pair:&$pair,running:&running,
+                    esp_guid:"esp",exclusion:[88;32]};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let (live,trial)=inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&apply,read_next,read_old).unwrap();
+                    assert_eq!(trial.estado,TxnState::Probando);
+                    assert_eq!(live.generation,prepared.root.generation+2*j.entradas.len() as u64+3);
+                });
+                let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    inventory.publish_prepared_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&apply,4096,4096,&mut io,read_next,read_old).unwrap();
+                });
+            }
+            {
+                let application=preparation::ApplyEvidence{boot:&boot,pair:&$pair,running:&running,
+                    esp_guid:"esp",exclusion:[88;32]};
+                let observed=second_trial::Evidence{application:&application,session:[95;32],esp:[89;32]};
+                let health=Health{report:[96;32],policy:[97;32]};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let attempt=inventory.verified_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&observed,read_next,read_old).unwrap();
+                    let (plan,approval)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
+                    let permit=inventory.consume_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&observed,read_next,read_old,plan,approval).unwrap();
+                    let (plan,approval)=inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap();
+                    inventory.accredit_health_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&observed,permit,health,read_next,read_old,plan,approval).unwrap();
+                });
+            }
+            {
+                let observed=boot.clone();
+                let healthy=confirmation::Evidence{boot:&observed,pair:&$pair,esp:[89;32],
+                    esp_guid:"esp",running:&running,exclusion:[88;32]};
+                with_mux!(inventory,pool,root,location,logical,{
+                    inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&healthy,read_next,read_old).unwrap();
+                });
+                let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    inventory.publish_healthy_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&healthy,4096,4096,&mut io,read_next,read_old).unwrap();
+                });
+            }
+            pair=pair.advance(Phase::Confirmed).unwrap();
+            let next=kernel_pair::Publication::prepare(&$pair,pair.clone()).unwrap();
+            $pair[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let confirmed=confirmation::Evidence{boot:&boot,pair:&$pair,esp:[89;32],
+                esp_guid:"esp",running:&running,exclusion:[88;32]};
+            with_mux!(inventory,pool,root,location,logical,{
+                let transition=inventory.verified_confirmation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&confirmed,read_next,read_old).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
+                let h=inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&confirmed,read_next,read_old,plan,approval).unwrap();
+                assert_eq!(h.revision(),revision+6);assert_eq!(h.entries().len(),2);
+                // The first transaction's history is untouched.
+                assert_eq!(h.entries()[0],first);
+                assert_eq!(h.entries()[1].terminal.unwrap().outcome,Outcome::Confirmed);
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                assert_eq!(view.ota_inventory().unwrap(),after);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().version_efectiva(),"1.2.0");
+            assert_eq!(logical_nv.writes,logical_writes+3);
+            id
         }}}
         // Reversal through the single auxiliary selector: archive, the
         // restricted EFI slots, root, kernel, terminal journal and close.
@@ -1770,13 +2009,16 @@ mod tests{
                     &mut logical,&binding,approval,Step::PairVerified,read_old).is_err());
             });
             assert_eq!(logical_nv.writes,logical_writes+5);assert_eq!(clients[1].writes,root_writes+1);
-            multiplexed_retire!(Outcome::Reverted);
+            multiplexed_retire!(id.0,0,Outcome::Reverted);
             // The retired copy no longer supports any reversal evidence.
             with_mux!(inventory,pool,root,location,logical,{
                 let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                 assert!(inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
                     &mut logical,&binding,approval,prepared.exclusion,read_old).is_err());
             });
+            // A reverted update does not block the next release.
+            let second=second_update!("1.0.0",&before,old_kernel.as_slice(),old_pair);
+            multiplexed_retire!(second.0,1,Outcome::Confirmed);
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }}}
         if revert && multiplexed{
@@ -2510,12 +2752,12 @@ mod tests{
                 assert_eq!(pool.pin().unwrap(),map);
             });
             assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
-            multiplexed_retire!(Outcome::Confirmed);
-            with_mux!(inventory,pool,root,location,logical,{
-                assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,
-                    &mut root,&key,&mut logical,&confirmed,read_new,read_old).is_err());
-            });
-            assert_eq!(retain_nv.writes,0);
+            // Update again before retiring the first copy, then retire
+            // both: the live root is already later than the first closure.
+            let second=second_update!("1.1.0",&after,new_kernel.as_slice(),pair_image);
+            multiplexed_retire!(id.0,0,Outcome::Confirmed);
+            multiplexed_retire!(second.0,1,Outcome::Confirmed);
+            assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }
     }
 

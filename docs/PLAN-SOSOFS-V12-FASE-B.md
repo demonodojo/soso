@@ -1769,3 +1769,17 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** pendiente de CI.
 
 **Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima sexta iteración, dos actualizaciones consecutivas
+
+- `kernel_pair::stage_successor` sustituye la pareja terminada de la transacción anterior. Sólo lo admite con la decisión EFI cerrada, la misma transacción y la fase terminal que le corresponde (`Confirmado`/`confirmed`, `Revertido`/`restored`). `stage_first` sigue sin sustituir nada.
+- Orden: comprobar el kernel nuevo, borrar las ranuras de la más antigua a la más reciente, escribir el kernel y publicar la primera ranura. Tras cualquier corte queda seleccionada la fase terminal o ninguna, y el shim mantiene el kernel instalado. Con otro orden podría quedar seleccionada una fase `reverting` bajo `Confirmado`, y el shim pediría una reversión.
+- `stage_prepared_kernel` sólo autoriza la sustitución si el inventario da por cerrada la transacción inmediatamente anterior, con la misma release y el mismo resultado que la decisión EFI.
+- El respaldo del kernel anterior (`SOSOKRN.BIN`) no necesita retiro propio: el shim lo reescribe y lo relee antes de avanzar la fase.
+- Pruebas: corte en cada escritura de la sustitución, entera y a medio sector, para los dos resultados; segunda actualización completa hasta `Confirmado` después de una confirmada y después de cada tipo de reversión, con los mismos selectores y ficheros EFI; retiro de la primera copia antes y después de la segunda actualización.
+- **Límite:** la identidad de una transacción es el hash de su manifiesto y no se puede repetir en el inventario, así que una release revertida no se puede reintentar tal cual. Decidir antes de conectar `soso-update` si el reintento necesita identidad propia.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** reintento de una release revertida; liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
