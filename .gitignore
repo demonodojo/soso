@@ -21,6 +21,9 @@
 /rootfs/etc/soso-release
 /rootfs/etc/ssh_host_key
 
+# Tamaño de la imagen live: lo reescribe `cargo xtask package-usb-live` en cada empaquetado
+/rootfs/etc/soso-live.bytes
+
 
 # Configuración local de Claude Code
 .claude/settings.local.json
