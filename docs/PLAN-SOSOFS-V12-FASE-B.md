@@ -1912,6 +1912,28 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 
 **Validación:** en el CI sobre `5a258cc3f`, fase B 53187702560: `encrypted-root-qemu` verde, con los cinco arranques; también `swtpm-restart`, `experimental-kernel`, `measured-boot-qemu` y `ota-confirmation-host`.
 
-**Medidas (QEMU sin KVM y TPM emulado):** la raíz usa 214 KiB de pila. Las comprobaciones de `init`, incluidos dos programas de unos 36 KiB cargados enteros, tardan 11,8 s. Es demasiado para el `init` normal. Falta separar cuánto es el TPM, cuánto el cifrado sin optimizar del perfil dev y cuánto la emulación.
+**Medidas (QEMU sin KVM y TPM emulado):** la raíz usa 214 KiB de pila. Las comprobaciones de `init`, incluidos dos programas de unos 36 KiB cargados enteros, tardan 11,8 s. Es demasiado para el `init` normal; la iteración 66 mide por qué.
 
 **Pendiente:** medir y reducir el coste de cada lectura; escritura en la raíz cifrada y el `init` normal; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima sexta iteración, coste de leer la raíz cifrada
+
+- El kernel de prueba cuenta las llamadas a la raíz, las órdenes al TPM y las lecturas de disco, con su tiempo (`V12_ENCRYPTED_COST`). La diferencia es descifrado y trabajo sobre el catálogo.
+- Casi todo el tiempo era descifrado: `aes`, `ghash`, `polyval` y el resto se compilaban sin optimizar en el perfil dev del kernel. Ahora van a `opt-level = 3`. Es lo único de esta iteración que llega a las releases, porque el SSH usa parte de esas librerías.
+- Cada llamada preguntaba al TPM entre dos y cuatro veces. Ahora `RootView` trabaja con la última raíz confirmada, y el kernel la confirma al montar y antes de atender una llamada si han pasado más de 10 s. Si la confirmación falla, el montaje se cierra para siempre.
+- **Qué cambia en la garantía:** si se selecciona otra raíz en el TPM con el sistema en marcha, se nota en 10 s de uso como mucho, no en la llamada siguiente. Un disco alterado o sustituido se sigue detectando al leer: cada bloque se autentica contra los resúmenes verificados al montar.
+
+| Versión (QEMU sin KVM, TPM emulado) | Comprobaciones de `init` | Montaje | Órdenes al TPM |
+|---|---|---|---|
+| Sólo contadores, `8719ca82d` | 11,8 s | 11,5 s | 234 |
+| Además, cifrado optimizado, `a9fb27bac` | 1,08 s | 1,31 s | 234 |
+| Además, TPM cada 10 s, `447ec6013` | 0,57 s | 0,86 s | 3 |
+
+La segunda fila corrió en un servidor más lento: su montaje, con el mismo código que la tercera, tardó 1,5 veces más. Descontándolo, el cambio del TPM ahorra aquí alrededor de una quinta parte, y el cifrado optimizado todo lo demás.
+
+**Validación:** en el CI sobre `447ec6013`, fase B 53199129121: `encrypted-root-qemu`, `host` (con la prueba que cierra el montaje ante una raíz más nueva), `swtpm-restart`, `measured-boot-qemu` y `experimental-kernel` verdes.
+
+**Límites:** en la prueba cada orden al TPM tarda 0,2 ms; no se ha medido ningún TPM real. Cada bloque de 4 KiB cuesta dos lecturas de disco, y buscarlo relee los nodos del árbol: 688 lecturas para 29 llamadas. Guardar en memoria los nodos ya verificados lo reduciría.
+
+**Pendiente:** escritura en la raíz cifrada y el `init` normal; caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
