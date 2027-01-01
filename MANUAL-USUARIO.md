@@ -1725,6 +1725,13 @@ imagen guarda `ENV`, `WORKDIR` y `CMD` como valores por defecto. `CMD` acepta
 una lista JSON de argumentos o shell form. Las instrucciones no soportadas
 dan error; no es una implementación compatible con Docker ni OCI.
 
+Si repites `socker build` con la misma etiqueta, los contenedores nuevos usan
+el resultado nuevo y los existentes conservan los ficheros con los que se
+crearon. Si nada cambió, la imagen queda igual. Soso guarda la versión actual,
+la anterior y las que use algún contenedor. Las demás se borran al reconstruir.
+No hay caché de pasos: cada construcción repite todos los `RUN`. Una imagen
+instalada con `socker image install` o `pull` no se puede reemplazar así.
+
 Volúmenes persistentes gestionados por socker (C11):
 
 ```text
@@ -1788,8 +1795,11 @@ volumes:
 | `socker compose config` | Valida el YAML y muestra el orden de arranque, los nombres, los puertos y los volúmenes. |
 | `socker compose config --profiles` | Enumera los perfiles declarados. Usa `--profile NOMBRE` antes de la orden para activar uno. |
 | `socker compose pull` | Descarga e instala las imágenes OCI ausentes que admite Soso. Conserva las etiquetas locales. |
-| `socker compose build` | Construye las imágenes que falten. |
-| `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados. |
+| `socker compose build [servicio]` | Construye las imágenes, también las que ya existen. Los contenedores creados siguen con la versión anterior hasta el siguiente `up`. |
+| `socker compose up -d --build` | Reconstruye las imágenes y recrea los servicios cuya imagen cambió. |
+| `socker compose up` | Prepara imágenes y volúmenes y arranca los servicios en segundo plano. Acepta también `up -d`. Si repites la orden, arranca los que estén parados y recrea los que cambiaron. |
+| `socker compose up -d --force-recreate [servicio]` | Recrea los contenedores aunque no hayan cambiado. Si indicas servicios, no toca sus dependencias. |
+| `socker compose up -d --remove-orphans` | Borra además los contenedores del proyecto cuyo servicio ya no está en el fichero. También vale con `down`. No borra los servicios de un perfil inactivo. |
 | `socker compose up --wait --wait-timeout 30` | Espera hasta 30 segundos tras el arranque a que las réplicas estén activas o sanas. |
 | `socker compose up -d --scale worker=3` | Ajusta el número de réplicas. Al reducirlo conserva los volúmenes. |
 | `socker compose create` y `start` | Crea sin ejecutar y arranca los contenedores ya creados, respectivamente. |
@@ -1810,8 +1820,14 @@ El nombre del proyecto sale de `name` o del directorio del fichero. Para
 cambiarlo usa `-p` y mantén ese nombre en las demás órdenes. Por defecto
 los contenedores y volúmenes se llaman `proyecto-servicio` y
 `proyecto-volumen`. Usa `container_name` para fijar el nombre del contenedor.
-Ejecuta `down` antes de cambiar la configuración, quitar servicios o mover
-el fichero. Guarda los datos que quieras conservar en volúmenes.
+Tras cambiar el YAML, `.env` o un `env_file`, ejecuta `socker compose up -d`.
+Compose para, borra y vuelve a crear sólo los servicios cuya configuración
+cambió. Los volúmenes se conservan, pero se pierde lo escrito en la capa del
+contenedor, así que guarda en volúmenes los datos que quieras conservar.
+`start` y `restart` no recrean y fallan si la configuración cambió. `up` también
+recrea un servicio si has reconstruido su imagen.
+Al quitar un servicio, usa `--remove-orphans` para borrar su contenedor.
+Ejecuta `down` antes de mover el fichero, porque su ruta identifica el proyecto.
 
 Compose admite un subconjunto de YAML con mapas en bloque, listas con
 guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
@@ -1820,8 +1836,8 @@ guiones o entre corchetes, comillas y comentarios. Usa espacios para sangrar.
   contexto de `build` se resuelve desde el directorio del YAML. También puedes
   indicar un mapa con `context` y `dockerfile` relativo al contexto. Si indicas
   ambos campos `image` y `build`, `image` da nombre al resultado. Las imágenes
-  se reutilizan por nombre y origen. Para construir cambios usa una etiqueta
-  nueva en `image`.
+  se reutilizan por nombre y origen. Para incorporar cambios del contexto usa
+  `socker compose build` o `up --build`.
 - `command` admite texto ejecutado por `sosh -c` o una lista de argumentos,
   por ejemplo `["/bin/echo", "hola mundo"]`. Si lo omites se usa el comando
   de la imagen. `environment` admite un mapa o una lista de `CLAVE=VALOR`.
@@ -1862,7 +1878,7 @@ secrets:
     file: ./token
 ```
 
-El servicio recibe `/run/secrets/token`. Para `configs` el destino predeterminado es `/NOMBRE`. Sólo se acepta el modo 0444. Los archivos permanecen en el host. La aplicación puede leerlos, por lo que debe evitar imprimirlos. El sistema clásico requiere un host de confianza. Las exportaciones no están disponibles en la raíz experimental v12.
+El servicio recibe `/run/secrets/token`. Para `configs` el destino predeterminado es `/NOMBRE`. Sólo se acepta el modo 0444. Los archivos permanecen en el host. La aplicación puede leerlos, por lo que debe evitar imprimirlos. El sistema clásico requiere un host de confianza. Mientras un servicio usa un archivo, el host puede cambiar su contenido, pero no borrarlo ni renombrarlo. En la raíz experimental v12 no están disponibles, porque las versiones publicadas aún no arrancan contenedores sobre ella.
 
 #### Reinicio, salud y variables en Compose
 
@@ -2136,7 +2152,8 @@ si aún no has reiniciado.
 No la uses todavía en una máquina que necesites: cuando v12 arranca bien **ya no
 se puede volver a v11**, y por ahora sólo se ha probado en QEMU, sin una GPU
 NVIDIA real. Con v12, algunas órdenes piden permiso con `capa` (GPU, modelos,
-audio y actualizaciones); cada apartado lo indica. Hace falta además soso instalado en un NVMe. En las instalaciones
+audio y actualizaciones); cada apartado lo indica. `socker` todavía no lanza
+contenedores en v12 en las versiones publicadas. Hace falta además soso instalado en un NVMe. En las instalaciones
 antiguas la partición del sistema no está alineada a 4 KiB: la máquina la alinea
 primero y reinicia una vez más. Para eso necesita tanto espacio libre como datos
 haya en el sistema (los modelos no cuentan); si no lo hay, lo dice en
@@ -2156,8 +2173,21 @@ reboot
 ```
 
 La máquina reinicia sola un par de veces mientras instala. Si la versión nueva
-no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla;
-`soso-update revertir` todavía no existe en v12.
+no llega a funcionar, vuelve a la anterior por sí misma al volver a encenderla.
+
+Para volver a mano a la versión anterior, aunque la actual funcione:
+
+```
+capa SystemUpdate -- soso-update revertir
+reboot
+```
+
+Comprueba antes la copia guardada y te deja cancelar. La vuelta se instala como
+una actualización más: se prueba al arrancar y, si esa versión ya no funciona,
+sigues en la que tenías. Repetir `revertir` después te devuelve a la más nueva.
+Sólo se guarda una versión anterior. Los programas que instalaste o actualizaste
+después se conservan, salvo los que trajo esa misma actualización: ésos vuelven
+a como estaban y la orden te dice cuáles.
 
 En v12 sólo se instala un kernel firmado por soso. Y antes de dar por buena una
 versión nueva, el arranque de prueba comprueba que con ella se podría volver a

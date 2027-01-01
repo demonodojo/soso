@@ -67,7 +67,8 @@ de procesos vivos.
 ## Las cuatro vías de vuelta atrás
 
 1. **Automática:** el arranque que no se acredita se deshace en el siguiente.
-2. **Manual:** `soso-update revertir` — enseña A→B, **verifica la copia**, deja
+2. **Manual (en v12, `txn/native_revert.rs`: otra operación A2 cuyo destino es la
+   versión anterior; en v11, lo que sigue):** `soso-update revertir` — enseña A→B, **verifica la copia**, deja
    cancelar, y la ejecuta el arranque siguiente.
 3. **Desde el firmware:** segunda `Boot####` «soso — recuperar versión anterior»
    (mismo cargador, `rescatar` en OptionalData, última del `BootOrder`). El shim

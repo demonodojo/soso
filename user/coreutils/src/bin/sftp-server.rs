@@ -7,7 +7,7 @@
 //! - Escribir publica el contenido al cerrar y no admite huecos: las escrituras de un handle deben llegar seguidas (como las manda
 //!   `scp`/`sftp put`); una que salte a otro sitio devuelve OP_UNSUPPORTED. Un fichero que ya existe y se abre sin TRUNC (así
 //!   sobrescribe `scp`) se abre de verdad en la primera escritura: desde 0 se reescribe entero; desde el final, se añade.
-//! - No hay permisos, dueños ni enlaces: los atributos se informan fijos (0644/0755, uid 0) y SETSTAT se acepta sin hacer nada.
+//! - No hay permisos, dueños ni enlaces: los atributos se informan fijos (0644/0755, uid 0). En SosoFS v12 sí hay modos: se aplican los permisos que manda el cliente; en v11 se aceptan sin hacer nada.
 //!
 //! Nada de esto escribe en stdout salvo las respuestas: stdout es el canal.
 
@@ -73,9 +73,11 @@ const A_EXTENDED: u32 = 0x8000_0000;
 const PAQUETE_MAX: usize = 1 << 20;
 /// Tope de lo que devuelve un READ (OpenSSH pide 32 KiB; si pide más, recibe menos).
 const LECTURA_MAX: usize = 64 * 1024;
+/// Permisos que no se dan a lo que se crea, aunque los pida el cliente.
+const UMASK: u32 = 0o022;
 
 enum Abierto {
-    Fichero { fd: u64, pos: u64, escritura: bool },
+    Fichero { fd: u64, pos: u64, escritura: bool, ruta: String },
     /// Abierto para escribir un fichero que existe, sin TRUNC: aún sin abrir (ver la cabecera).
     Pendiente { ruta: String, tam: u64 },
     Dir { entradas: Vec<(String, abi::Stat)>, dado: usize },
@@ -117,8 +119,9 @@ impl<'a> Lee<'a> {
     fn texto(&mut self) -> Option<String> {
         Some(String::from_utf8_lossy(self.bytes()?).into_owned())
     }
-    /// Se salta unos atributos (se aceptan y no se aplican).
-    fn attrs(&mut self) -> Option<()> {
+    /// Lee unos atributos y devuelve los permisos, si vienen: el resto se acepta y no se aplica.
+    fn attrs(&mut self) -> Option<Option<u32>> {
+        let mut permisos = None;
         let f = self.u32()?;
         if f & A_SIZE != 0 {
             self.u64()?;
@@ -128,7 +131,7 @@ impl<'a> Lee<'a> {
             self.u32()?;
         }
         if f & A_PERMISSIONS != 0 {
-            self.u32()?;
+            permisos = Some(self.u32()?);
         }
         if f & A_ACMODTIME != 0 {
             self.u32()?;
@@ -140,8 +143,15 @@ impl<'a> Lee<'a> {
                 self.bytes()?;
             }
         }
-        Some(())
+        Some(permisos)
     }
+}
+
+/// Aplica los permisos que manda el cliente. En una raíz v11 no hay modos (`ENOSYS`) y no es un error. Sin setuid ni setgid.
+fn fijar_modo(ruta: &str, permisos: Option<u32>, mascara: u32) -> i64 {
+    let Some(modo) = permisos else { return 0 };
+    let r = sys::chmod(ruta, (modo & 0o777 & !mascara) as u16);
+    if r == -abi::ENOSYS { 0 } else { r }
 }
 
 /// Escritor de una respuesta.
@@ -305,7 +315,7 @@ impl Servidor {
             OPEN => {
                 let ruta = self.ruta(&l.texto()?);
                 let pf = l.u32()?;
-                l.attrs()?;
+                let permisos = l.attrs()?;
                 if pf & PF_WRITE != 0 {
                     let mut st = abi::Stat::default();
                     let existe = sys::stat(&ruta, &mut st) >= 0;
@@ -331,7 +341,11 @@ impl Servidor {
                         self.estado(id, estado_de_errno(fd));
                         return Some(());
                     }
-                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos: 0, escritura: true });
+                    // Como `open(ruta, O_CREAT, modo)`: sólo cuenta para un fichero nuevo.
+                    if !existe {
+                        let _ = fijar_modo(&ruta, permisos, UMASK);
+                    }
+                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos: 0, escritura: true, ruta });
                 } else if pf & PF_READ != 0 {
                     let mut st = abi::Stat::default();
                     let r = sys::stat(&ruta, &mut st);
@@ -344,7 +358,7 @@ impl Servidor {
                         self.estado(id, estado_de_errno(fd));
                         return Some(());
                     }
-                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos: 0, escritura: false });
+                    self.handle(id, Abierto::Fichero { fd: fd as u64, pos: 0, escritura: false, ruta });
                 } else {
                     self.estado(id, FX_OP_UNSUPPORTED);
                 }
@@ -358,7 +372,7 @@ impl Servidor {
                 let h = Self::manejador(l)?;
                 let off = l.u64()?;
                 let n = (l.u32()? as usize).min(LECTURA_MAX);
-                let Some(Abierto::Fichero { fd, pos, escritura: false }) = self.abiertos.get_mut(&h) else {
+                let Some(Abierto::Fichero { fd, pos, escritura: false, .. }) = self.abiertos.get_mut(&h) else {
                     self.estado(id, FX_FAILURE);
                     return Some(());
                 };
@@ -407,9 +421,10 @@ impl Servidor {
                         self.estado(id, estado_de_errno(fd));
                         return Some(());
                     }
-                    self.abiertos.insert(h, Abierto::Fichero { fd: fd as u64, pos, escritura: true });
+                    let ruta = ruta.clone();
+                    self.abiertos.insert(h, Abierto::Fichero { fd: fd as u64, pos, escritura: true, ruta });
                 }
-                let Some(Abierto::Fichero { fd, pos, escritura: true }) = self.abiertos.get_mut(&h) else {
+                let Some(Abierto::Fichero { fd, pos, escritura: true, .. }) = self.abiertos.get_mut(&h) else {
                     self.estado(id, FX_FAILURE);
                     return Some(());
                 };
@@ -434,7 +449,7 @@ impl Servidor {
             FSTAT => {
                 let h = Self::manejador(l)?;
                 match self.abiertos.get(&h) {
-                    Some(Abierto::Fichero { fd, pos, escritura }) => {
+                    Some(Abierto::Fichero { fd, pos, escritura, .. }) => {
                         let mut st = abi::Stat::default();
                         if *escritura {
                             // Lo escrito aún no está publicado: el tamaño es lo que va.
@@ -458,14 +473,18 @@ impl Servidor {
                 }
             }
             SETSTAT | FSETSTAT => {
-                // Permisos y fechas no existen en soso: se aceptan para que `scp -p` y `put` no fallen.
-                if tipo == SETSTAT {
-                    l.texto()?;
+                // Las fechas se aceptan sin aplicarlas, para que `scp -p` y `put` no fallen.
+                let ruta = if tipo == SETSTAT {
+                    Some(self.ruta(&l.texto()?))
                 } else {
-                    Self::manejador(l)?;
-                }
-                l.attrs()?;
-                self.estado(id, FX_OK);
+                    match self.abiertos.get(&Self::manejador(l)?) {
+                        Some(Abierto::Fichero { ruta, .. } | Abierto::Pendiente { ruta, .. }) => Some(ruta.clone()),
+                        _ => None,
+                    }
+                };
+                let permisos = l.attrs()?;
+                let r = ruta.map_or(0, |ruta| fijar_modo(&ruta, permisos, 0));
+                self.estado(id, if r < 0 { estado_de_errno(r) } else { FX_OK });
             }
             OPENDIR => {
                 let ruta = self.ruta(&l.texto()?);
@@ -532,8 +551,12 @@ impl Servidor {
             }
             MKDIR => {
                 let ruta = self.ruta(&l.texto()?);
-                l.attrs()?;
+                let permisos = l.attrs()?;
                 let r = sys::mkdir(&ruta);
+                if r >= 0 {
+                    // Quien lo crea tiene que poder llenarlo, aunque el original fuera de sólo lectura.
+                    let _ = fijar_modo(&ruta, permisos.map(|m| m | 0o700), UMASK);
+                }
                 self.estado(id, if r < 0 { estado_de_errno(r) } else { FX_OK });
             }
             REALPATH => {

@@ -111,6 +111,9 @@ impl Aplicacion<'_> {
             abi::FD_SERIAL_TTY,
             abi::FD_KERNEL_LOG,
         ];
+        // En SosoFS v12 el permiso no se hereda: el supervisor lanza y para
+        // contenedores, así que se pide también para él.
+        let _ = sys::cap_request(abi::CAP_CONTAINER_ADMIN);
         let pid = sys::spawn_io_full(args[0], &args, &entorno, fds);
         if pid < 0 {
             return Err(format!("supervisor: {}", errno_str(pid)));
@@ -120,18 +123,21 @@ impl Aplicacion<'_> {
             let _ = sys::kill(pid, abi::SIGKILL);
             return Err(e);
         }
-        let fin = sys::uptime_ms() + 5000;
+        // A supervisor that dies ends the wait at once. A live one may be slow:
+        // on v12 each state file is its own disk transaction.
+        let fin = sys::uptime_ms() + 60_000;
+        let mut vivo = true;
         while sys::uptime_ms() < fin {
             // A short-lived service can complete before the parent observes
             // the acknowledgement. Check it before checking supervisor liveness.
             if leer_texto(s, "listo").as_deref() == Some(&id) {
                 return Ok(());
             }
-            if sys::kill(pid, abi::SIGPROBE) < 0 { break; }
+            if sys::kill(pid, abi::SIGPROBE) < 0 { vivo = false; break; }
             sys::sleep_ms(20);
         }
         cancelar(s)?;
-        Err("no arrancó el supervisor".into())
+        Err(if vivo { "el supervisor no respondió a tiempo" } else { "no arrancó el supervisor" }.into())
     }
 
     /// Wait for a terminal, authoritative status for this exact boot and
@@ -207,7 +213,7 @@ impl Aplicacion<'_> {
             .find(|s| s.nombre == nombre && s.contenedor == contenedor)
             .ok_or("réplica desconocida o sin propiedad")?;
         let s = &instancia;
-        let fin = sys::uptime_ms() + 2000;
+        let fin = sys::uptime_ms() + 10_000;
         while !vigente(s) {
             if sys::uptime_ms() >= fin {
                 return Ok(());

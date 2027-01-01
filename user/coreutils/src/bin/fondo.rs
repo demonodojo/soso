@@ -35,6 +35,7 @@ fn uso() {
 }
 
 fn main(args: &[String]) -> u8 {
+    let medida = medida(args);
     match args.first().map(|s| s.as_str()) {
         None | Some("") => listar(),
         Some("-h") | Some("--help") | Some("ayuda") => {
@@ -45,7 +46,7 @@ fn main(args: &[String]) -> u8 {
             let lista = candidatos();
             let actual = leer_origen().unwrap_or_default();
             let i = lista.iter().position(|c| *c == actual).map_or(0, |i| (i + 1) % lista.len());
-            poner(&lista[i], true)
+            poner(&lista[i], true, medida)
         }
         Some("ninguno") => {
             let _ = sys::unlink(SFI);
@@ -58,14 +59,14 @@ fn main(args: &[String]) -> u8 {
             if leer_origen().is_some() {
                 return 0;
             }
-            poner(PREDETERMINADO, false)
+            poner(PREDETERMINADO, false, medida)
         }
         Some("--regenerar") => match leer_origen() {
             Some(o) if o == "ninguno" => 0,
-            Some(o) => poner(&o, false),
-            None => poner(PREDETERMINADO, false),
+            Some(o) => poner(&o, false, medida),
+            None => poner(PREDETERMINADO, false, medida),
         },
-        Some(otro) => poner(otro, true),
+        Some(otro) => poner(otro, true, medida),
     }
 }
 
@@ -123,7 +124,16 @@ fn imagenes() -> Vec<String> {
     out
 }
 
-/// (ancho, alto, formato) del framebuffer; 1920×1080 RGB si no hay pantalla.
+/// Ancho, alto y formato detrás de la orden. Los pasa el WM: en SosoFS v12 sólo
+/// él tiene permiso para preguntar por la pantalla.
+fn medida(args: &[String]) -> Option<(u32, u32, u32)> {
+    let [_, w, h, fmt] = args else { return None };
+    let lado = |s: &String| s.parse::<u32>().ok().filter(|n| (1..=16384).contains(n));
+    Some((lado(w)?, lado(h)?, fmt.parse().ok()?))
+}
+
+/// (ancho, alto, formato) del framebuffer; 1920×1080 RGB si no hay pantalla o
+/// no se puede preguntar. El WM pide rehacerlo si no es el suyo.
 fn pantalla() -> (u32, u32, u32) {
     let mut fb = abi::FbInfo::default();
     if sys::fb_info(&mut fb) == 0 && fb.present != 0 && fb.width > 0 && fb.height > 0 {
@@ -133,8 +143,8 @@ fn pantalla() -> (u32, u32, u32) {
     }
 }
 
-fn poner(origen: &str, hablar: bool) -> u8 {
-    let (w, h, fmt) = pantalla();
+fn poner(origen: &str, hablar: bool, medida: Option<(u32, u32, u32)>) -> u8 {
+    let (w, h, fmt) = medida.unwrap_or_else(pantalla);
     let (img, guardar) = if let Some(img) = generar(origen, w, h) {
         (img, String::from(origen))
     } else {

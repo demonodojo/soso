@@ -821,5 +821,62 @@ Se listan para no prometerlas por omisión:
 18. C16 ✅ Interpolación de variables y fichero `.env`.
 19. C17 ✅ Ejecución en contenedores activos mediante `socker exec`.
 
-Fases previstas cerradas. La NIC dedicada y las rutas configurables siguen
+20. C18 ⏳ `socker` sobre una raíz SosoFS v12 (2026-12-25): implementado, sin
+    aceptar en QEMU. Ver §«Contenedores sobre SosoFS v12».
+
+Fases C0–C17 cerradas. La NIC dedicada y las rutas configurables siguen
 fuera de alcance (§7).
+
+## Contenedores sobre SosoFS v12 (C18)
+
+Hasta aquí todo lo aceptado era sobre raíces v11. En una raíz v12 instalada
+`socker` no podía lanzar nada: las sesiones no tienen `ContainerAdmin`, el
+registro de capas sólo existía en la build de prueba y los registros de un
+contenedor en segundo plano no podían cruzar de raíz.
+
+Implementado, tras la función del kernel `v12-containers` (**ningún perfil de
+release la lleva** hasta que pasen las suites):
+
+- **Permiso.** `socker` está en la tabla de `elevacion.rs` con `ContainerAdmin`,
+  sólo para uid 0 y sólo para el binario exacto de la imagen. `sosh` lo pide al
+  lanzar `/bin/socker`; ni la sesión ni los procesos del contenedor lo tienen.
+- **Capas y volúmenes** por el registro de capas de v12, también sin imagen. Las
+  capas de una imagen quedan congeladas mientras algún contenedor la use.
+- **Registros.** Los descriptores 1 y 2 pueden cruzar a la raíz del contenedor
+  si son ficheros regulares abiertos sólo para escribir.
+- **Señales.** Quien tiene `ContainerAdmin` en el host puede señalar procesos de
+  contenedores (`stop`, `rm -f`, supervisor de Compose).
+- **Modos.** `socker` conserva el modo al copiar y al extraer: en v12 el permiso
+  de ejecución sólo lo da `chmod`. El setuid y el setgid no se conservan.
+- **`flock`** funciona sobre ficheros v12 del host, no dentro de contenedores.
+
+- **Volúmenes compartidos.** Varios contenedores pueden montar el mismo volumen a
+  la vez. Sólo lectura es una propiedad de cada montaje: el que lo tiene así ve
+  lo que escriben los demás.
+- **Programas de Linux dinámicos.** El intérprete (`ld-musl`, `ld-linux`) se lee
+  de la raíz del contenedor y tiene que ser ejecutable, en el lanzamiento y en
+  `execve`. Como en v11, las bibliotecas que el intérprete carga aparte, además
+  de libc, no están acreditadas.
+- **Modos por `scp`.** `sftp-server` aplica en v12 los permisos que manda el
+  cliente, sin setuid ni escritura para otros en lo que crea. El importador OCI
+  del host conserva el modo de cada fichero.
+
+- **`configs` y `secrets` de Compose.** Cada uno monta un solo fichero de
+  `/var/socker-projects`, de sólo lectura y sin copiarlo en el contenedor. El
+  origen no puede ser un enlace ni tener otro nombre. Mientras está montado, el
+  host puede cambiar el contenido, pero no borrarlo, renombrarlo ni enlazarlo.
+
+- **Cuota de disco.** `--disco` limita la capa propia del contenedor. Los
+  volúmenes quedan fuera, como en v11.
+- **Permisos de directorios.** `socker` los conserva al copiar y al extraer; el
+  dueño mantiene siempre el acceso completo.
+
+Límites: la opción `v12_storage` no se combina con un volumen escribible; no se
+admite un fichero v12 como entrada estándar; los registros no cuentan para la
+cuota.
+
+Pruebas: `test-v12-overlay` (raíz sintética, con `sosh` y `socker` reales y la
+denegación sin permiso) y `test-install-v12-contenedores` (por SSH, raíz
+instalada, red propia, un volumen compartido, Alpine 3.22 y Compose con
+`configs` y `secrets`). Para lanzar sólo esas dos en el CI:
+`gh workflow run sosofs-migration.yml --ref <rama> -f solo_contenedores=true`.

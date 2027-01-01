@@ -26,5 +26,7 @@ El gestor consulta el índice, comprueba los manifiestos y los archivos y resuel
 - `cargo xtask sal-build`: añade el paquete nativo de los adjuntos de la release (PR #244).
 - `cargo xtask test-sal`: pruebas en QEMU, incluida la compilación nativa.
 - CI anterior a la integración: aplicación y pruebas host verdes en #241 y #242; PQC verde en #242.
-- Pendiente: CI posterior a la integración, descarga completa y ejecución nativa/hilos en QEMU, e instalación real por red con soso-pkg.
+- CI de main [50307339529](https://github.com/demonodojo/soso/actions/runs/50307339529): descarga de los adjuntos nativos, compilación del SDK y aplicaciones, qemu-sys y qemu-shards correctos; host-and-build falló.
+- Nueva aceptación nativa: `sal-native.yml` comprueba hashes del catálogo y release, instala el paquete real con soso-pkg desde una réplica local, ejecuta Standard publicado, seis pruebas de concurrencia de la etiqueta y compila dos de ellas dentro de Soso.
+- Pendiente: resultados del nuevo workflow y descarga HTTPS desde el guest real (la réplica local no prueba el transporte de red). Standard sigue fuera del paquete publicado 0.9.0.
 - Los fallos del CI general observados afectan a SosoFS v12, Compose y Alpine (fcntl F_DUPFD); no se declaran resueltos por esta actualización.

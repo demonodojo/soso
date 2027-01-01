@@ -541,9 +541,9 @@ impl CatalogGenesisPlan{
     }
 }
 
-/// Storage adapter for a single transaction. Reattach against a newly
-/// authenticated pin after publication; cannot overwrite either root again
-/// with the same instance. Requires exclusive ownership of an isolated
+/// Storage adapter. A bare `publish` ends its use: it cannot overwrite
+/// either root again. Catalog writes call `rebind` after publication, which
+/// authenticates the new root before another transaction. Requires exclusive ownership of an isolated
 /// volume and independently authenticated authority CAS. The adapter
 /// verifies allocation and the full reference graph before publication. Does not select a root from the disk itself.
 pub struct Storage<'a,D> {
@@ -593,6 +593,28 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
+
+    /// Continue from the root just published, read back from the device and
+    /// authenticated against the independent pin as in a fresh attach.
+    fn rebind(&mut self,authority:&mut impl RootAuthority,pin:RootPin)->Result<(),Error>{
+        let result=(||{
+            self.check()?;
+            if !self.root_staged || self.sequence_admitted{return Err(Error::Authentication);}
+            let (geometry,active,active_pin)={
+                let fresh=Storage::attach_current(&mut *self.device,authority)?;
+                (fresh.geometry,fresh.active,fresh.active_pin)
+            };
+            if geometry!=self.geometry || active_pin!=pin{return Err(Error::Authentication);}
+            self.active=active;
+            self.active_pin=active_pin;
+            self.staged.clear();
+            self.sidecars.clear();
+            self.root_staged=false;
+            Ok(())
+        })();
+        if result.is_err(){self.fenced=true;}
+        result
+    }
 
     fn check(&self)->Result<(),Error> {
         if self.fenced || self.device.block_count()!=self.geometry.physical_blocks() {

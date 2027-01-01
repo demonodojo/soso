@@ -147,7 +147,13 @@ pub(crate) fn root_space() -> Option<(u64, u64)> {
     { None }
 }
 pub(crate) fn root_write_test() -> bool { cfg!(feature = "v12-test-root-write") && root_test() }
-pub(crate) fn overlay_test() -> bool { cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate() }
+/// Image layers, volumes, quotas and container logs on the v12 root: the
+/// disposable overlay fixture, or an installed root of a kernel built with
+/// `v12-containers`. Everything else keeps refusing them.
+pub(crate) fn containers_enabled() -> bool {
+    (cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate())
+        || (cfg!(feature="v12-containers") && root_candidate())
+}
 pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
 static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
@@ -1386,7 +1392,14 @@ pub struct ReadLease {
     scope: Scope,
     overlay_directory: bool,
     model: bool,
+    /// Inode this description holds a `flock` on; 0 if none.
+    flock_ino: core::sync::atomic::AtomicU64,
 }
+/// Fresh value for each new lease: a lock never follows a delegation.
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_FLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Keeps v12 inodes apart from the other filesystems in the lock table.
+const FLOCK_V12_BIT: u64 = 1 << 62;
 /// Only the unconfined candidate sees this immutable virtual mount.
 /// Do not lexically collapse a traversal through an unrelated directory.
 /// Called only from the dedicated model fault path under PROCS. Never
@@ -1452,7 +1465,7 @@ fn open_model(path:&str,flags:u64,owner:DescriptorOwner,credentials:Credentials)
         (FileAccess::Read,None)
     };
     Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path,scope:None,
-        overlay_directory:false,model:true}))
+        overlay_directory:false,model:true,flock_ino:NO_FLOCK}))
 }
 impl ReadLease {
     /// Capture the immutable backing identity while the live lease is
@@ -1569,6 +1582,20 @@ impl ReadLease {
 }
 
 impl ReadLease {
+    /// Key of this open file in the `flock` table, remembered until its last
+    /// descriptor closes. Host files only: containers share image inodes, and
+    /// one must not be able to block another through them.
+    pub(crate) fn flock_key(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<u64, i64> {
+        if self.model || self.scope.is_some() || owner.namespace != 0 || self.directory() {
+            return Err(-abi::EINVAL);
+        }
+        let key = self.metadata(owner, credentials)?.0 | FLOCK_V12_BIT;
+        self.flock_ino.store(key, core::sync::atomic::Ordering::Release);
+        Ok(key)
+    }
+    pub(crate) fn flock_held_key(&self) -> Option<u64> {
+        Some(self.flock_ino.load(core::sync::atomic::Ordering::Acquire)).filter(|key| *key != 0)
+    }
     pub(crate) fn readable(&self) -> bool { matches!(self.mode, FileAccess::Read | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
     pub(crate) fn writable(&self) -> bool { matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned | FileAccess::ReadWrite | FileAccess::ReadWriteAppend) }
     pub(crate) fn positioned(&self) -> bool { matches!(self.mode, FileAccess::WritePositioned | FileAccess::ReadWrite) }
@@ -1722,7 +1749,7 @@ impl ReadLease {
             if target.namespace!=0 {return Err(-abi::EACCES);}
             return Ok(Arc::new(Self{owner:target,credentials:target_credentials,id:self.id,
                 mode:self.mode,directory_path:self.directory_path.clone(),scope:None,
-                overlay_directory:false,model:true}));
+                overlay_directory:false,model:true,flock_ino:NO_FLOCK}));
         }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -1732,7 +1759,33 @@ impl ReadLease {
                 target, target_credentials.filesystem_identity()).map_err(errno)?;
             Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
                 mode: self.mode, directory_path: self.directory_path.clone(), scope:self.scope,
-                overlay_directory:self.overlay_directory,model:false }))
+                overlay_directory:self.overlay_directory,model:false,flock_ino:NO_FLOCK }))
+        }
+        #[cfg(not(feature = "drv-virtio-blk"))]
+        { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
+    }
+    /// A host file open only for writing: what a container may receive as
+    /// its stdout or stderr (Socker's log, a shell redirection).
+    pub(crate) fn output_only(&self) -> bool {
+        !self.model && self.scope.is_none() && self.owner.namespace == 0
+            && matches!(self.mode, FileAccess::Write | FileAccess::WritePositioned)
+    }
+    /// The only lease that crosses into a container. The caller has checked
+    /// ContainerAdmin; SosoFS checks the direction, the rights and the file.
+    pub(crate) fn delegate_output(&self, owner: DescriptorOwner, credentials: Credentials,
+        target: DescriptorOwner, target_credentials: Credentials) -> Result<Arc<Self>, i64> {
+        if !containers_enabled() || owner != self.owner || !self.output_only() {
+            return Err(-abi::EACCES);
+        }
+        #[cfg(feature = "drv-virtio-blk")]
+        {
+            let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
+            if failed() { return Err(-abi::EIO); }
+            let id = fs.delegate_output_descriptor(owner, self.id, credentials.filesystem_identity(),
+                target, target_credentials.filesystem_identity()).map_err(errno)?;
+            Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
+                mode: self.mode, directory_path: None, scope: None,
+                overlay_directory: false, model:false,flock_ino:NO_FLOCK }))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
@@ -1827,7 +1880,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
                 &path,mode,flags&abi::O_CREAT!=0,flags&abi::O_EXCL!=0,
                 flags&abi::O_TRUNC!=0,nofollow,requested,0o077,crate::time::wall_secs()).map_err(errno)?;
             return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
-                scope,overlay_directory:false,model:false}));
+                scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}));
         }
         // Exclusive creation already rejects any existing final entry with
         // EEXIST, including symlinks, without following it.
@@ -1839,7 +1892,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
             &path, mode, flags & abi::O_CREAT != 0, flags & abi::O_EXCL != 0,
             flags & abi::O_TRUNC != 0, requested, 0o077, crate::time::wall_secs(), scope)
             .map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope,overlay_directory:false,model:false }))
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials, requested, mode, nofollow); Err(-abi::ENOSYS) }
@@ -1914,7 +1967,7 @@ fn open_overlay_locked(fs:&mut Volume,scope:Scope,path:&str,
         let id=fs.open_mounted_mutating_descriptor(owner,identity,path,mode,
             false,false,false,nofollow,0,0o077,crate::time::wall_secs()).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
-            scope,overlay_directory:false,model:false}));
+            scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}));
     }
     let (_,st,_)=fs.mounted_path_metadata(owner.namespace,identity,path,!nofollow).map_err(errno)?;
     if nofollow && st.file_type==sosofs::layout::FT_SYMLINK {return Err(-40);}
@@ -1922,12 +1975,12 @@ fn open_overlay_locked(fs:&mut Volume,scope:Scope,path:&str,
         let canonical=fs.canonical_overlay_mount_path(owner.namespace,identity,path,!nofollow,false).map_err(errno)?;
         let id=fs.open_overlay_directory_descriptor(owner,identity,path,nofollow).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Directory,
-            directory_path:Some(canonical),scope,overlay_directory:true,model:false}));
+            directory_path:Some(canonical),scope,overlay_directory:true,model:false,flock_ino:NO_FLOCK}));
     }
     if directory_only {return Err(-abi::ENOTDIR);}
     let id=fs.open_mounted_read_descriptor(owner,identity,path,!nofollow).map_err(errno)?;
     Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Read,directory_path:None,
-        scope,overlay_directory:false,model:false}))
+        scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}))
 }
 
 #[cfg(feature = "drv-virtio-blk")]
@@ -1938,7 +1991,7 @@ fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials:
         Some(fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.directory_path(path).map_err(errno)?)
     } else { None };
     let id = fs.open_scoped_descriptor(owner, identity, path, mode,scope).map_err(errno)?;
-    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope,overlay_directory:false,model:false }))
+    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK }))
 }
 
 impl ReadLease {
@@ -2208,18 +2261,20 @@ pub(crate) fn valid_mount_spec(spec:&str)->bool {
 }
 pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&[&str],
     volumes:&[super::path::Montaje],credentials:Credentials,quota:u64,storage:Option<StorageLimits>)->Result<sosofs::migration::PreparedOverlay,i64> {
-    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+    if !containers_enabled() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
-    // Shared writable data volumes need independent accounting.
-    // Exclusive layers can instead receive fixed slices of the total.
-    if volumes.iter().any(|m|m._export.is_some() || ((quota!=0 || storage.is_some()) && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
+    // Exclusive layers receive fixed slices of the logical quota; volumes are
+    // outside it, as on v11. Physical limits cannot tell a shared volume apart.
+    if volumes.iter().any(|m|m._export.is_some() || (storage.is_some() && !m.solo_lectura)) {return Err(-abi::ENOSYS);}
     #[cfg(feature="drv-virtio-blk")]
     {
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
         if failed(){return Err(-abi::EIO);}
         let id=credentials.filesystem_identity();
-        let root=fs.prepare_overlay_roots(id,upper,lowers,quota).map_err(errno)?;
+        // Without an image the root is the container's own writable tree.
+        let root=if lowers.is_empty() {fs.prepare_direct_mount(id,upper,quota)}
+            else {fs.prepare_overlay_roots(id,upper,lowers,quota)}.map_err(errno)?;
         let mut table=sosofs::permissions::OverlayMountTable::new(root);
         for spec in specs {
             if !valid_mount_spec(spec){return Err(-abi::EINVAL);}
@@ -2228,8 +2283,10 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
             table.add(fields[0],topology).map_err(errno)?;
         }
         for volume in volumes {
-            let topology=if volume.solo_lectura {fs.prepare_readonly_mount(id,&volume.origen)}
-                else {fs.prepare_direct_mount(id,&volume.origen,0)}.map_err(errno)?;
+            // Several containers may use one volume at once, as in Compose;
+            // read-only is a property of each mount, not of the data.
+            let topology=if volume.fichero {fs.prepare_file_mount(id,&volume.origen)}
+                else {fs.prepare_shared_volume(id,&volume.origen,volume.solo_lectura)}.map_err(errno)?;
             table.add(&volume.destino,topology).map_err(errno)?;
         }
         if quota!=0 {table.partition_logical_quota(quota).map_err(errno)?;}
@@ -2247,7 +2304,7 @@ pub(crate) fn prepare_configured_overlay_spawn(upper:&str,lowers:&[&str],specs:&
 
 pub(crate) fn prepare_mounted_spawn(table:sosofs::permissions::OverlayMountTable,credentials:Credentials)
     ->Result<sosofs::migration::PreparedOverlay,i64> {
-    if !overlay_test() || !credentials.allows(0,super::Capability::ContainerAdmin) {
+    if !containers_enabled() || !credentials.allows(0,super::Capability::ContainerAdmin) {
         return Err(-abi::EACCES);
     }
     #[cfg(feature="drv-virtio-blk")]

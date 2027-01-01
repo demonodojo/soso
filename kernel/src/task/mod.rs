@@ -1165,6 +1165,8 @@ fn retire_v12_overlay_if_last(procs:&[Process],namespace:u64) {
     if namespace==0 || !v12_io::root_test() {return;}
     if procs.iter().any(|p|p.contenedor==namespace && p.space.is_some()
         && !matches!(p.state,State::Zombie(_))) {return;}
+    // Do not infer an entry from image layers: a container without an image
+    // but with a volume has one too, and its root stayed reserved forever.
     // Ordinary single-root namespaces have no registry entry. A failed
     // retirement is fail-closed; old guards remain installed.
     let _=v12_io::retire_overlay_namespace(namespace);
@@ -1248,7 +1250,7 @@ fn finish_death_locked(procs: &mut Vec<Process>, idx: usize, code: u8) {
     // zombi con el extremo de escritura de una tubería impedía el EOF a quien
     // la leía (cargo esperando a un rustc que ya había salido) hasta que
     // alguien lo recogiera con `wait`.
-    let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+    let overlay_namespace=if procs[idx].v12_scope.is_some() {
         procs[idx].contenedor
     }else{0};
     syscall::soltar_fds(&mut procs[idx].fds, pid);
@@ -1362,10 +1364,21 @@ pub fn senal_a(pid: u64, sig: u64) {
 
 /// Authorize a live target using kernel identities, never a caller-supplied
 /// UID or namespace. Unprivileged host tasks retain self/thread/child control;
-/// arbitrary host process control requires ProcessAdmin. Containers retain
+/// arbitrary host process control requires ProcessAdmin. ContainerAdmin
+/// covers what `socker` has to stop: processes inside containers and, for the
+/// same user, another holder such as the Compose supervisor. Only on a
+/// v12 root, where that capability is granted to `socker` alone: on v11 every
+/// host process starts with it, and dropping ProcessAdmin must still count.
+/// Containers retain
 /// their existing namespace-local process-group semantics.
 fn may_signal(caller: &Process, target: &Process) -> bool {
     if caller.credentials.allows(caller.contenedor, Capability::ProcessAdmin) {
+        return true;
+    }
+    if v12_io::root_test() && caller.credentials.allows(caller.contenedor, Capability::ContainerAdmin)
+        && (target.contenedor != 0
+            || (caller.credentials.uid() == target.credentials.uid()
+                && target.credentials.allows(0, Capability::ContainerAdmin))) {
         return true;
     }
     if caller.contenedor != target.contenedor { return false; }
@@ -2621,11 +2634,11 @@ pub fn spawn_console_io_cwd(
     }else{Vec::new()};
     let mut storage=None;
     for spec in capas_pedidas.iter().filter(|s|s.starts_with(v12_io::STORAGE_SPEC_PREFIX)) {
-        if raiz_pedida.is_none() || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+        if raiz_pedida.is_none() || !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
         if storage.is_some(){return Err(-abi::EINVAL);}
         storage=Some(v12_io::parse_storage_spec(spec)?);
     }
-    if !mount_specs.is_empty() && !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+    if !mount_specs.is_empty() && !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
     let capas: Vec<String> = if raiz_pedida.is_some() {
         capas_pedidas.iter().filter(|s|!s.starts_with(v12_io::MOUNT_SPEC_PREFIX) && !s.starts_with(v12_io::STORAGE_SPEC_PREFIX)).cloned().collect()
     } else {
@@ -2640,9 +2653,9 @@ pub fn spawn_console_io_cwd(
             let (read_only,pedida)=pedida.strip_prefix("ro:").map_or((false,pedida),|p|(true,p));
             if contenedor_padre!=0 || !pedida.starts_with('/') {return Err(-abi::ENOSYS);}
             if pedida=="/" {return Err(-abi::EINVAL);}
-            if (!mount_specs.is_empty() || !montajes.is_empty() || storage.is_some()) && capas.is_empty() {return Err(-abi::ENOSYS);}
-            if !capas.is_empty() {
-                if read_only || !v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+            // A plain writable root with volumes also needs the mount registry.
+            if !capas.is_empty() || !mount_specs.is_empty() || !montajes.is_empty() || storage.is_some() {
+                if read_only || !v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
                 let lowers:Vec<&str>=capas.iter().map(|s|s.as_str()).collect();
                 let candidate=v12_io::prepare_configured_overlay_spawn(pedida,&lowers,&mount_specs,&montajes,credentials_padre,disco_tope_bytes,storage)?;
                 // The registry owns v12 mounts. Never pass them to legacy VFS routing.
@@ -2678,7 +2691,7 @@ pub fn spawn_console_io_cwd(
         }
     };
     let nueva_raiz = raiz != raiz_padre || v12_scope!=scope_padre;
-    let v12_layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+    let v12_layered=v12_io::containers_enabled() && v12_scope.is_some() && !capas.is_empty();
     let env_block = if env.is_empty() {
         if inherited.is_empty() {
             String::from("HOME=/\nPATH=/bin:/sbin")
@@ -2853,7 +2866,9 @@ pub fn spawn_console_io_cwd(
         });
     }
     let cruce = if nueva_raiz || entrar.is_some() {
-        syscall::CruceRaiz::Si { ro: inodos_solo_lectura(&montajes) }
+        // ContainerAdmin was checked above and is checked again under PROCS.
+        syscall::CruceRaiz::Si { ro: inodos_solo_lectura(&montajes),
+            v12_output: v12_io::containers_enabled() }
     } else { syscall::CruceRaiz::No };
     let mut stdio_fds = syscall::build_child_fds(stdio, &cruce)?;
     let space = AddrSpace::new().ok_or(-abi::ENOMEM)?;
@@ -2925,8 +2940,9 @@ pub fn spawn_console_io_cwd(
         // Linux exec/fork and mmap are separate integration gates.
         space.set_v12_executable();
         if elf::linux::marked(data) {
-            if elf::has_interp(data) { return Err(-abi::ENOSYS); }
-            elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), |_| Err("v12 Linux interpreter disabled")).map_err(|_|-abi::EINVAL)?
+            // The interpreter comes from the child's own root, with the same
+            // execute check as the program.
+            elf::linux::spawn(&space,data,argv,&env_block,credentials_padre.child(), &fetch_library).map_err(|_|-abi::EINVAL)?
         } else {
             match spawn_into_linked(&space, data, argv, &fetch_library) {
                 Err(_) if candidate_wm && desktop_dso_rejected.get() => return Err(-abi::EACCES),
@@ -3551,7 +3567,7 @@ pub fn exit_current(code: u8) -> ! {
         dejar_huerfanos(&mut procs, pid);
         let idx = procs.iter().position(|p| p.pid == pid).expect("exit sin proceso");
         let is_thread = procs[idx].is_thread;
-        let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+        let overlay_namespace=if procs[idx].v12_scope.is_some() {
             procs[idx].contenedor
         }else{0};
         let join_uaddr = procs[idx].join_uaddr;
@@ -4841,7 +4857,7 @@ fn desalojar_si_toca(f: &mut TrapFrame, cur: u64, bsp_fpu: bool) -> u64 {
                 return 1;
             }
             let parent = procs[idx].parent;
-            let overlay_namespace=if procs[idx].v12_scope.is_some() && !procs[idx].capas.is_empty() {
+            let overlay_namespace=if procs[idx].v12_scope.is_some() {
                 procs[idx].contenedor
             }else{0};
             syscall::soltar_fds(&mut procs[idx].fds, pid);
@@ -4907,14 +4923,12 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     }
     let v12 = request.is_some();
     let data = if v12 {
-        let layered=v12_io::overlay_test() && v12_scope.is_some() && !capas.is_empty();
+        let layered=v12_io::containers_enabled() && v12_scope.is_some() && !capas.is_empty();
         if (v12_scope.is_none() && (namespace != 0 || !raiz.is_empty()))
             || (!capas.is_empty() && !layered) || !montajes.is_empty() {
             return Err(-abi::EACCES);
         }
-        let bytes = v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?;
-        if elf::has_interp(&bytes) { return Err(-abi::ENOSYS); }
-        bytes
+        v12_io::load_executable_request(request.ok_or(-abi::EINVAL)?, credentials,v12_scope)?
     } else {
         let ino=crate::vfs::resolve(real).map_err(syscall::fs_errno)?;
         let st=crate::vfs::stat_inode(ino).map_err(syscall::fs_errno)?;
@@ -4923,7 +4937,9 @@ pub(crate) fn linux_exec_current(real:&str,name:&str,argv:&[String],env:String,r
     };
     if !elf::linux::marked(&data){return Err(-8)} // ENOEXEC
     let fetch=|path_name:&str|->Result<Vec<u8>, &'static str>{
-        if v12 { return Err("v12 Linux interpreter disabled"); }
+        if v12 {
+            return v12_io::load_executable(path_name,credentials,v12_scope).map_err(|_|"v12 interpreter denied or absent");
+        }
         let v=path::follow_links(&raiz,&capas,&montajes,"/",path_name,true,false).map_err(|_|"interpreter path")?;
         let real=if let Some(r)=path::en_volumen(&montajes,&v){r}
             else if !raiz.is_empty() && !capas.is_empty(){capas::buscar(&raiz,&capas,&v).map_err(|_|"interpreter absent")?.0}

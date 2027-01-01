@@ -994,12 +994,12 @@ mod tests{
         let pack=hex_sha256(b"newadded");
         let manifest=alloc::format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kh} 10\npack {pack} 8\nf {app} 0 3 bin/app\nf {add} 3 5 bin/add\n");
         let release_identity=alloc::format!("version=1.1.0\nbuild=test\nfecha=now\nkernel={kh}\n");
-        let before=BTreeMap::from([
+        let before:BTreeMap<alloc::string::String,FileImage>=BTreeMap::from([
             ("bin/app".into(),image(b"old",0o644,2)),
             ("bin/remove".into(),image(b"remove",0o644,2)),
             ("bin/empty".into(),image(b"",0o644,2)),
             ("etc/soso-release".into(),image(old_release,0o644,2))]);
-        let after=BTreeMap::from([
+        let after:BTreeMap<alloc::string::String,FileImage>=BTreeMap::from([
             ("bin/app".into(),image(b"new",0o755,3)),
             ("bin/add".into(),image(b"added",0o644,2)),
             ("bin/empty".into(),before["bin/empty"].clone()),

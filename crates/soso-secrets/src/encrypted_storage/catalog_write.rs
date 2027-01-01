@@ -528,7 +528,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         }
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
-        self.publish(authority,key,graph,pin,next,max_slots)
+        let pin=self.publish(authority,key,graph,pin,next,max_slots)?;
+        self.rebind(authority,pin)?;
+        Ok(pin)
     }
 
     /// Offline recovery of authenticated historical contents, never of the

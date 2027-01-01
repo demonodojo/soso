@@ -1788,6 +1788,32 @@ fn suite() -> u8 {
             check!(false, "mmap race: spawn both readers");
         }
         check!(sys::munmap(map as u64, LEN.next_multiple_of(4096) as u64) == 0, "mmap race: unmap");
+        // La página de 2 MiB tiene que haberse ido con el munmap: un mmap
+        // anónimo en el mismo sitio nace a cero y es escribible.
+        let limpio = |etiqueta: &str| {
+            let anon = sys::mmap(map as u64, 4096, u64::MAX, 0);
+            if anon != map { return Err(alloc::format!("{etiqueta}: mmap en {anon:#x}, no en {map:#x}")); }
+            let p = anon as *mut u8;
+            let ceros = (0..4096).all(|i| unsafe { core::ptr::read_volatile(p.add(i)) } == 0);
+            if ceros { unsafe { core::ptr::write_volatile(p, 1) }; }
+            let crece = sys::mremap(anon as u64, 4096, 8192, 0) == anon;
+            let suelta = sys::munmap(anon as u64, 8192) == 0;
+            if ceros && crece && suelta { Ok(()) } else {
+                Err(alloc::format!("{etiqueta}: ceros={ceros} crece={crece} suelta={suelta}"))
+            }
+        };
+        let r = limpio("tras soltarlo entero");
+        check!(r.is_ok(), "munmap de páginas de 2 MiB ({r:?})");
+        // Y cortada a medias, lo que queda mapeado conserva el fichero.
+        let otra = sys::mmap(map as u64, LEN as u64, fd as u64, 0);
+        check!(otra == map, "munmap parcial: remapear ({otra:#x})");
+        let lee = |off: usize| unsafe { core::ptr::read_volatile((otra + off as i64) as *const u8) };
+        check!(lee(1) == marker(1), "munmap parcial: lectura inicial");
+        check!(sys::munmap(otra as u64, 8192) == 0, "munmap parcial: cabeza");
+        check!((8192..LEN).step_by(4096).all(|off| lee(off) == marker(off)), "munmap parcial: el resto conserva el fichero");
+        let r = limpio("tras soltar la cabeza");
+        check!(r.is_ok(), "munmap parcial: la cabeza queda libre ({r:?})");
+        check!(sys::munmap(otra as u64 + 8192, (LEN.next_multiple_of(4096) - 8192) as u64) == 0, "munmap parcial: cola");
         check!(sys::close(fd as u64) == 0 && sys::unlink(name) == 0, "mmap race: cleanup");
     }
 
@@ -2148,7 +2174,7 @@ fn suite() -> u8 {
         let base = sys::mmap(0, 4096, u64::MAX, 0);
         check!(base > 0, "mmap anónimo para mremap");
         let grown = sys::mremap(base as u64, 4096, 8192, 0);
-        check!(grown == base, "mremap grow in-place");
+        check!(grown == base, "mremap grow in-place (base {base:#x}, devuelve {grown:#x})");
         check!(
             sys::mremap(base as u64, 9999, 8192, 0) < 0,
             "mremap old_len inventada rechazada"

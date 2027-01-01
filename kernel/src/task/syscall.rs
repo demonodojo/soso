@@ -1365,7 +1365,9 @@ impl ChildStdio {
                 let key=alloc::sync::Arc::as_ptr(lease) as usize;
                 let next=if let Some(existing)=issued.get(&key) {existing.clone()}
                     else {
-                        let next=lease.delegate(owner,p.credentials,target,credentials)?;
+                        let next=if owner.namespace==0 && target.namespace!=0 {
+                            lease.delegate_output(owner,p.credentials,target,credentials)?
+                        } else {lease.delegate(owner,p.credentials,target,credentials)?};
                         issued.insert(key,next.clone());
                         next
                     };
@@ -1426,7 +1428,9 @@ pub enum CruceRaiz {
     /// New root or `exec` into a container. `ro` holds every inode under the
     /// child's read-only volumes; `None` means they could not be enumerated
     /// and every inherited file writer is refused.
-    Si { ro: Option<alloc::collections::BTreeSet<u64>> },
+    /// `v12_output` admits write-only v12 files as stdout or stderr. Set it
+    /// only after checking that the caller holds ContainerAdmin.
+    Si { ro: Option<alloc::collections::BTreeSet<u64>>, v12_output: bool },
 }
 
 pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio, i64> {
@@ -1461,10 +1465,11 @@ pub fn build_child_fds(stdio: [u64; 4], cruce: &CruceRaiz) -> Result<ChildStdio,
             // against a different root, nor a writer that would bypass one of
             // the child's read-only volumes. Ordinary host files (Socker's
             // log, a redirected stdin) keep their redirection behavior.
-            if let CruceRaiz::Si { ro } = cruce {
+            if let CruceRaiz::Si { ro, v12_output } = cruce {
                 let protegido = |ino: u64| ro.as_ref().is_none_or(|r| r.contains(&ino));
                 let denegar = match fd {
-                    Fd::V12Read { .. } => true,
+                    Fd::V12Read { lease, .. } => !(*v12_output && matches!(slot, 1 | 2)
+                        && lease.output_only()),
                     Fd::WriteBuf { inode, dir, .. } => protegido(*inode) || protegido(*dir),
                     Fd::StreamWrite { inode, dir, .. } => inode.is_some_and(&protegido) || protegido(*dir),
                     _ => false,
@@ -3090,7 +3095,7 @@ fn sys_spawn_io(
                 publicados_udp.push((host, cont));
             } else if let Some((ro,spec))=t.strip_prefix("bind_rw=").map(|s|(false,s))
                 .or_else(|| if super::v12_io::root_test(){t.strip_prefix("bind_ro=").map(|s|(true,s))}else{None}) {
-                if !super::v12_io::overlay_test() || !super::with_current(|p|p.credentials.uid()==0) {
+                if !super::v12_io::containers_enabled() || !super::with_current(|p|p.credentials.uid()==0) {
                     return Err(-abi::EPERM);
                 }
                 let (dest,source)=spec.split_once('|').ok_or(-abi::EINVAL)?;
@@ -3102,10 +3107,13 @@ fn sys_spawn_io(
                     montajes.iter().any(|m|m.destino==dest || m.destino.starts_with(&format!("{dest}/"))
                         || dest.starts_with(&format!("{}/",m.destino))) {return Err(-abi::EINVAL);}
                 montajes.push(super::path::Montaje{destino:dest.into(),origen:source.into(),
-                    solo_lectura:ro,_export:None});
+                    solo_lectura:ro,fichero:false,_export:None});
             } else if let Some((file, spec)) = t.strip_prefix("bind_ro=").map(|s| (false, s))
                 .or_else(|| t.strip_prefix("file_ro=").map(|s| (true, s))) {
-                if super::v12_io::root_test() || !super::with_current(|p| p.credentials.uid() == 0) {
+                // On v12 only `file_ro` gets here: `bind_ro` was taken above.
+                let v12 = super::v12_io::root_test();
+                if (v12 && !super::v12_io::containers_enabled())
+                    || !super::with_current(|p| p.credentials.uid() == 0) {
                     return Err(-abi::EPERM);
                 }
                 let (dest, source) = spec.split_once('|').ok_or(-abi::EINVAL)?;
@@ -3116,9 +3124,20 @@ fn sys_spawn_io(
                         || dest.starts_with(&format!("{}/", m.destino))) {
                     return Err(-abi::EINVAL);
                 }
-                let pin = with_vfs(|| crate::vfs::pin_export(source, file))?;
+                let pin = if v12 {
+                    // Same exported tree as v11. Admission resolves the file,
+                    // refuses links and pins the v12 inode with its ancestors.
+                    if !source.starts_with("/var/socker-projects/") || source.len() > 256
+                        || source.contains(['\0','\r','\t','|',':'])
+                        || source[1..].split('/').any(|p| matches!(p, "" | "." | ".." | ".socker-ocultos" | "@v12")) {
+                        return Err(-abi::EINVAL);
+                    }
+                    None
+                } else {
+                    Some(with_vfs(|| crate::vfs::pin_export(source, file))?)
+                };
                 montajes.push(super::path::Montaje { destino: dest.into(), origen: source.into(),
-                    solo_lectura: true, _export: Some(pin) });
+                    solo_lectura: true, fichero: file, _export: pin });
             } else if let Some((solo_lectura, v)) = t.strip_prefix("vol=")
                 .map(|v| (false, v)).or_else(|| t.strip_prefix("vol_ro=").map(|v| (true, v))) {
                 let Some((destino, origen)) = v.split_once('|') else { return Err(-abi::EINVAL) };
@@ -3143,14 +3162,14 @@ fn sys_spawn_io(
                     return Err(-abi::EINVAL);
                 }
                 if super::v12_io::root_test() {
-                    if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+                    if !super::v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
                     // Admission resolves and pins the real v12 inode.
                 } else {
                     let ino = with_vfs(|| crate::vfs::resolve(origen))?;
                     if with_vfs(|| crate::vfs::stat_inode(ino))?.file_type != sosofs::layout::FT_DIR { return Err(-abi::ENOTDIR); }
                 }
                 montajes.push(super::path::Montaje {
-                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura, _export: None,
+                    destino: destino.to_string(), origen: origen.to_string(), solo_lectura, fichero: false, _export: None,
                 });
             } else {
                 caps.push(t.to_string());
@@ -3164,17 +3183,17 @@ fn sys_spawn_io(
     };
     for capa in &capas_pedidas {
         if capa.starts_with(super::v12_io::STORAGE_SPEC_PREFIX) {
-            if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
+            if !super::v12_io::containers_enabled(){return Err(-abi::ENOSYS);}
             super::v12_io::parse_storage_spec(capa)?;
             continue;
         }
         if capa.starts_with(super::v12_io::MOUNT_SPEC_PREFIX) {
-            if !super::v12_io::overlay_test(){return Err(-abi::ENOSYS);}
+            if !super::v12_io::containers_enabled(){return Err(-abi::ENOSYS);}
             if !super::v12_io::valid_mount_spec(capa){return Err(-abi::EINVAL);}
             continue;
         }
         if super::v12_io::root_test() {
-            if !super::v12_io::overlay_test() {return Err(-abi::ENOSYS);}
+            if !super::v12_io::containers_enabled() {return Err(-abi::ENOSYS);}
             // The prepared v12 topology resolver checks actual inode
             // identities and permissions; never consult the legacy VFS.
             if !capa.starts_with('/') || capa=="/" || capa.len()>4096
@@ -3805,8 +3824,12 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
-        let pin_start = addr & !0xfff;
-        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        // Cortar una página de 2 MiB de solo lectura la suelta entera: un DMA
+        // en curso sobre el resto de esa página también lo impide.
+        const HUGE: u64 = 2 * 1024 * 1024;
+        let pin_start = if space.corta_huge_ro(addr) { addr & !(HUGE - 1) } else { addr & !0xfff };
+        let pin_end = end.checked_next_multiple_of(if space.corta_huge_ro(end) { HUGE } else { 4096 })
+            .ok_or(-abi::EINVAL)?;
         let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
             .ok_or(-abi::EBUSY)?;
         // The current cross-CPU shootdown is asynchronous. Do not recycle
@@ -3853,18 +3876,21 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         if !ok {
             return Err(-abi::EINVAL);
         }
+        // Por tramos enteros, nunca de 4 KiB en 4 KiB: así no se reconocía
+        // ninguna página de 2 MiB, y se quedaba mapeada bajo el mmap siguiente.
         let mut va = addr;
         while va < end {
-            let len_page = 4096.min(end - va);
-            let is_shm = shm_touch.iter().any(|r| {
-                r.shm_id != 0 && va >= r.virt_start && va < r.virt_start.saturating_add(r.len)
-            });
-            if is_shm {
-                space.unmap_range_keep_frames(va, len_page);
+            let shm = shm_touch.iter().find(|r| va >= r.virt_start && va < r.virt_start.saturating_add(r.len));
+            let next = match shm {
+                Some(r) => r.virt_start.saturating_add(r.len),
+                None => shm_touch.iter().map(|r| r.virt_start).filter(|&s| s > va).min().unwrap_or(end),
+            }.min(end);
+            if shm.is_some() {
+                space.unmap_range_keep_frames(va, next - va);
             } else {
-                space.unmap_range(va, len_page);
+                space.unmap_range(va, next - va);
             }
-            va += len_page;
+            va = next;
         }
         for r in &shm_touch {
             if r.virt_start >= addr && r.virt_start.saturating_add(r.len) <= end {
@@ -6063,6 +6089,8 @@ fn inodo_de(f: &Fd) -> Option<u64> {
     match f {
         Fd::File { inode, .. } | Fd::LazyFile { inode, .. } | Fd::WriteBuf { inode, .. } => Some(*inode),
         Fd::StreamWrite { inode, .. } => *inode,
+        // Sólo el que ha pedido el cerrojo: basta para soltarlo al cerrar.
+        Fd::V12Read { lease, .. } => lease.flock_held_key(),
         _ => None,
     }
 }
@@ -6078,6 +6106,11 @@ fn inodo_de(f: &Fd) -> Option<u64> {
 fn sys_flock(f: &SyscallFrame, fd: u64, op: u64) -> Result<u64, i64> {
     let (ino, dueno) = super::with_current(|p| {
         let d = p.fds.get(fd as usize).and_then(|s| s.as_ref()).ok_or(-abi::EBADF)?;
+        if let Fd::V12Read { lease, .. } = d {
+            let owner = sosofs::permissions::DescriptorOwner { process: p.fds.id(),
+                epoch: p.space.as_ref().ok_or(-abi::ESRCH)?.id(), namespace: p.contenedor };
+            return Ok((lease.flock_key(owner, p.credentials)?, p.fds.id()));
+        }
         Ok::<_, i64>((inodo_de(d).ok_or(-abi::EINVAL)?, p.fds.id()))
     })?;
     let modo = op & !abi::LOCK_NB;
@@ -6369,13 +6402,19 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
             return Err(-abi::EINVAL);
         }
         if new>old{
-            let tables=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old)
-                .ok_or(-abi::ENOMEM)?;
+            let Some(tables)=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old) else {
+                crate::klogln!("mremap: {addr:#x}: las tablas no admiten páginas de 4 KiB tras {old:#x}");
+                return Err(-abi::ENOMEM);
+            };
             if (new-old)/4096>available.saturating_sub(tables) || tables>available{
+                crate::klogln!("mremap: {addr:#x}: {tables} tablas de más para {available} páginas");
                 return Err(-abi::ENOMEM);
             }
         }
-        space.grow_anon(addr, old, new).ok_or(-abi::ENOMEM)
+        space.grow_anon(addr, old, new).ok_or_else(|| {
+            crate::klogln!("mremap: {addr:#x} de {old:#x} a {new:#x}: rechazado");
+            -abi::ENOMEM
+        })
     })
 }
 

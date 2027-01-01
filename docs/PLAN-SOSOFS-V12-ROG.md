@@ -488,7 +488,13 @@ también lo ejercita aunque no tenga `rustc`.
   la raíz se monta igual y el arranque de prueba reinicia sin esperar a nadie.
   Los permisos de una release salen de la política del sistema, no del equipo
   que compila, y una fecha distinta no cuenta como cambio. Queda fuera:
-  `revertir` a mano en v12 y renovar el shim en una máquina ya preparada.
+  renovar el shim en una máquina ya preparada.
+  `revertir` a mano se añadió después (2026-12-25): el cliente describe la
+  versión anterior como una release, a partir de las copias de la última
+  operación y del kernel de `SOSOKRN.BIN`, y la arma como otra actualización
+  (`txn/native_revert.rs`). Kernel y shim no cambian, y el kernel al que se
+  vuelve también tiene que ir firmado. El ciclo `test-install-v12-a2` lo cubre;
+  sin prueba en placa.
   Mejorable: preparar una actualización tarda unos 3 min en QEMU, y
   acreditarla detiene la máquina unos 30 s una sola vez.
 - [ ] **R4. Uso habitual en v12:** GPU para `ask` y el compositor, importación y
@@ -709,6 +715,11 @@ para completar A; si un caso aún no está soportado, falla cerrado.
 Mantener la interfaz Docker (`--storage-opt`, `storage_opt`) y documentar
 las claves específicas del controlador SosoFS; no añadir flags
 experimentales como interfaz pública definitiva.
+
+**Avance de B (2026-12-25):** `socker` con capas, volúmenes, registros y permiso
+propio sobre la raíz v12, tras la función `v12-containers` y fuera de los
+perfiles de release hasta pasar QEMU. Alcance, límites y pruebas en
+[PLAN-CONTENEDORES](PLAN-CONTENEDORES.md), C18.
 
 **Seguimiento #234:** contiene trabajo de aliases/copy-up, múltiples
 montajes, cuotas físicas de datos y registros, presupuestos CoW,
