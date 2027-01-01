@@ -7,6 +7,7 @@
 use super::*;
 use super::super::dynamic::{LocationPin,PIN_SIZE as SOURCE_BYTES};
 use alloc::collections::BTreeSet;
+use block_dev::BlockDevice;
 
 const MAGIC:&[u8;8]=b"SOSPXA01";
 pub const PIN_BYTES:usize=48+SOURCE_BYTES+REF_BYTES;
