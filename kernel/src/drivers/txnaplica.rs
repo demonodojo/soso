@@ -23,6 +23,10 @@ pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 pub fn recuperar() -> bool {
     // A live medium is written whole: it has no update to finish or undo.
     if crate::task::v12_io::live_root() { return true; }
+    if cfg!(feature="storage-pool-ota-offline") {
+        crate::println!("PRIMARY_OTA_OFFLINE: conventional installed-root recovery refused");
+        return false;
+    }
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-ota")]
         if crate::task::v12_io::installed_root() {
@@ -391,6 +395,7 @@ pub(super) fn copias(dir: &str) -> (String, String) {
 /// transaction; on v12 only an admitted A2 trial may be confirmed, after the
 /// kernel health checks have completed.
 pub fn confirmar() -> bool {
+    if cfg!(feature="storage-pool-ota-offline"){return false;}
     if !crate::task::v12_io::root_test() {
         return super::txnclasica::confirmar();
     }

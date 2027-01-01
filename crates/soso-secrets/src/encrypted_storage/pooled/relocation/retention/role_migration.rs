@@ -196,6 +196,24 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             if map.pool!=self.config.pool{return Err(Error::Authentication);}
             pool.verify_reclaim_context(map,&external).map_err(|_|Error::Authentication)?;
             let before=role.current_or_unused(role_initial)?;
+            // Direct genesis migrates before creating retention, so a
+            // native typed historical copy needs no legacy-role journal.
+            // Verify that copy and its independent location even if the
+            // role selector is unused. Do not mount on a mere record.
+            if self.config.is_direct(){
+                if before.is_some(){return Err(Error::Authentication);}
+                let retention=self.journal.current()?;
+                if retention.revision==1{
+                    let record=self.recover(reloc,pool,authority,key)?;
+                    if pool.encrypted_role(record.allocation).map_err(|_|Error::Authentication)?
+                        !=EncryptedRole::Retention || self.journal.current()?!=retention ||
+                        pool.selector().map_err(|_|Error::Authentication)?!=PoolSelector::Primary(map){
+                        return Err(Error::Authentication);
+                    }
+                }else if retention.revision!=2{return Err(Error::Authentication);}
+                // A tombstone is admitted only by the existing completed
+                // reclaim receipt gate below, never by its revision alone.
+            }
             if let Some(c)=&before{
                 let (record,completed)=RoleMigration::decode(self.config,self.transaction,role.binding(),c)?;
                 if !completed || record.retention!=self.journal.binding() ||

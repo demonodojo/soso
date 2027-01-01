@@ -437,6 +437,140 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         self.finish(result)
     }
 
+    // Test harness only: emulate the missing privileged terminal
+    // journal publisher without exposing inode identities in Stat.
+    #[cfg(all(test,feature="a2-confirmation"))]
+    pub(super) fn ota_fixture_inode(&mut self,path:&str)->Result<u64>{
+        let result=self.resolve(path).map(|(ino,_)|ino);
+        self.finish(result)
+    }
+
+    /// Read a bounded durable OTA record from this same pinned root.
+    /// No alias or whiteout is treated as an absent record.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_record(&mut self,path:&str,max:usize)
+        ->Result<Option<Vec<u8>>>{
+        let result=(||{
+            if self.root!=1 || !self.mounts.is_empty(){return Err(ViewError::Denied);}
+            let (ino,stat)=match self.resolve(path){
+                Ok(found)=>found,
+                Err(ViewError::NotFound)=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            let size=usize::try_from(stat.size).map_err(|_|ViewError::Limit)?;
+            if stat.file_type!=layout::FT_FILE || size>max{return Err(ViewError::Limit);}
+            let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+                .ok_or(ViewError::Storage(Error::Authentication))?;
+            if !matches!(item.value,Value::Inode{nlink:1,..}){
+                return Err(ViewError::Storage(Error::Authentication));
+            }
+            let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|ViewError::Limit)?;
+            out.resize(size,0);
+            for (i,chunk) in out.chunks_mut(BLOCK_SIZE).enumerate(){
+                if self.read(path,(i as u64)*BLOCK_SIZE as u64,chunk)?!=chunk.len(){
+                    return Err(ViewError::Storage(Error::Authentication));
+                }
+            }
+            if self.stat(path)?!=stat{return Err(ViewError::Storage(Error::Authentication));}
+            Ok(Some(out))
+        })();self.finish(result)
+    }
+
+    /// Measure an individual staged/backup file without allocating it
+    /// in RAM. Missing is distinct from an unreadable or aliased file.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_measure_file(&mut self,path:&str,max:u64)
+        ->Result<Option<soso_update_core::txn::journal::Contenido>>{
+        let result=(||{
+            if self.root!=1 || !self.mounts.is_empty(){return Err(ViewError::Denied);}
+            self.check()?;
+            let (ino,stat)=match self.resolve(path){
+                Ok(found)=>found,
+                Err(ViewError::NotFound)=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            if stat.file_type!=layout::FT_FILE || stat.size>max{return Err(ViewError::Limit);}
+            let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+                .ok_or(ViewError::Storage(Error::Authentication))?;
+            if !matches!(item.value,Value::Inode{nlink:1,..}){
+                return Err(ViewError::Storage(Error::Authentication));
+            }
+            let mut scratch=zeroize::Zeroizing::new([0;BLOCK_SIZE]);
+            let mut meter=soso_update_core::txn::journal::Medidor::default();
+            let mut offset=0;
+            while offset<stat.size{
+                let n=(stat.size-offset).min(BLOCK_SIZE as u64) as usize;
+                if self.read(path,offset,&mut scratch[..n])?!=n{
+                    return Err(ViewError::Storage(Error::Authentication));
+                }
+                meter.tramo(&scratch[..n]);offset+=n as u64;
+            }
+            if self.stat(path)?!=stat{return Err(ViewError::Storage(Error::Authentication));}
+            Ok(Some(meter.fin()))
+        })();self.finish(result)
+    }
+
+    /// Offline OTA measurement of the entire managed tree in this
+    /// authenticated catalog. No overlay, aliases, whiteouts or special
+    /// files may represent a managed path. Use the existing native
+    /// protocol's inventory bounds, and hash contents in fixed chunks.
+    #[cfg(feature="a2-confirmation")]
+    pub(in crate::encrypted_storage) fn ota_inventory(&mut self)
+        ->Result<BTreeMap<String,soso_update_core::txn::native_plan::FileImage>>{
+        use soso_update_core::txn::{native_plan::FileImage,metadata::FileMetadata,
+            journal::Medidor,history::MAX_ENTRADAS};
+        let result=(||{
+            if self.root!=1 || !self.mounts.is_empty(){return Err(ViewError::Denied);}
+            self.check()?;
+            let mut pending=alloc::vec![String::from("/etc"),String::from("/lib"),String::from("/bin")];
+            let mut files=BTreeMap::new();
+            let mut visited=0usize;
+            let mut scratch=zeroize::Zeroizing::new([0u8;BLOCK_SIZE]);
+            while let Some(directory)=pending.pop(){
+                self.listable_directory(&directory)?;
+                let mut after=None::<String>;
+                while let Some((name,whiteout))=self.next_entry(&directory,after.as_deref())?{
+                    let path=alloc::format!("{directory}/{name}");
+                    after=Some(name);
+                    let relative=&path[1..];
+                    if !soso_update_core::es_inventario_nativo(relative){continue;}
+                    visited=visited.checked_add(1).ok_or(ViewError::Limit)?;
+                    if visited>MAX_ENTRADAS{return Err(ViewError::Limit);}
+                    if whiteout{return Err(ViewError::Whiteout);}
+                    let (ino,stat)=self.resolve(&path)?;
+                    match stat.file_type{
+                        layout::FT_DIR=>pending.push(path),
+                        layout::FT_FILE=>{
+                            let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
+                                .ok_or(ViewError::Storage(Error::Authentication))?;
+                            if !matches!(item.value,Value::Inode{nlink:1,..}){
+                                return Err(ViewError::Storage(Error::Authentication));
+                            }
+                            let mut meter=Medidor::default();
+                            let mut offset=0u64;
+                            while offset<stat.size{
+                                let n=(stat.size-offset).min(BLOCK_SIZE as u64) as usize;
+                                if self.read(&path,offset,&mut scratch[..n])?!=n{
+                                    return Err(ViewError::Storage(Error::Authentication));
+                                }
+                                meter.tramo(&scratch[..n]);offset+=n as u64;
+                            }
+                            if self.stat(&path)?!=stat{return Err(ViewError::Storage(Error::Authentication));}
+                            if files.insert(relative.into(),FileImage{content:meter.fin(),
+                                metadata:FileMetadata{uid:stat.permissions.uid,gid:stat.permissions.gid,
+                                    mode:stat.permissions.mode,mtime:stat.mtime}}).is_some(){
+                                return Err(ViewError::Storage(Error::Authentication));
+                            }
+                        },
+                        _=>return Err(ViewError::NotFile),
+                    }
+                }
+            }
+            if !files.contains_key("etc/soso-release"){return Err(ViewError::NotFound);}
+            Ok(files)
+        })();self.finish(result)
+    }
+
     pub fn stat(&mut self,path:&str)->Result<Stat>{
         let result=self.resolve(path).map(|(_,stat)|stat);
         self.finish(result)

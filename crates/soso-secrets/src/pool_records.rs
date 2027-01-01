@@ -74,7 +74,7 @@ pub(crate) struct Records<'a,N,S>{
 impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
     pub(crate) fn new(journal:nv_checkpoint::Journal<'a,N,S>,domain:Domain,pool:[u8;32])
         ->Result<Self,Error>{
-        if !matches!(domain,Domain::Capacity|Domain::Quota) || journal.domain()!=domain ||
+        if !matches!(domain,Domain::Capacity|Domain::Quota|Domain::OtaInventory|Domain::OtaAuxiliary) || journal.domain()!=domain ||
             pool==[0;32] || journal.binding()==pool{return Err(Error::InvalidContext);}
         Ok(Self{journal,pool,fenced:false})
     }
@@ -165,6 +165,43 @@ impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
         if result.is_err(){self.fenced=true;}
         result
     }
+    /// Read-only admission of the exact genesis candidate. An
+    /// advanced or corrupt selection cannot be presented as a fresh
+    /// empty registry, even when the baseline root has not changed.
+    pub(crate) fn preview_initialize(&mut self,pool:&mut impl RegistryPool,
+        initial:[u8;32],bytes:&[u8],auth:&[u8])->Result<[u8;32],Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.journal.current_or_unused(initial)?.is_some(){
+                let (selected,actual)=self.recover_inner(pool)?;
+                if selected.revision!=1 || actual!=bytes || selected.authorization!=auth{
+                    return Err(Error::Authentication);
+                }
+            }
+            Ok(self.genesis_digest(bytes,auth))
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
+    /// Explicit idempotent genesis. An independently pinned unused NV
+    /// value permits staging; a selected record permits only verification
+    /// of the exact authorized genesis. Never reclaim a selected record
+    /// or regenerate history after a lost response.
+    pub(crate) fn resume_initialize(&mut self,pool:&mut impl RegistryPool,
+        initial:[u8;32],authorized:[u8;32],bytes:&[u8],auth:&[u8])->Result<Selected,Error>{
+        let result=(||{
+            self.check(pool)?;
+            if self.genesis_digest(bytes,auth)!=authorized{return Err(Error::Authentication);}
+            if self.journal.current_or_unused(initial)?.is_none(){
+                return self.initialize(pool,initial,authorized,bytes,auth);
+            }
+            let (selected,actual)=self.recover_inner(pool)?;
+            if selected.revision!=1 || actual!=bytes || selected.authorization!=auth{
+                return Err(Error::Authentication);
+            }
+            Ok(selected)
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Candidate must already be semantically validated by the typed
     /// capacity/quota wrapper, including verification of the old value.
     /// No cleanup after a failed/ambiguous publication. Old and new

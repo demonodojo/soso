@@ -242,6 +242,116 @@ pub mod release {
             .map_err(|_|MetadataError::Inventory)
     }
 
+    /// Reconstruct the complete target from an independently admitted
+    /// release and measured historical inventory. Reuse the native
+    /// planner's preservation rules, then compare the actual live
+    /// inventory and every immutable journal change. Checking only
+    /// changed entries would miss omissions and unexpected live files.
+    /// Both measured maps must come from exclusive authenticated roots;
+    /// no caller-supplied digest can substitute for enumeration.
+    pub fn verify_confirmed_inventory(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>,
+        live:&BTreeMap<String,super::super::native_plan::FileImage>)->Result<(),MetadataError>{
+        use super::super::{TxnState,bootrec::Decision,journal::Progreso};
+        let decision=bound.decision();
+        if decision.decision!=Decision::Confirmado || journal.estado!=TxnState::Confirmado ||
+            journal.entradas.iter().any(|e|e.progreso!=Progreso::Aplicado){
+            return Err(MetadataError::Inventory);
+        }
+        let target=authorized_target(bound,journal,manifest_bytes,release_raw,transaction_raw,before)?;
+        if &target!=live{return Err(MetadataError::Inventory);}
+        Ok(())
+    }
+
+    /// The full historical-to-target plan is independent of progress.
+    /// Both preparation and confirmation use exactly this reconstruction.
+    fn authorized_target(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>)
+        ->Result<BTreeMap<String,super::super::native_plan::FileImage>,MetadataError>{
+        use super::super::{native_plan,native_plan::FileImage,journal::Contenido};
+        let decision=bound.decision();
+        journal.validate_native().map_err(|_|MetadataError::Inventory)?;
+        let metadata=bound.verify_inventory(journal,transaction_raw)
+            .map_err(|_|MetadataError::Inventory)?;
+        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,decision.id.0,
+            bound.release_metadata_digest())?;
+        release.validate_transaction(manifest_bytes,journal,&metadata)?;
+        let manifest=release.check_manifest(manifest_bytes)?;
+        let mut target=BTreeMap::new();
+        for entry in &manifest.files{
+            if !crate::es_administrada(&entry.path){continue;}
+            let m=*release.metadata(&entry.path).ok_or(MetadataError::Inventory)?;
+            target.insert(entry.path.clone(),FileImage{
+                content:Contenido{size:entry.size,hash:entry.hash_hex.clone()},metadata:m});
+        }
+        // Native A2 updates include the kernel. Do not silently accept
+        // a --sin-kernel identity or a release label without its digest.
+        let identity=format!("version={}\nbuild={}\nfecha={}\nkernel={}\n",
+            manifest.version_raw,manifest.build,manifest.fecha,manifest.kernel_hash);
+        target.insert("etc/soso-release".into(),FileImage{
+            content:Contenido::de(identity.as_bytes()),
+            metadata:*release.metadata("etc/soso-release").ok_or(MetadataError::Inventory)?});
+        if target.len()!=release.len(){return Err(MetadataError::Inventory);}
+        native_plan::preserve_empty_files(before,&mut target);
+        native_plan::preserve_active_updater(before,&mut target);
+        native_plan::preserve_mtime_only(before,&mut target);
+        let plan=native_plan::build(journal.id,&journal.version_nueva,&journal.version_anterior,
+            journal.kernel_nuevo.clone().ok_or(MetadataError::Inventory)?,
+            journal.kernel_anterior.clone().ok_or(MetadataError::Inventory)?,before,&target)
+            .map_err(|_|MetadataError::Inventory)?;
+        if plan.metadata!=metadata || plan.journal.entradas.len()!=journal.entradas.len(){
+            return Err(MetadataError::Inventory);
+        }
+        for (planned,actual) in plan.journal.entradas.iter().zip(&journal.entradas){
+            if planned.path!=actual.path || planned.accion!=actual.accion ||
+                planned.nuevo!=actual.nuevo || planned.respaldo!=actual.respaldo{
+                return Err(MetadataError::Inventory);
+            }
+        }
+        Ok(target)
+    }
+
+    /// Verify the entire live managed inventory at preparation or
+    /// application recovery. Only the first outstanding entry may
+    /// already have its new image (the file CAS succeeded before the
+    /// progress CAS); all later entries must still be historical.
+    /// This does not authorize applying, publish EFI or attest health.
+    pub fn verify_application_inventory(bound:&super::super::bootrec::BoundBootRecord,
+        journal:&Journal,manifest_bytes:&[u8],release_raw:&[u8],transaction_raw:&[u8],
+        before:&BTreeMap<String,super::super::native_plan::FileImage>,
+        live:&BTreeMap<String,super::super::native_plan::FileImage>)->Result<(),MetadataError>{
+        use super::super::{TxnState,bootrec::Decision,journal::Progreso};
+        if bound.decision().decision!=Decision::Armado ||
+            !matches!(journal.estado,TxnState::Preparado|TxnState::Armado|TxnState::Aplicando|TxnState::Probando){
+            return Err(MetadataError::Inventory);
+        }
+        let target=authorized_target(bound,journal,manifest_bytes,release_raw,transaction_raw,before)?;
+        let mut expected=before.clone();
+        let mut pending=false;
+        for entry in &journal.entradas{
+            let first_pending=!pending;
+            let use_new=match entry.progreso{
+                Progreso::Aplicado if !pending &&
+                    matches!(journal.estado,TxnState::Aplicando|TxnState::Probando)=>true,
+                Progreso::Respaldado=>{
+                    pending=true;
+                    journal.estado==TxnState::Aplicando && first_pending &&
+                        live.get(&entry.path)==target.get(&entry.path)
+                },
+                _=>return Err(MetadataError::Inventory),
+            };
+            if use_new{
+                if let Some(image)=target.get(&entry.path){
+                    expected.insert(entry.path.clone(),image.clone());
+                }else{expected.remove(&entry.path);}
+            }
+        }
+        if &expected!=live{return Err(MetadataError::Inventory);}
+        Ok(())
+    }
+
     impl ReleaseMetadata {
         pub fn len(&self)->usize {self.files.len()}
         /// Metadata for one publisher-managed target path.
@@ -377,6 +487,103 @@ pub mod release {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "full")]
+    #[test]
+    fn confirmed_inventory_rejects_omitted_unchanged_files_and_forged_journal(){
+        use super::release::{ReleaseMetadata,verify_confirmed_inventory,verify_application_inventory};
+        use super::super::{TxnState,TxnId,bootrec::{BootRecord,BoundBootRecord,Decision},
+            native_plan::{self,FileImage},journal::{Contenido,Progreso}};
+        let image=|bytes:&[u8],mode:u16,mtime:u64|FileImage{
+            content:Contenido::de(bytes),metadata:FileMetadata{uid:0,gid:0,mode,mtime}};
+        let kernel=crate::hex_sha256(b"kernel");
+        let file=crate::hex_sha256(b"same");
+        let raw_manifest=format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kernel} 6\npack {file} 4\nf {file} 0 4 bin/app\n");
+        let manifest=raw_manifest.as_bytes();
+        let old=image(b"version=1.0.0\n",0o644,1);
+        let same=image(b"same",0o755,2);
+        let empty=image(b"",0o644,3);
+        let updater=image(b"updater",0o755,4);
+        let removed=image(b"obsolete",0o644,5);
+        let before=BTreeMap::from([("etc/soso-release".into(),old),
+            ("bin/app".into(),same.clone()),("bin/empty".into(),empty.clone()),
+            ("bin/soso-update".into(),updater.clone()),("lib/old".into(),removed)]);
+        let release=ReleaseMetadata::new(manifest,BTreeMap::from([
+            ("bin/app".into(),FileMetadata{mtime:100,..same.metadata}),
+            ("etc/soso-release".into(),FileMetadata{uid:0,gid:0,mode:0o644,mtime:10})])).unwrap();
+        let release_raw=release.format(manifest).unwrap();
+        let identity=format!("version=1.1.0\nbuild=test\nfecha=now\nkernel={kernel}\n");
+        let live=BTreeMap::from([("etc/soso-release".into(),image(identity.as_bytes(),0o644,10)),
+            ("bin/app".into(),same),("bin/empty".into(),empty),("bin/soso-update".into(),updater)]);
+        let plan=native_plan::build(TxnId::from_manifest(manifest),"1.1.0","1.0.0",
+            Contenido::de(b"kernel"),Contenido::de(b"old kernel"),&before,&live).unwrap();
+        let mut j=plan.journal;
+        j.estado=TxnState::Confirmado;j.seq=9;
+        for e in &mut j.entradas{e.progreso=Progreso::Aplicado;}
+        let transaction=plan.metadata.format(&j).unwrap();
+        let mut decision=BootRecord::nuevo(Decision::Confirmado,j.id,"1.1.0","1.0.0",7).con_punto(j.id);
+        decision.elevar_suelo("1.0.0").unwrap();
+        let bound=BoundBootRecord::new(decision.clone(),crate::sha256(&release_raw),
+            crate::sha256(&transaction)).unwrap();
+        let verify=|j:&super::super::journal::Journal,b:&BTreeMap<String,FileImage>,
+            l:&BTreeMap<String,FileImage>|verify_confirmed_inventory(&bound,j,manifest,&release_raw,&transaction,b,l);
+        assert!(verify(&j,&before,&live).is_ok());
+        let mut armed=decision.clone();armed.decision=Decision::Armado;
+        let armed=BoundBootRecord::new(armed,crate::sha256(&release_raw),crate::sha256(&transaction)).unwrap();
+        let check=|j:&super::super::journal::Journal,l:&BTreeMap<String,FileImage>|
+            verify_application_inventory(&armed,j,manifest,&release_raw,&transaction,&before,l);
+        let mut pending=j.clone();pending.estado=TxnState::Preparado;
+        for e in &mut pending.entradas{e.progreso=Progreso::Respaldado;}
+        assert!(check(&pending,&before).is_ok());
+        assert!(check(&pending,&live).is_err());
+        pending.estado=TxnState::Armado;
+        assert!(check(&pending,&before).is_ok());
+        pending.estado=TxnState::Aplicando;
+        let image_after=|path:&str,map:&mut BTreeMap<String,FileImage>|{
+            if let Some(value)=live.get(path){map.insert(path.into(),value.clone());}
+            else{map.remove(path);}
+        };
+        let mut partial=before.clone();
+        let first=pending.entradas[0].path.clone();
+        let second=pending.entradas[1].path.clone();
+        image_after(&second,&mut partial);
+        assert!(check(&pending,&partial).is_err());
+        partial=before.clone();image_after(&first,&mut partial);
+        assert!(check(&pending,&partial).is_ok());
+        assert!(check(&pending,&live).is_err());
+        pending.entradas[0].progreso=Progreso::Aplicado;
+        assert!(check(&pending,&before).is_err());
+        assert!(check(&pending,&partial).is_ok());
+        image_after(&second,&mut partial);
+        assert!(check(&pending,&partial).is_ok());
+        pending.entradas[1].progreso=Progreso::Aplicado;
+        pending.estado=TxnState::Probando;
+        assert!(check(&pending,&live).is_ok());
+        partial.remove("bin/app");
+        assert!(check(&pending,&partial).is_err());
+        pending.estado=TxnState::Aplicando;
+        pending.entradas[0].progreso=Progreso::Respaldado;
+        assert!(check(&pending,&live).is_err());
+        let mut wrong=live.clone();wrong.remove("bin/app");
+        assert!(verify(&j,&before,&wrong).is_err());
+        wrong=live.clone();wrong.get_mut("bin/app").unwrap().metadata.mode=0o644;
+        assert!(verify(&j,&before,&wrong).is_err());
+        wrong=live.clone();wrong.insert("lib/old".into(),before["lib/old"].clone());
+        assert!(verify(&j,&before,&wrong).is_err());
+        wrong=live.clone();wrong.insert("bin/extra".into(),image(b"x",0o755,1));
+        assert!(verify(&j,&before,&wrong).is_err());
+        let mut wrong_j=j.clone();wrong_j.estado=TxnState::Probando;
+        assert!(verify(&wrong_j,&before,&live).is_err());
+        // A self-consistent sidecar which omits the deletion still
+        // cannot certify the complete measured before/after pair.
+        let mut omitted=j.clone();omitted.entradas.retain(|e|e.path!="lib/old");
+        let sidecar=NativeMetadata::new(&omitted,
+            BTreeMap::from([("etc/soso-release".into(),before["etc/soso-release"].metadata)]),
+            BTreeMap::from([("etc/soso-release".into(),live["etc/soso-release"].metadata)])).unwrap()
+            .format(&omitted).unwrap();
+        let forged=BoundBootRecord::new(decision,crate::sha256(&release_raw),crate::sha256(&sidecar)).unwrap();
+        assert!(verify_confirmed_inventory(&forged,&omitted,manifest,&release_raw,&sidecar,&before,&live).is_err());
+    }
+
     #[cfg(feature = "full")]
     #[test]
     fn publisher_metadata_requires_trusted_digests_and_exact_target_entries() {

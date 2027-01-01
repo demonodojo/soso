@@ -545,6 +545,8 @@ pub const UPD_POLICY_DISABLED: &[u8] = b"SOSO-OTA-POLICY v1\nstate=disabled\n";
 pub const UPD_POLICY_LEGACY: &[u8] = b"SOSO-OTA-POLICY v1\nstate=legacy\n";
 /// Installed v12 root that takes transactional A2 updates.
 pub const UPD_POLICY_NATIVE: &[u8] = b"SOSO-OTA-POLICY v1\nstate=native\n";
+/// Dedicated offline Primary maintenance image. Never authorizes OTA.
+pub const UPD_POLICY_PRIMARY_OFFLINE: &[u8] = b"SOSO-OTA-POLICY v1\nstate=primary-offline\n";
 pub const UPD_MAILBOX_SIZE: usize = 4096;
 pub const UPD_KERNEL_META_SIZE: usize = 512;
 pub const UPD_KERNEL_SLOT_SIZE: u64 = 64 * 1024 * 1024;

@@ -15,7 +15,7 @@ pub const MAX_PAYLOAD:usize=BLOCK_SIZE-HEADER;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(u8)]
-pub enum Domain{Root=1,Capacity=2,Custody=3,Quota=4,PoolMap=5,PoolLog=6,VolumeLocation=7,DynamicPool=8,OtaRetention=9,OtaRestore=10,OtaCoordinator=11,ExtentIndex=12,OtaRetire=13,OtaReclaim=14,OtaRetentionRole=15,PrimaryMountPolicy=16}
+pub enum Domain{Root=1,Capacity=2,Custody=3,Quota=4,PoolMap=5,PoolLog=6,VolumeLocation=7,DynamicPool=8,OtaRetention=9,OtaRestore=10,OtaCoordinator=11,ExtentIndex=12,OtaRetire=13,OtaReclaim=14,OtaRetentionRole=15,PrimaryMountPolicy=16,OtaInventory=17,OtaAuxiliary=18}
 
 /// Authenticated NV transport plus the independently provisioned domain
 /// and exact definition binding. Journals reject accidental index reuse.
@@ -60,7 +60,7 @@ impl<D:BlockDevice> Slots for BlockSlots<'_,D>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Checkpoint{pub revision:u64,pub payload:Vec<u8>}
 
-fn encode(domain:Domain,previous:[u8;32],value:&Checkpoint)->Result<[u8;BLOCK_SIZE],Error>{
+pub(crate) fn encode(domain:Domain,previous:[u8;32],value:&Checkpoint)->Result<[u8;BLOCK_SIZE],Error>{
     if previous==[0;32] || value.revision==0 || value.payload.is_empty()
         || value.payload.len()>MAX_PAYLOAD{return Err(Error::InvalidContext);}
     let mut out=[0;BLOCK_SIZE];
@@ -74,7 +74,7 @@ fn encode(domain:Domain,previous:[u8;32],value:&Checkpoint)->Result<[u8;BLOCK_SI
     Ok(out)
 }
 
-fn decode(domain:Domain,bytes:&[u8;BLOCK_SIZE])->Result<([u8;32],Checkpoint),Error>{
+pub(crate) fn decode(domain:Domain,bytes:&[u8;BLOCK_SIZE])->Result<([u8;32],Checkpoint),Error>{
     let n=u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     if n==0 || n>MAX_PAYLOAD{return Err(Error::InvalidEnvelope);}
     let previous=bytes[24..56].try_into().unwrap();
@@ -84,7 +84,7 @@ fn decode(domain:Domain,bytes:&[u8;BLOCK_SIZE])->Result<([u8;32],Checkpoint),Err
     Ok((previous,value))
 }
 
-fn commitment(domain:Domain,binding:[u8;32],bytes:&[u8;BLOCK_SIZE])->[u8;32]{
+pub(crate) fn commitment(domain:Domain,binding:[u8;32],bytes:&[u8;BLOCK_SIZE])->[u8;32]{
     use sha2::{Digest,Sha256};
     let mut h=Sha256::new();
     h.update(b"soso: independent nv checkpoint v1\0");
@@ -93,7 +93,7 @@ fn commitment(domain:Domain,binding:[u8;32],bytes:&[u8;BLOCK_SIZE])->[u8;32]{
     h.update(bytes);
     h.finalize().into()
 }
-fn extended(previous:[u8;32],commitment:[u8;32])->[u8;32]{
+pub(crate) fn extended(previous:[u8;32],commitment:[u8;32])->[u8;32]{
     let mut bytes=[0;64];
     bytes[..32].copy_from_slice(&previous);
     bytes[32..].copy_from_slice(&commitment);

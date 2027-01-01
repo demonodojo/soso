@@ -142,8 +142,8 @@ impl block_dev::BlockDevice for Image{
     }
 }
 
-// Shared disposable catalog genesis. The complete custody fixture
-// calls this with recovered credentials, never a raw imported key.
+// Legacy disposable catalog genesis, retained for the separate
+// seven-index raw-relocation compatibility fixture.
 fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount::Profile,
     disk:&mut Image,clients:&mut [Client<Channel<'_,Socket>>;7],key:&crate::block::DataKey){
     use crate::{block::{RootPin,RootCommitment,journal::RootAuthority},
@@ -376,7 +376,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         layout:Layout::Pairs,physical_blocks:64};
     let profile=Profile{device:bytes32(&dir,"pool-device"),
         geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
-        config:Config{source:[4;32],pool:[5;32],request,guarantee:64,floor:0},
+        config:Config{source:[0;32],pool:[5;32],request,guarantee:64,floor:0},
         transaction:[6;32],authorities:core::array::from_fn(|i|AuthorityPlacement{
             definition:definition(0x01501260+i as u32,DOMAINS[i],identity),
             slot_start:2*i as u64,initial:initial(&dir,&std::format!("init-m{i}"))})};
@@ -487,6 +487,94 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         }
         fn fence(&mut self){self.inner.fence();}
     }
+    // Persist candidates in the private fixture directory; never
+    // manufacture an authorization from a rollback of the payload.
+    fn persist(dir:&Path,name:&str,bytes:&[u8])->Result<(),Error>{
+        let mut f=OpenOptions::new().create_new(true).write(true)
+            .open(dir.join(name)).map_err(|_|Error::Authentication)?;
+        f.write_all(bytes).map_err(|_|Error::Authentication)?;
+        f.sync_all().map_err(|_|Error::Authentication)?;
+        File::open(dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
+        Ok(())
+    }
+    #[derive(Clone,Copy)]
+    enum PayloadStep{Map,Prepare,Reserve,Placement,Select,PreviewMigration,Migrate,Retain}
+    struct Payload<'a>{dir:&'a Path,step:PayloadStep}
+    impl<T:Transport> AuthorizedConsumer<T> for Payload<'_>{
+        type Output=();
+        fn consume(&mut self,p:&Profile,pin:[u8;32],clients:&mut [Client<Channel<'_,T>>;7],
+            key:&DataKey)->Result<(),Error>{
+            use crate::encrypted_storage::{CatalogGenesisPlan,
+                pooled::primary_mount::{DirectCatalogStep,DirectCatalogResult,DirectPlacement,
+                    DirectMigration,DirectMigrationStep}};
+            use sosofs::layout::InodePermissions;
+            p.check(p.device,pin,clients)?;
+            let mut disk=Image::open(&self.dir.join("media-primary.img"),p.geometry.device_blocks(),false);
+            let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+            let read=|name:&str|fs::read(self.dir.join(name)).map_err(|_|Error::Authentication);
+            let load_plan=||CatalogGenesisPlan::decode(&read("direct-catalog-plan")?,
+                bytes32(self.dir,"direct-catalog-pin"));
+            let load_placement=||DirectPlacement::decode(p,&read("direct-placement")?,
+                bytes32(self.dir,"direct-placement-pin"));
+            let load_migration=||DirectMigration::decode(p,&read("direct-migration-plan")?,
+                bytes32(self.dir,"direct-migration-pin"));
+            match self.step{
+                PayloadStep::Map=>p.initialize_empty_map(&mut disk,p.device,pin,
+                    bytes32(self.dir,"direct-map-pin"),clients)?,
+                PayloadStep::Prepare=>{
+                    let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions)?;
+                    persist(self.dir,"direct-catalog-plan",&prepared.plan.encode()?)?;
+                    persist(self.dir,"direct-catalog-pin",&prepared.plan.commitment()?)?;
+                    persist(self.dir,"direct-reservation-pin",&prepared.reservation)?;
+                },
+                PayloadStep::Reserve=>{
+                    let mut plan=load_plan()?;
+                    if !matches!(p.direct_catalog(&mut disk,p.device,pin,clients,key,&mut plan,
+                        permissions,DirectCatalogStep::Reserve{authorized:bytes32(self.dir,"direct-reservation-pin")})?,
+                        DirectCatalogResult::Reserved(_)){return Err(Error::Authentication);}
+                },
+                PayloadStep::Placement=>{
+                    assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,clients,key,permissions).is_err());
+                    let mut plan=load_plan()?;
+                    let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,pin,
+                        clients,key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{
+                            authorized:bytes32(self.dir,"direct-reservation-pin")})?
+                        else{return Err(Error::Authentication);};
+                    persist(self.dir,"direct-placement",&placement.encode(p)?)?;
+                    persist(self.dir,"direct-placement-pin",&placement.commitment(p)?)?;
+                },
+                PayloadStep::Select|PayloadStep::PreviewMigration=>{
+                    let mut plan=load_plan()?;let placement=load_placement()?;
+                    let step=DirectCatalogStep::ResumePlacement{placement,
+                        authorized:bytes32(self.dir,"direct-placement-pin")};
+                    let DirectCatalogResult::Selected(root)=p.direct_catalog(&mut disk,p.device,pin,
+                        clients,key,&mut plan,permissions,step)? else{return Err(Error::Authentication);};
+                    if matches!(self.step,PayloadStep::PreviewMigration){
+                        let migration=p.direct_primary_migration(&mut disk,p.device,pin,clients,key,
+                            DirectMigrationStep::Preview{root})?;
+                        persist(self.dir,"direct-migration-plan",&migration.encode(p)?)?;
+                        persist(self.dir,"direct-migration-pin",&migration.commitment(p)?)?;
+                        persist(self.dir,"direct-retention-pin",&migration.anchor.commitment()?)?;
+                    }
+                },
+                PayloadStep::Migrate=>{
+                    let plan=load_migration()?;
+                    let step=DirectMigrationStep::Resume{plan,authorized:bytes32(self.dir,"direct-migration-pin")};
+                    if p.direct_primary_migration(&mut disk,p.device,pin,clients,key,step)?!=plan{
+                        return Err(Error::Authentication);
+                    }
+                },
+                PayloadStep::Retain=>{
+                    let migration=load_migration()?;
+                    let retained=p.direct_initial_retention(&mut disk,p.device,pin,clients,key,migration,
+                        bytes32(self.dir,"direct-migration-pin"),bytes32(self.dir,"direct-retention-pin"),8*BLOCK_SIZE)?;
+                    if retained.anchor!=migration.anchor{return Err(Error::Authentication);}
+                },
+            }
+            disk.flush().map_err(|_|Error::Authentication)?;
+            Ok(())
+        }
+    }
     struct Check<'a>{dir:&'a Path,create:bool,calls:usize}
     impl AuthorizedConsumer<Socket> for Check<'_>{
         type Output=();
@@ -502,38 +590,27 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
                     key:&DataKey,slots:u64)->Result<RootPin,Error>{
                     let identity=Identity{uid:0,gid:0,groups:&[]};
+                    if self.create{
+                        let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
+                        s.create_catalog_file(root,key,1,"persistent",permissions,1,b"before restart",slots,0)?;
+                        s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                    }
                     {
                         let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)
                             .map_err(|_|Error::Authentication)?;
                         let mut out=[0;14];
                         assert_eq!(view.read("/persistent",0,&mut out).map_err(|_|Error::Authentication)?,14);
                         assert_eq!(&out,b"before restart");
-                        if !self.create{
-                            let mut out=[0;11];
-                            assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
-                            assert_eq!(&out,b"durable COW");
-                        }
-                    }
-                    if self.create{
-                        let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
-                        s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                        let mut out=[0;11];
+                        assert_eq!(view.read("/second",0,&mut out).map_err(|_|Error::Authentication)?,11);
+                        assert_eq!(&out,b"durable COW");
                     }
                     root.current()
                 }
             }
             let pages=p.geometry.device_blocks();
             let path=self.dir.join("media-primary.img");
-            let mut disk=Image::open(&path,pages,self.create);
-            if self.create{
-                for (i,c) in clients.iter_mut().enumerate(){
-                    assert_eq!(c.read_authenticated().map_err(|_|Error::Authentication)?,p.authorities[i].initial);
-                }
-                // Independent custody is already selected. Scratch payload
-                // genesis is test-only and uses only recovered credentials.
-                seed_primary_catalog(p,&mut disk,clients,key);
-                disk.flush().unwrap();
-                fs::copy(&path,self.dir.join("media-primary-before-write.img")).unwrap();
-            }
+            let mut disk=Image::open(&path,pages,false);
             let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create})?;
             let mut bytes=[0;40];bytes[..8].copy_from_slice(&root.generation.to_le_bytes());
             bytes[8..].copy_from_slice(&root.digest);
@@ -621,10 +698,255 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let image=fs::read(&path).unwrap();
     let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
     for n in 0..media.blocks as usize{
-        if n!=media.policy_slot as usize{
+        // The extra custodian is provisioned after baseline tests and
+        // survives the emulator restart; its four pages are checked
+        // separately below.
+        if n!=media.policy_slot as usize && (create || !(43..47).contains(&n)){
             assert_eq!(&image[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
         }
     }
+    if create{
+        // Each phase has a new file handle, custody recovery, transport
+        // and set of seven NV clients. A successful real TPM extend
+        // followed by a lost response must be resolved from selection.
+        let payload_path=dir.join("media-primary.img");
+        drop(Image::open(&payload_path,profile.geometry.device_blocks(),true));
+        persist(&dir,"direct-map-pin",&profile.preview_empty_map().unwrap().1).unwrap();
+        macro_rules! run_payload{
+            ($step:expr)=>{
+                media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,
+                    &mut Payload{dir:&dir,step:$step}).unwrap()
+            }
+        }
+        macro_rules! lose_payload{
+            ($step:expr,$index:expr)=>{{
+                let hit=core::cell::Cell::new(false);
+                let transport=LostExtend{inner:socket(),index:profile.authorities[$index].definition.index,hit:&hit};
+                assert!(media::with_media(&media,&profile,&mut disk,media.device,authorized,transport,
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,
+                    &mut Payload{dir:&dir,step:$step}).is_err());
+                assert!(hit.get(),"payload NV response loss at index {}",$index);
+            }}
+        }
+        lose_payload!(PayloadStep::Map,0);
+        run_payload!(PayloadStep::Map);
+        run_payload!(PayloadStep::Prepare);
+        lose_payload!(PayloadStep::Reserve,0);
+        run_payload!(PayloadStep::Placement);
+        lose_payload!(PayloadStep::Select,1);
+        lose_payload!(PayloadStep::Select,2);
+        run_payload!(PayloadStep::Select);
+        run_payload!(PayloadStep::PreviewMigration);
+        lose_payload!(PayloadStep::Migrate,0);
+        run_payload!(PayloadStep::Migrate);
+        lose_payload!(PayloadStep::Retain,3);
+        run_payload!(PayloadStep::Retain);
+        let selected=fs::read(&payload_path).unwrap();
+        run_payload!(PayloadStep::Retain);
+        assert_eq!(fs::read(&payload_path).unwrap(),selected);
+        fs::copy(&payload_path,dir.join("media-primary-before-write.img")).unwrap();
+    }
+    // Extend an already selected policy without touching the seven
+    // mount selectors, policy or any baseline custody slot.
+    use crate::encrypted_storage::pooled::primary_mount::ota::Placement;
+    use media::ota::{self as extension_media,Extension,Recovery};
+    let authority=AuthorityPlacement{definition:definition(0x01501271,Domain::OtaInventory,identity),
+        slot_start:14,initial:initial(&dir,"init-m17")};
+    let seed:Zeroizing<[u8;crate::SEED_BYTES]>=Zeroizing::new(fs::read(dir.join("media-seed-9")).unwrap().try_into().unwrap());
+    let root=||Root::import(Zeroizing::new(bytes32(&dir,"media-root-9"))).unwrap();
+    let public=crate::public_key(&seed).unwrap();
+    let context=Context{device:request.device,recipient:digest(&public),revision:1,purpose:Purpose::TpmNvAuth};
+    let binding=authority.definition.binding().unwrap();
+    let custody_binding=Binding{context,provisioning:binding,root_epoch:1};
+    if create{
+        let secret=Zeroizing::new(bytes32(&dir,"auth-m17"));
+        let envelope=crate::seal(&public,context,&secret).unwrap();
+        let manifest=Manifest::for_envelope(context,binding,&envelope).unwrap().encode().unwrap();
+        let signature=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+        let record=custody::seal_seed(&root(),custody_binding,&seed).unwrap();
+        persist(&dir,"ota-custody-envelope",&envelope).unwrap();
+        persist(&dir,"ota-custody-manifest",&manifest).unwrap();
+        persist(&dir,"ota-custody-signature",&signature).unwrap();
+        persist(&dir,"ota-custody-wrapped",&record).unwrap();
+    }
+    let raw=fs::read(dir.join("ota-custody-manifest")).unwrap();
+    let sig=fs::read(dir.join("ota-custody-signature")).unwrap();
+    let envelope=fs::read(dir.join("ota-custody-envelope")).unwrap();
+    let record:[u8;RECORD_BYTES]=fs::read(dir.join("ota-custody-wrapped")).unwrap().try_into().unwrap();
+    let pin=BootstrapPin{binding:custody_binding,manifest_digest:digest(&raw),custody_digest:digest(&record)};
+    let bundle=SignedEnvelope{manifest:&raw,signature:&sig,envelope:&envelope,keys:&keys};
+    let extension=Extension{inventory:Placement{authority},custody:CustodyPlacement{
+        definition:definition(0x01501272,Domain::Custody,identity),
+        provider_slot:43,seed_slot:45,initial:initial(&dir,"init-m18"),
+        genesis_pin_digest:digest(&pin.encode().unwrap())}};
+    if create{
+        let candidate=extension.commitment(&media,&profile,authorized,&keys,&bundle).unwrap();
+        persist(&dir,"ota-extension-pin",&candidate).unwrap();
+        persist(&dir,"ota-extension-genesis-pin",&extension_media::genesis_commitment(candidate).unwrap()).unwrap();
+    }
+    let extra=||Recovery{extension:&extension,authorized:bytes32(&dir,"ota-extension-pin"),bundle:&bundle,
+        secrets:BootstrapSecrets{auth:Zeroizing::new(bytes32(&dir,"auth-m18")),
+            protector:Zeroizing::new(bytes32(&dir,"media-protector-9")))}};
+    let plan=||extension_media::GenesisPlan{authorized:bytes32(&dir,"ota-extension-genesis-pin"),
+        custodian:Genesis{root:root(),pin,record}};
+    use crate::encrypted_storage::pooled::{primary_mount::ota::{Phase,ResultState},relocation::inventory::recovery::Action};
+    struct InspectInventory{calls:usize}
+    impl<T:Transport> AuthorizedConsumer<T> for InspectInventory{
+        type Output=();
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],_:&DataKey)->Result<(),Error>{
+            panic!("OTA extension fell back to ordinary consumer")
+        }
+        fn consume_with_inventory(&mut self,p:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey,placement:&Placement,pin:[u8;32],
+            inventory:&mut Client<Channel<'_,T>>)->Result<(),Error>{
+            p.check(p.device,authorized,clients)?;
+            placement.check(p,pin,inventory)?;
+            use sosofs::shared_policy::journal::authority::nv_extend::NvDigest as WireNvDigest;
+            if inventory.read_authenticated().map_err(|_|Error::Authentication)?==[0;32]{return Err(Error::Authentication);}
+            self.calls+=1;Ok(())
+        }
+    }
+    if create{
+        disk.flush().unwrap();
+        fs::copy(&path,dir.join("custody-before-ota.img")).unwrap();
+        let mut invalid=plan();invalid.authorized=[0;32];
+        let before=fs::read(&path).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
+        // A different root with the approved pin/record cannot decrypt
+        // the selected seed, and is not an alternate genesis.
+        let mut invalid=plan();
+        invalid.custodian.root=Root::import(Zeroizing::new(bytes32(&dir,"media-root-0"))).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
+        let mut inspect=InspectInventory{calls:0};
+        assert!(extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
+        assert_eq!(inspect.calls,0);
+        // Before the base policy is selected the extension may not
+        // initialize, even with its correct independent genesis plan.
+        let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
+        let before=fs::read(dir.join("custody-before-policy.img")).unwrap();
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut old,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+        assert_eq!(fs::read(dir.join("custody-before-policy.img")).unwrap(),before);
+        for target in [extension.custody.seed_slot,extension.custody.provider_slot]{
+            for flush_cut in [false,true]{
+                let mut cut=Cut{disk:&mut disk,target,flush_cut,armed:false,hit:false};
+                assert!(extension_media::provision_ota_media(&media,&profile,&mut cut,media.device,authorized,socket(),
+                    secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+                assert!(cut.hit);
+                disk.flush().unwrap();
+            }
+        }
+        let hit=core::cell::Cell::new(false);
+        let transport=LostExtend{inner:socket(),index:extension.custody.definition.index,hit:&hit};
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,transport,
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+        assert!(hit.get());
+    }
+    let selected=fs::read(&path).unwrap();
+    let payload_before=fs::read(dir.join("media-primary.img")).unwrap();
+    if create{
+        extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).unwrap();
+    }else{
+        // Inventory has advanced; even the exact custody genesis must
+        // not run again. Ordinary credential recovery remains valid.
+        assert!(extension_media::provision_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+            secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),plan()).is_err());
+    }
+    assert_eq!(fs::read(&path).unwrap(),selected);
+    let mut inspect=InspectInventory{calls:0};
+    extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).unwrap();
+    assert_eq!(inspect.calls,1);
+    assert_eq!(fs::read(&path).unwrap(),selected);
+    assert_eq!(fs::read(dir.join("media-primary.img")).unwrap(),payload_before);
+    let before=fs::read(dir.join("custody-before-ota.img")).unwrap();
+    for n in 0..media.blocks as usize{
+        if !(43..47).contains(&n){
+            assert_eq!(&selected[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
+        }
+    }
+    // A replay of the custody disk before the extra selector was
+    // published cannot recover the newer selected root.
+    let mut old=Image::open(&dir.join("custody-before-ota.img"),media.blocks,false);
+    let mut inspect=InspectInventory{calls:0};
+    assert!(extension_media::with_ota_media(&media,&profile,&mut old,media.device,authorized,socket(),
+        secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),&mut inspect).is_err());
+    assert_eq!(inspect.calls,0);
+
+    // Drive the real Primary inventory boundary using only the
+    // recovered inventory credential. Payload I/O is on the isolated
+    // fixture image, not the kernel NVMe adapter.
+    struct InventoryPhase<'a>{dir:&'a Path,phase:Phase,old:bool}
+    impl<T:Transport> AuthorizedConsumer<T> for InventoryPhase<'_>{
+        type Output=ResultState;
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],_:&DataKey)
+            ->Result<ResultState,Error>{Err(Error::Authentication)}
+        fn consume_with_inventory(&mut self,p:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey,placement:&Placement,pin:[u8;32],
+            inventory:&mut Client<Channel<'_,T>>)->Result<ResultState,Error>{
+            let path=self.dir.join(if self.old{"primary-before-inventory.img"}else{"media-primary.img"});
+            let mut payload=Image::open(&path,p.geometry.device_blocks(),false);
+            p.ota_inventory_phase(&mut payload,p.device,authorized,clients,key,
+                placement,pin,inventory,self.phase)
+        }
+    }
+    macro_rules! ota_phase{
+        ($transport:expr,$phase:expr,$old:expr)=>{
+            extension_media::with_ota_media(&media,&profile,&mut disk,media.device,authorized,$transport,
+                secrets(),&keys,trusted,&bundles,&bootstrap,&signature,extra(),
+                &mut InventoryPhase{dir:&dir,phase:$phase,old:$old})
+        }
+    }
+    let payload_path=dir.join("media-primary.img");
+    if create{
+        // Baseline must still be the retained root, before ordinary
+        // mounted writes. Persist the candidate independently.
+        fs::copy(&payload_path,dir.join("primary-before-inventory.img")).unwrap();
+        let ResultState::Genesis(candidate)=ota_phase!(socket(),Phase::PreviewGenesis,false).unwrap()
+            else{panic!("expected inventory genesis");};
+        persist(&dir,"ota-inventory-genesis",&candidate).unwrap();
+        assert_eq!(fs::read(&payload_path).unwrap(),payload_before);
+        assert!(ota_phase!(socket(),Phase::InspectRecovery,false).is_err());
+        assert!(ota_phase!(socket(),Phase::Initialize{authorized:[0;32]},false).is_err());
+        assert_eq!(fs::read(&payload_path).unwrap(),payload_before);
+        let hit=core::cell::Cell::new(false);
+        let transport=LostExtend{inner:socket(),index:extension.inventory.authority.definition.index,hit:&hit};
+        assert!(ota_phase!(transport,Phase::Initialize{authorized:candidate},false).is_err());
+        assert!(hit.get(),"inventory NV response not lost");
+        let selected_payload=fs::read(&payload_path).unwrap();
+        let ResultState::Status{root,history}=ota_phase!(socket(),Phase::Initialize{authorized:candidate},false).unwrap()
+            else{panic!("expected selected genesis");};
+        assert_eq!(history.revision(),1);assert!(history.entries().is_empty());
+        assert_eq!(ota_phase!(socket(),Phase::PreviewGenesis,false).unwrap(),ResultState::Genesis(candidate));
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+        let ResultState::Recovery(status)=ota_phase!(socket(),Phase::InspectRecovery,false).unwrap()
+            else{panic!("expected baseline recovery");};
+        assert_eq!(status.root,root);assert_eq!(status.action,Action::VerifyBaseline);
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+        // Save the post-inventory, pre-root-write image for the old
+        // root rollback test; the separate pre-inventory image is kept.
+        fs::copy(&payload_path,dir.join("media-primary-before-write.img")).unwrap();
+    }else{
+        let selected_payload=fs::read(&payload_path).unwrap();
+        let ResultState::Recovery(status)=ota_phase!(socket(),Phase::InspectRecovery,false).unwrap()
+            else{panic!("expected selected inventory after restart");};
+        assert_eq!(status.revision,1);assert_eq!(status.action,Action::VerifyBaseline);
+        assert!(ota_phase!(socket(),Phase::Initialize{
+            authorized:bytes32(&dir,"ota-inventory-genesis")},false).is_err());
+        assert_eq!(fs::read(&payload_path).unwrap(),selected_payload);
+    }
+    let old_payload=fs::read(dir.join("primary-before-inventory.img")).unwrap();
+    assert!(ota_phase!(socket(),Phase::InspectRecovery,true).is_err());
+    assert_eq!(fs::read(dir.join("primary-before-inventory.img")).unwrap(),old_payload);
+    assert_eq!(fs::read(&path).unwrap(),selected);
+
     let mut check=Check{dir:&dir,create,calls:0};
     media::with_media(&media,&profile,&mut disk,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut check).unwrap();
@@ -634,7 +956,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     media::provision_media(&media,&profile,&mut disk,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,genesis()).unwrap();
     disk.flush().unwrap();
-    assert_eq!(fs::read(&path).unwrap(),image);
+    assert_eq!(fs::read(&path).unwrap(),selected);
     // Roll back only the payload namespace, leaving custody and TPM
     // current. Keep this failure in a fresh transport session.
     struct Rollback<'a>{dir:&'a Path}
@@ -660,4 +982,5 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let mut old=Image::open(&dir.join("custody-before-policy.img"),media.blocks,false);
     assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
+
 }

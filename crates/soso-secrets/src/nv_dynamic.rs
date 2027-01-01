@@ -5,6 +5,11 @@ use crate::{digest,nv_checkpoint::{self,Checkpoint,Domain,NvDigest,Slots}};
 use soso_storage_pool::commit::{CommitError,authenticated::dynamic::{LocationAuthority,LocationPin,
     primary::{PrimaryAuthority,PrimaryPin}}};
 
+/// Exact format selected by the single authenticated NV journal.
+/// This is not a fallback from a failed disk reconstruction.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SelectedMap{Dynamic(LocationPin),Primary(PrimaryPin)}
+
 pub struct Authority<'a,N,S>{
     journal:nv_checkpoint::Journal<'a,N,S>,device:[u8;32],pool:[u8;32],
     start:u64,blocks:u64,fenced:bool,
@@ -42,6 +47,21 @@ impl<'a,N:NvDigest,S:Slots> Authority<'a,N,S>{
         let pin=PrimaryPin::decode(&c.payload)?;
         if self.primary_checkpoint(pin)?!=c{return Err(CommitError::Corrupt);}Ok(pin)
     }
+    /// Classify the authenticated checkpoint payload, before opening
+    /// either format. Reject invalid or ambiguous payloads, and never
+    /// infer a format from unselected disk pages or a failed mount.
+    pub fn selected_map(&mut self)->Result<SelectedMap,CommitError>{
+        if self.fenced{return Err(CommitError::Poisoned);}
+        let result=(||{
+            let c=self.journal.current().map_err(|_|CommitError::Io)?;
+            match (LocationPin::decode(&c.payload),PrimaryPin::decode(&c.payload)){
+                (Ok(pin),Err(_)) if self.checkpoint(pin)?==c=>Ok(SelectedMap::Dynamic(pin)),
+                (Err(_),Ok(pin)) if self.primary_checkpoint(pin)?==c=>Ok(SelectedMap::Primary(pin)),
+                _=>Err(CommitError::Corrupt),
+            }
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     /// Explicit genesis. The caller first verifies the independent
     /// unused digest and stages the exact authorized map under its lease.
     pub fn check_unused(&mut self,initial:[u8;32])->Result<(),CommitError>{

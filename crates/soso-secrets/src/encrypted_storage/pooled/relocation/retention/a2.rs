@@ -26,6 +26,11 @@ pub struct Binding{
     commitment:[u8;32],
     phase:Phase,
     state:TxnState,
+    release:[u8;32],
+    terminal:Option<[u8;32]>,
+    bound:BoundBootRecord,
+    journal:A2Journal,
+    pair:kernel_pair::Record,
 }
 
 fn verify_image(expected:&Contenido,mut read:impl FnMut(u64,&mut [u8])->Result<(),Error>)
@@ -56,7 +61,8 @@ impl Binding{
         let pair=kernel_pair::pick(pair_image).map_err(|_|Error::Authentication)?;
         pair.validate_for(&bound).map_err(|_|Error::Authentication)?;
         if esp_identity==[0;32] || expected_release==[0;32] ||
-            decision.decision!=Decision::Revertir ||
+            !(decision.decision==Decision::Revertir || (decision.decision==Decision::Revertido &&
+                j.estado==TxnState::Revertido && pair.phase==Phase::Restored)) ||
             !matches!(j.estado,TxnState::Revirtiendo|TxnState::Revertido) ||
             !matches!(pair.phase,Phase::Reverting|Phase::Restored) ||
             j.kernel_anterior.as_ref()!=Some(&pair.old_kernel) ||
@@ -81,10 +87,51 @@ impl Binding{
         for image in [&pair.old_kernel,&pair.new_kernel]{
             h.update(image.size.to_le_bytes());h.update(image.hash.as_bytes());
         }
-        Ok(Self{id:decision.id,kernel:pair.old_kernel,commitment:h.finalize().into(),
-            phase:pair.phase,state:j.estado})
+        let commitment=h.finalize().into();
+        let terminal=if decision.decision==Decision::Revertido{
+            let mut h=Sha256::new();
+            h.update(b"soso A2 selected terminal reversal v1\0");
+            h.update(commitment);
+            h.update(sha256(&bound.format().map_err(|_|Error::Authentication)?));
+            h.update(sha256(&j.format()));
+            h.update(sha256(&pair.format_slot().map_err(|_|Error::Authentication)?));
+            Some(h.finalize().into())
+        }else{None};
+        Ok(Self{id:decision.id,kernel:pair.old_kernel.clone(),commitment,
+            phase:pair.phase,state:j.estado,release:expected_release,terminal,bound,journal:j,pair})
     }
     pub fn commitment(&self)->[u8;32]{self.commitment}
+    pub(crate) fn release_digest(&self)->[u8;32]{self.release}
+    pub(crate) fn transaction_id(&self)->[u8;32]{self.id.0}
+    /// Only a reversal directly from Armado or Probando is admitted
+    /// by the pending prepared inventory. A later reversal of an
+    /// already closed Confirmado transaction requires another policy.
+    pub(in crate::encrypted_storage::pooled::relocation) fn prepared_arm(
+        &self,approved:[u8;32])->Result<BoundBootRecord,Error>{
+        let selected=self.bound.decision();
+        let terminal=match selected.decision{
+            Decision::Revertir=>0,
+            Decision::Revertido=>1,
+            _=>return Err(Error::Authentication),
+        };
+        let mut matched=None;
+        for delta in [1+terminal,2+terminal]{
+            let Some(sequence)=selected.seq.checked_sub(delta) else{continue;};
+            if sequence==0{continue;}
+            let mut arm=selected.clone();arm.seq=sequence;arm.decision=Decision::Armado;
+            let arm=BoundBootRecord::new(arm,self.bound.release_metadata_digest(),
+                self.bound.transaction_metadata_digest()).map_err(|_|Error::Authentication)?;
+            if sha256(&arm.format().map_err(|_|Error::Authentication)?)==approved{
+                if matched.replace(arm).is_some(){return Err(Error::Authentication);}
+            }
+        }
+        matched.ok_or(Error::Authentication)
+    }
+    pub(in crate::encrypted_storage::pooled::relocation) fn selected_decision(&self)->&BoundBootRecord{&self.bound}
+    pub(in crate::encrypted_storage::pooled::relocation) fn selected_pair(&self)->&kernel_pair::Record{&self.pair}
+    pub(in crate::encrypted_storage::pooled::relocation) fn reversal_journal(&self)->&A2Journal{
+        &self.journal
+    }
     pub fn authorize(&self,retained:RetainedRoot,config:Config,live:RootPin,
         receipt_binding:[u8;32])->Result<[u8;32],Error>{
         if retained.anchor.transaction!=self.id.0{return Err(Error::Authentication);}
@@ -194,6 +241,11 @@ pub(super) mod tests{
     fn a2_binding_rejects_kernel_and_inventory_substitution_and_tracks_restored_phase(){
         let (boot,mut j,mut pair,inventory)=fixture();
         let before=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        let initial=BoundBootRecord::parse(&boot[NATIVE_SLOT_SIZE..2*NATIVE_SLOT_SIZE]).unwrap();
+        let approved=sha256(&initial.format().unwrap());
+        assert_eq!(before.prepared_arm(approved).unwrap(),initial);
+        assert!(before.prepared_arm([0;32]).is_err());
+        assert_eq!(before.reversal_journal(),&j);
         assert_eq!(before.phase,Phase::Reverting);
         assert!(bind(&boot,&j,&pair,&inventory,[7;32],b"bad kernel").is_err());
         assert!(bind(&boot,&j,&pair,b"wrong",[7;32],b"old kernel").is_err());
@@ -206,5 +258,21 @@ pub(super) mod tests{
         let after=bind(&boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
         assert_eq!(after.phase,Phase::Restored);
         assert_eq!(before.commitment(),after.commitment());
+        assert!(after.terminal.is_none());
+        let mut final_boot=boot.clone();
+        let selected=BoundBootRecord::pick(&boot).unwrap();
+        let mut decision=selected.decision().clone();
+        decision.seq+=1;decision.decision=Decision::Revertido;
+        let offset=decision.ranura()*NATIVE_SLOT_SIZE;
+        let record=BoundBootRecord::new(decision,selected.release_metadata_digest(),
+            selected.transaction_metadata_digest()).unwrap().format().unwrap();
+        final_boot[offset..offset+NATIVE_SLOT_SIZE].copy_from_slice(&record);
+        let terminal=bind(&final_boot,&j,&pair,&inventory,[7;32],b"old kernel").unwrap();
+        assert_eq!(terminal.commitment(),before.commitment());
+        assert!(terminal.terminal.is_some());
+        assert_eq!(terminal.prepared_arm(approved).unwrap(),initial);
+        assert!(terminal.prepared_arm([99;32]).is_err());
+        let (_,unfinished,unrestored,_)=fixture();
+        assert!(bind(&final_boot,&unfinished,&unrestored,&inventory,[7;32],b"old kernel").is_err());
     }
 }

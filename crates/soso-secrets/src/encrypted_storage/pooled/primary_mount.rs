@@ -6,6 +6,7 @@
 //! VFS dispatcher. All handles are scoped to one exclusive device lease.
 use super::*;
 pub mod provision;
+pub mod ota;
 use crate::{nv_checkpoint::{self,Domain,NvDigest,BlockSlots},
     tpm_authority::{Definition,validate_independent_definitions}};
 use soso_storage_pool::{device::lease::{DeviceLease,DynamicGeometry},
@@ -32,6 +33,175 @@ pub struct Profile{
     pub transaction:[u8;32],
     pub authorities:[AuthorityPlacement;7],
 }
+/// A signing/authorization candidate, not an authorization. The
+/// trusted caller durably retains the sealed plan before any reservation.
+/// No key or plaintext credential escapes the custody scope.
+pub struct PreparedDirectCatalog{
+    pub plan:CatalogGenesisPlan,
+    pub reservation:[u8;32],
+}
+
+/// Persistible candidate for approval of the exact selected allocation.
+/// No secret material or self-authorization; commitment is pinned
+/// independently before the root or location can advance.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DirectPlacement{
+    pub allocation:EncryptedAllocation,
+    pub plan_digest:[u8;32],
+    pub reservation:[u8;32],
+    pub location:[u8;32],
+}
+impl DirectPlacement{
+    pub fn encode(self,profile:&Profile)->Result<[u8;240],Error>{
+        if !profile.config.is_direct() || self.plan_digest==[0;32] ||
+            self.reservation==[0;32] || self.location==[0;32]{
+            return Err(Error::Authentication);
+        }
+        let a=self.allocation;
+        profile.config.check_allocation(a)?;
+        let mut bytes=[0;240];bytes[..8].copy_from_slice(b"SOSODP01");
+        bytes[8..40].copy_from_slice(&profile.commitment()?);
+        bytes[40..72].copy_from_slice(&self.plan_digest);
+        bytes[72..104].copy_from_slice(&self.reservation);
+        bytes[104..136].copy_from_slice(&self.location);
+        bytes[136..168].copy_from_slice(&a.pool);
+        bytes[168..200].copy_from_slice(&a.owner);
+        for (i,n) in [a.birth,a.volume,a.blocks,a.floor,a.guarantee].into_iter().enumerate(){
+            bytes[200+8*i..208+8*i].copy_from_slice(&n.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+    pub fn commitment(self,profile:&Profile)->Result<[u8;32],Error>{
+        Ok(crate::digest(&self.encode(profile)?))
+    }
+    pub fn decode(profile:&Profile,bytes:&[u8],authorized:[u8;32])->Result<Self,Error>{
+        if bytes.len()!=240 || authorized==[0;32] || crate::digest(bytes)!=authorized ||
+            &bytes[..8]!=b"SOSODP01" || bytes[8..40]!=profile.commitment()?{
+            return Err(Error::Authentication);
+        }
+        let n=|at:usize|u64::from_le_bytes(bytes[at..at+8].try_into().unwrap());
+        let candidate=Self{
+            plan_digest:bytes[40..72].try_into().unwrap(),
+            reservation:bytes[72..104].try_into().unwrap(),
+            location:bytes[104..136].try_into().unwrap(),
+            allocation:EncryptedAllocation{
+                pool:bytes[136..168].try_into().unwrap(),owner:bytes[168..200].try_into().unwrap(),
+                birth:n(200),volume:n(208),blocks:n(216),floor:n(224),guarantee:n(232)},
+        };
+        if candidate.encode(profile)?.as_slice()!=bytes{return Err(Error::Authentication);}
+        Ok(candidate)
+    }
+}
+
+/// Explicit, independently authorized maintenance phase. A reservation
+/// failure is resolved by Inspect, never by creating a second allocation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectCatalogStep{
+    Reserve{authorized:[u8;32]},
+    Inspect{authorized:[u8;32]},
+    RecoverReservation{authorized:[u8;32]},
+    ResumePlacement{placement:DirectPlacement,authorized:[u8;32]},
+    Resume{allocation:EncryptedAllocation,authorized:[u8;32]},
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectCatalogResult{
+    Reserved(EncryptedAllocation),
+    Unreserved,
+    Placement(DirectPlacement),
+    Selected(RootPin),
+}
+
+/// Exact, externally retained transition plan for the initially
+/// selected direct catalog. Migrate before capturing retention so the
+/// Primary allocator can create a native typed historical allocation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DirectMigration{
+    pub prior:soso_storage_pool::commit::authenticated::dynamic::LocationPin,
+    pub next:soso_storage_pool::commit::authenticated::dynamic::primary::PrimaryPin,
+    pub anchor:relocation::OtaAnchor,
+}
+impl DirectMigration{
+    /// Persist only public authenticated commitments and map locators.
+    /// No keys, NV authorizations or plaintext catalog data are encoded.
+    /// The independent authorization is retained separately from bytes.
+    pub fn encode(self,profile:&Profile)->Result<Vec<u8>,Error>{
+        self.commitment(profile)?;
+        let prior=self.prior.encode().map_err(|_|Error::Authentication)?;
+        let next=self.next.encode().map_err(|_|Error::Authentication)?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(8+32+prior.len()+next.len()+160)
+            .map_err(|_|Error::InvalidContext)?;
+        bytes.extend_from_slice(b"SOSODM01");
+        bytes.extend_from_slice(&profile.commitment()?);
+        bytes.extend_from_slice(&prior);bytes.extend_from_slice(&next);
+        bytes.extend_from_slice(&self.anchor.transaction);
+        bytes.extend_from_slice(&self.anchor.location);
+        let root=self.anchor.root;
+        bytes.extend_from_slice(&root.device);bytes.extend_from_slice(&root.binding);
+        bytes.extend_from_slice(&root.key_epoch.to_le_bytes());
+        bytes.extend_from_slice(&root.generation.to_le_bytes());
+        bytes.extend_from_slice(&root.digest);
+        Ok(bytes)
+    }
+
+    /// Canonical bounded decoder. An untrusted plan cannot authorize
+    /// itself: check the profile and independently pinned commitment.
+    pub fn decode(profile:&Profile,bytes:&[u8],authorized:[u8;32])->Result<Self,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::{
+            LocationPin,PIN_SIZE,primary::{PrimaryPin,PRIMARY_PIN_BYTES}};
+        const P:usize=40+PIN_SIZE;
+        const A:usize=P+PRIMARY_PIN_BYTES;
+        if authorized==[0;32] || bytes.len()!=A+160 || &bytes[..8]!=b"SOSODM01" ||
+            bytes[8..40]!=profile.commitment()?{
+            return Err(Error::Authentication);
+        }
+        let root=RootPin{
+            device:bytes[A+64..A+80].try_into().map_err(|_|Error::Authentication)?,
+            binding:bytes[A+80..A+112].try_into().map_err(|_|Error::Authentication)?,
+            key_epoch:u64::from_le_bytes(bytes[A+112..A+120].try_into().map_err(|_|Error::Authentication)?),
+            generation:u64::from_le_bytes(bytes[A+120..A+128].try_into().map_err(|_|Error::Authentication)?),
+            digest:bytes[A+128..A+160].try_into().map_err(|_|Error::Authentication)?,
+        };
+        let plan=Self{
+            prior:LocationPin::decode(&bytes[40..P]).map_err(|_|Error::Authentication)?,
+            next:PrimaryPin::decode(&bytes[P..A]).map_err(|_|Error::Authentication)?,
+            anchor:relocation::OtaAnchor{
+                transaction:bytes[A..A+32].try_into().map_err(|_|Error::Authentication)?,
+                location:bytes[A+32..A+64].try_into().map_err(|_|Error::Authentication)?,root},
+        };
+        if plan.commitment(profile)?!=authorized || plan.encode(profile)?.as_slice()!=bytes{
+            return Err(Error::Authentication);
+        }
+        Ok(plan)
+    }
+
+    pub fn commitment(self,profile:&Profile)->Result<[u8;32],Error>{
+        let p=self.prior;let n=self.next;
+        let r=profile.config.request;let root=self.anchor.root;
+        if root.device!=r.device || root.binding!=r.binding || root.key_epoch!=r.key_epoch ||
+            root.digest==[0;32]{return Err(Error::Authentication);}
+        if !profile.config.is_direct() || self.anchor.transaction!=profile.transaction ||
+            self.anchor.root.generation!=1 || p.device!=profile.device ||
+            p.map.binding!=profile.config.pool || p.start!=profile.geometry.data_start() ||
+            p.blocks!=profile.geometry.data_blocks() || n.device!=p.device || n.pool!=p.map.binding ||
+            n.start!=p.start || n.blocks!=p.blocks || n.metadata_volume!=p.bank_volume ||
+            p.map.generation.checked_add(1)!=Some(n.generation) ||
+            n.migration!=crate::digest(&p.encode().map_err(|_|Error::Authentication)?){
+            return Err(Error::Authentication);
+        }
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();h.update(b"soso installed direct catalog primary migration v1\0");
+        h.update(profile.commitment()?);h.update(self.anchor.commitment()?);
+        h.update(p.encode().map_err(|_|Error::Authentication)?);
+        h.update(n.encode().map_err(|_|Error::Authentication)?);Ok(h.finalize().into())
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DirectMigrationStep{
+    Preview{root:RootPin},
+    Resume{plan:DirectMigration,authorized:[u8;32]},
+}
+
 impl Profile{
     /// Canonical commitment for independent provisioning. The expected
     /// value must be selected by the trusted boot/maintenance policy,
@@ -162,6 +332,306 @@ impl Profile{
         Ok(())
     }
 
+    /// Generate a fresh encrypted plan using the recovered DataKey.
+    /// Only the exact authenticated empty map and unused non-map NV
+    /// selectors permit preparation. No writes or NV advances occur.
+    /// A caller must persist the result and obtain independent approval
+    /// before reservation; do not generate another plan after mutation.
+    pub fn prepare_direct_catalog<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,permissions:layout::InodePermissions)->Result<PreparedDirectCatalog,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        let (expected,_)=self.preview_empty_map()?;
+        let (map_nv,remaining)=clients.split_first_mut().ok_or(Error::InvalidContext)?;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,_regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+            DOMAINS[0],self.authorities[0].definition.binding()?)?,self.device,self.config.pool,
+            self.geometry.data_start(),self.geometry.data_blocks()).map_err(|_|Error::Authentication)?;
+        let pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        if pool.pin().map_err(|_|Error::Authentication)?!=expected{return Err(Error::Authentication);}
+        let g=validate_floor(self.config.request,self.config.floor)?;
+        let mut plan=CatalogGenesisPlan::prepare(key,self.config.request,g.slots(),permissions)?;
+        let (_,_,records)=plan.verify(key,self.config.request,g.slots(),permissions)?;
+        if self.config.floor>g.physical_blocks()-2-g.physical_cost(records)?{
+            return Err(Error::InvalidContext);
+        }
+        let reservation=Relocation::<N,BlockSlots<'_,D>>::prepare_direct_reservation(self.config,&plan)?;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[1..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(PreparedDirectCatalog{plan,reservation})
+    }
+
+    /// Installed-profile direct catalog provisioning, after exact empty
+    /// map genesis and before retention or Primary migration. No mounted
+    /// handles or arbitrary consumer callbacks escape. All regions and
+    /// clients remain bound to the independently authorized profile.
+    pub fn direct_catalog<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,plan:&mut CatalogGenesisPlan,permissions:layout::InodePermissions,
+        step:DirectCatalogStep)->Result<DirectCatalogResult,Error>{
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        let [map_nv,root_nv,location_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut root_region,mut location_region,_,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut root_region)?;
+        let mut ls=BlockSlots::new(&mut location_region)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let initial=self.authorities[2].initial;
+        let result=match step{
+            DirectCatalogStep::Reserve{authorized}=>{
+                if pool.pin().map_err(|_|Error::Authentication)?!=self.preview_empty_map()?.0{
+                    return Err(Error::Authentication);
+                }
+                DirectCatalogResult::Reserved(location.reserve_direct(
+                    &mut pool,&mut root,key,initial,plan,authorized,permissions)?)
+            },
+            DirectCatalogStep::RecoverReservation{authorized}=>{
+                match location.recover_direct_reservation(&pool,&mut root,key,initial,
+                    plan,authorized,permissions)?{
+                    None=>{
+                        if pool.pin().map_err(|_|Error::Authentication)?!=self.preview_empty_map()?.0{
+                            return Err(Error::Authentication);
+                        }
+                        DirectCatalogResult::Unreserved
+                    },
+                    Some(allocation)=>{
+                        // The only reachable selected reservation at this
+                        // stage is the first transition of the empty map,
+                        // with one fresh, still unmapped catalog allocation.
+                        // Reject unrelated pool growth before approving it.
+                        let prior=self.preview_empty_map()?.0;
+                        let current=pool.pin().map_err(|_|Error::Authentication)?;
+                        if prior.map.generation.checked_add(1)!=Some(current.map.generation) ||
+                            allocation.birth!=current.map.generation ||
+                            allocation.volume==current.bank_volume{
+                            return Err(Error::Authentication);
+                        }
+                        let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
+                        if !snapshot.volumes.iter().any(|v|v.id==allocation.volume && v.extents.is_empty()) ||
+                            snapshot.volumes.iter().any(|v|v.id!=current.bank_volume && v.id!=allocation.volume){
+                            return Err(Error::Authentication);
+                        }
+                        let placement=DirectPlacement{allocation,plan_digest:plan.commitment()?,
+                            reservation:authorized,
+                            location:Relocation::<N,BlockSlots<'_,D>>::prepare_direct(
+                                self.config,allocation,plan,key,permissions)?};
+                        placement.commitment(self)?;
+                        DirectCatalogResult::Placement(placement)
+                    },
+                }
+            },
+            DirectCatalogStep::ResumePlacement{placement,authorized}=>{
+                if placement.commitment(self)?!=authorized || placement.plan_digest!=plan.commitment()? ||
+                    placement.reservation!=Relocation::<N,BlockSlots<'_,D>>::prepare_direct_reservation(self.config,plan)?{
+                    return Err(Error::Authentication);
+                }
+                DirectCatalogResult::Selected(location.resume_direct(&mut pool,&mut root,key,initial,
+                    placement.allocation,plan,placement.location,permissions)?)
+            },
+            DirectCatalogStep::Inspect{authorized}=>DirectCatalogResult::Reserved(
+                location.inspect_direct_reservation(&pool,plan,authorized)?),
+            DirectCatalogStep::Resume{allocation,authorized}=>DirectCatalogResult::Selected(
+                location.resume_direct(&mut pool,&mut root,key,initial,allocation,plan,authorized,permissions)?),
+        };
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Explicit migration of an already selected initial direct catalog.
+    /// No retention/role/retirement/reclaim state may yet exist. Use the
+    /// authenticated map format discriminant, never a failed open as
+    /// permission to fall back. Preview is read-only. On a committed
+    /// successor, Resume audits it and the exact catalog without writes.
+    pub fn direct_primary_migration<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,step:DirectMigrationStep)->Result<DirectMigration,Error>{
+        use crate::nv_dynamic::SelectedMap;
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        self.check(observed_device,authorized,clients)?;
+        if !self.config.is_direct(){return Err(Error::Authentication);}
+        if let DirectMigrationStep::Resume{plan,authorized}=step{
+            if plan.commitment(self)?!=authorized{return Err(Error::Authentication);}
+        }
+        let [map_nv,root_nv,location_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut rr,mut lr,_,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut rr)?;
+        let mut ls=BlockSlots::new(&mut lr)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let mut map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let result=match map.selected_map().map_err(|_|Error::Authentication)?{
+            SelectedMap::Dynamic(prior)=>{
+                let mut pool=Dynamic::open_leased(region,map,self.device,self.config.pool,
+                    self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+                    .map_err(|_|Error::Authentication)?;
+                if pool.pin().map_err(|_|Error::Authentication)?!=prior{return Err(Error::Authentication);}
+                let expected=match step{DirectMigrationStep::Preview{root}=>root,
+                    DirectMigrationStep::Resume{plan,..}=>plan.anchor.root};
+                let anchor=location.ota_anchor(&mut pool,&mut root,key,self.transaction,expected)?;
+                let next=pool.preview_primary_migration().map_err(|_|Error::Authentication)?;
+                let candidate=DirectMigration{prior,next,anchor};
+                candidate.commitment(self)?;
+                if let DirectMigrationStep::Resume{plan,..}=step{
+                    if plan!=candidate{return Err(Error::Authentication);}
+                    if pool.migrate_primary(crate::digest(&next.encode().map_err(|_|Error::Authentication)?))
+                        .map_err(|_|Error::Authentication)?!=next{
+                        return Err(Error::Authentication);
+                    }
+                }
+                candidate
+            },
+            SelectedMap::Primary(current)=>{
+                let DirectMigrationStep::Resume{plan,..}=step else{return Err(Error::Authentication);};
+                if current!=plan.next{return Err(Error::Authentication);}
+                let mut pool=Primary::open_leased(region,map,self.device,self.config.pool,
+                    self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+                    .map_err(|_|Error::Authentication)?;
+                pool.audit().map_err(|_|Error::Authentication)?;
+                if pool.pin().map_err(|_|Error::Authentication)?!=plan.next ||
+                    location.ota_anchor(&mut pool,&mut root,key,self.transaction,plan.anchor.root)?!=plan.anchor{
+                    return Err(Error::Authentication);
+                }
+                plan
+            },
+        };
+        if root.current()?!=result.anchor.root{return Err(Error::Authentication);}
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[3..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Explicit initial retention after the authorized direct migration.
+    /// Only a native Primary historical allocation is permitted. The
+    /// exact migration identity and initial root/location remain pinned;
+    /// map revisions may advance to stage the retained ciphertext.
+    /// A selected retention record is recovered read-only. This is
+    /// provisioning, not OTA activation or a writable mount callback.
+    pub fn direct_initial_retention<D:BlockDevice,N:NvDigest>(&self,device:&mut D,
+        observed_device:[u8;32],authorized:[u8;32],clients:&mut [N;7],
+        key:&DataKey,migration:DirectMigration,authorized_migration:[u8;32],
+        authorized_anchor:[u8;32],copy_memory_bytes:usize)
+        ->Result<relocation::retention::RetainedRoot,Error>{
+        self.check(observed_device,authorized,clients)?;
+        if migration.commitment(self)?!=authorized_migration ||
+            migration.anchor.commitment()?!=authorized_anchor{return Err(Error::Authentication);}
+        let [map_nv,root_nv,location_nv,retention_nv,remaining @ ..]=clients;
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[4..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        let mut lease=DeviceLease::new(device,self.geometry.device_blocks()).map_err(|_|Error::Authentication)?;
+        let extra=core::array::from_fn::<_,6,_>(|i|(self.authorities[i+1].slot_start,2));
+        let (region,mut map_region,regions)=lease.split_primary(self.geometry,&extra)
+            .map_err(|_|Error::Authentication)?;
+        let [mut rr,mut lr,mut tr,_,_,_]=regions.try_into().map_err(|_|Error::InvalidContext)?;
+        let mut ms=BlockSlots::new(&mut map_region)?;
+        let mut rs=BlockSlots::new(&mut rr)?;
+        let mut ls=BlockSlots::new(&mut lr)?;
+        let mut ts=BlockSlots::new(&mut tr)?;
+        macro_rules! journal{
+            ($nv:ident,$slots:ident,$i:expr)=>{
+                nv_checkpoint::Journal::new($nv,&mut $slots,DOMAINS[$i],
+                    self.authorities[$i].definition.binding()?)?
+            }
+        }
+        let map=crate::nv_dynamic::Authority::new(journal!(map_nv,ms,0),self.device,
+            self.config.pool,self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let mut pool=Primary::open_leased(region,map,self.device,self.config.pool,
+            self.geometry.device_blocks(),self.geometry.data_start(),self.geometry.data_blocks())
+            .map_err(|_|Error::Authentication)?;
+        let selected=pool.pin().map_err(|_|Error::Authentication)?;
+        let n=migration.next;
+        if selected.device!=n.device || selected.pool!=n.pool || selected.start!=n.start ||
+            selected.blocks!=n.blocks || selected.metadata_volume!=n.metadata_volume ||
+            selected.migration!=n.migration || selected.generation<n.generation ||
+            (selected.generation==n.generation && selected!=n){
+            return Err(Error::Authentication);
+        }
+        let mut root=crate::nv_root::Authority::new(journal!(root_nv,rs,1),
+            crate::nv_root::Config{request:self.config.request,initial:self.authorities[1].initial})?;
+        let mut location=Relocation::new(journal!(location_nv,ls,2),self.config)?;
+        let mut retention=Retention::new(journal!(retention_nv,ts,3),self.config,self.transaction)?;
+        let record=retention.resume_initial_direct(&mut location,&mut pool,&mut root,key,
+            self.authorities[3].initial,migration.anchor,authorized_anchor,copy_memory_bytes)?;
+        pool.audit().map_err(|_|Error::Authentication)?;
+        if root.current()?!=migration.anchor.root{return Err(Error::Authentication);}
+        for (nv,p) in remaining.iter_mut().zip(&self.authorities[4..]){
+            if nv.read_authenticated().map_err(|_|Error::Authentication)?!=p.initial{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok(record)
+    }
+
     /// Reopen only an already selected primary catalog, with mandatory
     /// role/reclaim gates. No direct raw or unguarded mount handle is
     /// issued. The callback receives verified Storage and its exact
@@ -272,6 +742,2073 @@ mod tests{
         fn domain(&self)->Domain{self.domain}
         fn binding(&self)->[u8;32]{self.binding}
     }
+    #[test]
+    fn primary_ota_placement_is_independent_and_genesis_and_begin_resume(){
+        use ota::{Placement,Phase,ResultState};
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+
+        let mut definition=p.authorities[0].definition.clone();
+        definition.domain=Domain::OtaInventory;
+        definition.index+=7;
+        definition.name[2..].fill(42);
+        let placement=Placement{authority:AuthorityPlacement{definition,slot_start:14,initial:[83;32]}};
+        let placement_pin=placement.commitment(&p).unwrap();
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,
+            binding:placement.authority.definition.binding().unwrap(),
+            value:placement.authority.initial,fail:0,writes:0};
+        let mut wrong=placement.clone();wrong.authority.slot_start=12;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.slot_start=16;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.definition.index=p.authorities[1].definition.index;
+        assert!(wrong.commitment(&p).is_err());
+        wrong=placement.clone();wrong.authority.definition.tpm_identity=[99;32];
+        assert!(wrong.commitment(&p).is_err());
+        let before=disk.clone();
+        assert!(p.ota_inventory_phase(&mut disk,p.device,profile_pin,&mut clients,&key,
+            &placement,[0;32],&mut nv,Phase::Inspect).is_err());
+        assert_eq!(disk.data(),before.data());
+        macro_rules! phase{
+            ($step:expr)=>{p.ota_inventory_phase(&mut disk,p.device,profile_pin,&mut clients,&key,
+                &placement,placement_pin,&mut nv,$step)}
+        }
+        let ResultState::Genesis(authorized)=phase!(Phase::PreviewGenesis).unwrap()
+            else{panic!("genesis expected");};
+        assert_eq!(disk.data(),before.data());
+        assert!(phase!(Phase::Inspect).is_err());
+        assert!(phase!(Phase::InspectRecovery).is_err());
+        assert_eq!(disk.data(),before.data());
+        assert!(phase!(Phase::Initialize{authorized:[0;32]}).is_err());
+        assert_eq!(disk.data(),before.data());
+        // A failed extend before selection leaves staged registry
+        // bytes, not authority to replace any selected history.
+        nv.fail=1;
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        assert_eq!(nv.writes,0);
+        nv.fail=0;
+        let staged=disk.clone();
+        assert_eq!(phase!(Phase::PreviewGenesis).unwrap(),ResultState::Genesis(authorized));
+        assert_eq!(disk.data(),staged.data());
+        nv.fail=2;
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        nv.fail=0;
+        let selected=disk.clone();
+        let ResultState::Status{root,history}=phase!(Phase::Initialize{authorized}).unwrap()
+            else{panic!("status expected");};
+        assert_eq!(root,initial_root);assert!(history.entries().is_empty());
+        assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
+        assert_eq!(phase!(Phase::PreviewGenesis).unwrap(),ResultState::Genesis(authorized));
+        assert_eq!(disk.data(),selected.data());
+        use relocation::inventory::recovery::{Action,Status};
+        assert_eq!(phase!(Phase::InspectRecovery).unwrap(),ResultState::Recovery(Status{
+            root:initial_root,revision:1,transaction:None,action:Action::VerifyBaseline}));
+        assert_eq!(nv.writes,1);assert_eq!(disk.data(),selected.data());
+        let transaction=[90;32];let release=[91;32];
+        let authorities=core::array::from_fn(|i|[100+i as u8;32]);
+        let ResultState::Candidate{transaction,plan,commitment}=phase!(Phase::PreviewBegin{
+            transaction,release,authorities}).unwrap() else{panic!("candidate expected");};
+        assert_eq!(disk.data(),selected.data());
+        nv.fail=2;
+        let begin=Phase::Begin{transaction,plan,authorized:commitment};
+        assert!(phase!(begin).is_err());
+        nv.fail=0;
+        let selected=disk.clone();
+        let ResultState::Status{root,history}=phase!(begin).unwrap()
+            else{panic!("status expected");};
+        assert_eq!(root,initial_root);assert_eq!(history.pending().unwrap().transaction,transaction);
+        assert_eq!(nv.writes,2);assert_eq!(disk.data(),selected.data());
+        assert!(phase!(Phase::Initialize{authorized}).is_err());
+        assert!(phase!(Phase::PreviewGenesis).is_err());
+        assert!(phase!(Phase::PreviewBegin{transaction:[120;32],release:[121;32],
+            authorities:core::array::from_fn(|i|[122+i as u8;32])}).is_err());
+        assert_eq!(phase!(Phase::Inspect).unwrap(),ResultState::Status{root,history});
+        assert_eq!(phase!(Phase::InspectRecovery).unwrap(),ResultState::Recovery(Status{
+            root:initial_root,revision:2,transaction:Some(transaction.anchor.transaction),
+            action:Action::ResumePreparation}));
+        assert_eq!(nv.writes,2);
+        assert_eq!(disk.data(),selected.data());
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_prepared_ota_applies_and_recovers_every_selected_root(){
+        primary_prepared_ota_fixture(false,false,false);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_prepared_ota_reverts_partial_apply_from_detached_archive(){
+        primary_prepared_ota_fixture(true,false,false);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_trial_response_loss_never_reissues_launch_permit(){
+        primary_prepared_ota_fixture(false,true,false);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_multiplexed_ota_reaches_trial_with_one_auxiliary_selector(){
+        primary_prepared_ota_fixture(false,false,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_multiplexed_trial_response_loss_never_reissues_permit(){
+        primary_prepared_ota_fixture(false,true,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
+        use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome,
+            auxiliary::{Auxiliary,Identity as LogicalIdentity}};
+        use crate::encrypted_storage::read_view::ReadView;
+        use block_dev::MemBlockDevice;
+        use soso_update_core::{sha256,hex_sha256,txn::{
+            TxnId,TxnState,TxnEvent,bootrec::{BootRecord,BoundBootRecord,Decision,
+                NATIVE_SLOT_SIZE,NATIVE_BOOTREC_SIZE},
+            kernel_pair::{self,Phase},journal::{Contenido,Progreso},
+            metadata::{FileMetadata,release::ReleaseMetadata},
+            native_plan::{self,FileImage},punto::Punto}};
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(8208,(16,8192),(0,2)).unwrap();
+        p.config.request.physical_blocks=1022;p.config.guarantee=1022;
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+
+        let mut logical_nv=GenesisNv{domain:Domain::OtaAuxiliary,binding:[84;32],
+            value:[85;32],fail:0,writes:0};
+        let mut logical_disk=MemBlockDevice::new(2);
+        // Every operation reopens the two independent physical
+        // selectors. No per-transaction logical cell is an NvDigest.
+        macro_rules! with_mux{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$aux:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut slots=BlockSlots::new(&mut logical_disk).unwrap();
+                    let mut $aux=Auxiliary::new(nv_checkpoint::Journal::new(&mut logical_nv,
+                        &mut slots,Domain::OtaAuxiliary,[84;32]).unwrap(),&p,[80;32]).unwrap();
+                    $body
+                })
+            }
+        }
+        let image=|b:&[u8],mode:u16,mtime:u64|FileImage{
+            content:Contenido::de(b),metadata:FileMetadata{uid:0,gid:0,mode,mtime}};
+        let old_kernel=b"old kernel";
+        let new_kernel=b"new kernel";
+        let old_release=b"version=1.0.0\n";
+        let kh=hex_sha256(new_kernel);
+        let app=hex_sha256(b"new");
+        let add=hex_sha256(b"added");
+        let pack=hex_sha256(b"newadded");
+        let manifest=alloc::format!("SOSOREL v1\nversion=1.1.0\nbuild=test\nfecha=now\nkernel {kh} 10\npack {pack} 8\nf {app} 0 3 bin/app\nf {add} 3 5 bin/add\n");
+        let release_identity=alloc::format!("version=1.1.0\nbuild=test\nfecha=now\nkernel={kh}\n");
+        let before=BTreeMap::from([
+            ("bin/app".into(),image(b"old",0o644,2)),
+            ("bin/remove".into(),image(b"remove",0o644,2)),
+            ("bin/empty".into(),image(b"",0o644,2)),
+            ("etc/soso-release".into(),image(old_release,0o644,2))]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),image(b"new",0o755,3)),
+            ("bin/add".into(),image(b"added",0o644,2)),
+            ("bin/empty".into(),before["bin/empty"].clone()),
+            ("etc/soso-release".into(),image(release_identity.as_bytes(),0o644,2))]);
+        let release=ReleaseMetadata::new(manifest.as_bytes(),after.iter()
+            .filter(|(path,_)|path.as_str()!="bin/empty")
+            .map(|(path,img)|(path.clone(),img.metadata)).collect()).unwrap();
+        let release_raw=release.format(manifest.as_bytes()).unwrap();
+        let id=TxnId::from_manifest(manifest.as_bytes());
+        let plan=native_plan::build(id,"1.1.0","1.0.0",Contenido::de(new_kernel),
+            Contenido::de(old_kernel),&before,&after).unwrap();
+        let mut j=plan.journal;j.estado=TxnState::Preparado;j.seq=1;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata_raw=plan.metadata.format(&j).unwrap();
+        let mut entries=j.entradas.clone();
+        for e in &mut entries{e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",Contenido::de(old_kernel),entries);
+        let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        armed.elevar_suelo("1.0.0").unwrap();
+        let bound=BoundBootRecord::new(armed.clone(),sha256(&release_raw),sha256(&metadata_raw)).unwrap();
+        let mut boot=alloc::vec![0;NATIVE_BOOTREC_SIZE];
+        // The approved bound record is prospective until the EFI
+        // publisher observes the selected prepared root.
+        let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
+            Contenido::de(new_kernel),Contenido::de(old_kernel)).unwrap();
+        let mut pair_image=alloc::vec![0;kernel_pair::IMAGE_SIZE];
+        let transaction=with_mux!(inventory,pool,root,location,logical,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            {
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+                let bin=storage.create_catalog_directory(&mut authority,&key,1,"bin",permissions,1,slots,0).unwrap().0;
+                let etc=storage.create_catalog_directory(&mut authority,&key,1,"etc",permissions,1,slots,0).unwrap().0;
+                storage.create_catalog_directory(&mut authority,&key,1,"lib",permissions,1,slots,0).unwrap();
+                for (parent,name,bytes) in [(bin,"app",b"old".as_slice()),(bin,"remove",b"remove".as_slice()),
+                    (bin,"empty",b"".as_slice()),(etc,"soso-release",old_release.as_slice()),
+                    (etc,"wifi.conf",b"private".as_slice())]{
+                    storage.create_catalog_file(&mut authority,&key,parent,name,file,2,bytes,slots,0).unwrap();
+                }
+            };
+            let live=root.current().unwrap();
+            let anchor=location.ota_anchor(&mut pool,&mut root,&key,id.0,live).unwrap();
+            let release=sha256(&release_raw);
+            let authorities=if multiplexed{
+                let approval=logical.preview_genesis(&mut pool,[85;32]).unwrap();
+                logical.initialize(&mut pool,[85;32],approval).unwrap();
+                logical.authorities(LogicalIdentity::new(anchor,release).unwrap()).unwrap()
+            }else{core::array::from_fn(|i|[100+i as u8;32])};
+            let transaction=Transaction{anchor,release,authorities};
+            let transition=Transition::Begin(transaction);
+            let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
+            inventory.publish(&mut location,&mut pool,&mut root,&key,transition,plan,approval).unwrap();
+            transaction
+        });
+        let mut retain_nv=GenesisNv{domain:Domain::OtaRetention,binding:transaction.authorities[0],
+            value:[82;32],fail:0,writes:0};
+        let mut retain_disk=MemBlockDevice::new(2);
+        let domains=[Domain::OtaRestore,Domain::OtaCoordinator,Domain::OtaRetire,Domain::OtaReclaim];
+        let initials=[[83;32],[84;32],[85;32],[86;32]];
+        let mut auxiliary:[GenesisNv;4]=core::array::from_fn(|i|GenesisNv{domain:domains[i],
+            binding:transaction.authorities[i+1],value:initials[i],fail:0,writes:0});
+        let mut aux_disks:[MemBlockDevice;4]=core::array::from_fn(|_|MemBlockDevice::new(2));
+        // Recreate every journal handle for each operation; the bytes
+        // and NV selectors, not Rust state, survive the injected cut.
+        macro_rules! with_txn{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$retention:ident,$journals:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut ts=BlockSlots::new(&mut retain_disk).unwrap();
+                    let mut $retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut ts,
+                        Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id.0).unwrap();
+                    let [a,b,c,d]=&mut auxiliary;
+                    let [da,db,dc,dd]=&mut aux_disks;
+                    let mut sa=BlockSlots::new(da).unwrap();let mut sb=BlockSlots::new(db).unwrap();
+                    let mut sc=BlockSlots::new(dc).unwrap();let mut sd=BlockSlots::new(dd).unwrap();
+                    let mut ja=nv_checkpoint::Journal::new(a,&mut sa,domains[0],transaction.authorities[1]).unwrap();
+                    let mut jb=nv_checkpoint::Journal::new(b,&mut sb,domains[1],transaction.authorities[2]).unwrap();
+                    let mut jc=nv_checkpoint::Journal::new(c,&mut sc,domains[2],transaction.authorities[3]).unwrap();
+                    let mut jd=nv_checkpoint::Journal::new(d,&mut sd,domains[3],transaction.authorities[4]).unwrap();
+                    let mut $journals=[&mut ja,&mut jb,&mut jc,&mut jd];
+                    $body
+                })
+            }
+        }
+        if multiplexed{
+            let logical_id=LogicalIdentity::new(transaction.anchor,transaction.release).unwrap();
+            let (enroll,approval)=with_mux!(inventory,pool,root,location,logical,{
+                logical.preview_enrollment(&mut pool,&mut inventory,logical_id).unwrap()
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                logical.select_enrollment(&mut pool,&mut inventory,logical_id,enroll,approval).unwrap();
+            });
+            let record=with_mux!(inventory,pool,root,location,logical,{
+                logical.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap()
+            });
+            let (plan,approval)=with_mux!(inventory,pool,root,location,logical,{
+                logical.preview_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record).unwrap()
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                logical.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+                logical.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+                assert_eq!(inventory.verify_ready_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,id.0,transaction.release).unwrap(),record);
+            });
+            assert_eq!(logical_nv.writes,3);
+        }else{
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let record=inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id.0,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+                inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,plan,approval).unwrap();
+                assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id.0,transaction.release).unwrap(),record);
+            });
+        }
+        open!(inventory,pool,root,location,{
+            let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+            let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+            macro_rules! dir{
+                ($p:expr,$n:expr)=>{storage.create_catalog_directory(&mut authority,&key,$p,$n,
+                    permissions,1,slots,0).unwrap().0}
+            }
+            macro_rules! file{
+                ($p:expr,$n:expr,$b:expr)=>{storage.create_catalog_file(&mut authority,&key,$p,$n,
+                    layout::InodePermissions{uid:0,gid:0,mode:0o644},2,$b,slots,0).unwrap()}
+            }
+            let var=dir!(1,"var");let lib=dir!(var,"lib");let base=dir!(lib,"soso-update");
+            let op=dir!(base,&id.dir());
+            file!(op,"diario.1",&j.format());
+            file!(op,"punto.rec",&point.format());
+            file!(op,"manifest.native.rec",manifest.as_bytes());
+            file!(op,"metadata.release.rec",&release_raw);
+            file!(op,"metadata.native.rec",&metadata_raw);
+            let stage=dir!(op,"etapa");let backup=dir!(op,"respaldo");
+            let sb=dir!(stage,"bin");let se=dir!(stage,"etc");
+            let bb=dir!(backup,"bin");let be=dir!(backup,"etc");
+            file!(sb,"app",b"new");file!(sb,"add",b"added");
+            file!(se,"soso-release",release_identity.as_bytes());
+            file!(bb,"app",b"old");file!(bb,"remove",b"remove");file!(be,"soso-release",old_release);
+        });
+        let evidence=preparation::Evidence{bound:&bound,esp_guid:"esp",exclusion:[88;32]};
+        let (prepared,publication,approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let prepared=inventory.verified_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
+            (prepared,publication,approval)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let prepared=inventory.verified_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
+            (prepared,publication,approval)
+        })};
+        nv.fail=2;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).is_err());
+        })};
+        nv.fail=0;let nv_writes=nv.writes;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let before=pool.pin().unwrap();
+            let h=inventory.publish_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).unwrap();
+            assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+            assert_eq!(pool.pin().unwrap(),before);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let before=pool.pin().unwrap();
+            let h=inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).unwrap();
+            assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+            assert_eq!(pool.pin().unwrap(),before);
+        })};
+        assert_eq!(nv.writes,nv_writes);
+        let running=Contenido::de(new_kernel);
+        let read_new=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&new_kernel[at..at+out.len()]);Ok(())
+        };
+        let read_old=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&old_kernel[at..at+out.len()]);Ok(())
+        };
+        // Model the restricted physical EFI writer, including a write
+        // which succeeds on the medium but loses its response. Reopen
+        // after any error; never clear a live session's fence.
+        struct EfiIo<'a>{image:&'a mut Vec<u8>,lose:bool,writes:usize,fenced:bool}
+        impl soso_update_core::txn::native_publish::DecisionIo for EfiIo<'_>{
+            fn read_image(&mut self)->Result<Vec<u8>,()>{Ok(self.image.clone())}
+            fn write_slot(&mut self,index:usize,bytes:&[u8;NATIVE_SLOT_SIZE])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=index.checked_mul(NATIVE_SLOT_SIZE).ok_or(())?;
+                self.image.get_mut(at..at+NATIVE_SLOT_SIZE).ok_or(())?.copy_from_slice(bytes);
+                self.writes+=1;
+                if self.lose{Err(())}else{Ok(())}
+            }
+            fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
+            fn fence_uncertain(&mut self){self.fenced=true;}
+        }
+        let running_old=Contenido::de(old_kernel);
+        struct StageDisk<'a>{pair:&'a mut Vec<u8>,stage:&'a mut [u8],
+            lose:bool,data_writes:usize,pair_writes:usize,fenced:bool}
+        impl kernel_pair::StageIo for StageDisk<'_>{
+            fn read_pair(&mut self)->Result<Vec<u8>,()>{Ok(self.pair.clone())}
+            fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>{
+                let at=offset as usize;out.copy_from_slice(self.stage.get(at..at+out.len()).ok_or(())?);Ok(())
+            }
+            fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=offset as usize;
+                self.stage.get_mut(at..at+bytes.len()).ok_or(())?.copy_from_slice(bytes);
+                self.data_writes+=1;Ok(())
+            }
+            fn write_pair_slot(&mut self,index:usize,bytes:&[u8;kernel_pair::SLOT_SIZE])->Result<(),()>{
+                if self.fenced{return Err(());}
+                let at=index*kernel_pair::SLOT_SIZE;
+                self.pair[at..at+kernel_pair::SLOT_SIZE].copy_from_slice(bytes);
+                self.pair_writes+=1;
+                if self.lose{Err(())}else{Ok(())}
+            }
+            fn flush(&mut self)->Result<(),()>{if self.fenced{Err(())}else{Ok(())}}
+            fn fence_uncertain(&mut self){self.fenced=true;}
+        }
+        let mut staged=[0xa5;4096];
+        let root_writes=clients[1].writes;
+        for lose in [true,false]{
+            let mut io=StageDisk{pair:&mut pair_image,stage:&mut staged,lose,
+                data_writes:0,pair_writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.stage_prepared_kernel_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,&running_old,
+                    4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_new);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),pair);assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.stage_prepared_kernel(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,&running_old,
+                    4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_new);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),pair);assert_eq!(pool.pin().unwrap(),map);}
+            })};
+            assert_eq!(io.data_writes,if lose{1}else{0});
+            assert_eq!(io.pair_writes,if lose{1}else{0});
+            assert_eq!(io.fenced,lose);
+        }
+        assert_eq!(clients[1].writes,root_writes);
+        assert!(boot.iter().all(|&b|b==0));
+        assert_eq!(kernel_pair::pick(&pair_image).unwrap(),pair);
+        assert_eq!(&staged[..new_kernel.len()],new_kernel);
+        let read_staged=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;out.copy_from_slice(&staged[at..at+out.len()]);Ok(())
+        };
+        // Reject a substituted staged kernel without any EFI write.
+        {
+            let observed=boot.clone();
+            let evidence=preparation::firmware::ArmEvidence{boot:&observed,pair:&pair_image,
+                prepared:&evidence,running:&running_old};
+            let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
+            let wrong=|_:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_prepared_arm_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_old,wrong).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,wrong).is_err());
+            })};
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(boot,observed);
+        }
+        let root_writes=clients[1].writes;
+        for lose in [true,false]{
+            let observed=boot.clone();
+            let evidence=preparation::firmware::ArmEvidence{boot:&observed,pair:&pair_image,
+                prepared:&evidence,running:&running_old};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_arm_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_old,read_staged);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,read_staged);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
+            })};
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        assert_eq!(clients[1].writes,root_writes);
+        assert_eq!(BoundBootRecord::pick(&boot).unwrap(),bound);
+        // Only now emulate the existing UEFI kernel installation.
+        for phase in [Phase::BackupReady,Phase::Applying,Phase::Installed,Phase::Booted]{
+            pair=pair.advance(phase).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+        }
+        let apply=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+            esp_guid:"esp",exclusion:[88;32]};
+        // Prepared is not a completed trial. The publisher must fail
+        // before any EFI write even with a valid Armado and kernel pair.
+        {
+            let observed=boot.clone();let mut trial_image=observed.clone();
+            let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
+                esp_guid:"esp",exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut trial_image,lose:false,writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_prepared_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })};
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(trial_image,observed);
+        }
+        let count=j.entradas.len();
+        // Reopen after every successful root NV_Extend whose response
+        // was lost, including the final root journal Probando.
+        for _ in 0..if revert{3}else{2*count+3}{
+            clients[1].fail=2;let writes=clients[1].writes;
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&apply,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&apply,read_new,read_old).is_err());
+            })};
+            assert_eq!(clients[1].writes,writes+1);
+            clients[1].fail=0;
+        }
+        if revert{
+            use relocation::retention::a2::{Recovery,coordinator::Stage};
+            use preparation::archive::ReversalEvidence;
+            // Cut exactly after the first changed image was selected,
+            // before its journal progress. No further apply is allowed
+            // once the detached archive is selected.
+            let predecessor=with_txn!(inventory,pool,root,location,retention,journals,{
+                let (pin,partial)=inventory.verify_resumable_application(&mut location,&mut pool,
+                    &mut root,&key,&mut retention,&mut journals,initials,&apply,read_new,read_old).unwrap();
+                assert_eq!(partial.estado,TxnState::Aplicando);
+                assert!(partial.entradas.iter().all(|e|e.progreso==Progreso::Respaldado));
+                assert_eq!(pin.generation,prepared.root.generation+3);
+                pin
+            });
+            // Preserve the formerly valid forward firmware bytes to
+            // prove that even replaying them cannot resume application.
+            let forward_boot=boot.clone();let forward_pair=pair_image.clone();
+            // The archive must be selected BEFORE EFI Revertir or any
+            // kernel-pair phase advance. Preserve the actual old slots.
+            let request=ReversalEvidence{boot:&forward_boot,pair:&forward_pair,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let (archive,plan,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let archive=inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old).unwrap();
+                assert_eq!(archive.predecessor,predecessor);
+                let (plan,approval)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
+                (archive,plan,approval)
+            });
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,approval).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let h=inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,approval).unwrap();
+                assert_eq!(h.pending().unwrap().archive,Some(archive));
+                assert_eq!(h.revision(),5);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            let stale=preparation::ApplyEvidence{boot:&forward_boot,pair:&forward_pair,
+                running:&running,esp_guid:"esp",exclusion:[88;32]};
+            let root_writes=clients[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&stale,read_new,read_old).is_err());
+                assert_eq!(root.current().unwrap(),predecessor);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(boot,forward_boot);
+            assert_eq!(pair_image,forward_pair);
+            // The selected prospective bytes alone cannot become a
+            // durable rollback Binding while actual EFI is Armado.
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&request,read_old).is_err());
+            });
+            // Simulate the invalidated commit sector of the ordered
+            // EFI slot write. Its predecessor remains selected.
+            let mut candidate=armed.clone();candidate.seq+=1;candidate.decision=Decision::Revertir;
+            let at=candidate.ranura()*NATIVE_SLOT_SIZE;
+            // Do not repair unrelated EFI bytes even if pick still
+            // identifies the old record. The selected archive commits
+            // every byte outside the one authorized successor slot.
+            {
+                let mut unrelated=boot.clone();
+                let other=(at+NATIVE_SLOT_SIZE)%NATIVE_BOOTREC_SIZE;
+                unrelated[other+NATIVE_SLOT_SIZE-1]^=1;
+                let observed=unrelated.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut unrelated,lose:false,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    assert!(inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+                assert_eq!(unrelated,observed);
+            }
+            boot[at..at+512].fill(b'\n');
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision(),&armed);
+            for lose in [true,false]{
+                let observed=boot.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let map=pool.pin().unwrap();
+                    let result=inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision(),&candidate);}
+                    assert_eq!(root.current().unwrap(),predecessor);
+                    assert_eq!(pool.pin().unwrap(),map);
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            assert_eq!(clients[1].writes,root_writes);
+            // Only the actual UEFI phase advance now permits Binding
+            // recovery. A Booted pair is not Reverting evidence.
+            let reversing=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&reversing,read_old).is_err());
+            });
+            armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
+            pair=pair.advance(Phase::Reverting).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let wrong_esp=ReversalEvidence{esp:[90;32],..reversal};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&wrong_esp,read_old).is_err());
+            });
+            let approval=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let retained=inventory.current(&mut pool).unwrap().pending().unwrap().retained.unwrap();
+                binding.authorize(retained,p.config,predecessor,transaction.authorities[1]).unwrap()
+            });
+            // Every operation below reopens pool, root and NV journals.
+            // Retained kernel bytes/EFI decisions are fixture images.
+            macro_rules! begin_reverse{
+                ($inv:ident,$pool:ident,$root:ident,$loc:ident,$ret:ident,$js:ident)=>{{
+                    let binding=$inv.recover_archived_binding(&mut $pool,&key,&reversal,read_old).unwrap();
+                    let [receipt,coordinator,_,_]=&mut $js;
+                    $inv.begin_prepared_reversal(&mut $loc,&mut $pool,&mut $root,&key,&mut $ret,
+                        *receipt,initials[0],*coordinator,initials[1],&binding,"esp",[88;32],approval)
+                }}
+            }
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(begin_reverse!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[1].fail=0;let writes=auxiliary[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert_eq!(begin_reverse!(inventory,pool,root,location,retention,journals).unwrap(),predecessor);
+            });
+            assert_eq!(auxiliary[1].writes,writes);
+            macro_rules! restore{
+                ($inv:ident,$pool:ident,$root:ident,$loc:ident,$ret:ident,$js:ident)=>{{
+                    let binding=$inv.recover_archived_binding(&mut $pool,&key,&reversal,read_old).unwrap();
+                    let [receipt,coordinator,_,_]=&mut $js;
+                    $inv.restore_archived(&mut $loc,&mut $pool,&mut $root,&key,&mut $ret,
+                        *receipt,initials[0],*coordinator,&binding,approval)
+                }}
+            }
+            // Receipt selected, then root selected, then coordinator
+            // selected: lose each response in turn, not the state.
+            auxiliary[0].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[0].fail=0;let receipt_writes=auxiliary[0].writes;
+            clients[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            clients[1].fail=0;let root_writes=clients[1].writes;
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(restore!(inventory,pool,root,location,retention,journals).is_err());
+            });
+            auxiliary[1].fail=0;
+            let restored=with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let restored=restore!(inventory,pool,root,location,retention,journals).unwrap();
+                assert_eq!(pool.pin().unwrap(),map);
+                assert_eq!(root.current().unwrap(),restored.successor);
+                restored.successor
+            });
+            assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(auxiliary[0].writes,receipt_writes);
+            assert_eq!(restored.generation,predecessor.generation+1);
+            // The root restore alone must not publish the terminal
+            // EFI decision: RecordRestored is not yet selected.
+            {
+                let observed=boot.clone();let mut terminal_image=observed.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut terminal_image,lose:false,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let [receipt,coordinator,_,_]=&mut journals;
+                    assert!(inventory.publish_archived_reverted(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,*receipt,*coordinator,&evidence,approval,4096,4096,&mut io,
+                        read_old,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+                assert_eq!(terminal_image,observed);
+            }
+            // The original operation directory no longer exists.
+            open!(inventory,pool,root,location,{
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                assert!(view.stat("/var/lib/soso-update").is_err());
+                assert_eq!(view.ota_inventory().unwrap(),before);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            pair=pair.advance(Phase::Restored).unwrap();
+            let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+            pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            // Pair Restored on disk is insufficient if actual installed
+            // bytes disagree. Nor can RecordRestored skip KernelMeasured.
+            let wrong_kernel=|_offset:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+            let coordinator_writes=auxiliary[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.verified_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,wrong_kernel).is_err());
+            });
+            assert_eq!(auxiliary[1].writes,coordinator_writes);
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            auxiliary[1].fail=0;assert_eq!(auxiliary[1].writes,coordinator_writes+1);
+            let (completed,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert_eq!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap(),
+                    (Stage::KernelMeasured,Recovery::FinishJournal{root:restored}));
+                let completed=inventory.verified_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::RecordRestored(completed)).unwrap();
+                (completed,plan,authorized)
+            });
+            assert_eq!(auxiliary[1].writes,coordinator_writes+1);
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.publish_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old,plan,authorized).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            // Retry the exact publication using a newly reconstructed
+            // terminal binding, not a pre-cut in-memory journal.
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let h=inventory.publish_restored_journal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old,plan,authorized).unwrap();
+                assert_eq!(h.pending().unwrap().restored_journal,Some(completed));
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            // The selected digest is sufficient to reconstruct Revertido;
+            // no caller-supplied journal or rootfs staging is used.
+            auxiliary[1].fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).is_err());
+            });
+            auxiliary[1].fail=0;let coordinator_writes=auxiliary[1].writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().restored_journal,Some(completed));
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert_eq!(inventory.recover_archived_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,&binding,approval,read_old).unwrap(),
+                    (Stage::PairVerified,Recovery::OldPairVerified{root:restored}));
+            });
+            assert_eq!(auxiliary[1].writes,coordinator_writes);
+            // Exercise the real format-4 writer, not a manual terminal
+            // mutation. Response loss leaves the selected terminal slot
+            // intact; recovery must validate it without another write.
+            for lose in [true,false]{
+                let observed=boot.clone();
+                let evidence=ReversalEvidence{boot:&observed,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let [receipt,coordinator,_,_]=&mut journals;
+                    let result=inventory.publish_archived_reverted(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,*receipt,*coordinator,&evidence,approval,4096,4096,&mut io,
+                        read_old,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertido);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            let reversal=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let (transition,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let transition=inventory.verified_reversal(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,*receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,transition).unwrap();
+                (transition,plan,authorized)
+            });
+            nv.fail=2;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                assert!(inventory.close_reverted(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    *receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old,
+                    plan,authorized).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let [receipt,coordinator,_,_]=&mut journals;
+                let h=inventory.close_reverted(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    *receipt,*coordinator,predecessor,&binding,approval,prepared.exclusion,read_old,
+                    plan,authorized).unwrap();
+                let terminal=h.entries()[0].terminal.unwrap();
+                assert_eq!(terminal.outcome,Outcome::Reverted);
+                assert_eq!(terminal.root,restored);
+                assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+                assert_eq!(h.revision(),7);assert!(h.pending().is_none());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            assert_eq!(auxiliary[2].writes,0);assert_eq!(auxiliary[3].writes,0);
+            return;
+        }
+        let writes=clients[1].writes;
+        let (live,trial)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let before=pool.pin().unwrap();
+            let result=inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&apply,read_new,read_old).unwrap();
+            assert_eq!(pool.pin().unwrap(),before);
+            result
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let before=pool.pin().unwrap();
+            let result=inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&apply,read_new,read_old).unwrap();
+            assert_eq!(pool.pin().unwrap(),before);
+            result
+        })};
+        assert_eq!(clients[1].writes,writes);
+        assert_eq!(trial.estado,TxnState::Probando);
+        assert_eq!(live.generation,prepared.root.generation+2*count as u64+3);
+        // Publish the actual trial decision with the restricted writer,
+        // then reopen after a lost response. Root journal stays Probando.
+        for lose in [true,false]{
+            let observed=boot.clone();
+            let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
+                esp_guid:"esp",exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Probando);
+                    assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Probando);
+                    assert_eq!(pool.pin().unwrap(),map);}
+            })};
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        if multiplexed{
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().decision,Decision::Probando);
+            with_mux!(inventory,pool,root,location,logical,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+                assert!(h.pending().unwrap().trial.is_none());
+                assert_eq!(root.current().unwrap(),live);
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                assert_eq!(view.ota_inventory().unwrap(),after);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            assert_eq!(logical_nv.writes,3);
+            assert_eq!(retain_nv.writes,0);
+            assert!(auxiliary.iter().all(|n|n.writes==0));
+        }
+        // Preserve the formerly selected trial evidence for the
+        // terminal replay regression (not a fresh observation).
+        let trial_boot=boot.clone();let trial_pair=pair_image.clone();
+        armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
+        use relocation::inventory::{trial as trial_admission,Health,recovery::Action as RecoveryAction};
+        // Trial consumption is independent of root publication.
+        // Session/health accreditation are fixture-only trusted inputs;
+        // the actual kernel dispatcher and health service remain absent.
+        let application=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+            esp_guid:"esp",exclusion:[88;32]};
+        let observed=trial_admission::Evidence{application:&application,session:[91;32],esp:[89;32]};
+        let (attempt,plan,authorized)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let attempt=inventory.verified_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,read_new,read_old).unwrap();
+            assert_eq!(attempt.root,live);
+            let (plan,authorized)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
+            (attempt,plan,authorized)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let attempt=inventory.verified_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,read_new,read_old).unwrap();
+            assert_eq!(attempt.root,live);
+            let (plan,authorized)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
+            (attempt,plan,authorized)
+        })};
+        if lose_trial{nv.fail=2;}
+        let result=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            inventory.consume_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,read_new,read_old,plan,authorized)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,read_new,read_old,plan,authorized)
+        })};
+        nv.fail=0;let writes=nv.writes;
+        // Identical and different session requests must both fail after
+        // consumption, including a lost response after NV_Extend.
+        for session in [[91;32],[92;32]]{
+            let replay=trial_admission::Evidence{application:&application,session,esp:[89;32]};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().trial,Some(attempt));
+                assert!(inventory.consume_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&replay,read_new,read_old,plan,authorized).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().trial,Some(attempt));
+                assert!(inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    &mut journals,initials,&replay,read_new,read_old,plan,authorized).is_err());
+            })};
+        }
+        assert_eq!(nv.writes,writes);
+        let health=Health{report:[93;32],policy:[94;32]};
+        let (health_plan,health_approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap()
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap()
+        })};
+        let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&evidence,read_new,read_old).is_err());
+            assert_eq!(root.current().unwrap(),live);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&evidence,read_new,read_old).is_err());
+            assert_eq!(root.current().unwrap(),live);
+        })};
+        if lose_trial{
+            assert!(result.is_err());
+            use relocation::inventory::recovery::Action;
+            if multiplexed{
+                with_mux!(inventory,pool,root,location,logical,{
+                    let map=pool.pin().unwrap();
+                    let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                    assert_eq!(status.action,Action::RequestReversal);
+                    assert_eq!(status.root,live);assert_eq!(status.revision,5);
+                    assert_eq!(pool.pin().unwrap(),map);
+                });
+                assert_eq!(nv.writes,writes);
+                assert_eq!(logical_nv.writes,3);assert_eq!(retain_nv.writes,0);
+                assert!(auxiliary.iter().all(|n|n.writes==0));
+                return;
+            }
+            use preparation::archive::ReversalEvidence;
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::RequestReversal);
+                assert_eq!(status.root,live);assert_eq!(status.transaction,Some(id.0));
+                assert_eq!(status.revision,5);assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);
+            // Recover from a consumed trial with no volatile permit:
+            // select a reversal request from the exact Probando pair.
+            let request=ReversalEvidence{boot:&boot,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let wrong=ReversalEvidence{esp:[99;32],..request};
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&wrong,&running,read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            let (archive,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+                let archive=inventory.stage_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
+                (archive,plan,authorized)
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let history=inventory.select_reversal_request(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&request,&running,read_new,read_old,
+                    archive,plan,authorized).unwrap();
+                assert_eq!(history.revision(),6);
+            });
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::ResumeReversal);
+                assert_eq!(status.root,live);
+            });
+            // The archive-first route is now selected, but no EFI
+            // write has happened. Use the existing restricted writer.
+            for lose in [true,false]{
+                let bytes=boot.clone();
+                let evidence=ReversalEvidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                    esp_guid:"esp",exclusion_policy:[88;32]};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_txn!(inventory,pool,root,location,retention,journals,{
+                    let result=inventory.publish_archived_request(&mut location,&mut pool,&mut root,&key,
+                        &mut retention,&mut journals,initials,&evidence,&running,4096,4096,&mut io,
+                        read_new,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertir);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            return;
+        }
+        let permit=result.unwrap();
+        assert_eq!(permit.session(),[91;32]);
+        // Simulate health approval and lose the response of the
+        // authenticated selection. Permit was consumed, not reconstructed.
+        nv.fail=2;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.accredit_health_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,permit,health,read_new,read_old,
+                health_plan,health_approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.accredit_health(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&observed,permit,health,read_new,read_old,
+                health_plan,health_approval).is_err());
+        })};
+        nv.fail=0;
+        if multiplexed{
+            let writes=nv.writes;
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::CompleteHealthyJournal);
+                assert_eq!(status.root,live);assert_eq!(status.revision,6);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+        }
+        // An already healthy trial is still not an EFI confirmation.
+        {
+            let bytes=boot.clone();let mut premature=bytes.clone();
+            let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",running:&running,exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut premature,lose:false,writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_healthy_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                assert!(inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })};
+            assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
+            assert_eq!(premature,bytes);
+        }
+        clients[1].fail=2;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,read_new,read_old).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&mut journals,initials,&evidence,read_new,read_old).is_err());
+        })};
+        clients[1].fail=0;let root_writes=clients[1].writes;
+        if multiplexed{
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::VerifyHealthySuccessor);
+                assert_eq!(status.root.generation,live.generation+1);
+                assert_eq!(status.revision,6);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(clients[1].writes,root_writes);
+        }
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let map=pool.pin().unwrap();
+            let confirmed=inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,read_new,read_old).unwrap();
+            assert_eq!(confirmed.generation,live.generation+1);
+            assert_eq!(pool.pin().unwrap(),map);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let map=pool.pin().unwrap();
+            let confirmed=inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&mut journals,initials,&evidence,read_new,read_old).unwrap();
+            assert_eq!(confirmed.generation,live.generation+1);
+            assert_eq!(pool.pin().unwrap(),map);
+        })};
+        assert_eq!(clients[1].writes,root_writes);
+        for lose in [true,false]{
+            let bytes=boot.clone();
+            let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
+                esp_guid:"esp",running:&running,exclusion:[88;32]};
+            let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let result=inventory.publish_healthy_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Confirmado);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+                let result=inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Confirmado);}
+            })};
+            assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        // Physical pair confirmation is still owned by UEFI.
+        let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&evidence,read_new,read_old).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&evidence,read_new,read_old).is_err());
+        })};
+        pair=pair.advance(Phase::Confirmed).unwrap();
+        let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
+        pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+        let confirmed=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
+            esp_guid:"esp",running:&running,exclusion:[88;32]};
+        let (transition,publication,approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let transition=inventory.verified_confirmation_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+            (transition,publication,approval)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let transition=inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+            (transition,publication,approval)
+        })};
+        nv.fail=2;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old,publication,approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            assert!(inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old,publication,approval).is_err());
+        })};
+        nv.fail=0;let writes=nv.writes;
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let map=pool.pin().unwrap();
+            let h=inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old,publication,approval).unwrap();
+            let terminal=h.entries()[0].terminal.unwrap();
+            assert_eq!(terminal.outcome,Outcome::Confirmed);
+            assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+            assert_eq!(h.revision(),7);assert!(h.pending().is_none());
+            assert_eq!(pool.pin().unwrap(),map);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            let map=pool.pin().unwrap();
+            let h=inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
+                &mut journals,initials,&confirmed,read_new,read_old,publication,approval).unwrap();
+            let terminal=h.entries()[0].terminal.unwrap();
+            assert_eq!(terminal.outcome,Outcome::Confirmed);
+            assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+            assert_eq!(h.revision(),7);assert!(h.pending().is_none());
+            assert_eq!(pool.pin().unwrap(),map);
+        })};
+        assert_eq!(nv.writes,writes);
+        assert!(auxiliary.iter().all(|n|n.writes==0));
+        if multiplexed{
+            assert_eq!(logical_nv.writes,3);
+            assert_eq!(retain_nv.writes,0);
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::VerifyClosed(Outcome::Confirmed));
+                assert_eq!(status.revision,7);
+                assert_eq!(status.root.generation,live.generation+1);
+                assert_eq!(pool.pin().unwrap(),map);
+                // Even replay of the previously valid trial evidence
+                // cannot reopen a closed transaction.
+                assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&preparation::ApplyEvidence{boot:&trial_boot,pair:&trial_pair,running:&running,
+                        esp_guid:"esp",exclusion:[88;32]},read_new,read_old).is_err());
+                assert_eq!(root.current().unwrap(),status.root);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+            // Terminal readback must still authenticate the same ESP.
+            let wrong=confirmation::Evidence{esp:[99;32],..confirmed};
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,
+                    &mut root,&key,&mut logical,&wrong,read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+        }
+    }
+
+    #[test]
+    fn primary_auxiliary_selector_recovers_logical_journal_cas(){
+        use relocation::inventory::{Inventory,Transaction,Transition,auxiliary::{Auxiliary,Identity,Change}};
+        use crate::nv_checkpoint::Checkpoint;
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+        open!(inventory,pool,root,location,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().entries().is_empty());
+        });
+        let mut auxiliary_nv=GenesisNv{domain:Domain::OtaAuxiliary,binding:[84;32],
+            value:[85;32],fail:0,writes:0};
+        let mut auxiliary_disk=MemBlockDevice::new(2);
+        macro_rules! auxiliary{
+            ($aux:ident,$inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut slots=BlockSlots::new(&mut auxiliary_disk).unwrap();
+                    let mut $aux=Auxiliary::new(nv_checkpoint::Journal::new(&mut auxiliary_nv,&mut slots,
+                        Domain::OtaAuxiliary,[84;32]).unwrap(),&p,[80;32]).unwrap();
+                    $body
+                })
+            }
+        }
+        let genesis=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let candidate=aux.preview_genesis(&mut pool,[85;32]).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);candidate
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.initialize(&mut pool,[85;32],genesis).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.initialize(&mut pool,[85;32],genesis).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,1);
+        let (id,transaction)=auxiliary!(aux,inventory,pool,root,location,{
+            let live=root.current().unwrap();
+            let anchor=location.ota_anchor(&mut pool,&mut root,&key,[100;32],live).unwrap();
+            let id=Identity::new(anchor,[120;32]).unwrap();
+            let transaction=Transaction{anchor,release:[120;32],authorities:aux.authorities(id).unwrap()};
+            let map=pool.pin().unwrap();
+            assert!(aux.preview(&mut pool,&mut inventory,&Change::Enroll(id)).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+            (id,transaction)
+        });
+        let begin=Transition::Begin(transaction);
+        auxiliary!(aux,inventory,pool,root,location,{
+            let (plan,approved)=inventory.preview(&mut pool,begin).unwrap();
+            inventory.publish(&mut location,&mut pool,&mut root,&key,begin,plan,approved).unwrap();
+        });
+        let enroll=Change::Enroll(id);
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            aux.preview(&mut pool,&mut inventory,&enroll).unwrap()
+        });
+        auxiliary_nv.fail=1;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).unwrap();
+            let map=pool.pin().unwrap();
+            aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,2);
+        let prior=auxiliary!(aux,inventory,pool,root,location,{
+            aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap()
+        });
+        assert_eq!(prior.pin.binding,transaction.authorities[2]);
+        assert_eq!(prior.pin.revision,0);
+        let advance=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected:prior.pin,
+            next:Checkpoint{revision:1,payload:alloc::vec![0xaa;17]}};
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            aux.preview(&mut pool,&mut inventory,&advance).unwrap()
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.publish(&mut pool,&mut inventory,&advance,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        let selected=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.publish(&mut pool,&mut inventory,&advance,plan,approved).unwrap();
+            let selected=aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap();
+            assert_eq!(selected.pin.revision,1);
+            assert_eq!(selected.checkpoint.as_ref().unwrap().payload,alloc::vec![0xaa;17]);
+            assert_eq!(aux.observe(&mut pool,id,Domain::OtaRestore).unwrap().pin.revision,0);
+            assert_eq!(pool.pin().unwrap(),map);
+            assert_eq!(root.current().unwrap(),initial_root);
+            selected
+        });
+        assert_eq!(auxiliary_nv.writes,3);
+        let successor=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected:selected.pin,
+            next:Checkpoint{revision:2,payload:alloc::vec![0xbb;17]}};
+        auxiliary!(aux,inventory,pool,root,location,{
+            let (p,a)=aux.preview(&mut pool,&mut inventory,&successor).unwrap();
+            aux.publish(&mut pool,&mut inventory,&successor,p,a).unwrap();
+        });
+        assert_eq!(auxiliary_nv.writes,4);
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.publish(&mut pool,&mut inventory,&advance,plan,approved).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.preview_genesis(&mut pool,[85;32]).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,4);
+        assert_eq!(nv.writes,2);
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert_eq!(root.current().unwrap(),initial_root);
+            pool.audit().unwrap();
+        });
+        // The opaque coordinator payload above tests CAS only. Now
+        // exercise real ciphertext retention through its typed path.
+        let record=auxiliary!(aux,inventory,pool,root,location,{
+            let record=aux.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().pending().unwrap().retained.is_none());
+            assert!(aux.observe(&mut pool,id,Domain::OtaRetention).unwrap().checkpoint.is_none());
+            record
+        });
+        let (bind_plan,bind_approval)=auxiliary!(aux,inventory,pool,root,location,{
+            inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap()
+        });
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let candidate=aux.preview_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);candidate
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,plan,approved).unwrap();
+            assert_eq!(aux.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap(),record);
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,5);
+        // A plan produced before a separate inventory CAS cannot
+        // authorize a later mutation, even when its logical cell and
+        // the auxiliary registry itself still match.
+        let (stale,stale_plan,stale_approval)=auxiliary!(aux,inventory,pool,root,location,{
+            let expected=aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap().pin;
+            let c=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected,
+                next:Checkpoint{revision:3,payload:alloc::vec![0xcc;17]}};
+            let (p,a)=aux.preview(&mut pool,&mut inventory,&c).unwrap();
+            (c,p,a)
+        });
+        nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).is_err());
+        });
+        nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let h=aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).unwrap();
+            assert_eq!(h.pending().unwrap().retained,Some(record));
+            assert_eq!(pool.pin().unwrap(),map);
+            assert!(aux.publish(&mut pool,&mut inventory,&stale,stale_plan,stale_approval).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,5);assert_eq!(nv.writes,3);
+        #[cfg(feature="a2-confirmation")]
+        auxiliary!(aux,inventory,pool,root,location,{
+            // The real retained receipt is selected, but the opaque
+            // coordinator is already occupied. No forward admission.
+            let map=pool.pin().unwrap();
+            assert!(inventory.verify_ready_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut aux,id.transaction,transaction.release).is_err());
+            assert_eq!(root.current().unwrap(),initial_root);
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert_eq!(root.current().unwrap(),initial_root);
+            pool.audit().unwrap();
+        });
+    }
+
+    #[test]
+    fn primary_ota_inventory_reopens_exact_successor_after_nv_response_loss(){
+        use relocation::inventory::{Inventory,Transaction,Transition,Terminal,Outcome};
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+        open!(inventory,pool,root,location,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().entries().is_empty());
+        });
+        for i in 0..2u8{
+            let id=[100+i*10;32];
+            let (transition,publication,approval)=open!(inventory,pool,root,location,{
+                let live=root.current().unwrap();
+                let anchor=location.ota_anchor(&mut pool,&mut root,&key,id,live).unwrap();
+                let transition=Transition::Begin(Transaction{anchor,release:[120+i;32],
+                    authorities:core::array::from_fn(|j|[101+i*10+j as u8;32])});
+                let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+                (transition,publication,approval)
+            });
+            let before=nv.writes;
+            nv.fail=if i==0{1}else{2};
+            open!(inventory,pool,root,location,{
+                assert!(inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    transition,publication,approval).is_err());
+            });
+            nv.fail=0;
+            open!(inventory,pool,root,location,{
+                let selected=inventory.publish(&mut location,&mut pool,&mut root,&key,
+                    transition,publication,approval).unwrap();
+                assert_eq!(selected.pending().unwrap().transaction.anchor.transaction,id);
+            });
+            assert_eq!(nv.writes,before+1);
+            // Bind an independently selected ciphertext copy before
+            // permitting the simulated application.
+            let Transition::Begin(transaction)=transition else{panic!("begin expected");};
+            let mut retain_nv=GenesisNv{domain:Domain::OtaRetention,binding:transaction.authorities[0],
+                value:[82;32],fail:0,writes:0};
+            let mut retain_disk=MemBlockDevice::new(2);
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                let before=pool.pin().unwrap();
+                assert!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id,transaction.release).is_err());
+                assert_eq!(pool.pin().unwrap(),before);
+            });
+            retain_nv.fail=2;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                assert!(inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).is_err());
+            });
+            retain_nv.fail=0;
+            let record=open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap()
+            });
+            assert_eq!(retain_nv.writes,1);
+            let bind=Transition::BindRetention(record);
+            let (bind_plan,bind_approval)=open!(inventory,pool,root,location,{
+                inventory.preview(&mut pool,bind).unwrap()
+            });
+            nv.fail=2;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                assert!(inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,bind_plan,bind_approval).is_err());
+            });
+            nv.fail=0;
+            let before=nv.writes;
+            open!(inventory,pool,root,location,{
+                let mut slots=BlockSlots::new(&mut retain_disk).unwrap();
+                let mut retention=Retention::new(nv_checkpoint::Journal::new(&mut retain_nv,&mut slots,
+                    Domain::OtaRetention,transaction.authorities[0]).unwrap(),p.config,id).unwrap();
+                let h=inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,bind_plan,bind_approval).unwrap();
+                assert_eq!(h.pending().unwrap().retained,Some(record));
+                assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id,transaction.release).unwrap(),record);
+            });
+            assert_eq!(nv.writes,before);
+            // Simulate a catalog update, not an actual firmware commit.
+            let (close,publication,approval)=open!(inventory,pool,root,location,{
+                let final_root={
+                    let (mut device,mut root)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+                    let name=if i==0{"first"}else{"second"};
+                    storage.create_catalog_file(&mut root,&key,1,name,permissions,2,b"OTA",slots,0).unwrap();
+                    root.current().unwrap()
+                };
+                let close=Transition::Close{transaction:id,terminal:Terminal{
+                    outcome:if i==0{Outcome::Confirmed}else{Outcome::Reverted},
+                    root:final_root,evidence:[130+i;32]}};
+                let (publication,approval)=inventory.preview(&mut pool,close).unwrap();
+                (close,publication,approval)
+            });
+            nv.fail=2;
+            open!(inventory,pool,root,location,{
+                assert!(inventory.simulated_close(&mut location,&mut pool,&mut root,&key,
+                    close,publication,approval).is_err());
+            });
+            nv.fail=0;
+            let before=nv.writes;
+            open!(inventory,pool,root,location,{
+                let map_before=pool.pin().unwrap();
+                let h=inventory.simulated_close(&mut location,&mut pool,&mut root,&key,
+                    close,publication,approval).unwrap();
+                assert!(h.pending().is_none());assert_eq!(h.entries().len(),usize::from(i)+1);
+                assert_eq!(pool.pin().unwrap(),map_before);
+            });
+            assert_eq!(nv.writes,before);
+        }
+        open!(inventory,pool,root,location,{
+            let h=inventory.current(&mut pool).unwrap();
+            assert_eq!(h.revision(),7);
+            assert_eq!(h.entries()[0].terminal.unwrap().outcome,Outcome::Confirmed);
+            assert_eq!(h.entries()[1].terminal.unwrap().outcome,Outcome::Reverted);
+            assert_eq!(root.current().unwrap(),h.entries()[1].terminal.unwrap().root);
+        });
+    }
+
+    #[test]
+    fn direct_reservation_recovers_exact_placement_after_ambiguous_map_publication(){
+        let mut p=profile();p.config.source=[0;32];
+        let pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        for cut in [0,1,2]{
+            let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                binding:p.authorities[i].definition.binding().unwrap(),
+                value:p.authorities[i].initial,fail:0,writes:0});
+            let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+            p.initialize_empty_map(&mut disk,p.device,pin,map_genesis,&mut clients).unwrap();
+            let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).unwrap();
+            let reserved=prepared.reservation;
+            let plan_pin=prepared.plan.commitment().unwrap();
+            let bytes=prepared.plan.encode().unwrap();
+            let mut plan=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+            let recover=DirectCatalogStep::RecoverReservation{authorized:reserved};
+            let before=disk.clone();
+            assert_eq!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).unwrap(),DirectCatalogResult::Unreserved);
+            assert_eq!(disk.data(),before.data());
+            let prior=clients[0].writes;
+            clients[0].fail=cut;
+            let reserve=DirectCatalogStep::Reserve{authorized:reserved};
+            let result=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,reserve);
+            assert_eq!(result.is_ok(),cut==0);
+            clients[0].fail=0;
+            let mut plan=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+            let before=disk.clone();
+            let selected=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).unwrap();
+            assert_eq!(disk.data(),before.data());
+            if cut==1{
+                assert_eq!(selected,DirectCatalogResult::Unreserved);
+                assert_eq!(clients[0].writes,prior);
+                assert!(matches!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                    permissions,reserve).unwrap(),DirectCatalogResult::Reserved(_)));
+            }else{
+                assert!(matches!(selected,DirectCatalogResult::Placement(_)));
+            }
+            assert_eq!(clients[0].writes,prior+1);
+            let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,
+                &mut plan,permissions,recover).unwrap() else{panic!("placement expected");};
+            let authorization=placement.commitment(&p).unwrap();
+            let encoded=placement.encode(&p).unwrap();
+            let placement=DirectPlacement::decode(&p,&encoded,authorization).unwrap();
+            assert!(DirectPlacement::decode(&p,&encoded,[1;32]).is_err());
+            assert!(DirectPlacement::decode(&p,&encoded[..239],authorization).is_err());
+            for i in [8,40,72,104,168,200,208,232]{
+                let mut changed=encoded;changed[i]^=1;
+                assert!(DirectPlacement::decode(&p,&changed,authorization).is_err());
+            }
+            let mut other=p.clone();other.transaction=[0x88;32];
+            assert!(DirectPlacement::decode(&other,&encoded,authorization).is_err());
+            let before=disk.clone();
+            let mut wrong=placement;wrong.allocation.birth+=1;
+            assert!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,DirectCatalogStep::ResumePlacement{placement:wrong,authorized:authorization}).is_err());
+            assert_eq!(disk.data(),before.data());
+            let step=DirectCatalogStep::ResumePlacement{placement,authorized:authorization};
+            assert!(matches!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,step).unwrap(),DirectCatalogResult::Selected(_)));
+            let before=disk.clone();
+            assert!(p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+                permissions,recover).is_err());
+            assert_eq!(disk.data(),before.data());
+        }
+    }
+
+    #[test]
+    fn direct_catalog_preparation_requires_exact_unused_empty_map_without_writes(){
+        let mut p=profile();p.config.source=[0;32];
+        let pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=block_dev::MemBlockDevice::new(p.geometry.device_blocks());
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+        assert!(clients.iter().all(|n|n.writes==0));
+        p.initialize_empty_map(&mut disk,p.device,pin,map_genesis,&mut clients).unwrap();
+        let before=disk.clone();
+        let expected=core::array::from_fn::<_,7,_>(|i|clients[i].writes);
+        for i in 1..7{
+            let value=clients[i].value;clients[i].value=[0x88;32];
+            assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+            clients[i].value=value;
+        }
+        let wrong=DataKey::generate([0x99;16],request.binding,request.key_epoch).unwrap();
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&wrong,permissions).is_err());
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).unwrap();
+        assert_eq!(disk.data(),before.data());
+        assert_eq!(core::array::from_fn::<_,7,_>(|i|clients[i].writes),expected);
+        let mut plan=CatalogGenesisPlan::decode(&prepared.plan.encode().unwrap(),
+            prepared.plan.commitment().unwrap()).unwrap();
+        let a=p.direct_catalog(&mut disk,p.device,pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:prepared.reservation}).unwrap();
+        assert!(matches!(a,DirectCatalogResult::Reserved(_)));
+        let before=disk.clone();
+        let expected=core::array::from_fn::<_,7,_>(|i|clients[i].writes);
+        assert!(p.prepare_direct_catalog(&mut disk,p.device,pin,&mut clients,&key,permissions).is_err());
+        assert_eq!(disk.data(),before.data());
+        assert_eq!(core::array::from_fn::<_,7,_>(|i|clients[i].writes),expected);
+    }
+
+    #[test]
+    fn direct_catalog_location_is_last_and_recovery_never_mounts_an_unselected_owner(){
+        use soso_storage_pool::commit::authenticated::dynamic::Dynamic;
+        use crate::encrypted_storage::pooled;
+        use block_dev::MemBlockDevice;
+        type Location<'a>=Relocation<'a,GenesisNv,BlockSlots<'a,MemBlockDevice>>;
+        let mut p=profile();let legacy=p.config;
+        p.config.source=[0;32];
+        assert_ne!(p.config.binding().unwrap(),legacy.binding().unwrap());
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut plan=CatalogGenesisPlan::prepare(&key,request,slots,permissions).unwrap();
+        let bytes=plan.encode().unwrap();let plan_pin=plan.commitment().unwrap();
+        let reservation=Location::prepare_direct_reservation(p.config,&plan).unwrap();
+        let (expected,_,_)=plan.verify(&key,request,slots,permissions).unwrap();
+        assert!(Location::prepare_raw(p.config,expected).is_err());
+        assert!(Location::prepare_direct_reservation(legacy,&plan).is_err());
+        for root_cut in [0,1,2]{
+            for location_cut in [0,1,2]{
+                let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+                    binding:p.authorities[i].definition.binding().unwrap(),
+                    value:p.authorities[i].initial,fail:0,writes:0});
+                let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+                p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+                let mut restored=CatalogGenesisPlan::decode(&bytes,plan_pin).unwrap();
+                let DirectCatalogResult::Reserved(a)=p.direct_catalog(&mut disk,p.device,profile_pin,
+                    &mut clients,&key,&mut restored,permissions,DirectCatalogStep::Reserve{authorized:reservation}).unwrap()
+                    else{panic!("reservation expected");};
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,DirectCatalogStep::Inspect{authorized:reservation}).unwrap(),
+                    DirectCatalogResult::Reserved(a));
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,DirectCatalogStep::Reserve{authorized:reservation}).is_err());
+                let authorized=Location::prepare_direct(p.config,a,&mut restored,&key,permissions).unwrap();
+                let step=DirectCatalogStep::Resume{allocation:a,authorized};
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut restored,
+                    permissions,DirectCatalogStep::Resume{allocation:a,authorized:[1;32]}).is_err());
+                assert_eq!(clients[1].writes,0);assert_eq!(clients[2].writes,0);
+                if root_cut!=0{
+                    clients[1].fail=root_cut;
+                    assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                        &mut restored,permissions,step).is_err());
+                    assert_eq!(clients[2].writes,0);
+                    clients[1].fail=0;
+                }
+                clients[2].fail=location_cut;
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_ok(),location_cut==0);
+                clients[2].fail=0;
+                let before_map_writes=clients[0].writes;
+                assert_eq!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).unwrap(),DirectCatalogResult::Selected(expected));
+                assert_eq!(clients[0].writes,before_map_writes);
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                assert!(clients[3..].iter().all(|n|n.writes==0));
+                // Ordinary pooled attach must not find a direct-location
+                // owner even after root selection. The authorized location
+                // selects the exact incarnation and rejects raw paths.
+                {
+                    let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                    let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[(2,2),(4,2),
+                        (6,2),(8,2),(10,2),(12,2)]).unwrap();
+                    let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                    let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                    let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                    let mut rs=BlockSlots::new(&mut rr).unwrap();
+                    let mut ls=BlockSlots::new(&mut lr).unwrap();
+                    let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                        DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                        p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                    let mut pool=Dynamic::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                        p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                    let mut root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                        DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                        crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                    let mut location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                        DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                    assert!(pooled::attach(&mut pool,&mut root,request).is_err());
+                    assert!(location.check_raw([0;32],expected).is_err());
+                    let (mut device,mut root)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                    let mut storage=Storage::attach_current(&mut device,&mut root).unwrap();
+                    assert_eq!(storage.verify_current(&key,slots).unwrap().next_inode(),Some(2));
+                }
+                // Root reset/substitution cannot be interpreted as a
+                // new genesis after the location was selected.
+                let saved=clients[1].value;
+                clients[1].value=p.authorities[1].initial;
+                let before=disk.clone();
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),before.data());
+                clients[1].value=saved;
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                // Retention or role state is outside the genesis stage.
+                clients[3].value=[0x88;32];
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),before.data());
+                clients[3].value=p.authorities[3].initial;
+                // Migrate to Primary before creating retention, so a
+                // historical copy can be born with a native typed role.
+                // Distribute all three map NV outcomes across the nine
+                // independent root/location failure combinations.
+                let map_cut=(root_cut+location_cut)%3;
+                let before_map_writes=clients[0].writes;
+                let plan=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    DirectMigrationStep::Preview{root:expected}).unwrap();
+                assert_eq!(clients[0].writes,before_map_writes);
+                let before=disk.clone();
+                assert!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    DirectMigrationStep::Resume{plan,authorized:[1;32]}).is_err());
+                assert_eq!(disk.data(),before.data());
+                let authorized=plan.commitment(&p).unwrap();
+                let encoded=plan.encode(&p).unwrap();
+                let plan=DirectMigration::decode(&p,&encoded,authorized).unwrap();
+                assert!(DirectMigration::decode(&p,&encoded,[1;32]).is_err());
+                assert!(DirectMigration::decode(&p,&encoded[..encoded.len()-1],authorized).is_err());
+                let mut other=p.clone();other.transaction=[0x88;32];
+                assert!(DirectMigration::decode(&other,&encoded,authorized).is_err());
+                for i in [0,8,40,encoded.len()-1]{
+                    let mut changed=encoded.clone();changed[i]^=1;
+                    assert!(DirectMigration::decode(&p,&changed,authorized).is_err());
+                }
+                let migration=DirectMigrationStep::Resume{plan,authorized};
+                clients[0].fail=map_cut;
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).is_ok(),map_cut==0);
+                clients[0].fail=0;
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).unwrap(),plan);
+                assert_eq!(clients[0].writes,before_map_writes+1);
+                let selected=disk.clone();
+                assert_eq!(p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    migration).unwrap(),plan);
+                assert_eq!(disk.data(),selected.data());assert_eq!(clients[0].writes,before_map_writes+1);
+                assert!(p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    &mut restored,permissions,step).is_err());
+                assert_eq!(disk.data(),selected.data());
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);
+                assert!(clients[3..].iter().all(|n|n.writes==0));
+                struct Probe{calls:usize}
+                impl Consumer for Probe{
+                    type Output=RootPin;
+                    fn consume<D:BlockDevice,A:RootAuthority>(&mut self,storage:&mut Storage<'_,D>,
+                        root:&mut A,key:&DataKey,slots:u64)->Result<RootPin,Error>{
+                        self.calls+=1;
+                        if storage.verify_current(key,slots)?.next_inode()!=Some(2){
+                            return Err(Error::Authentication);
+                        }
+                        root.current()
+                    }
+                }
+                let mut probe=Probe{calls:0};
+                assert!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).is_err());
+                assert_eq!(probe.calls,0);
+                let anchor_pin=plan.anchor.commitment().unwrap();
+                let before=disk.clone();
+                assert!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,[1;32],8*BLOCK_SIZE).is_err());
+                assert_eq!(disk.data(),before.data());
+                let retention_cut=(root_cut+2*location_cut)%3;
+                clients[3].fail=retention_cut;
+                assert_eq!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).is_ok(),retention_cut==0);
+                clients[3].fail=0;
+                let retained=p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).unwrap();
+                assert_eq!(retained.anchor,plan.anchor);
+                assert_ne!(retained.allocation,a);
+                let before_map_writes=clients[0].writes;let selected=disk.clone();
+                assert_eq!(p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+                    plan,authorized,anchor_pin,8*BLOCK_SIZE).unwrap(),retained);
+                assert_eq!(disk.data(),selected.data());assert_eq!(clients[0].writes,before_map_writes);
+                assert_eq!(clients[1].writes,1);assert_eq!(clients[2].writes,1);assert_eq!(clients[3].writes,1);
+                assert!(clients[4..].iter().all(|n|n.writes==0));
+                assert_eq!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).unwrap(),expected);
+                assert_eq!(probe.calls,1);
+                let saved=clients[3].value;clients[3].value=p.authorities[3].initial;
+                assert!(p.with_mount(&mut disk,p.device,profile_pin,&mut clients,&key,&mut probe).is_err());
+                assert_eq!(probe.calls,1);assert_eq!(disk.data(),selected.data());
+                clients[3].value=saved;
+            }
+        }
+    }
+
     #[test]
     fn pooled_catalog_genesis_keeps_exact_allocation_and_root_across_nv_cuts(){
         use soso_storage_pool::commit::authenticated::dynamic::Dynamic;

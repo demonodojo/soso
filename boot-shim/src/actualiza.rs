@@ -148,6 +148,12 @@ fn publish_pair_record(before:&[u8],next:soso_update_core::txn::kernel_pair::Rec
     ->Result<Vec<u8>,String> {
     let publication=soso_update_core::txn::kernel_pair::Publication::prepare(before,next)
         .map_err(|e|format!("no se pudo preparar SOSONXT.MET: {e:?}"))?;
+    // Refuse to overwrite the next slot from a stale predecessor.
+    // The UEFI coordinator is the sole writer for this boot; after
+    // an uncertain write the next invocation must select fresh bytes.
+    if read_pair_image()?.as_slice()!=before {
+        return Err("SOSONXT.MET cambió antes de publicar".into());
+    }
     write_slot_file(NEXT_META,publication.offset(),publication.slot())
         .map_err(|e|format!("no se pudo publicar SOSONXT.MET: {e}"))?;
     let after=read_pair_image()?;
@@ -269,6 +275,9 @@ fn publish_native_revert(raw:&[u8],bound:&soso_update_core::txn::bootrec::BoundB
     let offset=next.decision().ranura()*NATIVE_SLOT_SIZE;
     let publication=BoundBootPublication::prepare(raw,offset,&bytes)
         .map_err(|e|format!("no se pudo preparar Revertir: {e:?}"))?;
+    if read_decision_image()?.as_deref()!=Some(raw) {
+        return Err("registro A2 cambió antes de publicar Revertir".into());
+    }
     write_slot_file(TXN,offset,publication.slot()).map_err(|e|format!("publicar Revertir: {e}"))?;
     let after=read_decision_image()?.ok_or_else(||"registro A2 desapareció".to_string())?;
     publication.verify(&after).map_err(|e|format!("Revertir no se relee: {e:?}"))?;

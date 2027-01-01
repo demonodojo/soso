@@ -17,14 +17,14 @@ pub struct RetainedRoot{
     pub anchor:OtaAnchor,
     pub allocation:EncryptedAllocation,
 }
-fn retention_owner(config:Config,anchor:OtaAnchor)->Result<[u8;32],Error>{
+pub(super) fn retention_owner(config:Config,anchor:OtaAnchor)->Result<[u8;32],Error>{
     use sha2::{Digest,Sha256};
     let mut h=Sha256::new();
     h.update(b"soso encrypted ota retention owner v1\0");
     h.update(config.binding()?);h.update(anchor.commitment()?);Ok(h.finalize().into())
 }
 impl RetainedRoot{
-    fn checkpoint(self,config:Config,transaction:[u8;32])->Result<Checkpoint,Error>{
+    pub(super) fn checkpoint(self,config:Config,transaction:[u8;32])->Result<Checkpoint,Error>{
         config.check_root(self.anchor.root)?;
         self.anchor.commitment()?;
         let a=self.allocation;
@@ -45,7 +45,7 @@ impl RetainedRoot{
         }
         Ok(Checkpoint{revision:1,payload:p})
     }
-    fn decode(config:Config,transaction:[u8;32],c:&Checkpoint)->Result<Self,Error>{
+    pub(super) fn decode(config:Config,transaction:[u8;32],c:&Checkpoint)->Result<Self,Error>{
         let p=&c.payload;
         if p.len()!=BYTES || &p[..8]!=MAGIC{return Err(Error::Authentication);}
         let field=|at:usize|u64::from_le_bytes(p[at..at+8].try_into().unwrap());
@@ -190,8 +190,97 @@ impl RetainedRoot{
 /// transaction. No implicit reuse, delete, or reclaim after ambiguity.
 /// An interrupted capture may be retried only after recovering unused
 /// NV, the exact same live anchor, and the same classified destination.
+/// Prepare the exact ciphertext copy without selecting a retention
+/// journal. Caller must first prove the relevant retention authority
+/// is unused and authorize the live anchor. The allocation remains
+/// unselected until the caller publishes its authenticated receipt.
+pub(super) fn stage_retained_copy<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+    config:Config,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+    anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)->Result<RetainedRoot,Error>{
+    if reloc.config!=config{return Err(Error::Authentication);}
+    reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+    if config.is_direct() && !matches!(pool.selector().map_err(|_|Error::Authentication)?,
+        soso_storage_pool::commit::authenticated::classified::PoolSelector::Primary(_)){
+        return Err(Error::Authentication);
+    }
+    let (_,selection)=reloc.selected()?;
+    let source=selection.allocation.ok_or(Error::Authentication)?;
+    config.check_allocation(source)?;
+    if pool.encrypted_role(source).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
+        return Err(Error::Authentication);
+    }
+    let owner=retention_owner(config,anchor)?;
+    let limit=(copy_memory_bytes/(core::mem::size_of::<(u64,Block)>()+
+        core::mem::size_of::<(u64,&Block)>())).min(usize::try_from(source.blocks).unwrap_or(usize::MAX));
+    if limit==0{return Err(Error::InvalidContext);}
+    let mut pages:Vec<(u64,Block)>=Vec::new();
+    pages.try_reserve_exact(limit).map_err(|_|Error::InvalidContext)?;
+    let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
+    let allocation=if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
+        pool.encrypted_allocation(owner).map_err(|_|Error::Authentication)?
+    }else{
+        pool.create_retained(owner,source.blocks,config.guarantee,config.floor)
+            .map_err(|_|Error::Authentication)?
+    };
+    if config.is_direct() && pool.encrypted_role(allocation).map_err(|_|Error::Authentication)?
+        !=soso_storage_pool::EncryptedRole::Retention{
+        return Err(Error::Authentication);
+    }
+    let record=RetainedRoot{anchor,allocation};
+    record.checkpoint(config,anchor.transaction)?;
+    if allocation==source || pool.encrypted_allocation(source.owner).map_err(|_|Error::Authentication)?!=source{
+        return Err(Error::Authentication);
+    }
+    let mut n=0u64;
+    while n<source.blocks{
+        pages.clear();
+        {
+            let mut dev=pool.borrow_encrypted(source).map_err(|_|Error::Authentication)?;
+            while n<source.blocks && pages.len()<limit{
+                pages.push((n,read_fresh(&mut dev,n)?));n+=1;
+            }
+        }
+        {
+            let mut dev=pool.borrow_encrypted(allocation).map_err(|_|Error::Authentication)?;
+            let mut writes=Vec::new();writes.try_reserve_exact(pages.len()).map_err(|_|Error::InvalidContext)?;
+            for (n,bytes) in &pages{
+                if read_fresh(&mut dev,*n)?!=*bytes{writes.push((*n,bytes));}
+            }
+            if !writes.is_empty(){dev.write_block_batch(&writes).map_err(|_|Error::Authentication)?;}
+            dev.flush().map_err(|_|Error::Authentication)?;
+            for (n,bytes) in &pages{
+                if read_fresh(&mut dev,*n)?!=*bytes{return Err(Error::Authentication);}
+            }
+        }
+    }
+    verify_retained_copy(config,pool,key,record)?;
+    reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+    Ok(record)
+}
+
+/// Borrow the already authenticated historical allocation read-only.
+/// Internal caller must verify the selected retention receipt first.
+pub(super) fn open_verified_retained<'p,P:EncryptedPool+'p>(config:Config,pool:&'p mut P,
+    record:RetainedRoot)->Result<(ReadOnly<P::Device<'p>>,HistoricalRoot),Error>{
+    let device=pool.borrow_encrypted(record.allocation).map_err(|_|Error::Authentication)?;
+    Ok((ReadOnly{device},HistoricalRoot{pin:record.anchor.root,config}))
+}
+
+/// Verify the historical ciphertext graph, never select it as live.
+pub(super) fn verify_retained_copy<P:EncryptedPool>(config:Config,pool:&mut P,key:&DataKey,record:RetainedRoot)->Result<(),Error>{
+    if pool.encrypted_allocation(record.allocation.owner).map_err(|_|Error::Authentication)?!=record.allocation{
+        return Err(Error::Authentication);
+    }
+    let geometry=validate_floor(config.request,config.floor)?;
+    let mut dev=ReadOnly{device:pool.borrow_encrypted(record.allocation).map_err(|_|Error::Authentication)?};
+    let mut root=HistoricalRoot{pin:record.anchor.root,config:config};
+    let mut storage=Storage::attach_current(&mut dev,&mut root)?;
+    if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog{return Err(Error::Authentication);}
+    storage.verify_current(key,geometry.slots())?;Ok(())
+}
+
 pub struct Retention<'a,N,S>{
-    journal:nv_checkpoint::Journal<'a,N,S>,config:Config,transaction:[u8;32],fenced:bool,
+    pub(super) journal:nv_checkpoint::Journal<'a,N,S>,pub(super) config:Config,pub(super) transaction:[u8;32],fenced:bool,
 }
 impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
     pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,config:Config,transaction:[u8;32])->Result<Self,Error>{
@@ -226,71 +315,69 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
                 return Err(Error::Authentication);
             }
             self.journal.check_unused(initial)?;
-            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
-            let config=self.config;
-            let (_,selection)=reloc.selected()?;
-            let source=selection.allocation.ok_or(Error::Authentication)?;
-            config.check_allocation(source)?;
-            if pool.encrypted_role(source).map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Unclassified{
-                return Err(Error::Authentication);
-            }
-            let owner=retention_owner(config,anchor)?;
-            let limit=(copy_memory_bytes/(core::mem::size_of::<(u64,Block)>()+
-                core::mem::size_of::<(u64,&Block)>())).min(usize::try_from(source.blocks).unwrap_or(usize::MAX));
-            if limit==0{return Err(Error::InvalidContext);}
-            let mut pages:Vec<(u64,Block)>=Vec::new();
-            pages.try_reserve_exact(limit).map_err(|_|Error::InvalidContext)?;
-            let snapshot=pool.snapshot().map_err(|_|Error::Authentication)?;
-            let allocation=if snapshot.volumes.iter().any(|v|v.encrypted.is_some_and(|t|t.owner==owner)){
-                pool.encrypted_allocation(owner).map_err(|_|Error::Authentication)?
-            }else{
-                pool.create_retained(owner,source.blocks,config.guarantee,config.floor)
-                    .map_err(|_|Error::Authentication)?
-            };
-            let record=RetainedRoot{anchor,allocation};
-            let checkpoint=record.checkpoint(config,self.transaction)?;
-            if allocation==source || pool.encrypted_allocation(source.owner).map_err(|_|Error::Authentication)?!=source{
-                return Err(Error::Authentication);
-            }
-            let mut n=0u64;
-            while n<source.blocks{
-                pages.clear();
-                {
-                    let mut dev=pool.borrow_encrypted(source).map_err(|_|Error::Authentication)?;
-                    while n<source.blocks && pages.len()<limit{
-                        pages.push((n,read_fresh(&mut dev,n)?));n+=1;
-                    }
-                }
-                {
-                    let mut dev=pool.borrow_encrypted(allocation).map_err(|_|Error::Authentication)?;
-                    let mut writes=Vec::new();writes.try_reserve_exact(pages.len()).map_err(|_|Error::InvalidContext)?;
-                    for (n,bytes) in &pages{
-                        if read_fresh(&mut dev,*n)?!=*bytes{writes.push((*n,bytes));}
-                    }
-                    if !writes.is_empty(){dev.write_block_batch(&writes).map_err(|_|Error::Authentication)?;}
-                    dev.flush().map_err(|_|Error::Authentication)?;
-                    for (n,bytes) in &pages{
-                        if read_fresh(&mut dev,*n)?!=*bytes{return Err(Error::Authentication);}
-                    }
-                }
-            }
-            self.verify_copy(pool,key,record)?;
-            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+            let record=stage_retained_copy(self.config,reloc,pool,authority,key,anchor,authorized,copy_memory_bytes)?;
+            let checkpoint=record.checkpoint(self.config,self.transaction)?;
             self.journal.initialize(initial,&checkpoint)?;
             if self.selected()?.0!=checkpoint{return Err(Error::Authentication);}
             Ok(record)
         })();if result.is_err(){self.fenced=true;}result
     }
+    /// Initial direct-catalog retention on the already selected Primary
+    /// format. A lost response from NV_Extend is resolved by reading the
+    /// selected record, never recapturing or rewriting selected history.
+    /// The live root must still be exactly generation one, and the
+    /// independently authorized location/anchor must still be current.
+    pub fn resume_initial_direct<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        initial:[u8;32],anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)
+        ->Result<RetainedRoot,Error>{
+        if anchor.root.generation!=1{return Err(Error::Authentication);}
+        self.resume_direct_capture(reloc,pool,authority,key,initial,anchor,authorized,copy_memory_bytes)
+    }
+
+    /// The inventory must select the exact transaction intention before
+    /// calling this sibling-only entry. A lost capture response recovers
+    /// the authenticated allocation; an already selected copy is never
+    /// rewritten. Unlike baseline genesis, later roots are permitted.
+    pub(super) fn resume_direct_capture<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        initial:[u8;32],anchor:OtaAnchor,authorized:[u8;32],copy_memory_bytes:usize)
+        ->Result<RetainedRoot,Error>{
+        let result=(||{
+            self.check_relocation(reloc)?;
+            if !self.config.is_direct() ||
+                anchor.transaction!=self.transaction || anchor.commitment()?!=authorized ||
+                !matches!(pool.selector().map_err(|_|Error::Authentication)?,
+                    soso_storage_pool::commit::authenticated::classified::PoolSelector::Primary(_)){
+                return Err(Error::Authentication);
+            }
+            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+            let selected=self.journal.current_or_unused(initial)?;
+            let record=if let Some(c)=selected{
+                let record=RetainedRoot::decode(self.config,self.transaction,&c)?;
+                if record.anchor!=anchor || pool.encrypted_role(record.allocation)
+                    .map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Retention{
+                    return Err(Error::Authentication);
+                }
+                if self.recover(reloc,pool,authority,key)?!=record || self.journal.current()?!=c{
+                    return Err(Error::Authentication);
+                }
+                record
+            }else{
+                self.capture(reloc,pool,authority,key,initial,anchor,authorized,copy_memory_bytes)?
+            };
+            if record.anchor!=anchor || pool.encrypted_role(record.allocation)
+                .map_err(|_|Error::Authentication)?!=soso_storage_pool::EncryptedRole::Retention{
+                return Err(Error::Authentication);
+            }
+            reloc.verify_ota_anchor(pool,authority,key,anchor,authorized)?;
+            if self.selected()?.1!=record{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     fn verify_copy<P:EncryptedPool>(&self,pool:&mut P,key:&DataKey,record:RetainedRoot)->Result<(),Error>{
-        if pool.encrypted_allocation(record.allocation.owner).map_err(|_|Error::Authentication)?!=record.allocation{
-            return Err(Error::Authentication);
-        }
-        let geometry=validate_floor(self.config.request,self.config.floor)?;
-        let mut dev=ReadOnly{device:pool.borrow_encrypted(record.allocation).map_err(|_|Error::Authentication)?};
-        let mut root=HistoricalRoot{pin:record.anchor.root,config:self.config};
-        let mut storage=Storage::attach_current(&mut dev,&mut root)?;
-        if storage.geometry()!=geometry || storage.active.profile!=Profile::Catalog{return Err(Error::Authentication);}
-        storage.verify_current(key,geometry.slots())?;Ok(())
+        verify_retained_copy(self.config,pool,key,record)
     }
     /// Recover exact retained incarnation under independent NV, even
     /// after the live root has advanced. Never treat it as the live root.

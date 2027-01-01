@@ -1987,6 +1987,327 @@ mod tests {
         assert_eq!(graph.next_inode(),Some(4));
     }
 
+    #[cfg(feature="a2-rollback")]
+    #[test]
+    fn catalog_native_a2_apply_resumes_after_each_root_publication(){
+        use soso_update_core::txn::{TxnId,TxnState,bootrec::{BootRecord,Decision},
+            native_plan::{self,FileImage},metadata::FileMetadata,
+            journal::{Journal as A2Journal,Contenido,Progreso},punto::Punto};
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        struct CutRoot{pin:RootPin,cut:Option<usize>,writes:usize}
+        impl RootAuthority for CutRoot{
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+            fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=old{return Err(Error::Authentication);}
+                self.pin=next;self.writes+=1;
+                if self.cut==Some(self.writes){return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        let old_kernel=Contenido::de(b"old kernel");
+        let new_kernel=Contenido::de(b"new kernel");
+        let id=TxnId::from_manifest(b"fixture");
+        let meta=FileMetadata{uid:0,gid:0,mode:0o644,mtime:2};
+        let updated=FileMetadata{uid:1000,gid:1000,mode:0o755,mtime:3};
+        let old_release=b"version=1.0.0\n";
+        let new_release=b"version=1.1.0\n";
+        let image=|b:&[u8],m:FileMetadata|FileImage{content:Contenido::de(b),metadata:m};
+        let before=BTreeMap::from([
+            ("bin/app".into(),image(b"old",meta)),
+            ("bin/remove".into(),image(b"remove",meta)),
+            ("etc/soso-release".into(),image(old_release,meta))]);
+        let after=BTreeMap::from([
+            ("bin/app".into(),image(b"new",updated)),
+            ("bin/add".into(),image(b"added",updated)),
+            ("etc/soso-release".into(),image(new_release,meta))]);
+        let plan=native_plan::build(id,"1.1.0","1.0.0",new_kernel.clone(),old_kernel.clone(),
+            &before,&after).unwrap();
+        let mut j=plan.journal;j.estado=TxnState::Armado;j.seq=1;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata=plan.metadata;
+        let mut point_entries=j.entradas.clone();
+        for e in &mut point_entries{e.nuevo=None;}
+        let point=Punto::nuevo(id,"1.0.0","fixture","esp",old_kernel.clone(),point_entries);
+        let decision=BootRecord::nuevo(Decision::Armado,id,"1.1.0","1.0.0",1).con_punto(id);
+        let blocks=1022;
+        let slots=Geometry::with_layout(blocks,Layout::Pairs).unwrap().slots();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let mut original=MemBlockDevice::new(blocks);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let mut initial=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut original,&mut initial,&key,request,slots,root_permissions()).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut original,&mut initial).unwrap();
+            macro_rules! dir{
+                ($p:expr,$n:expr)=>{s.create_catalog_directory(&mut initial,&key,$p,$n,
+                    root_permissions(),1,slots,0).unwrap().0}
+            }
+            macro_rules! file{
+                ($p:expr,$n:expr,$b:expr)=>{s.create_catalog_file(&mut initial,&key,$p,$n,
+                    layout::InodePermissions{uid:0,gid:0,mode:0o644},2,$b,slots,0).unwrap()}
+            }
+            let bin=dir!(1,"bin");let etc=dir!(1,"etc");
+            file!(bin,"app",b"old");file!(bin,"remove",b"remove");
+            file!(etc,"soso-release",old_release);
+            let var=dir!(1,"var");let lib=dir!(var,"lib");let base=dir!(lib,"soso-update");
+            let op=dir!(base,&id.dir());
+            file!(op,"diario.1",&j.format());
+            file!(op,"punto.rec",&point.format());
+            file!(op,"metadata.native.rec",&metadata.format(&j).unwrap());
+            let stage=dir!(op,"etapa");let backup=dir!(op,"respaldo");
+            let sb=dir!(stage,"bin");let se=dir!(stage,"etc");
+            let bb=dir!(backup,"bin");let be=dir!(backup,"etc");
+            file!(sb,"app",b"new");file!(sb,"add",b"added");file!(se,"soso-release",new_release);
+            file!(bb,"app",b"old");file!(bb,"remove",b"remove");file!(be,"soso-release",old_release);
+        }
+        let prior=initial.current().unwrap();
+        let identity=Identity{uid:0,gid:0,groups:&[]};
+        let apply=|disk:&mut MemBlockDevice,root:&mut CutRoot|{
+            let mut s=Storage::attach_current(disk,root).unwrap();
+            s.ota_apply_fixture(root,&key,slots,0,j.clone(),metadata.clone(),&decision,"esp",
+                &new_kernel,&old_kernel)
+        };
+        let check=|disk:&mut MemBlockDevice,root:&mut CutRoot|{
+            let mut s=Storage::attach_current(disk,root).unwrap();
+            let mut view=ReadView::open(&mut s,root,&key,identity,1,slots).unwrap();
+            for (p,want) in [("/bin/app",b"new".as_slice()),("/bin/add",b"added".as_slice()),
+                ("/etc/soso-release",new_release.as_slice())]{
+                let mut bytes=[0;32];let n=view.read(p,0,&mut bytes).unwrap();
+                assert_eq!(&bytes[..n],want);
+            }
+            assert!(view.stat("/bin/remove").is_err());
+            let stat=view.stat("/bin/app").unwrap();
+            assert_eq!(stat.permissions.uid,updated.uid);assert_eq!(stat.permissions.mode,updated.mode);
+            assert_eq!(stat.mtime,updated.mtime);
+            let base=alloc::format!("/var/lib/soso-update/{}",id.dir());
+            let mut copies=[None,None];
+            for i in 0..2{
+                let path=alloc::format!("{base}/diario.{i}");
+                let size=view.stat(&path).unwrap().size as usize;
+                let mut bytes=alloc::vec![0;size];
+                assert_eq!(view.read(&path,0,&mut bytes).unwrap(),size);
+                copies[i]=Some(bytes);
+            }
+            A2Journal::pick_native([copies[0].as_deref(),copies[1].as_deref()]).unwrap()
+        };
+        let mut completed=original.clone();let mut root=CutRoot{pin:prior,cut:None,writes:0};
+        assert_eq!(apply(&mut completed,&mut root).unwrap().estado,TxnState::Probando);
+        let writes=root.writes;
+        assert!(writes>4);
+        assert_eq!(check(&mut completed,&mut root).estado,TxnState::Probando);
+        for cut in 1..=writes{
+            let mut disk=original.clone();let mut root=CutRoot{pin:prior,cut:Some(cut),writes:0};
+            assert!(apply(&mut disk,&mut root).is_err());
+            root.cut=None;
+            // Last publication already selects Probando; all earlier
+            // cuts are resumed by the native metadata-aware applicator.
+            if cut!=writes{
+                assert_eq!(apply(&mut disk,&mut root).unwrap().estado,TxnState::Probando);
+            }
+            assert_eq!(check(&mut disk,&mut root).estado,TxnState::Probando);
+        }
+    }
+
+    #[cfg(feature="a2-rollback")]
+    #[test]
+    fn catalog_ota_image_publication_is_atomic_across_root_cas_cuts(){
+        use soso_update_core::txn::{native_plan::FileImage,metadata::FileMetadata,journal::Contenido};
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        struct CutRoot{pin:RootPin,fail:u8}
+        impl RootAuthority for CutRoot{
+            fn physical_floor(&mut self,_:RootCommitment,_:u64)->Result<u64,Error>{Ok(0)}
+            fn current(&mut self)->Result<RootPin,Error>{Ok(self.pin)}
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                if self.pin!=old || self.fail==1{return Err(Error::Authentication);}
+                self.pin=next;
+                if self.fail==2{return Err(Error::Authentication);}
+                Ok(())
+            }
+        }
+        let image=|data:&[u8],uid:u32,mode:u16,mtime:u64|FileImage{
+            content:Contenido::de(data),metadata:FileMetadata{uid,gid:0,mode,mtime}};
+        let new_bytes=alloc::vec![0x5a;BLOCK_SIZE+37];
+        let old=image(b"old",0,0o644,2);
+        let new=image(&new_bytes,1000,0o755,7);
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>510,Layout::Packed=>512};
+            let slots=Geometry::with_layout(blocks,layout).unwrap().slots();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut original=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let mut initial=FreshAuthority{request,current:None,authorized:true,fail:0};
+            let dir=root_permissions();
+            let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+            provision_empty_catalog(&mut original,&mut initial,&key,request,slots,dir).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut original,&mut initial).unwrap();
+                let bin=s.create_catalog_directory(&mut initial,&key,1,"bin",dir,1,slots,0).unwrap().0;
+                s.create_catalog_file(&mut initial,&key,bin,"app",file,2,b"old",slots,0).unwrap();
+                s.create_catalog_file(&mut initial,&key,1,"staged",file,3,&new_bytes,slots,0).unwrap();
+                s.create_catalog_file(&mut initial,&key,1,"keep",file,4,b"untouched",slots,0).unwrap();
+            }
+            let prior=initial.current().unwrap();
+            for fail in [0,1,2]{
+                let mut disk=original.clone();
+                let mut root=CutRoot{pin:prior,fail};
+                {
+                    let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                    let result=s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),
+                        Some(("/staged",&new)),slots,0);
+                    assert_eq!(result.is_ok(),fail==0);
+                }
+                root.fail=0;
+                let selected=root.current().unwrap();
+                assert_eq!(selected.generation,prior.generation+if fail==1{0}else{1});
+                let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                let mut view=ReadView::open(&mut s,&mut root,&key,id,1,slots).unwrap();
+                let stat=view.stat("/bin/app").unwrap();
+                let expected=if fail==1{&old}else{&new};
+                assert_eq!(stat.permissions.uid,expected.metadata.uid);
+                assert_eq!(stat.permissions.mode,expected.metadata.mode);
+                assert_eq!(stat.mtime,expected.metadata.mtime);
+                let mut bytes=alloc::vec![0;new_bytes.len()];
+                let n=view.read("/bin/app",0,&mut bytes).unwrap();
+                assert_eq!(Contenido::de(&bytes[..n]),expected.content);
+                assert_eq!(view.read("/staged",0,&mut bytes).unwrap(),new_bytes.len());
+                assert_eq!(bytes,new_bytes);
+                assert_eq!(view.read("/keep",0,&mut bytes).unwrap(),9);
+                assert_eq!(&bytes[..9],b"untouched");
+                drop(view);
+                if fail==1{
+                    s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),
+                        Some(("/staged",&new)),slots,0).unwrap();
+                }else{
+                    assert_eq!(s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),
+                        Some(("/staged",&new)),slots,0).unwrap(),selected);
+                }
+                s.ota_publish_image(&mut root,&key,"/bin/added",None,
+                    Some(("/staged",&new)),slots,0).unwrap();
+                s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),None,slots,0).unwrap();
+                let mut view=ReadView::open(&mut s,&mut root,&key,id,1,slots).unwrap();
+                assert!(view.stat("/bin/app").is_err());
+                assert_eq!(view.read("/bin/added",0,&mut bytes).unwrap(),new_bytes.len());
+                assert_eq!(bytes,new_bytes);
+            }
+            // A stale preimage, wrong staged digest or missing parent
+            // must fail before any physical write or root publication.
+            for variant in 0..3{
+                let mut disk=original.clone();
+                let mut root=CutRoot{pin:prior,fail:0};
+                let mut wrong=new.clone();wrong.content=Contenido::de(b"forged");
+                {
+                    let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+                    let result=match variant{
+                        0=>s.ota_publish_image(&mut root,&key,"/bin/app",Some(&new),Some(("/staged",&new)),slots,0),
+                        1=>s.ota_publish_image(&mut root,&key,"/bin/app",Some(&old),Some(("/staged",&wrong)),slots,0),
+                        _=>s.ota_publish_image(&mut root,&key,"/missing/app",None,Some(("/staged",&new)),slots,0),
+                    };
+                    assert!(result.is_err());
+                }
+                assert_eq!(root.pin,prior);assert_eq!(disk.data(),original.data());
+            }
+        }
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn catalog_ota_staging_scope_preserves_unmanaged_files_and_directory_metadata(){
+        use super::catalog_write::ota_write::{verify_staging_scope,verify_application_scope};
+        let blocks=510;
+        let slots=Geometry::with_layout(blocks,Layout::Pairs).unwrap().slots();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:blocks};
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let mut disk=MemBlockDevice::new(blocks);
+        let mut root=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut disk,&mut root,&key,request,slots,root_permissions()).unwrap();
+        let mut s=Storage::attach_current(&mut disk,&mut root).unwrap();
+        let file=layout::InodePermissions{uid:0,gid:0,mode:0o600};
+        let etc=s.create_catalog_directory(&mut root,&key,1,"etc",root_permissions(),1,slots,0).unwrap().0;
+        let wifi=s.create_catalog_file(&mut root,&key,etc,"wifi.conf",file,2,b"private",slots,0).unwrap().0;
+        // var exists already; lib and soso-update are created by staging.
+        let var=s.create_catalog_directory(&mut root,&key,1,"var",root_permissions(),1,slots,0).unwrap().0;
+        let bin=s.create_catalog_directory(&mut root,&key,1,"bin",root_permissions(),1,slots,0).unwrap().0;
+        let app=s.create_catalog_file(&mut root,&key,bin,"app",file,2,b"old",slots,0).unwrap().0;
+        let original=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        let lib=s.create_catalog_directory(&mut root,&key,var,"lib",root_permissions(),3,slots,0).unwrap().0;
+        let base=s.create_catalog_directory(&mut root,&key,lib,"soso-update",root_permissions(),3,slots,0).unwrap().0;
+        let op=s.create_catalog_directory(&mut root,&key,base,"txn",root_permissions(),3,slots,0).unwrap().0;
+        s.create_catalog_file(&mut root,&key,op,"diario.1",file,3,b"candidate",slots,0).unwrap();
+        let staged=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        assert!(verify_staging_scope(&original,&staged,"txn").is_ok());
+        assert!(verify_staging_scope(&original,&staged,"other").is_err());
+        assert!(verify_staging_scope(&staged,&staged,"txn").is_err());
+        // Existing ancestor identity and metadata are retained, except
+        // directory insertion mtime. No chmod disguised as staging.
+        let mut forged=staged.clone();
+        let inode=forged.iter_mut().find(|i|i.key==Key::inode(var)).unwrap();
+        let Value::Inode{permissions,..}=&mut inode.value else{panic!("inode");};
+        permissions.mode=0o777;
+        assert!(verify_staging_scope(&original,&forged,"txn").is_err());
+        s.replace_catalog_file(&mut root,&key,app,4,b"new",slots,0).unwrap();
+        let replaced=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        assert!(verify_staging_scope(&original,&replaced,"txn").is_err());
+        assert!(verify_application_scope(&original,&replaced,"txn",["bin/app"]).is_ok());
+        assert!(verify_application_scope(&original,&replaced,"txn",["etc/wifi.conf"]).is_err());
+        assert!(verify_application_scope(&original,&replaced,"txn",["bin/app","bin/app"]).is_err());
+        s.replace_catalog_file(&mut root,&key,wifi,4,b"tampered",slots,0).unwrap();
+        let tampered=s.ota_scope_items(&mut root,&key,slots).unwrap();
+        assert!(verify_staging_scope(&original,&tampered,"txn").is_err());
+        assert!(verify_application_scope(&original,&tampered,"txn",["bin/app"]).is_err());
+        assert!(verify_application_scope(&original,&tampered,"txn",["bin/app","etc/wifi.conf"]).is_err());
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn catalog_ota_inventory_reads_full_content_and_rejects_external_alias(){
+        use super::read_view::ReadView;
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(510);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:510};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        let slots=256;
+        let directory=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let file=layout::InodePermissions{uid:0,gid:0,mode:0o644};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,slots,directory).unwrap();
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let bin=s.create_catalog_directory(&mut authority,&key,1,"bin",directory,1,slots,0).unwrap().0;
+        s.create_catalog_directory(&mut authority,&key,1,"lib",directory,1,slots,0).unwrap();
+        let etc=s.create_catalog_directory(&mut authority,&key,1,"etc",directory,1,slots,0).unwrap().0;
+        let contents=alloc::vec![0x5a;BLOCK_SIZE+37];
+        let ino=s.create_catalog_file(&mut authority,&key,bin,"app",file,2,&contents,slots,0).unwrap().0;
+        s.create_catalog_file(&mut authority,&key,etc,"soso-release",file,3,
+            b"version=1.0.0\n",slots,0).unwrap();
+        s.create_catalog_file(&mut authority,&key,etc,"wifi.conf",file,4,b"private",slots,0).unwrap();
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let selected=authority.current().unwrap();
+        {
+            let mut view=ReadView::open(&mut s,&mut authority,&key,id,1,slots).unwrap();
+            let inventory=view.ota_inventory().unwrap();
+            assert_eq!(inventory.len(),2);
+            assert_eq!(inventory["bin/app"].content,
+                soso_update_core::txn::journal::Contenido::de(&contents));
+            assert_eq!(inventory["bin/app"].metadata.mode,0o644);
+            assert_eq!(inventory["bin/app"].metadata.mtime,2);
+            assert_eq!(view.ota_record("/etc/soso-release",4096).unwrap().unwrap(),b"version=1.0.0\n");
+            assert!(view.ota_record("/etc/soso-release",1).is_err());
+            assert!(view.ota_record("/etc/missing",4096).unwrap().is_none());
+        }
+        assert_eq!(authority.current().unwrap(),selected);
+        // Even an alias outside the managed roots invalidates the
+        // assumption that applying this managed path is independent.
+        s.link_catalog_file(&mut authority,&key,ino,1,"alias",5,slots,0).unwrap();
+        let mut view=ReadView::open(&mut s,&mut authority,&key,id,1,slots).unwrap();
+        assert!(view.ota_inventory().is_err());
+    }
+
     #[test]
     fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
         use super::read_view::{ReadView,ViewError};

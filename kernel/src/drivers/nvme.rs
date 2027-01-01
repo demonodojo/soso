@@ -770,6 +770,7 @@ pub(crate) fn is_ota_guest_fixture() -> bool {
 /// Test builds only accept their emulated disk.
 #[cfg(feature = "v12-ota")]
 pub(crate) fn ota_writer_admitted() -> bool {
+    if cfg!(feature="storage-pool-ota-offline"){return false;}
     #[cfg(feature = "v12-test-ota-guest-write")]
     { is_ota_guest_fixture() }
     #[cfg(not(feature = "v12-test-ota-guest-write"))]
@@ -784,6 +785,7 @@ pub(super) struct OtaNamespaceLease { slot: usize }
 
 #[cfg(feature = "v12-ota")]
 pub(super) fn acquire_ota_namespace(slot: usize) -> Result<OtaNamespaceLease, &'static str> {
+    if cfg!(feature="storage-pool-ota-offline"){return Err("conventional OTA unavailable on offline Primary maintenance image");}
     let mut ctrl = slot_ctrl(slot).ok_or("nvme no init")?.lock();
     if ctrl.ota_exclusive || ctrl.ota_uncertain { return Err("NVMe OTA lease unavailable"); }
     #[cfg(any(feature = "storage-pool-nvme-test", feature = "storage-pool-nvme-offline"))]
@@ -1113,6 +1115,11 @@ fn revalidate_offline_identity(ctrl:&mut NvmeCtrl)->Result<(),soso_secrets::Erro
 #[cfg(feature = "storage-pool-nvme-offline")]
 fn acquire_offline_primary(slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile)
     ->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
+    acquire_offline_primary_extra(slot,profile,None)
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn acquire_offline_primary_extra(slot:usize,profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    extra:Option<(u64,u64)>)->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
     use soso_secrets::Error;
     let mut ctrl=slot_ctrl(slot).ok_or(Error::Authentication)?.lock();
     let evidence=ctrl.pool_evidence.ok_or(Error::Authentication)?;
@@ -1133,7 +1140,8 @@ fn acquire_offline_primary(slot:usize,profile:&soso_secrets::encrypted_storage::
         start.checked_mul(4096).zip(len.checked_mul(4096)).is_some_and(|(first,bytes)|
             evidence.permits_ordered_region(first,bytes))
     };
-    if !valid(pool) || profile.authorities.iter().any(|p|!valid((p.slot_start,2))){
+    if !valid(pool) || profile.authorities.iter().any(|p|!valid((p.slot_start,2))) ||
+        extra.is_some_and(|r|!valid(r)){
         return Err(Error::Authentication);
     }
     revalidate_offline_identity(&mut ctrl)?;
@@ -1147,6 +1155,7 @@ struct OfflinePrimaryDisk<'a>{
     lease:&'a PoolNamespaceLease,
     profile:&'a soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
     per_page:u64,
+    extra:Option<(u64,u64)>,
 }
 #[cfg(feature = "storage-pool-nvme-offline")]
 impl OfflinePrimaryDisk<'_>{
@@ -1154,7 +1163,8 @@ impl OfflinePrimaryDisk<'_>{
         let [pool,_]=self.profile.geometry.ranges();
         let contains=|(start,len):(u64,u64)|n>=start && n-start<len;
         if n>=self.profile.geometry.device_blocks() ||
-            !(contains(pool) || self.profile.authorities.iter().any(|p|contains((p.slot_start,2)))){
+            !(contains(pool) || self.profile.authorities.iter().any(|p|contains((p.slot_start,2))) ||
+                self.extra.is_some_and(contains)){
             return Err(block_dev::BlockError::OutOfRange);
         }
         n.checked_mul(self.per_page).ok_or(block_dev::BlockError::OutOfRange)
@@ -1188,7 +1198,7 @@ fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary
         soso_secrets::tpm_authority::Channel<'_,super::tpm::StorageTransport>>;7],
     key:&soso_secrets::block::DataKey,consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
     use soso_secrets::Error;
-    let mut disk=OfflinePrimaryDisk{lease,profile,per_page};
+    let mut disk=OfflinePrimaryDisk{lease,profile,per_page,extra:None};
     let output=profile.with_mount(&mut disk,profile.device,authorized,clients,key,consumer)?;
     lease.flush().map_err(|_|Error::Authentication)?;
     Ok(output)
@@ -1201,6 +1211,11 @@ fn with_offline_primary_mount<C:soso_secrets::encrypted_storage::pooled::primary
 #[cfg(feature = "storage-pool-nvme-offline")]
 fn acquire_custody_media(slot:usize,media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media)
     ->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
+    acquire_custody_media_extra(slot,media,&[])
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn acquire_custody_media_extra(slot:usize,media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    extra:&[(u64,u64)])->Result<(PoolNamespaceLease,u64),soso_secrets::Error>{
     use soso_secrets::Error;
     let mut ctrl=slot_ctrl(slot).ok_or(Error::Authentication)?.lock();
     let evidence=ctrl.pool_evidence.ok_or(Error::Authentication)?;
@@ -1216,7 +1231,7 @@ fn acquire_custody_media(slot:usize,media:&soso_secrets::encrypted_storage::pool
     }
     #[cfg(feature = "v12-ota")]
     if ctrl.ota_exclusive || ctrl.ota_uncertain{return Err(Error::Authentication);}
-    if media.ranges().iter().any(|&(start,len)|{
+    if media.ranges().iter().chain(extra.iter()).any(|&(start,len)|{
         !start.checked_mul(4096).zip(len.checked_mul(4096)).is_some_and(|(first,bytes)|
             evidence.permits_ordered_region(first,bytes))
     }){return Err(Error::Authentication);}
@@ -1230,11 +1245,13 @@ struct OfflineCustodyDisk<'a>{
     lease:&'a PoolNamespaceLease,
     media:&'a soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
     per_page:u64,
+    extra:Option<[(u64,u64);2]>,
 }
 #[cfg(feature = "storage-pool-nvme-offline")]
 impl OfflineCustodyDisk<'_>{
     fn lba(&self,n:u64)->Result<u64,block_dev::BlockError>{
-        if n>=self.media.blocks || !self.media.ranges().iter().any(|&(s,len)|n>=s && n-s<len){
+        if n>=self.media.blocks || !(self.media.ranges().iter().any(|&(s,len)|n>=s && n-s<len) ||
+            self.extra.is_some_and(|ranges|ranges.iter().any(|&(s,len)|n>=s && n-s<len))){
             return Err(block_dev::BlockError::OutOfRange);
         }
         n.checked_mul(self.per_page).ok_or(block_dev::BlockError::OutOfRange)
@@ -1303,7 +1320,7 @@ pub(crate) fn provision_primary_custody_media(
     let (_payload,_)=acquire_offline_primary(slot,profile)?;
     let (custody,per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=super::tpm::StorageTransport::acquire()?;
-    let mut disk=ProvisioningCustodyDisk(OfflineCustodyDisk{lease:&custody,media,per_page});
+    let mut disk=ProvisioningCustodyDisk(OfflineCustodyDisk{lease:&custody,media,per_page,extra:None});
     let result=provision_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
         keys,trusted_keyring,bundles,bootstrap,signature,genesis);
     // A failed extend can have reached the TPM. Never reopen the
@@ -1343,7 +1360,7 @@ pub(crate) fn initialize_provisioned_primary_map(
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
     struct Init<'a>{lease:&'a PoolNamespaceLease,per_page:u64,genesis:[u8;32],started:bool}
     impl AuthorizedConsumer<T> for Init<'_>{
         type Output=();
@@ -1351,11 +1368,152 @@ pub(crate) fn initialize_provisioned_primary_map(
             clients:&mut [Client<Channel<'_,T>>;7],_:&DataKey)->Result<(),Error>{
             if self.started{return Err(Error::Authentication);}
             self.started=true;
-            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page};
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page,extra:None};
             profile.initialize_empty_map(&mut payload,profile.device,authorized,self.genesis,clients)
         }
     }
     let mut init=Init{lease:&payload,per_page,genesis:authorized_genesis,started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
+    if result.is_err() && init.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
+/// Explicit, custody-backed direct catalog provisioning. The independently
+/// authorized persisted ciphertext plan is not recovered from the payload
+/// namespace. No mutable catalog handle is returned. Both NVMe namespace
+/// leases and the TPM transport remain exclusive through the final policy
+/// check, including the read-only reservation inspection phase.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_direct_primary_catalog(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    plan:&mut soso_secrets::encrypted_storage::CatalogGenesisPlan,
+    permissions:sosofs::layout::InodePermissions,
+    step:soso_secrets::encrypted_storage::pooled::primary_mount::DirectCatalogStep)
+    ->Result<soso_secrets::encrypted_storage::pooled::primary_mount::DirectCatalogResult,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::{CatalogGenesisPlan,pooled::primary_mount::{Profile,
+            DirectCatalogStep,DirectCatalogResult,provision::{AuthorizedConsumer,media::with_media}}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity || !profile.config.is_direct(){
+        return Err(Error::Authentication);
+    }
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    struct Init<'a>{
+        lease:&'a PoolNamespaceLease,per_page:u64,plan:&'a mut CatalogGenesisPlan,
+        permissions:sosofs::layout::InodePermissions,step:DirectCatalogStep,started:bool,
+    }
+    impl AuthorizedConsumer<T> for Init<'_>{
+        type Output=DirectCatalogResult;
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
+            if self.started{return Err(Error::Authentication);}
+            self.started=true;
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page,extra:None};
+            profile.direct_catalog(&mut payload,profile.device,authorized,clients,key,
+                self.plan,self.permissions,self.step)
+        }
+    }
+    let mut init=Init{lease:&payload,per_page,plan,permissions,step,started:false};
+    let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
+    if result.is_err() && init.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
+/// Explicit post-location provisioning phases under recovered custody.
+/// Migration plans and their independent authorizations are supplied
+/// by the trusted maintenance caller; retention is never inferred from
+/// the presence of a copied volume. No generic device consumer escapes.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) enum DirectPrimaryPhase{
+    PrepareCatalog{sosofs_permissions:sosofs::layout::InodePermissions},
+    Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigrationStep),
+    Retention{
+        migration:soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration,
+        authorized_migration:[u8;32],authorized_anchor:[u8;32],copy_memory_bytes:usize,
+    },
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) enum DirectPrimaryPhaseResult{
+    Catalog(soso_secrets::encrypted_storage::pooled::primary_mount::PreparedDirectCatalog),
+    Migration(soso_secrets::encrypted_storage::pooled::primary_mount::DirectMigration),
+    Retention(soso_secrets::encrypted_storage::pooled::relocation::retention::RetainedRoot),
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_direct_primary_phase(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    phase:DirectPrimaryPhase)->Result<DirectPrimaryPhaseResult,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::pooled::primary_mount::{Profile,DirectMigrationStep,
+            provision::{AuthorizedConsumer,media::with_media}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity || !profile.config.is_direct(){
+        return Err(Error::Authentication);
+    }
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    match &phase{
+        DirectPrimaryPhase::Migration(DirectMigrationStep::Resume{plan,authorized})=>{
+            if plan.commitment(profile)?!=*authorized{return Err(Error::Authentication);}
+        },
+        DirectPrimaryPhase::Retention{migration,authorized_migration,authorized_anchor,..}=>{
+            if migration.commitment(profile)?!=*authorized_migration ||
+                migration.anchor.commitment()?!=*authorized_anchor{return Err(Error::Authentication);}
+        },
+        DirectPrimaryPhase::Migration(DirectMigrationStep::Preview{..})|
+        DirectPrimaryPhase::PrepareCatalog{..}=>{},
+    }
+    let (payload,per_page)=acquire_offline_primary(slot,profile)?;
+    let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    struct Init<'a>{
+        lease:&'a PoolNamespaceLease,per_page:u64,phase:Option<DirectPrimaryPhase>,started:bool,
+    }
+    impl AuthorizedConsumer<T> for Init<'_>{
+        type Output=DirectPrimaryPhaseResult;
+        fn consume(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey)->Result<Self::Output,Error>{
+            let phase=self.phase.take().ok_or(Error::Authentication)?;
+            self.started=true;
+            let mut payload=OfflinePrimaryDisk{lease:self.lease,profile,per_page:self.per_page,extra:None};
+            match phase{
+                DirectPrimaryPhase::PrepareCatalog{sosofs_permissions}=>Ok(DirectPrimaryPhaseResult::Catalog(
+                    profile.prepare_direct_catalog(&mut payload,profile.device,authorized,clients,key,sosofs_permissions)?)),
+                DirectPrimaryPhase::Migration(step)=>Ok(DirectPrimaryPhaseResult::Migration(
+                    profile.direct_primary_migration(&mut payload,profile.device,authorized,clients,key,step)?)),
+                DirectPrimaryPhase::Retention{migration,authorized_migration,authorized_anchor,copy_memory_bytes}=>
+                    Ok(DirectPrimaryPhaseResult::Retention(profile.direct_initial_retention(
+                        &mut payload,profile.device,authorized,clients,key,migration,authorized_migration,
+                        authorized_anchor,copy_memory_bytes)?)),
+            }
+        }
+    }
+    let mut init=Init{lease:&payload,per_page,phase:Some(phase),started:false};
     let result=with_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
         keys,trusted_keyring,bundles,bootstrap,signature,&mut init);
     if result.is_err() && init.started{
@@ -1398,7 +1556,7 @@ pub(crate) fn with_provisioned_primary_mount<
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
     struct Mount<'a,C>{lease:&'a PoolNamespaceLease,per_page:u64,consumer:&'a mut C,started:bool}
     impl<C:Consumer> AuthorizedConsumer<T> for Mount<'_,C>{
         type Output=C::Output;
@@ -1418,3 +1576,253 @@ pub(crate) fn with_provisioned_primary_mount<
     }
     result
 }
+
+
+/// Explicit genesis can write only the two newly authorized custody
+/// regions. The base policy, its custodians and all guard pages remain
+/// read-only, even if a future library change attempts a base write.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct ProvisioningOtaCustodyDisk<'a>(OfflineCustodyDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for ProvisioningOtaCustodyDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        if !self.0.extra.is_some_and(|ranges|ranges.iter().any(|&(s,len)|n>=s && n-s<len)){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        self.0.lease.write(self.0.lba(n)?,bytes).map_err(|_|block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        self.0.lease.flush().map_err(|_|block_dev::BlockError::Io)
+    }
+}
+
+/// Explicit offline genesis of the inventory custodian only. Hold
+/// the payload namespace lease without opening it for any I/O. The
+/// new credential must authenticate the still-initial inventory NV.
+/// No production caller, TPM reset or inventory selection.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn provision_primary_ota_custody(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>,
+    genesis:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::GenesisPlan)
+    ->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::provision::media::ota};
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    if extension.extension.commitment(media,profile,authorized_media,keys,extension.bundle)?!=extension.authorized ||
+        genesis.authorized!=ota::genesis_commitment(extension.authorized)?{
+        return Err(Error::Authentication);
+    }
+    let payload_extra=(extension.extension.inventory.authority.slot_start,2);
+    let custody_extra=extension.extension.ranges();
+    let (_payload,_)=acquire_offline_primary_extra(slot,profile,Some(payload_extra))?;
+    let (custody,per_page)=acquire_custody_media_extra(custody_slot,media,&custody_extra)?;
+    let transport=super::tpm::StorageTransport::acquire()?;
+    let mut disk=ProvisioningOtaCustodyDisk(OfflineCustodyDisk{
+        lease:&custody,media,per_page,extra:Some(custody_extra)});
+    let result=ota::provision_ota_media(media,profile,&mut disk,media.device,authorized_media,
+        transport,secrets,keys,trusted_keyring,bundles,bootstrap,signature,extension,genesis);
+    if result.is_err(){
+        // No subsequent ordinary access to an ambiguously changed
+        // custody namespace in this driver session.
+        if let Some(ctrl)=slot_ctrl(custody_slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
+/// Physical read-only capability for inventory inspection. Even an
+/// accidental call to a write/flush path cannot mutate this namespace.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct OfflinePrimaryInspectDisk<'a>(OfflinePrimaryDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for OfflinePrimaryInspectDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,_:u64,_:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        Err(block_dev::BlockError::Io)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{Err(block_dev::BlockError::Io)}
+}
+
+/// Genesis can write only pool storage, its map checkpoint and the
+/// additional inventory checkpoint. The root/location/retention/role
+/// authority pages are read-only even on an accidental library write.
+#[cfg(feature = "storage-pool-nvme-offline")]
+struct OtaInventoryGenesisDisk<'a>(OfflinePrimaryDisk<'a>);
+#[cfg(feature = "storage-pool-nvme-offline")]
+impl block_dev::BlockDevice for OtaInventoryGenesisDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        let [pool,map]=self.0.profile.geometry.ranges();
+        let contains=|(start,len):(u64,u64)|n>=start && n-start<len;
+        if !(contains(pool)||contains(map)||self.0.extra.is_some_and(contains)){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        block_dev::BlockDevice::write_block(&mut self.0,n,bytes)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::flush(&mut self.0)
+    }
+}
+#[cfg(feature = "storage-pool-nvme-offline")]
+#[derive(Clone,Copy)]
+enum OtaInventoryAccess{PreviewGenesis,Initialize{authorized:[u8;32]},InspectRecovery}
+
+/// Restricted physical entry for the inventory genesis and recovery query.
+/// No transaction admission, root writer, EFI operation or boot permission.
+#[cfg(feature = "storage-pool-nvme-offline")]
+fn with_primary_ota_inventory(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>,
+    access:OtaInventoryAccess)
+    ->Result<soso_secrets::encrypted_storage::pooled::primary_mount::ota::ResultState,soso_secrets::Error>{
+    use soso_secrets::{Error,block::DataKey,tpm_authority::{Client,Channel},
+        encrypted_storage::pooled::{primary_mount::{Profile,ota::{Placement,Phase,ResultState},
+            provision::{AuthorizedConsumer,media::ota::with_ota_media}}}};
+    type T=super::tpm::StorageTransport;
+    if slot==custody_slot || authenticated_tpm==[0;32] ||
+        authenticated_tpm!=media.selector.tpm_identity{return Err(Error::Authentication);}
+    media.check(profile,media.device,authorized_media,keys,trusted_keyring,bundles,bootstrap,signature)?;
+    if extension.authorized==[0;32] ||
+        extension.extension.commitment(media,profile,authorized_media,keys,extension.bundle)?!=extension.authorized{
+        return Err(Error::Authentication);
+    }
+    let payload_extra=(extension.extension.inventory.authority.slot_start,2);
+    let custody_extra=extension.extension.ranges();
+    let (payload,per_page)=acquire_offline_primary_extra(slot,profile,Some(payload_extra))?;
+    let (custody,custody_per_page)=acquire_custody_media_extra(custody_slot,media,&custody_extra)?;
+    let transport=T::acquire()?;
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:Some(custody_extra)};
+    struct Inspect<'a>{lease:&'a PoolNamespaceLease,per_page:u64,started:bool,extra:(u64,u64),access:OtaInventoryAccess}
+    impl AuthorizedConsumer<T> for Inspect<'_>{
+        type Output=ResultState;
+        fn consume(&mut self,_:&Profile,_:[u8;32],_:&mut [Client<Channel<'_,T>>;7],_:&DataKey)
+            ->Result<ResultState,Error>{Err(Error::Authentication)}
+        fn consume_with_inventory(&mut self,profile:&Profile,authorized:[u8;32],
+            clients:&mut [Client<Channel<'_,T>>;7],key:&DataKey,
+            placement:&Placement,pin:[u8;32],inventory:&mut Client<Channel<'_,T>>)
+            ->Result<ResultState,Error>{
+            if self.started || self.extra!=(placement.authority.slot_start,2){return Err(Error::Authentication);}
+            self.started=true;
+            profile.check(profile.device,authorized,clients)?;
+            placement.check(profile,pin,inventory)?;
+            let disk=OfflinePrimaryDisk{
+                lease:self.lease,profile,per_page:self.per_page,extra:Some(self.extra)};
+            match self.access{
+                OtaInventoryAccess::PreviewGenesis|OtaInventoryAccess::InspectRecovery=>{
+                    let mut disk=OfflinePrimaryInspectDisk(disk);
+                    let phase=match self.access{
+                        OtaInventoryAccess::PreviewGenesis=>Phase::PreviewGenesis,
+                        _=>Phase::InspectRecovery,
+                    };
+                    profile.ota_inventory_phase(&mut disk,profile.device,authorized,clients,key,
+                        placement,pin,inventory,phase)
+                },
+                OtaInventoryAccess::Initialize{authorized:genesis}=>{
+                    let mut disk=OtaInventoryGenesisDisk(disk);
+                    let result=profile.ota_inventory_phase(&mut disk,profile.device,authorized,clients,key,
+                        placement,pin,inventory,Phase::Initialize{authorized:genesis})?;
+                    if !matches!(&result,ResultState::Status{history,..} if history.revision()==1 &&
+                        history.entries().is_empty()){return Err(Error::Authentication);}
+                    Ok(result)
+                },
+            }
+        }
+    }
+    let mut inspect=Inspect{lease:&payload,per_page,started:false,extra:payload_extra,access};
+    let result=with_ota_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
+        keys,trusted_keyring,bundles,bootstrap,signature,extension,&mut inspect);
+    if result.is_err() && inspect.started{
+        if let Some(ctrl)=slot_ctrl(slot){ctrl.lock().averiado=true;}
+    }
+    result
+}
+
+/// Read-only recovery classification; never a boot permit.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn inspect_provisioned_primary_ota(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>)
+    ->Result<soso_secrets::encrypted_storage::pooled::relocation::inventory::recovery::Status,soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::ota::ResultState};
+    match with_primary_ota_inventory(slot,custody_slot,profile,media,authorized_media,authenticated_tpm,
+        secrets,signature,keys,trusted_keyring,bundles,bootstrap,extension,OtaInventoryAccess::InspectRecovery)?{
+        ResultState::Recovery(status)=>Ok(status),
+        _=>Err(Error::Authentication),
+    }
+}
+
+/// Read-only exact empty inventory candidate for independent approval.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn preview_provisioned_primary_ota_inventory(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>)
+    ->Result<[u8;32],soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::ota::ResultState};
+    match with_primary_ota_inventory(slot,custody_slot,profile,media,authorized_media,authenticated_tpm,
+        secrets,signature,keys,trusted_keyring,bundles,bootstrap,extension,OtaInventoryAccess::PreviewGenesis)?{
+        ResultState::Genesis(candidate)=>Ok(candidate),
+        _=>Err(Error::Authentication),
+    }
+}
+
+/// Explicit approved genesis; no transaction, root or EFI mutation.
+#[cfg(feature = "storage-pool-nvme-offline")]
+pub(crate) fn initialize_provisioned_primary_ota_inventory(
+    slot:usize,custody_slot:usize,
+    profile:&soso_secrets::encrypted_storage::pooled::primary_mount::Profile,
+    media:&soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
+    authorized_media:[u8;32],authenticated_tpm:[u8;32],
+    secrets:[soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets;9],
+    signature:&[u8],keys:&[alloc::vec::Vec<u8>],trusted_keyring:[u8;32],
+    bundles:&[soso_secrets::custody::publication::SignedEnvelope<'_>;8],
+    bootstrap:&soso_secrets::custody::publication::SignedEnvelope<'_>,
+    extension:soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::ota::Recovery<'_,'_>,
+    genesis:[u8;32])
+    ->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,encrypted_storage::pooled::primary_mount::ota::ResultState};
+    match with_primary_ota_inventory(slot,custody_slot,profile,media,authorized_media,authenticated_tpm,
+        secrets,signature,keys,trusted_keyring,bundles,bootstrap,extension,OtaInventoryAccess::Initialize{authorized:genesis})?{
+        ResultState::Status{history,..} if history.revision()==1 && history.entries().is_empty()=>Ok(()),
+        _=>Err(Error::Authentication),
+    }
+}
+

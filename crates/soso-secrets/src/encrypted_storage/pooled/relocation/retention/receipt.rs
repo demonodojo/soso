@@ -1,5 +1,6 @@
 //! Independent, one-attempt restore intent, committed before root CAS.
-//! Recovery compares exact pins, not generation alone. No retry,
+//! Recovery compares exact pins, not generation alone. Only an already
+//! authenticated staged successor may be selected after a cut. No
 //! reclamation, kernel selection or production authorization.
 use super::*;
 
@@ -124,6 +125,58 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             Ok(receipt)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
+    /// Resume the SINGLE authorized attempt if its receipt already
+    /// selected the successor but the root CAS was not acknowledged.
+    /// The receipt was published only after the root/graph durability
+    /// barriers and validation. Authenticate that exact staged graph
+    /// under the exclusive pool lease; never generate another candidate.
+    pub fn resume_recorded<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        journal:&mut nv_checkpoint::Journal<'_,R,U>,expected:RootPin,kernel:[u8;32],
+        authorized:[u8;32])->Result<RestoreReceipt,Error>{
+        let result=(||{
+            let outcome=self.recover_recorded(reloc,pool,authority,key,journal,expected,kernel,authorized)?;
+            let receipt=match outcome{
+                RestoreOutcome::Published(r)=>return Ok(r),
+                RestoreOutcome::NotPublished(r)=>r,
+            };
+            let checkpoint=journal.current()?;
+            let config=self.config;
+            let slots=validate_floor(config.request,config.floor)?.slots();
+            {
+                let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+                if root.current()?!=receipt.predecessor{return Err(Error::Authentication);}
+                let (previous,old_graph)={
+                    let mut storage=Storage::attach_current(&mut device,&mut root)?;
+                    let graph=storage.verify_current(key,slots)?;
+                    storage.enforce_floor(&mut root,&graph,None)?;
+                    (storage.active,graph)
+                };
+                {
+                    // This is a private read-only attachment by the
+                    // exact NV receipt, NOT an ordinary mount selector.
+                    let mut staged=Storage::attach(&mut device,receipt.successor)?;
+                    previous.successor(staged.active)?;
+                    let graph=staged.verify_current(key,slots)?;
+                    staged.enforce_floor(&mut root,&graph,None)?;
+                    if old_graph.references().iter().any(|(slot,child)|
+                        graph.references().get(slot).is_some_and(|new|new!=child)){
+                        return Err(Error::Authentication);
+                    }
+                }
+                if journal.current()?!=checkpoint || root.current()?!=receipt.predecessor{
+                    return Err(Error::Authentication);
+                }
+                root.compare_exchange(receipt.predecessor,receipt.successor)?;
+            }
+            if self.recover_recorded(reloc,pool,authority,key,journal,expected,kernel,authorized)?
+                !=RestoreOutcome::Published(receipt) || journal.current()?!=checkpoint{
+                return Err(Error::Authentication);
+            }
+            Ok(receipt)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Exact receipt and live graph recovery, without writes. A missing
     /// receipt is not a negative result: the caller must separately
     /// establish unused NV if staging failed before receipt publication.

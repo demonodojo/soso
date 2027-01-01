@@ -151,7 +151,11 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             }
             receipt.check_unused(receipt_initial)?;
             let checkpoint=Progress::initial(intent).checkpoint(self.config)?;
-            coordinator.initialize(initial,&checkpoint)?;
+            match coordinator.current_or_unused(initial)?{
+                None=>coordinator.initialize(initial,&checkpoint)?,
+                Some(selected) if selected==checkpoint=>{},
+                Some(_)=>return Err(Error::Authentication),
+            }
             if coordinator.current()?!=checkpoint || authority.current()?!=expected{return Err(Error::Authentication);}
             Ok(())
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
@@ -170,10 +174,16 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
             let before=coordinator.current()?;
             let progress=Progress::decode(self.config,&before)?;
-            if progress!=Progress::initial(intent){return Err(Error::Authentication);}
-            let restored=self.restore_a2(reloc,pool,authority,key,receipt,receipt_initial,expected,binding,authorized)?;
+            if progress.intent!=intent || progress.stage>Stage::RootPublished ||
+                binding.state!=TxnState::Revirtiendo{return Err(Error::Authentication);}
+            let restored=match receipt.current_or_unused(receipt_initial)?{
+                None if progress.stage==Stage::Intent=>
+                    self.restore_a2(reloc,pool,authority,key,receipt,receipt_initial,expected,binding,authorized)?,
+                Some(_)=>self.resume_recorded(reloc,pool,authority,key,receipt,expected,binding.commitment,authorized)?,
+                None=>return Err(Error::Authentication),
+            };
             let next=progress.observe(Recovery::RestoreKernel{root:restored.successor})?.checkpoint(self.config)?;
-            coordinator.compare_exchange(&before,&next)?;
+            if next!=before{coordinator.compare_exchange(&before,&next)?;}
             if coordinator.current()?!=next || authority.current()?!=restored.successor{return Err(Error::Authentication);}
             Ok(restored)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
@@ -204,6 +214,86 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             Ok((next.stage,observed))
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
+    /// Read-only gate for publishing the detached terminal journal.
+    /// The coordinator must already have selected KernelMeasured;
+    /// a prospective journal is not itself proof of restored bytes.
+    pub(in crate::encrypted_storage::pooled::relocation) fn verify_inventory_restored_journal<
+        P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],completed:bool,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        let result=(||{
+            let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+            let before=coordinator.current()?;
+            let progress=Progress::decode(self.config,&before)?;
+            // A completed binding is accepted only for an already
+            // selected inventory journal, never for initial admission.
+            let stage_ok=if completed{
+                matches!(progress.stage,Stage::KernelMeasured|Stage::PairVerified) &&
+                    binding.state==TxnState::Revertido
+            }else{
+                progress.stage==Stage::KernelMeasured && binding.state==TxnState::Revirtiendo
+            };
+            if progress.intent!=intent || !stage_ok || binding.phase!=Phase::Restored{
+                return Err(Error::Authentication);
+            }
+            let live=progress.successor.ok_or(Error::Authentication)?;
+            let recorded=receipt.current()?;
+            let want=if completed{Recovery::OldPairVerified{root:live}}else{Recovery::FinishJournal{root:live}};
+            if self.recover_a2(reloc,pool,authority,key,receipt,expected,binding,authorized,read_installed)?
+                !=want || coordinator.current()?!=before ||
+                receipt.current()?!=recorded || authority.current()?!=live{
+                return Err(Error::Authentication);
+            }
+            Ok(live)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Inventory closure requires a fresh authenticated old-pair
+    /// observation AND the terminal format-4 EFI decision, not merely
+    /// PairVerified while firmware still selects Revertir.
+    /// No grant, tombstone, EFI or root write occurs here.
+    pub(in crate::encrypted_storage::pooled::relocation) fn verify_inventory_reversal<
+        P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots,C:NvDigest,V:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,authority:&mut A,key:&DataKey,
+        receipt:&mut nv_checkpoint::Journal<'_,R,U>,coordinator:&mut nv_checkpoint::Journal<'_,C,V>,
+        expected:RootPin,binding:&Binding,authorized:[u8;32],exclusion:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RetainedRoot,RootPin,[u8;32]),Error>{
+        let result=(||{
+            let intent=self.coordinator_intent(reloc,receipt,coordinator,expected,binding,authorized)?;
+            let terminal=binding.terminal.ok_or(Error::Authentication)?;
+            if exclusion==[0;32]{return Err(Error::Authentication);}
+            let before=coordinator.current()?;
+            let progress=Progress::decode(self.config,&before)?;
+            if progress.intent!=intent || progress.stage!=Stage::PairVerified ||
+                binding.state!=TxnState::Revertido || binding.phase!=Phase::Restored{
+                return Err(Error::Authentication);
+            }
+            let live=progress.successor.ok_or(Error::Authentication)?;
+            let old_receipt=receipt.current()?;
+            if self.recover_a2(reloc,pool,authority,key,receipt,expected,binding,authorized,read_installed)?
+                !=(Recovery::OldPairVerified{root:live}){
+                return Err(Error::Authentication);
+            }
+            let retained=self.selected()?.1;
+            if coordinator.current()?!=before || receipt.current()?!=old_receipt ||
+                authority.current()?!=live{return Err(Error::Authentication);}
+            use sha2::{Digest,Sha256};
+            let mut h=Sha256::new();
+            h.update(b"soso OTA inventory verified reverted pair v1\0");
+            h.update(terminal);h.update(exclusion);
+            for id in [self.journal.binding(),reloc.journal.binding(),receipt.binding(),coordinator.binding()]{
+                h.update(id);
+            }
+            h.update(before.revision.to_le_bytes());h.update(digest(&before.payload));
+            h.update(old_receipt.revision.to_le_bytes());h.update(digest(&old_receipt.payload));
+            h.update(digest(&retained.checkpoint(self.config,self.transaction)?.payload));
+            Ok((retained,live,h.finalize().into()))
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     // Fresh terminal evidence is required before retirement; this is a
     // read-only check, not an implicit advancement of the coordinator.
     // The independent grant must have been provisioned under an
@@ -575,9 +665,41 @@ mod tests{
                 authorized=binding.authorize(retained,config,expected,receipt.binding()).unwrap();
                 retention.begin_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,&mut receipt,INITIAL,
                     &mut coordinator,INITIAL,expected,&binding,authorized).unwrap();
+                // Exercise receipt publication failure before and after
+                // the extend, then reopen the independent journals.
+                drop(receipt);drop(rs);
+                receipt_nv.cut=cut;
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                let first=retention.restore_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,INITIAL,&mut coordinator,expected,&binding,authorized);
+                if cut!=0{
+                    assert!(first.is_err());
+                    assert_eq!(root.current().unwrap(),expected);
+                    drop(receipt);drop(rs);
+                    drop(coordinator);drop(cs);
+                    drop(retention);drop(ts);
+                    drop(reloc);drop(ls);
+                    receipt_nv.cut=0;
+                }else{assert!(first.is_ok());}
+            }
+            {
+                receipt_nv.cut=0;
+                open!(location_nv,ld,ls,location,VolumeLocation,21);
+                let mut reloc=Relocation::new(location,config).unwrap();
+                open!(retention_nv,td,ts,retention_j,OtaRetention,22);
+                let mut retention=Retention::new(retention_j,config,transaction).unwrap();
+                open!(receipt_nv,rd,rs,receipt,OtaRestore,23);
+                open!(coordinator_nv,cd,cs,coordinator,OtaCoordinator,24);
+                let selected=receipt.current_or_unused(INITIAL).unwrap();
+                let map_before=pool.pin().unwrap();
                 let restored=retention.restore_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,INITIAL,&mut coordinator,expected,&binding,authorized).unwrap();
+                if let Some(selected)=selected{
+                    assert_eq!(receipt.current().unwrap(),selected);
+                    assert_eq!(pool.pin().unwrap(),map_before);
+                }
                 live=restored.successor;
+                assert_eq!(root.current().unwrap(),live);
                 let next=kernel_pair::pick(&pair).unwrap().advance(Phase::Restored).unwrap();
                 let at=soso_update_core::record::ranura(next.seq,kernel_pair::SLOTS)*kernel_pair::SLOT_SIZE;
                 pair[at..at+kernel_pair::SLOT_SIZE].copy_from_slice(&next.format_slot().unwrap());
@@ -586,6 +708,29 @@ mod tests{
                 assert_eq!(retention.recover_a2_coordinated(&mut reloc,&mut pool,&mut root,&key,
                     &mut receipt,&mut coordinator,expected,&terminal,authorized,installed).unwrap(),
                     (Stage::PairVerified,Recovery::OldPairVerified{root:live}));
+                // PairVerified with an EFI Revertir selector is not a
+                // terminal inventory decision. Build the actual selected
+                // terminal format-4 record, then measure the old kernel
+                // again and require an unchanged map and root.
+                assert!(terminal.terminal.is_none());
+                let mut final_boot=boot.clone();
+                let bound=BoundBootRecord::pick(&boot).unwrap();
+                let mut decision=bound.decision().clone();
+                decision.seq+=1;decision.decision=Decision::Revertido;
+                let at=decision.ranura()*soso_update_core::txn::bootrec::NATIVE_SLOT_SIZE;
+                let record=BoundBootRecord::new(decision,bound.release_metadata_digest(),
+                    bound.transaction_metadata_digest()).unwrap().format().unwrap();
+                final_boot[at..at+record.len()].copy_from_slice(&record);
+                let final_binding=bind(&final_boot,&a2,&pair,&inventory,[8;32],b"old kernel").unwrap();
+                let map_before=pool.pin().unwrap();
+                let evidence=retention.verify_inventory_reversal(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&final_binding,authorized,exclusion,installed).unwrap();
+                assert_eq!(evidence.0,retained);assert_eq!(evidence.1,live);
+                assert_ne!(evidence.2,[0;32]);
+                assert_eq!(retention.verify_inventory_reversal(&mut reloc,&mut pool,&mut root,&key,
+                    &mut receipt,&mut coordinator,expected,&final_binding,authorized,exclusion,installed).unwrap(),evidence);
+                assert_eq!(pool.pin().unwrap(),map_before);
+                assert_eq!(root.current().unwrap(),live);
                 open!(grant_nv,gd,gs,grant,OtaRetire,25);
                 open!(reclaim_nv,qd,qs,reclaim,OtaReclaim,26);
                 // Both independently provisioned authorities are unused:

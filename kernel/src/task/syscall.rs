@@ -5845,6 +5845,9 @@ pub(super) fn clone_fd(f: &Fd) -> Fd {
 
 /// La exclusión de escritores de la actualización, vista desde userspace.
 fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
+    if cfg!(feature="storage-pool-ota-offline") && matches!(op,abi::TXN_LOCK_TOMAR|abi::TXN_LOCK_ARMADO){
+        return Err(-abi::EROFS);
+    }
     use crate::drivers::txnlock as lock;
     let pid = super::current_pid();
     match op {
@@ -5859,6 +5862,7 @@ fn sys_txn_lock(op: u64, reserva: u64) -> Result<u64, i64> {
 /// Confirma la pareja kernel+rootfs tras acreditar el arranque.
 #[cfg(feature = "drv-live-disk")]
 fn sys_txn_arm_a2()->Result<u64,i64> {
+    if cfg!(feature="storage-pool-ota-offline"){return Err(-abi::EROFS);}
     if super::current_pid()<=1 {return Err(-abi::EPERM);}
     if crate::task::v12_io::root_test() {
         #[cfg(feature = "v12-ota")]
@@ -5883,6 +5887,7 @@ fn sys_txn_arm_a2()->Result<u64,i64> {Err(-abi::ENOSYS)}
 
 #[cfg(feature = "drv-live-disk")]
 fn sys_txn_confirm() -> Result<u64, i64> {
+    if cfg!(feature="storage-pool-ota-offline"){return Err(-abi::EROFS);}
     // Only PID 1 may accredit a candidate, after its shell-readiness gate.
     if super::current_pid()!=1 {return Err(-abi::EPERM);}
     if crate::task::v12_io::root_test() {

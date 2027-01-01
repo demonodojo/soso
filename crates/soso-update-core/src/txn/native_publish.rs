@@ -150,12 +150,38 @@ impl BoundPublication {
     pub fn prepare_arm(before:&[u8],copies:[Option<&[u8]>;2],manifest:&[u8],
         release_raw:&[u8],expected_release_digest:crate::Hash256,
         transaction_raw:&[u8],start_bytes:u64,failure_unit:u64)->Result<Self,PublishError> {
+        Self::prepare_arm_inner(before,copies,manifest,release_raw,expected_release_digest,
+            transaction_raw,start_bytes,failure_unit,None)
+    }
+
+    /// Encrypted Primary independently selects an exact Prepared root
+    /// and prospective format-4 decision before any EFI write. Only
+    /// this explicit path permits a still Preparado journal; the native
+    /// applicator will durably advance it after observing Armado.
+    /// The caller must obtain approved_decision from its authenticated
+    /// inventory, not from an untrusted release or the EFI image.
+    pub fn prepare_arm_from_prepared(before:&[u8],copies:[Option<&[u8]>;2],manifest:&[u8],
+        release_raw:&[u8],expected_release_digest:crate::Hash256,
+        transaction_raw:&[u8],start_bytes:u64,failure_unit:u64,
+        approved_decision:crate::Hash256)->Result<Self,PublishError>{
+        if approved_decision==[0;32]{return Err(PublishError::Decision);}
+        Self::prepare_arm_inner(before,copies,manifest,release_raw,expected_release_digest,
+            transaction_raw,start_bytes,failure_unit,Some(approved_decision))
+    }
+
+    fn prepare_arm_inner(before:&[u8],copies:[Option<&[u8]>;2],manifest:&[u8],
+        release_raw:&[u8],expected_release_digest:crate::Hash256,
+        transaction_raw:&[u8],start_bytes:u64,failure_unit:u64,
+        approved_decision:Option<crate::Hash256>)->Result<Self,PublishError>{
         if !BootLayout::Native.independent_slots(start_bytes,failure_unit) || start_bytes%4096!=0 {
             return Err(PublishError::Geometry);
         }
         let journal=Journal::pick_native(copies).map_err(|_|PublishError::Journal)?;
         journal.validate_native().map_err(|_|PublishError::Journal)?;
-        if journal.estado!=super::TxnState::Armado || journal.kernel_anterior.is_none()
+        let expected_state=if approved_decision.is_some(){super::TxnState::Preparado}else{super::TxnState::Armado};
+        if journal.estado!=expected_state ||
+            journal.entradas.iter().any(|e|e.progreso!=super::journal::Progreso::Respaldado) ||
+            journal.kernel_anterior.is_none()
             || journal.kernel_nuevo.is_none() || crate::sha256(manifest)!=journal.id.0
             || crate::sha256(release_raw)!=expected_release_digest {
             return Err(PublishError::Journal);
@@ -179,6 +205,9 @@ impl BoundPublication {
         let next=BoundBootRecord::new(next_record,expected_release_digest,
             crate::sha256(transaction_raw)).map_err(|_|PublishError::Decision)?;
         let bytes=next.format().map_err(|_|PublishError::Decision)?;
+        if approved_decision.is_some_and(|approved|crate::sha256(&bytes)!=approved){
+            return Err(PublishError::Decision);
+        }
         let publication=if current_bound.is_some() {
             BoundBootPublication::prepare(before,next.decision().ranura()*NATIVE_SLOT_SIZE,&bytes)
         } else {
@@ -689,6 +718,40 @@ mod tests {
         assert_eq!(observe_bound_trial(&bound,&f.journal,&f.manifest,&f.release_raw,
             &f.transaction_raw,b"version=1.1.0\n",&f.new_kernel,
             |p,m|a2_read(&f,true,p,m)),Err(PublishError::ActiveRoot));
+    }
+
+    #[test]
+    fn prepared_arm_requires_exact_approved_decision_and_preserves_legacy_gate(){
+        let f=a2_fixture();
+        let mut j=f.journal.clone();
+        j.estado=TxnState::Preparado;j.seq=3;
+        for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
+        let metadata=f.metadata.format(&j).unwrap();
+        let publisher=crate::sha256(&f.release_raw);
+        let blank=alloc::vec![0;BootLayout::Native.size()];
+        let mut arm=BootRecord::nuevo(Decision::Armado,j.id,&j.version_nueva,&j.version_anterior,1)
+            .con_punto(j.id);
+        arm.elevar_suelo(&j.version_anterior).unwrap();
+        let expected=BoundBootRecord::new(arm,publisher,crate::sha256(&metadata)).unwrap();
+        let approval=crate::sha256(&expected.format().unwrap());
+        let raw=j.format();
+        let copies=[None,Some(raw.as_slice())];
+        assert!(BoundPublication::prepare_arm(&blank,copies,&f.manifest,&f.release_raw,publisher,
+            &metadata,4096,4096).is_err());
+        let prepare=|image:&[u8],approved|BoundPublication::prepare_arm_from_prepared(image,copies,
+            &f.manifest,&f.release_raw,publisher,&metadata,4096,4096,approved);
+        assert!(prepare(&blank,[0;32]).is_err());
+        assert!(prepare(&blank,[99;32]).is_err());
+        let plan=prepare(&blank,approval).unwrap();
+        assert_eq!(plan.prospective_record(),&expected);
+        assert_eq!(plan.journal(),&j);
+        assert!(prepare(&blank,approval).unwrap().certify_pair(&f.new_release,&f.old_kernel,
+            |p,m|a2_read(&f,false,p,m)).is_err());
+        let plan=plan.certify_pair(&f.old_release,&f.old_kernel,|p,m|a2_read(&f,false,p,m)).unwrap();
+        let mut disk=Disk{image:blank,writes:0,fail:0,fenced:false};
+        BoundSession::default().publish(&plan,&mut disk).unwrap();
+        assert_eq!(BoundBootRecord::pick(&disk.image).unwrap(),expected);
+        assert!(prepare(&disk.image,approval).is_err());
     }
 
     #[test]

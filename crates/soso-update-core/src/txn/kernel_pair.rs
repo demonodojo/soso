@@ -205,6 +205,110 @@ impl Publication {
     }
 }
 
+/// Restricted staging backend. Offsets refer only to the independently
+/// certified fixed-size SOSONXT.BIN and SOSONXT.MET files. The caller
+/// holds both leases, the installed-kernel lease and the EFI decision
+/// lease. write_pair_slot must use the backend's ordered durable slot
+/// writer, not a FAT directory update or arbitrary file replacement.
+pub trait StageIo {
+    fn read_pair(&mut self)->Result<Vec<u8>,()>;
+    fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>;
+    fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>;
+    fn write_pair_slot(&mut self,index:usize,bytes:&[u8;SLOT_SIZE])->Result<(),()>;
+    fn flush(&mut self)->Result<(),()>;
+    fn fence_uncertain(&mut self);
+}
+
+/// The prepared candidate is immutable across retries. A blank image
+/// (or an interrupted first slot consisting only of blank/expected
+/// bytes in the correct location) is recoverable. Never erase a foreign
+/// valid record, another slot, or unrelated corrupt bytes.
+fn initial_publication(before:&[u8],next:&Record)->Result<Publication,Error>{
+    if before.len()!=IMAGE_SIZE || next.seq!=1 || next.phase!=Phase::Staged{
+        return Err(Error::Size);
+    }
+    let blank=|b:u8|matches!(b,0|b'\n'|0xff);
+    let at=record::ranura(next.seq,SLOTS)*SLOT_SIZE;
+    let want=next.format_slot()?;
+    for (i,&byte) in before.iter().enumerate(){
+        if !blank(byte) && (!(at..at+SLOT_SIZE).contains(&i) || byte!=want[i-at]){
+            return Err(Error::Corrupt);
+        }
+    }
+    // A valid but different record is never an interrupted first write.
+    if let Ok(selected)=pick(before){
+        if selected!=*next{return Err(Error::Identity);}
+    }
+    let mut image=before.to_vec();
+    image[at..at+SLOT_SIZE].copy_from_slice(&want);
+    if pick(&image)?!=*next{return Err(Error::Corrupt);}
+    Ok(Publication{offset:at,image,next:next.clone()})
+}
+
+/// Stream an admitted kernel into its fixed slot. Source is a stable,
+/// independently authenticated release artifact (exact length supplied
+/// by the caller). Hash it before mutation and again during copying.
+/// Only write aligned pages covering the artifact; canonicalize the
+/// final page padding. The unused tail is not part of this artifact.
+/// Do not publish a pair until flush and complete readback succeed.
+///
+/// No EFI decision is published here. The privileged inventory
+/// coordinator must check the closed predecessor, Prepared root and
+/// independently measured installed kernel before entering this API.
+pub fn stage_first(next:&Record,io:&mut impl StageIo,
+    mut source:impl FnMut(u64,&mut [u8])->Result<(),()>)->Result<(),Error>{
+    use super::journal::Medidor;
+    const PAGE:usize=4096;
+    let result=(||{
+        next.validate()?;
+        let before=io.read_pair().map_err(|_|Error::Corrupt)?;
+        let publication=initial_publication(&before,next)?;
+        let selected=pick(&before).is_ok_and(|r|r==*next);
+        let size=next.new_kernel.size;
+        let mut page=[0;PAGE];let mut actual=[0;PAGE];
+        let mut offset=0;let mut meter=Medidor::default();
+        while offset<size{
+            let n=(size-offset).min(PAGE as u64) as usize;
+            source(offset,&mut page[..n]).map_err(|_|Error::Kernel)?;
+            meter.tramo(&page[..n]);offset+=n as u64;
+        }
+        if meter.fin()!=next.new_kernel{return Err(Error::Kernel);}
+        // An already selected pair is read-only. Even a damaged staged
+        // image must not be silently repaired behind that selection.
+        offset=0;let mut meter=Medidor::default();
+        while offset<size{
+            let n=(size-offset).min(PAGE as u64) as usize;
+            page.fill(0);
+            source(offset,&mut page[..n]).map_err(|_|Error::Kernel)?;
+            meter.tramo(&page[..n]);
+            io.read_stage(offset,&mut actual).map_err(|_|Error::Kernel)?;
+            if actual!=page{
+                if selected{return Err(Error::Kernel);}
+                io.write_stage(offset,&page).map_err(|_|Error::Kernel)?;
+            }
+            offset+=n as u64;
+        }
+        if meter.fin()!=next.new_kernel{return Err(Error::Kernel);}
+        if !selected{io.flush().map_err(|_|Error::Kernel)?;}
+        offset=0;let mut meter=Medidor::default();
+        while offset<size{
+            let n=(size-offset).min(PAGE as u64) as usize;
+            io.read_stage(offset,&mut actual).map_err(|_|Error::Kernel)?;
+            if actual[n..].iter().any(|&b|b!=0){return Err(Error::Kernel);}
+            meter.tramo(&actual[..n]);offset+=n as u64;
+        }
+        if meter.fin()!=next.new_kernel ||
+            io.read_pair().map_err(|_|Error::Corrupt)?!=before{return Err(Error::Corrupt);}
+        if selected{return publication.verify(&before);}
+        let slot=publication.slot().try_into().map_err(|_|Error::Size)?;
+        io.write_pair_slot(publication.offset()/SLOT_SIZE,slot).map_err(|_|Error::Corrupt)?;
+        io.flush().map_err(|_|Error::Corrupt)?;
+        publication.verify(&io.read_pair().map_err(|_|Error::Corrupt)?)
+    })();
+    if result.is_err(){io.fence_uncertain();}
+    result
+}
+
 /// With a closed decision, a pair that is not its own (another operation's,
 /// blank or torn) is only the staging of a successor that was never armed: the
 /// installed kernel stays, and the kernel itself checks it against the journal.
@@ -259,6 +363,76 @@ mod tests {
             }
         }
     }
+    struct StageDisk{
+        pair:Vec<u8>,stage:Vec<u8>,cut:u8,
+        data_writes:usize,pair_writes:usize,fenced:bool,
+    }
+    impl StageIo for StageDisk{
+        fn read_pair(&mut self)->Result<Vec<u8>,()>{Ok(self.pair.clone())}
+        fn read_stage(&mut self,offset:u64,out:&mut [u8])->Result<(),()>{
+            let at=usize::try_from(offset).map_err(|_|())?;
+            out.copy_from_slice(self.stage.get(at..at+out.len()).ok_or(())?);Ok(())
+        }
+        fn write_stage(&mut self,offset:u64,bytes:&[u8])->Result<(),()>{
+            if self.fenced || offset%4096!=0 || bytes.len()!=4096{return Err(());}
+            let at=offset as usize;
+            self.stage.get_mut(at..at+bytes.len()).ok_or(())?.copy_from_slice(bytes);
+            self.data_writes+=1;
+            if self.cut==1{Err(())}else{Ok(())}
+        }
+        fn write_pair_slot(&mut self,index:usize,bytes:&[u8;SLOT_SIZE])->Result<(),()>{
+            if self.fenced{return Err(());}
+            let at=index*SLOT_SIZE;
+            let n=if self.cut==3{512}else{SLOT_SIZE};
+            self.pair[at..at+n].copy_from_slice(&bytes[..n]);self.pair_writes+=1;
+            if matches!(self.cut,3|4){Err(())}else{Ok(())}
+        }
+        fn flush(&mut self)->Result<(),()>{if self.cut==2{Err(())}else{Ok(())}}
+        fn fence_uncertain(&mut self){self.fenced=true;}
+    }
+    #[test]
+    fn first_kernel_staging_recovers_data_and_pair_cuts_without_overwriting_selected_bytes(){
+        let bytes:Vec<u8>=(0..5001).map(|i|(i%251) as u8).collect();
+        let mut next=fixture();next.new_kernel=Contenido::de(&bytes);
+        let source=|offset:u64,out:&mut [u8]|{
+            let at=offset as usize;
+            out.copy_from_slice(&bytes[at..at+out.len()]);Ok(())
+        };
+        for cut in 0..=4{
+            let mut disk=StageDisk{pair:Record::format_empty(),stage:vec![0xa5;8192],
+                cut,data_writes:0,pair_writes:0,fenced:false};
+            let result=stage_first(&next,&mut disk,source);
+            if cut!=0{
+                assert!(result.is_err());assert!(disk.fenced);
+                if cut<=2{assert!(matches!(pick(&disk.pair),Err(Error::Empty)));}
+                // New lease over the durable media, not resetting the
+                // fenced writer. Interrupted pair publication is exact.
+                disk=StageDisk{pair:disk.pair,stage:disk.stage,cut:0,
+                    data_writes:disk.data_writes,pair_writes:disk.pair_writes,fenced:false};
+                stage_first(&next,&mut disk,source).unwrap();
+            }else{result.unwrap();}
+            assert_eq!(pick(&disk.pair).unwrap(),next);
+            assert_eq!(&disk.stage[..bytes.len()],bytes.as_slice());
+            assert!(disk.stage[bytes.len()..].iter().all(|&b|b==0));
+            let counts=(disk.data_writes,disk.pair_writes);
+            stage_first(&next,&mut disk,source).unwrap();
+            assert_eq!((disk.data_writes,disk.pair_writes),counts);
+            disk.stage[0]^=1;
+            assert!(stage_first(&next,&mut disk,source).is_err());
+            assert_eq!((disk.data_writes,disk.pair_writes),counts);
+        }
+        let mut disk=StageDisk{pair:Record::format_empty(),stage:vec![0;8192],
+            cut:0,data_writes:0,pair_writes:0,fenced:false};
+        let wrong=|_:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+        assert!(stage_first(&next,&mut disk,wrong).is_err());
+        assert_eq!((disk.data_writes,disk.pair_writes),(0,0));
+        let foreign=Publication::prepare_first(&Record::format_empty(),fixture()).unwrap();
+        let mut disk=StageDisk{pair:foreign.image,stage:vec![0;8192],
+            cut:0,data_writes:0,pair_writes:0,fenced:false};
+        assert!(stage_first(&next,&mut disk,source).is_err());
+        assert_eq!((disk.data_writes,disk.pair_writes),(0,0));
+    }
+
     #[test]
     fn four_slot_pair_metadata_survives_torn_latest_publication() {
         let empty=Record::format_empty();
