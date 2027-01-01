@@ -1822,3 +1822,16 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** `swtpm-restart` en verde en CI sobre `5db49dd84` (ejecución 53162959387), en las dos fases.
 
 **Pendiente:** custodia física de la credencial de OtaAuxiliary; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima iteración, custodia cifrada de la credencial del selector
+
+- `provision::media::ota::selector` añade un undécimo custodio para la credencial NV de OtaAuxiliary: sobre híbrido firmado, semilla envuelta y raíz propia en dos pares de slots del medio de custodia. Su pin se liga al pin exacto de la extensión del inventario. No cambian la política firmada ni los compromisos anteriores.
+- `provision_selector_media` lo crea una sola vez. Exige que la política y los otros diez custodios ya estén seleccionados y que el índice del selector conserve su valor inicial. Antes de la primera escritura rechaza secretos o raíces compartidos con cualquier otro custodio.
+- `with_selector_media` sólo recupera; nunca inicializa. Entrega los clientes del inventario y del selector por `consume_with_selector`, sin caer a un consumidor más estrecho, y de ahí se abre `Profile::with_ota_session`.
+- Pruebas: compromisos, slots y secretos reutilizados sin tocar TPM ni disco; y en `test-swtpm-pool.sh`, creación con cortes de escritura y de flush, respuesta del TPM perdida, génesis del selector con la credencial recuperada, reinicio del emulador y rechazo de un medio de custodia antiguo.
+- **Límites:** material de arranque y aprobaciones los pone la prueba. El adaptador NVMe del kernel aún no reserva los slots del undécimo custodio ni los del selector. Sin rotación de la credencial. No es un TPM real.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** dispatcher real y conexión con SystemUpdate/soso-update, incluidos el adaptador NVMe y el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.

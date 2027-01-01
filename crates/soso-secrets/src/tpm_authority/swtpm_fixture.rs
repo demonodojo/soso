@@ -169,6 +169,26 @@ fn persist(dir:&Path,name:&str,bytes:&[u8])->Result<(),Error>{
     Ok(())
 }
 
+// Cuts either the write of one block or the flush which follows it.
+struct Cut<'a>{disk:&'a mut Image,target:u64,flush_cut:bool,armed:bool,hit:bool}
+impl block_dev::BlockDevice for Cut<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&*self.disk)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut *self.disk,n,out)
+    }
+    fn write_block(&mut self,n:u64,b:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        if n==self.target{
+            if !self.flush_cut{self.hit=true;return Err(block_dev::BlockError::Io);}
+            self.armed=true;
+        }
+        block_dev::BlockDevice::write_block(&mut *self.disk,n,b)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{
+        if self.armed{self.hit=true;return Err(block_dev::BlockError::Io);}
+        block_dev::BlockDevice::flush(&mut *self.disk)
+    }
+}
+
 // Legacy disposable catalog genesis, retained for the separate
 // seven-index raw-relocation compatibility fixture.
 fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount::Profile,
@@ -391,7 +411,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             primary_mount::{Profile,AuthorityPlacement,DOMAINS,
                 provision::{self,Policy,AuthorizedConsumer,media::{self,Media,CustodyPlacement,
                     BootstrapSecrets,GenesisPlan}}}}}};
-    use block_dev::{BlockDevice,BlockError,Block};
+    use block_dev::BlockDevice;
     use soso_storage_pool::device::lease::DynamicGeometry;
     use ed25519_dalek::Signer as _;
     use ml_dsa::{Keypair,KeyExport,MlDsa65,Seed};
@@ -482,22 +502,6 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             root:Root::import(Zeroizing::new(bytes32(&dir,&std::format!("media-root-{i}")))).unwrap(),
             pin:pins[i],record:material[i].3})};
     let socket=||Socket{path:dir.join("tpm.sock"),fenced:false};
-    struct Cut<'a>{disk:&'a mut Image,target:u64,flush_cut:bool,armed:bool,hit:bool}
-    impl BlockDevice for Cut<'_>{
-        fn block_count(&self)->u64{self.disk.block_count()}
-        fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{self.disk.read_block(n,out)}
-        fn write_block(&mut self,n:u64,b:&Block)->Result<(),BlockError>{
-            if n==self.target{
-                if !self.flush_cut{self.hit=true;return Err(BlockError::Io);}
-                self.armed=true;
-            }
-            self.disk.write_block(n,b)
-        }
-        fn flush(&mut self)->Result<(),BlockError>{
-            if self.armed{self.hit=true;return Err(BlockError::Io);}
-            self.disk.flush()
-        }
-    }
     #[derive(Clone,Copy)]
     enum PayloadStep{Map,Prepare,Reserve,Placement,Select,PreviewMigration,Migrate,Retain}
     struct Payload<'a>{dir:&'a Path,step:PayloadStep}
@@ -869,7 +873,8 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     assert_eq!(fs::read(dir.join("media-primary.img")).unwrap(),payload_before);
     let before=fs::read(dir.join("custody-before-ota.img")).unwrap();
     for n in 0..media.blocks as usize{
-        if !(43..47).contains(&n){
+        // After the restart the selector custodian is there as well.
+        if !(43..if create{47}else{51}).contains(&n){
             assert_eq!(&selected[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE],&before[n*BLOCK_SIZE..(n+1)*BLOCK_SIZE]);
         }
     }
@@ -984,5 +989,10 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     assert!(media::with_media(&media,&profile,&mut old,media.device,authorized,socket(),
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
 
+    // Finally the eleventh custodian, over everything selected above.
+    selector_custody::run(&selector_custody::Base{dir:&dir,identity,media:&media,profile:&profile,
+        authorized,keys:&keys,trusted,bundles:&bundles,bootstrap:&bootstrap,signature:&signature,
+        inventory:&extension,sign:&sign,secrets:&secrets,extra:&extra},&mut disk,&path,create);
 }
 mod ota_selector;
+mod selector_custody;

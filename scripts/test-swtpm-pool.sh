@@ -43,14 +43,14 @@ done
 for name in custody-device media-data-key media-sign-ed media-sign-pq; do
     head -c 32 /dev/urandom > "$dir/$name"
 done
-for i in {0..18}; do
+for i in {0..20}; do
     for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-m$i"; done
 done
 # Mount, inventory and auxiliary selector of an OTA session.
 for i in {0..8}; do
     for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-x$i"; done
 done
-for i in {0..9}; do
+for i in {0..10}; do
     for kind in root protector; do head -c 32 /dev/urandom > "$dir/media-$kind-$i"; done
     head -c 64 /dev/urandom > "$dir/media-seed-$i"
 done
@@ -72,7 +72,7 @@ for i in {0..6}; do
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-p$i" "$index"
 done
-for i in {0..18}; do
+for i in {0..20}; do
     index=$(printf '0x%08x' "$((0x01501260+i))")
     auth="hex:$(od -An -v -tx1 "$dir/auth-m$i" | tr -d ' \n')"
     tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \

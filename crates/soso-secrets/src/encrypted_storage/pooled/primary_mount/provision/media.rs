@@ -228,7 +228,7 @@ pub fn with_media<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     consumer:&mut C)->Result<C::Output,Error>{
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,None,None,None,consumer)
+        bundles,bootstrap,signature,None,None,None,None,None,consumer)
 }
 
 /// Explicit initialization/resume of the external custody medium only.
@@ -255,7 +255,7 @@ pub fn provision_media<D:BlockDevice,T:Transport>(
         }
     }
     with_media_inner(media,profile,device,observed,authorized,transport,secrets,keys,trusted_keyring,
-        bundles,bootstrap,signature,Some(genesis),None,None,&mut Confirm)
+        bundles,bootstrap,signature,Some(genesis),None,None,None,None,&mut Confirm)
 }
 
 fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
@@ -263,7 +263,8 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     transport:T,secrets:[BootstrapSecrets;9],keys:&[Vec<u8>],trusted_keyring:[u8;32],
     bundles:&[SignedEnvelope<'_>;8],bootstrap:&SignedEnvelope<'_>,signature:&[u8],
     genesis:Option<GenesisPlan>,extension:Option<ota::Recovery<'_,'_>>,
-    extension_genesis:Option<ota::GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
+    extension_genesis:Option<ota::GenesisPlan>,selector:Option<ota::selector::Recovery<'_,'_>>,
+    selector_genesis:Option<ota::GenesisPlan>,consumer:&mut C)->Result<C::Output,Error>{
     media.check(profile,observed,authorized,keys,trusted_keyring,bundles,bootstrap,signature)?;
     distinct_secrets(&secrets)?;
     let recovered=genesis.as_ref().map(|plan|
@@ -284,7 +285,28 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
         (_,None)=>None,
         _=>return Err(Error::Authentication),
     };
+    // The selector custodian exists only on top of a selected inventory
+    // custodian: their two one-time genesis plans never run together.
+    let selector_secret=match (&selector,&extension){
+        (Some(s),Some(extra)) if extension_genesis.is_none()=>{
+            s.check(media,profile,keys,extra,&secrets)?;
+            definitions.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+            definitions.push(s.extension.selector.authority.definition.clone());
+            definitions.push(s.extension.custody.definition.clone());
+            ranges.try_reserve_exact(2).map_err(|_|Error::InvalidContext)?;
+            ranges.extend(s.extension.ranges());
+            selector_genesis.as_ref().map(|plan|s.check_genesis(plan,extra,&secrets)).transpose()?
+        },
+        (None,_) if selector_genesis.is_none()=>None,
+        _=>return Err(Error::Authentication),
+    };
     let transport=TransportSet::new(transport,definitions)?;
+    if let (Some(s),Some(secret))=(&selector,&selector_secret){
+        let authority=&s.extension.selector.authority;
+        if transport.probe_genesis(&authority.definition,secret)?!=authority.initial{
+            return Err(Error::Authentication);
+        }
+    }
     if let (Some(extra),Some(secret))=(&extension,&extension_secret){
         let authority=&extra.extension.inventory.authority;
         if transport.probe_genesis(&authority.definition,secret)?!=authority.initial{
@@ -387,31 +409,62 @@ fn with_media_inner<D:BlockDevice,T:Transport,C:AuthorizedConsumer<T>>(
     // In explicit extension genesis the base policy must already be
     // selected. Compare new material against every selected baseline
     // root and credential before the first new custody write.
-    if let (Some(extra),Some(plan),Some(secret))=(&extension,&extension_genesis,&extension_secret){
+    let fresh=match (&extension,&extension_genesis,&extension_secret){
+        (Some(extra),Some(plan),Some(secret))=>Some((&plan.custodian,secret,
+            Zeroizing::new([*extra.secrets.auth,*extra.secrets.protector]))),
+        _=>match (&selector,&selector_genesis,&selector_secret){
+            (Some(s),Some(plan),Some(secret))=>Some((&plan.custodian,secret,
+                Zeroizing::new([*s.secrets.auth,*s.secrets.protector]))),
+            _=>None,
+        },
+    };
+    if let Some((custodian,secret,bootstrap_pair))=&fresh{
         let policy=Policy::prepare(profile,&media.selector,&custody,keys,bundles)?;
         policy.verify(&journal,signature,keys,trusted_keyring)?;
         if journal.current()?!=policy.checkpoint()?{return Err(Error::Authentication);}
-        let bootstrap_pair=Zeroizing::new([*extra.secrets.auth,*extra.secrets.protector]);
         for (manager,bundle) in mount.iter_mut().zip(bundles){
-            manager.check_disjoint_genesis(bundle,&plan.custodian,secret,&bootstrap_pair)?;
+            manager.check_disjoint_genesis(bundle,custodian,secret,bootstrap_pair)?;
         }
-        boot[0].check_disjoint_genesis(bootstrap,&plan.custodian,secret,&bootstrap_pair)?;
+        boot[0].check_disjoint_genesis(bootstrap,custodian,secret,bootstrap_pair)?;
     }
-    drop(extension_secret);
     let mount=mount.try_into().map_err(|_|Error::InvalidContext)?;
+    // One extra custodian on its own pair of regions. Everything lives
+    // until the end of the calling block, borrowed by its manager.
+    macro_rules! open_custodian{
+        ($manager:ident,$cfg:expr,$recovery:ident,$provider:expr,$seed:expr)=>{
+            let cfg=$cfg;
+            let mut client=transport.independent_custodian(&$recovery.extension.custody.definition,
+                $recovery.secrets.auth)?;
+            let mut slots=BlockSlots::new($provider)?;
+            let provider_journal=Journal::new(&mut client,&mut slots,Domain::Custody,cfg.provider_binding)?;
+            let mut provider=Provider::new(provider_journal,cfg,$recovery.secrets.protector)?;
+            let mut seed=BlockCustodySlots::new($seed)?;
+            let mut $manager=Manager::new(&mut provider,&mut seed,cfg.device,cfg.provisioning)?;
+        }
+    }
     if let Some(extra)=extension{
-        let [provider_region,seed_region]=extra_regions else{return Err(Error::Authentication);};
-        let cfg=extra.extension.config(profile)?;
-        let mut client=transport.independent_custodian(&extra.extension.custody.definition,extra.secrets.auth)?;
-        let mut slots=BlockSlots::new(provider_region)?;
-        let provider_journal=Journal::new(&mut client,&mut slots,Domain::Custody,cfg.provider_binding)?;
-        let mut provider=Provider::new(provider_journal,cfg,extra.secrets.protector)?;
-        let mut seed=BlockCustodySlots::new(seed_region)?;
-        let mut manager=Manager::new(&mut provider,&mut seed,cfg.device,cfg.provisioning)?;
-        let mut scoped=ota::Scoped{extension:extra.extension,bundle:extra.bundle,
-            manager:&mut manager,transport:&transport,consumer,genesis:extension_genesis};
-        with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
-            trusted_keyring,bundles,mount,&transport,&mut scoped)
+        let (inventory_regions,selector_regions)=extra_regions.split_at_mut(2);
+        let [provider_region,seed_region]=inventory_regions else{return Err(Error::Authentication);};
+        open_custodian!(manager,extra.extension.config(profile)?,extra,provider_region,seed_region);
+        if let (Some(_),Some((custodian,secret,bootstrap_pair)))=(&selector_genesis,&fresh){
+            manager.check_disjoint_genesis(extra.bundle,custodian,secret,bootstrap_pair)?;
+        }
+        drop(fresh);drop(extension_secret);drop(selector_secret);
+        if let Some(s)=selector{
+            let [provider_region,seed_region]=selector_regions else{return Err(Error::Authentication);};
+            open_custodian!(selector_manager,s.extension.config()?,s,provider_region,seed_region);
+            let mut inner=ota::selector::Scoped{extension:s.extension,bundle:s.bundle,
+                manager:&mut selector_manager,transport:&transport,consumer,genesis:selector_genesis};
+            let mut scoped=ota::Scoped{extension:extra.extension,bundle:extra.bundle,
+                manager:&mut manager,transport:&transport,consumer:&mut inner,genesis:None};
+            with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
+                trusted_keyring,bundles,mount,&transport,&mut scoped)
+        }else{
+            let mut scoped=ota::Scoped{extension:extra.extension,bundle:extra.bundle,
+                manager:&mut manager,transport:&transport,consumer,genesis:extension_genesis};
+            with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
+                trusted_keyring,bundles,mount,&transport,&mut scoped)
+        }
     }else{
         with_authorized(profile,&media.selector,&custody,&mut journal,signature,keys,
             trusted_keyring,bundles,mount,&transport,consumer)

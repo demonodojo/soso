@@ -136,6 +136,17 @@ pub trait AuthorizedConsumer<T:Transport>{
         _inventory:&mut Client<Channel<'_,T>>)->Result<Self::Output,Error>{
         Err(Error::Authentication)
     }
+
+    /// Opt in to the inventory together with the auxiliary selector.
+    /// The default cannot fall back to either narrower consumer.
+    fn consume_with_selector(&mut self,_profile:&Profile,_authorized:[u8;32],
+        _clients:&mut [Client<Channel<'_,T>>;7],_key:&DataKey,
+        _placement:&super::ota::Placement,_placement_pin:[u8;32],
+        _inventory:&mut Client<Channel<'_,T>>,
+        _selector:&super::ota::selector::Selector,_selector_pin:[u8;32],
+        _selector_nv:&mut Client<Channel<'_,T>>)->Result<Self::Output,Error>{
+        Err(Error::Authentication)
+    }
 }
 
 /// Open only an already selected immutable policy. Before secret
@@ -391,6 +402,58 @@ mod tests{
                 let mut refused=Check{calls:0};
                 assert!(with_ota_media(&media,&direct,&mut disk,media.device,base_pin,NoWire,baseline,
                     &keys,trusted,&bundles,&bootstrap,&direct_sig,recovery,&mut refused).is_err());
+                assert_eq!(refused.calls,0);assert!(disk.data().iter().all(|&b|b==0xa5));
+            }
+            // The selector custodian is pinned on top of that exact
+            // inventory extension, again without touching its pin.
+            use super::media::ota::selector::{self as upper,with_selector_media};
+            use super::super::ota::selector::Selector;
+            let top=upper::Extension{selector:Selector{authority:AuthorityPlacement{
+                definition:definition(19,Domain::OtaAuxiliary,request.device),
+                slot_start:528,initial:[0xc1;32]}},custody:CustodyPlacement{
+                definition:definition(20,Domain::Custody,request.device),
+                provider_slot:47,seed_slot:49,initial:[0xc2;32],genesis_pin_digest:[0xc3;32]}};
+            let seal=|binding:[u8;32]|{
+                let envelope=crate::seal(&public,context,&[0xc5;32]).unwrap();
+                let manifest=Manifest::for_envelope(context,binding,&envelope).unwrap().encode().unwrap();
+                let signature=sign(&soso_firma::secret_manifest_message(&manifest).unwrap());
+                (manifest,signature,envelope)
+            };
+            let sealed=seal(top.selector.authority.definition.binding().unwrap());
+            let top_bundle=SignedEnvelope{manifest:&sealed.0,signature:&sealed.1,envelope:&sealed.2,keys:&keys};
+            let commit=|e:&upper::Extension|e.commitment(&media,&direct,&extension,pin,&keys,&top_bundle);
+            let top_pin=commit(&top).unwrap();
+            assert_ne!(top.commitment(&media,&direct,&extension,[0xa6;32],&keys,&top_bundle).unwrap(),top_pin);
+            assert!(top.commitment(&media,&direct,&extension,[0;32],&keys,&top_bundle).is_err());
+            assert!(top.commitment(&media,&direct,&extension,pin,&keys,&bundle).is_err());
+            assert_ne!(upper::genesis_commitment(pin).unwrap(),super::media::ota::genesis_commitment(pin).unwrap());
+            // Slots of the base, of the inventory custodian, or outside.
+            for slot in [media.policy_slot,42,43,45,46,48,50,63,u64::MAX]{
+                let mut bad=top.clone();bad.custody.provider_slot=slot;
+                assert!(commit(&bad).is_err(),"provider slot {slot}");
+            }
+            let mut bad=top.clone();bad.custody.definition=extension.custody.definition.clone();
+            assert!(commit(&bad).is_err());
+            bad=top.clone();bad.custody.definition.tpm_identity=[0xa7;32];
+            assert!(commit(&bad).is_err());
+            bad=top.clone();bad.custody.genesis_pin_digest=[0;32];
+            assert!(commit(&bad).is_err());
+            bad=top.clone();bad.selector.authority.slot_start=14;
+            assert!(commit(&bad).is_err());
+            let mut moved=top.clone();moved.custody.seed_slot=51;
+            assert_ne!(commit(&moved).unwrap(),top_pin);
+            for (extra,approval,auth) in [(&top,[0;32],0xd1),(&moved,top_pin,0xd1),
+                (&top,top_pin,0x10),(&top,top_pin,0xb2)]{
+                let baseline=core::array::from_fn(|i|BootstrapSecrets{
+                    auth:Zeroizing::new([0x10+i as u8;32]),protector:Zeroizing::new([0x20+i as u8;32])});
+                let lower=Recovery{extension:&extension,authorized:pin,bundle:&bundle,
+                    secrets:BootstrapSecrets{auth:Zeroizing::new([0xb1;32]),protector:Zeroizing::new([0xb2;32])}};
+                let recovery=upper::Recovery{extension:extra,authorized:approval,bundle:&top_bundle,
+                    secrets:BootstrapSecrets{auth:Zeroizing::new([auth;32]),protector:Zeroizing::new([0xd2;32])}};
+                let mut disk=MemBlockDevice::new(media.blocks);disk.data_mut().fill(0xa5);
+                let mut refused=Check{calls:0};
+                assert!(with_selector_media(&media,&direct,&mut disk,media.device,base_pin,NoWire,baseline,
+                    &keys,trusted,&bundles,&bootstrap,&direct_sig,lower,recovery,&mut refused).is_err());
                 assert_eq!(refused.calls,0);assert!(disk.data().iter().all(|&b|b==0xa5));
             }
         }
