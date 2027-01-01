@@ -101,7 +101,7 @@ jobs:
       - name: QEMU and TPM emulator
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf swtpm
       - name: Shared measurement
-        run: cargo test --locked -p soso-update-core boot_measure
+        run: cargo test --locked -p soso-update-core --features std boot_measure
       - name: Measured boot
         env:
           SOSO_QEMU_ACCEL: tcg
