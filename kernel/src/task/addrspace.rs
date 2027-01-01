@@ -345,6 +345,16 @@ fn table_mut(frame: PhysFrame) -> &'static mut PageTable {
     unsafe { &mut *mm::phys_to_virt(frame.start_address().as_u64()).as_mut_ptr() }
 }
 
+/// Si `va` está en una página de 2 MiB, dice si es escribible.
+fn huge_leaf(mapper: &OffsetPageTable<'_>, va: u64) -> Option<bool> {
+    use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
+    match mapper.translate(VirtAddr::new(va)) {
+        TranslateResult::Mapped { frame: MappedFrame::Size2MiB(_), flags, .. } =>
+            Some(flags.contains(PageTableFlags::WRITABLE)),
+        _ => None,
+    }
+}
+
 /// Desmapea un rango de usuario sin devolver los frames físicos (p. ej. shm).
 /// Devuelve cuántas páginas de 4 KiB (las de 2 MiB cuentan 512) desmapeó.
 fn unmap_keep_frames(pml4: PhysFrame, start: u64, len: u64) -> u64 {
@@ -1062,7 +1072,20 @@ impl AddrSpace {
         self.prune_empty_range_locked(start,end,&mut batch);
     }
 
+    /// ¿Cae `va` en mitad de una página de 2 MiB de solo lectura? Desmapear
+    /// desde o hasta ahí la suelta entera (ver `unmap_range`).
+    pub(super) fn corta_huge_ro(&self, va: u64) -> bool {
+        if va % (2 * 1024 * 1024) == 0 || va >= USER_MAX { return false; }
+        let _tables = self.inner.page_tables.lock();
+        huge_leaf(&self.mapper(), va) == Some(false)
+    }
+
     /// Desmapea un rango de páginas (4 KiB o 2 MiB) y libera sus frames.
+    ///
+    /// Una página de 2 MiB cubierta **a medias** no se puede partir. Si es de
+    /// solo lectura viene de un fichero y nadie la ha modificado: se suelta
+    /// entera y lo que siga en el libro se relee al tocarlo. Si es escribible
+    /// guarda datos privados y se conserva.
     pub fn unmap_range(&self, start: u64, len: u64) {
         let _tables = self.inner.page_tables.lock();
         const HUGE: u64 = 2 * 1024 * 1024;
@@ -1070,15 +1093,25 @@ impl AddrSpace {
         let Some(end) = start.checked_add(len) else { return; };
         if len == 0 || end>USER_MAX { return; }
         let mut batch = crate::mm::reclaim::RetirementBatch::new();
-        let mut va = start & !0xfff;
+        let first = start & !0xfff;
+        let mut va = first;
         while va < end {
-            if va % HUGE == 0 && va + HUGE <= end {
-                let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(va));
-                if let Ok((frame, flush)) = mapper.unmap(page2m) {
-                    flush.flush();
-                    batch.push(PhysFrame::containing_address(frame.start_address()), true);
-                    self.paginas_suma(512, true);
-                    va += HUGE;
+            // Basta mirarlo al entrar en cada tramo de 2 MiB.
+            if va == first || va % HUGE == 0 {
+                if let Some(writable) = huge_leaf(&mapper, va) {
+                    let base = va & !(HUGE - 1);
+                    let whole = base >= first && base + HUGE <= end;
+                    if writable && !whole {
+                        crate::klogln!("munmap: {va:#x} parte una página de 2 MiB escribible; se conserva");
+                    } else {
+                        let page2m = Page::<Size2MiB>::containing_address(VirtAddr::new(base));
+                        if let Ok((frame, flush)) = mapper.unmap(page2m) {
+                            flush.flush();
+                            batch.push(PhysFrame::containing_address(frame.start_address()), true);
+                            self.paginas_suma(512, true);
+                        }
+                    }
+                    va = base + HUGE;
                     continue;
                 }
             }
