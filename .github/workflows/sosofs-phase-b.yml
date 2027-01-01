@@ -6,6 +6,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'scripts/test-swtpm-pool.sh'
       - 'crates/soso-secrets/**'
       - 'crates/soso-firma/**'
       - 'crates/soso-hw/**'
@@ -46,6 +47,28 @@ jobs:
           cargo test --locked -p sosofs --features std
           cargo test --locked -p socker-core
           cargo check --locked -p sosofs --no-default-features
+  # Checkpoints 48-51 need a2-confirmation, which no other job enables.
+  ota-confirmation-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Multiplexed OTA and health confirmation
+        run: cargo test --locked --no-fail-fast -p soso-secrets --features a2-confirmation,host-tpm
+  # Disposable TPM emulator, restarted between the write and recover phases.
+  swtpm-restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: TPM emulator
+        run: sudo apt-get update && sudo apt-get install -y swtpm tpm2-tools
+      - name: NV journals, primary catalog and custody across a restart
+        run: scripts/test-swtpm-pool.sh
   experimental-kernel:
     runs-on: ubuntu-latest
     timeout-minutes: 45
