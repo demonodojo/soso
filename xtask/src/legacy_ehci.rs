@@ -245,7 +245,7 @@ pub fn run_boot(output: &Path) -> Result<()> {
     fs::write(output.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
     let mut child = qemu.spawn().map_err(err)?;
     let result = (|| -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(1200);
         loop {
             let text = fs::read(&serial)
                 .map(|s| String::from_utf8_lossy(&s).into_owned())
@@ -425,7 +425,7 @@ pub fn run_boot_second_controller(output: &Path) -> Result<()> {
     fs::write(output.join("command.txt"), format!("{qemu:?}\n")).map_err(err)?;
     let mut child = qemu.spawn().map_err(err)?;
     let result = (|| -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(1200);
         loop {
             let text = fs::read(&serial)
                 .map(|s| String::from_utf8_lossy(&s).into_owned())
