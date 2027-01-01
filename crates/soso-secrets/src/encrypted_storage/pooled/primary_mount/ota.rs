@@ -4,7 +4,38 @@
 //! The caller independently authenticates the placement and holds
 //! exclusive physical, TPM, custody and consumer leases throughout.
 use super::*;
+pub mod selector;
 use relocation::inventory::{Inventory,History,Transaction,Transition,TransitionPlan};
+
+/// Admit one more authority than the seven of the baseline: same TPM and
+/// device, its own index, and a slot pair outside the pool and away from
+/// every slot of the baseline and of `others`, which are already admitted.
+fn check_extra(profile:&Profile,pin:[u8;32],p:&AuthorityPlacement,domain:Domain,
+    others:&[&AuthorityPlacement])->Result<[u8;32],Error>{
+    let [pool,_]=profile.geometry.ranges();
+    let end=p.slot_start.checked_add(2).ok_or(Error::InvalidContext)?;
+    let binding=p.definition.binding()?;
+    if !profile.config.is_direct() || p.definition.domain!=domain ||
+        p.definition.device!=profile.config.request.device ||
+        p.definition.tpm_identity!=profile.authorities[0].definition.tpm_identity ||
+        p.initial==[0;32] || end>profile.geometry.device_blocks() ||
+        (p.slot_start<pool.0+pool.1 && pool.0<end) ||
+        [pin,profile.device,profile.config.pool,profile.config.binding()?,
+            profile.config.request.binding,profile.transaction,[0;32]].contains(&binding){
+        return Err(Error::Authentication);
+    }
+    let mut definitions=Vec::new();
+    definitions.try_reserve_exact(DOMAINS.len()+others.len()+1).map_err(|_|Error::InvalidContext)?;
+    for q in profile.authorities.iter().chain(others.iter().copied()){
+        if (p.slot_start<q.slot_start+2 && q.slot_start<end) || q.definition.binding()?==binding{
+            return Err(Error::Authentication);
+        }
+        definitions.push(q.definition.clone());
+    }
+    definitions.push(p.definition.clone());
+    validate_independent_definitions(&definitions)?;
+    Ok(binding)
+}
 
 /// One additional persistent selector, outside the payload pool and
 /// baseline journal slots. It is not a new index per OTA operation.
@@ -16,27 +47,7 @@ impl Placement{
     pub fn commitment(&self,profile:&Profile)->Result<[u8;32],Error>{
         let pin=profile.commitment()?;
         let p=&self.authority;
-        let [pool,_]=profile.geometry.ranges();
-        let end=p.slot_start.checked_add(2).ok_or(Error::InvalidContext)?;
-        let binding=p.definition.binding()?;
-        if !profile.config.is_direct() || p.definition.domain!=Domain::OtaInventory ||
-            p.definition.device!=profile.config.request.device ||
-            p.definition.tpm_identity!=profile.authorities[0].definition.tpm_identity ||
-            p.initial==[0;32] || end>profile.geometry.device_blocks() ||
-            (p.slot_start<pool.0+pool.1 && pool.0<end) ||
-            profile.authorities.iter().any(|q|p.slot_start<q.slot_start+2 && q.slot_start<end) ||
-            [pin,profile.device,profile.config.pool,profile.config.binding()?,
-                profile.config.request.binding,profile.transaction,[0;32]].contains(&binding){
-            return Err(Error::Authentication);
-        }
-        let mut definitions=Vec::new();
-        definitions.try_reserve_exact(8).map_err(|_|Error::InvalidContext)?;
-        for q in &profile.authorities{
-            if q.definition.binding()?==binding{return Err(Error::Authentication);}
-            definitions.push(q.definition.clone());
-        }
-        definitions.push(p.definition.clone());
-        validate_independent_definitions(&definitions)?;
+        let binding=check_extra(profile,pin,p,Domain::OtaInventory,&[])?;
         use sha2::{Digest,Sha256};
         let mut h=Sha256::new();
         h.update(b"soso installed Primary OTA inventory placement v1\0");

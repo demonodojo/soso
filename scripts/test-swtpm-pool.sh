@@ -46,6 +46,10 @@ done
 for i in {0..18}; do
     for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-m$i"; done
 done
+# Mount, inventory and auxiliary selector of an OTA session.
+for i in {0..8}; do
+    for kind in auth init; do head -c 32 /dev/urandom > "$dir/$kind-x$i"; done
+done
 for i in {0..9}; do
     for kind in root protector; do head -c 32 /dev/urandom > "$dir/media-$kind-$i"; done
     head -c 64 /dev/urandom > "$dir/media-seed-$i"
@@ -74,6 +78,13 @@ for i in {0..18}; do
     tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
         -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-m$i" "$index"
+done
+for i in {0..8}; do
+    index=$(printf '0x%08x' "$((0x01501280+i))")
+    auth="hex:$(od -An -v -tx1 "$dir/auth-x$i" | tr -d ' \n')"
+    tpm2_nvdefine -T "$tcti" -C o -s 32 -g sha256 \
+        -a 'nt=extend|authread|authwrite' -p "$auth" "$index"
+    tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-x$i" "$index"
 done
 export SOSO_SWTPM_FIXTURE_DIR="$dir"
 SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm \

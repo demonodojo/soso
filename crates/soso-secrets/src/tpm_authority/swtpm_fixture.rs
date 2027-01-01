@@ -142,6 +142,33 @@ impl block_dev::BlockDevice for Image{
     }
 }
 
+// A real emulator command succeeds, but its response is discarded.
+// The client must fence the entire transport and reopen before retry.
+// Test only: never inject errors into an installed TPM.
+struct LostExtend<'a>{inner:Socket,index:u32,hit:&'a core::cell::Cell<bool>}
+impl Transport for LostExtend<'_>{
+    fn exchange(&mut self,command:&[u8],response:&mut [u8])->Result<usize,Error>{
+        let n=self.inner.exchange(command,response)?;
+        if command.len()>=18 && command[6..10]==0x136u32.to_be_bytes() &&
+            command[10..14]==self.index.to_be_bytes() &&
+            command[14..18]==self.index.to_be_bytes() && response[6..10]==[0;4]{
+            self.hit.set(true);self.inner.fence();return Err(Error::Authentication);
+        }
+        Ok(n)
+    }
+    fn fence(&mut self){self.inner.fence();}
+}
+// Persist candidates in the private fixture directory; never
+// manufacture an authorization from a rollback of the payload.
+fn persist(dir:&Path,name:&str,bytes:&[u8])->Result<(),Error>{
+    let mut f=OpenOptions::new().create_new(true).write(true)
+        .open(dir.join(name)).map_err(|_|Error::Authentication)?;
+    f.write_all(bytes).map_err(|_|Error::Authentication)?;
+    f.sync_all().map_err(|_|Error::Authentication)?;
+    File::open(dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
+    Ok(())
+}
+
 // Legacy disposable catalog genesis, retained for the separate
 // seven-index raw-relocation compatibility fixture.
 fn seed_primary_catalog(profile:&crate::encrypted_storage::pooled::primary_mount::Profile,
@@ -470,32 +497,6 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             if self.armed{self.hit=true;return Err(BlockError::Io);}
             self.disk.flush()
         }
-    }
-    // A real emulator command succeeds, but its response is discarded.
-    // The client must fence the entire transport and reopen before retry.
-    // Test only: never inject errors into an installed TPM.
-    struct LostExtend<'a>{inner:Socket,index:u32,hit:&'a core::cell::Cell<bool>}
-    impl Transport for LostExtend<'_>{
-        fn exchange(&mut self,command:&[u8],response:&mut [u8])->Result<usize,Error>{
-            let n=self.inner.exchange(command,response)?;
-            if command.len()>=18 && command[6..10]==0x136u32.to_be_bytes() &&
-                command[10..14]==self.index.to_be_bytes() &&
-                command[14..18]==self.index.to_be_bytes() && response[6..10]==[0;4]{
-                self.hit.set(true);self.inner.fence();return Err(Error::Authentication);
-            }
-            Ok(n)
-        }
-        fn fence(&mut self){self.inner.fence();}
-    }
-    // Persist candidates in the private fixture directory; never
-    // manufacture an authorization from a rollback of the payload.
-    fn persist(dir:&Path,name:&str,bytes:&[u8])->Result<(),Error>{
-        let mut f=OpenOptions::new().create_new(true).write(true)
-            .open(dir.join(name)).map_err(|_|Error::Authentication)?;
-        f.write_all(bytes).map_err(|_|Error::Authentication)?;
-        f.sync_all().map_err(|_|Error::Authentication)?;
-        File::open(dir).and_then(|d|d.sync_all()).map_err(|_|Error::Authentication)?;
-        Ok(())
     }
     #[derive(Clone,Copy)]
     enum PayloadStep{Map,Prepare,Reserve,Placement,Select,PreviewMigration,Migrate,Retain}
@@ -984,3 +985,4 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         secrets(),&keys,trusted,&bundles,&bootstrap,&signature,&mut Never).is_err());
 
 }
+mod ota_selector;

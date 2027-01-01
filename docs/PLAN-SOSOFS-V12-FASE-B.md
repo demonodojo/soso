@@ -1809,3 +1809,16 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** pendiente de CI.
 
 **Pendiente:** layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima novena iteración, ubicación física del selector y prueba con TPM emulado
+
+- `primary_mount::ota::selector::Selector` fija el índice NV, el par de slots y el valor inicial de OtaAuxiliary. Su compromiso se liga al perfil y a una ubicación de inventario aprobada. Comparte con el inventario las comprobaciones de `check_extra`: mismo TPM y dispositivo, índice propio, slots fuera del pool y de los demás pares. El compromiso del inventario no cambia.
+- `Profile::with_ota_session` abre bajo un solo DeviceLease los siete índices del montaje, el inventario y el selector, verifica la base antes y después y audita el pool. Es la entrada que necesitará el dispatcher; todavía no la usa nadie fuera de las pruebas.
+- Se provisiona un índice por instalación, no por actualización.
+- Prueba `swtpm_ota_selector_survives_restart` (script `test-swtpm-pool.sh`), con nueve índices reales del emulador y una imagen en fichero: génesis, inscripción, recibo de retención y su enlace al inventario, cada uno con la respuesta del TPM perdida y reintento sin escribir. La inscripción queda sin respuesta antes de reiniciar el emulador y se resuelve después con el mismo plan guardado. Si se restauran sólo los slots antiguos del selector, el resto se abre y el selector se rechaza.
+- **Límites:** las credenciales de la prueba se cargan en claro; falta la custodia física de la del selector, como la que ya tiene el inventario. No es un TPM real ni el controlador del kernel. No cubre reversión, confirmación ni retiro con TPM emulado.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** custodia física de la credencial de OtaAuxiliary; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
