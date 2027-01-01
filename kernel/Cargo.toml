@@ -266,6 +266,29 @@ opt-level = 3
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
 
+# La raíz cifrada: cada bloque leído se descifra y se autentica, y cada orden al
+# TPM lleva un HMAC. Parte de esto lo usa también el SSH.
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.hkdf]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.soso-secrets]
+opt-level = 3
+[profile.dev.package.soso-storage-pool]
+opt-level = 3
+
 [profile.release]
 panic = "abort"
 
