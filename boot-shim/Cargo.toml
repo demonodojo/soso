@@ -12,6 +12,12 @@ description = "Shim UEFI: escribe BOOTMARK.TXT en la ESP y chainloadea el bootlo
 uefi = { version = "0.39.0", features = ["alloc", "global_allocator", "panic_handler"] }
 soso-update-core = { path = "../crates/soso-update-core" }
 sha2 = { version = "0.10", default-features = false }
+uefi-raw = { version = "0.15.1", optional = true }
+
+[features]
+# Experimental: extend the TPM with the kernel and its configuration, and serve
+# those exact bytes to the bootloader. Never enabled in a release.
+measured-boot = ["dep:uefi-raw"]
 
 # Binario pequeño: el shim viaja dentro de los clusters de bootx64.efi.
 [profile.release]

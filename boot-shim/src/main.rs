@@ -15,6 +15,8 @@ extern crate alloc;
 
 mod actualiza;
 mod bootentry;
+#[cfg(feature = "measured-boot")]
+mod medido;
 mod provision;
 mod rescate;
 
@@ -110,7 +112,7 @@ fn main() -> Status {
     // Device path completo del loader: sin él, el LoadedImage del bootloader
     // no tendría DeviceHandle y no encontraría kernel-x86_64 en la ESP.
     let mut dp_buf = Vec::new();
-    let file_path = match loader_device_path(&mut dp_buf) {
+    let file_path = match loader_path(&mut dp_buf) {
         Ok(p) => p,
         Err(st) => {
             return fail(&format!("{head}ERROR construyendo device path: {st:?}\n"), st);
@@ -182,7 +184,7 @@ fn chainload_readonly() -> Status {
         Err(st) => return st,
     };
     let mut dp_buf = Vec::new();
-    let file_path = match loader_device_path(&mut dp_buf) {
+    let file_path = match loader_path(&mut dp_buf) {
         Ok(path) => path,
         Err(st) => return st,
     };
@@ -226,8 +228,16 @@ fn write_mark(text: &str) {
     let _ = f.flush();
 }
 
+/// Después de atender los buzones, que pueden cambiar el kernel, y justo antes
+/// de cargar el bootloader.
+#[cfg(not(feature = "measured-boot"))]
+use loader_device_path as loader_path;
+#[cfg(feature = "measured-boot")]
+use medido::loader_path;
+
 /// Device path completo del loader real: los nodos del dispositivo del que
 /// nos cargaron + un nodo FilePath con `\efi\boot\bootsoso.efi`.
+#[cfg_attr(feature = "measured-boot", allow(dead_code))]
 fn loader_device_path(buf: &mut Vec<u8>) -> Result<&DevicePath, Status> {
     let li = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())
         .map_err(|e| e.status())?;

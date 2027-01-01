@@ -126,3 +126,41 @@ impl soso_secrets::tpm_authority::Transport for StorageTransport{
     }
     fn fence(&mut self){*self.lease=true;}
 }
+
+/// Ends the guest. The host compares the printed register with the kernel it
+/// put in the image; here the keyring must open with it and close after it.
+#[cfg(feature="v12-test-measured-boot")]
+pub(crate) fn measured_boot_fixture()->!{
+    use crate::qemu::{self,ExitCode};
+    match measured_boot_keyring(){
+        Ok(())=>{crate::println!("V12_MEASURED_KEYRING_OK");qemu::exit(ExitCode::Success)}
+        Err(e)=>{crate::println!("V12_MEASURED_KEYRING_FAILED {:?}",e);qemu::exit(ExitCode::Failed)}
+    }
+}
+#[cfg(feature="v12-test-measured-boot")]
+fn measured_boot_keyring()->Result<(),soso_secrets::Error>{
+    use soso_secrets::{Error,boot_keyring::{BootSecrets,Keyring,tpm::{Pcrs,measure}},
+        encrypted_storage::pooled::primary_mount::provision::media::BootstrapSecrets};
+    use soso_update_core::boot_measure::PCR;
+    const DEVICE:[u8;16]=[31;16];
+    const BINDING:[u8;32]=[32;32];
+    const LOADER:u32=4;
+    let secret=|i:usize|BootstrapSecrets{auth:[2*i as u8+1;32].into(),protector:[2*i as u8+2;32].into()};
+    let secrets=BootSecrets{base:core::array::from_fn(secret),inventory:secret(9),selector:secret(10)};
+    let mut tpm=StorageTransport::acquire()?;
+    let now=Pcrs::read(&mut tpm,(1<<LOADER)|(1<<PCR))?;
+    for pcr in [LOADER,PCR]{
+        crate::print!("V12_PCR{} ",pcr);
+        for b in now.value(pcr).ok_or(Error::InvalidContext)?{crate::print!("{:02x}",b);}
+        crate::println!();
+    }
+    let (mut ring,unlocked,_)=Keyring::create(DEVICE,BINDING,1,&secrets)?;
+    unlocked.enroll_tpm(&mut ring,0,&mut tpm,&now)?;
+    let ring=Keyring::decode(ring.encode(),DEVICE,BINDING)?;
+    let (_,opened)=ring.unlock_with_tpm(&mut tpm)?;
+    if opened.selector.protector!=secrets.selector.protector{return Err(Error::Authentication);}
+    // Nothing started later can take them out again in this boot.
+    measure(&mut tpm,PCR,[0xff;32])?;
+    if ring.unlock_with_tpm(&mut tpm).is_ok(){return Err(Error::Authentication);}
+    Ok(())
+}

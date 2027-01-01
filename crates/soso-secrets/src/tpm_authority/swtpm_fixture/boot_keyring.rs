@@ -35,7 +35,9 @@ fn swtpm_boot_keyring_follows_the_measured_kernel(){
             for _ in 0..8{assert!(same(&ring.unlock_with_tpm(&mut tpm).unwrap().1,&original));}
             // An update seals the next kernel while the current one runs.
             let (unlocked,_)=ring.unlock_with_tpm(&mut tpm).unwrap();
-            unlocked.enroll_tpm(&mut ring,1,&mut tpm,&clean.extended(KERNEL,second).unwrap()).unwrap();
+            let next=Pcrs::read(&mut tpm,MASK).unwrap().after_restart(KERNEL,second).unwrap();
+            assert_eq!(next,clean.extended(KERNEL,second).unwrap());
+            unlocked.enroll_tpm(&mut ring,1,&mut tpm,&next).unwrap();
             save("boot-keyring",&ring);
             fs::write(dir.join("boot-recovery"),recovery.to_text().as_bytes()).unwrap();
             // Closing the slots after taking the secrets out.

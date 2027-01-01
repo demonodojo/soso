@@ -100,6 +100,7 @@ fn main() {
         }
         "test-storage-pool-nvme" => test::run_storage_pool_nvme(),
         "test-v12-encrypted-ram" => test::run_encrypted_catalog_ram(),
+        "test-v12-measured-boot" => test::run_measured_boot(),
         "test" => {
             test::run();
             if matches!(
@@ -1218,7 +1219,12 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // efi/boot/bootsoso.efi y BOOTMARK.TXT recoge la marca de que el firmware
     // llegó a ejecutarnos. bootx64.efi se sustituye por el shim tras generar
     // la imagen (el builder no permite pisar sus ficheros internos).
-    let shim = build_boot_shim(&root);
+    let shim = if feats.iter().any(|f| f == "v12-test-measured-boot") {
+        // The fixture is about the shim: never fall back to an image without it.
+        Some(build_boot_shim_with(&root, &["measured-boot"]).expect("measured shim"))
+    } else {
+        build_boot_shim(&root)
+    };
     if let Some(ref shim) = shim {
         // Allocate the shim at its actual size. After building, exchange its
         // directory allocation with the builder's real BOOTX64.EFI.
@@ -1286,6 +1292,10 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
 /// Compila `boot-shim/` para x86_64-unknown-uefi y devuelve la ruta del .efi.
 /// Best-effort: sin el target instalado avisa y la imagen queda estándar.
 pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
+    build_boot_shim_with(root, &[])
+}
+
+fn build_boot_shim_with(root: &Path, features: &[&str]) -> Option<PathBuf> {
     let target_dir = root.join("target/boot-shim");
     let mut cmd = Command::new("cargo");
     as_user::apply_invoking_user(&mut cmd);
@@ -1299,6 +1309,9 @@ pub(crate) fn build_boot_shim(root: &Path) -> Option<PathBuf> {
         "--target-dir".to_string(),
         target_dir.to_str().unwrap().to_string(),
     ];
+    if !features.is_empty() {
+        args.extend(["--features".to_string(), features.join(",")]);
+    }
     let status=cmd.args(&args).status();
     if !matches!(&status, Ok(s) if s.success()) {
         eprintln!(

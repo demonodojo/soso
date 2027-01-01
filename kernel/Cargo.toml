@@ -14,6 +14,9 @@ tpm-nv = ["tpm-probe"]
 tpm-storage-pool = ["tpm-nv", "dep:soso-secrets"]
 # Disposable RAM-only QEMU fixture; never a release or installed-root profile.
 v12-test-encrypted-ram = ["dep:soso-secrets"]
+# Disposable QEMU fixture: boot keyring on an emulated TPM, no disks. Selects
+# the shim that measures the kernel.
+v12-test-measured-boot = ["tpm-storage-pool"]
 default = ["drv-all"]
 # Dedicated early-stop QEMU probe; no disk, network or userspace.
 legacy-fpu-probe = ["drv-virtio-blk"]

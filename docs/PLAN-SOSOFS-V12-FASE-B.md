@@ -1864,3 +1864,19 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** en el CI sobre `e12cffb9b`, fase B 53180600858 verde entera, con `swtpm_boot_keyring_follows_the_measured_kernel` en las dos fases.
 
 **Pendiente:** que el boot-shim mida `kernel-x86_64` y `boot.json` (hoy no los mide nadie: el firmware sólo mide los programas EFI, y el bootloader lee el kernel como un fichero), sin que puedan cambiar entre la medida y la lectura, y prever esa medida antes de una actualización; dónde vive el llavero y cómo se pide la clave en el arranque; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima tercera iteración, el shim mide el kernel
+
+- **Problema:** el firmware mide en el PCR 4 los programas EFI que carga (shim y bootloader), pero el bootloader lee `kernel-x86_64` y `boot.json` como ficheros y nadie los medía. Un secreto sellado sólo a eso se entregaría a cualquier kernel.
+- Función `measured-boot` del boot-shim, apagada por defecto. Después de atender los buzones lee el kernel y su configuración una sola vez, extiende el PCR 11 con un descriptor de ambos (`soso_update_core::boot_measure`, SOSOBM01) y publica un volumen en memoria con esos mismos bytes. El bootloader se carga desde ese volumen y lee de él, no de la ESP: lo medido es lo que arranca, aunque el disco conteste otra cosa la segunda vez.
+- Si hay TPM y la medida falla, no arranca: un kernel sin medir podría extender él mismo el registro con el valor de uno autorizado. Sin TPM, o sin banco SHA-256, arranca y lo dice; el firmware tampoco ha medido el shim, así que ningún secreto sellado a los PCR 4 y 11 se abre.
+- **Sellar siempre a los PCR 4 y 11 juntos.** Con el 11 solo, otro cargador podría poner el valor de un kernel autorizado.
+- `Pcrs::after_restart` prevé los valores con el kernel siguiente: el PCR 11 depende sólo del kernel y su configuración, y el 4 no cambia si no cambian el shim ni el bootloader. Una actualización que los cambie necesitará la clave de recuperación o prever también el PCR 4.
+- **Regla para el arranque:** el kernel debe cerrar el PCR 11 (`measure`) antes de ejecutar nada de usuario, monte la raíz que monte. Si no, una raíz sin cifrar puesta por otro, con el mismo kernel, podría pedir los secretos.
+- Prueba `cargo xtask test-v12-measured-boot`, trabajo `measured-boot-qemu`: OVMF con TPM emulado, el kernel de la imagen y el mismo con un byte cambiado. Comprueba desde el kernel que el PCR 11 nombra exactamente ese kernel, que el PCR 4 no los distingue y que el llavero se abre con el controlador TPM del kernel y deja de abrirse tras cerrar el registro. Tercer arranque sin TPM.
+- **Límites:** ninguna imagen normal lleva esta función. Los buzones de la ESP se procesan antes de medir y no se miden, sólo su resultado. Un cargador firmado por otro no se impide, sólo cambia el PCR 4. No es un TPM real ni el firmware de la ROG.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** dónde vive el llavero y cómo se pide la clave en el arranque; sellar el kernel siguiente desde la actualización; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel. Mantener primary-offline y producción cerrados.

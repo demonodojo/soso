@@ -23,6 +23,8 @@ pub mod compat;
 pub mod descarga;
 #[cfg(feature = "txn")]
 pub mod boot_guard;
+#[cfg(feature = "txn")]
+pub mod boot_measure;
 #[cfg(feature = "full")]
 pub mod kernel_apply;
 #[cfg(feature = "txn")]

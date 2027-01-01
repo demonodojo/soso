@@ -190,6 +190,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     arch::rtc::init();
 
+    #[cfg(feature = "v12-test-measured-boot")]
+    drivers::tpm::measured_boot_fixture();
+
     // RAM-only crypto fixture terminates before storage discovery or mounts.
     #[cfg(feature = "v12-test-encrypted-ram")]
     encrypted_catalog_test::run();

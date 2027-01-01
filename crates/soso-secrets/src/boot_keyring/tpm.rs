@@ -69,11 +69,24 @@ impl Pcrs{
     }
     /// What these values become when one more measurement is taken.
     pub fn extended(&self,pcr:u32,measurement:[u8;32])->Result<Self,Error>{
-        if pcr>=24 || self.mask&(1<<pcr)==0{return Err(Error::InvalidContext);}
-        let at=(self.mask&((1<<pcr)-1)).count_ones() as usize;
+        let at=self.position(pcr)?;
         let mut next=self.clone();let mut input=[0;64];
         input[..32].copy_from_slice(&next.values[at]);input[32..].copy_from_slice(&measurement);
         next.values[at]=digest(&input);Ok(next)
+    }
+    /// What a PCR that starts at zero will hold after its only measurement in
+    /// the next boot, whatever it holds now. The others are kept.
+    pub fn after_restart(&self,pcr:u32,measurement:[u8;32])->Result<Self,Error>{
+        let mut next=self.clone();
+        let at=next.position(pcr)?;next.values[at]=[0;32];
+        next.extended(pcr,measurement)
+    }
+    pub fn value(&self,pcr:u32)->Option<&[u8;32]>{
+        self.position(pcr).ok().and_then(|at|self.values.get(at))
+    }
+    fn position(&self,pcr:u32)->Result<usize,Error>{
+        if pcr>=24 || self.mask&(1<<pcr)==0{return Err(Error::InvalidContext);}
+        Ok((self.mask&((1<<pcr)-1)).count_ones() as usize)
     }
     pub(super) fn digest(&self)->[u8;32]{digest(self.values.as_flattened())}
 }

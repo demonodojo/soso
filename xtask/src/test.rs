@@ -7421,6 +7421,110 @@ pub fn run_encrypted_catalog_ram() {
     println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
 }
 
+/// The shim that measures the kernel, with the firmware's own TPM support and
+/// an emulated TPM. No data disk and never the TPM of the host.
+pub fn run_measured_boot() {
+    use soso_update_core::boot_measure::{describe, measurement, pcr_value, PCR};
+    let root = super::project_root();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::preset_qemu(), false, &["v12-test-measured-boot"]);
+    assert!(boot.to_string_lossy().ends_with("uefi.img"), "measured boot needs OVMF");
+    let dir = root.join(format!("target/test-v12-measured-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+
+    let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
+    // Same kernel with one unused byte of the ELF identification changed, in
+    // the image only: it runs the same and must not measure the same.
+    const PADDING: usize = 12;
+    let mut altered_kernel = kernel.clone();
+    altered_kernel[PADDING] ^= 1;
+    let mut image = std::fs::read(&boot).expect("boot image");
+    let head = &kernel[..4096];
+    let found: Vec<usize> = image.chunks_exact(512).enumerate()
+        .filter(|(_, sector)| *sector == &head[..512])
+        .map(|(i, _)| i * 512)
+        .filter(|&at| image.get(at..at + head.len()) == Some(head)).collect();
+    assert_eq!(found.len(), 1, "the kernel must be in the image once");
+    image[found[0] + PADDING] ^= 1;
+    let altered = dir.join("altered-uefi.img");
+    std::fs::write(&altered, &image).expect("altered image");
+    drop(image);
+
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // A short path: sockets limit its length.
+    let private = std::env::temp_dir().join(format!("soso-medido-{}", std::process::id()));
+    std::fs::create_dir(&private).expect("private TPM directory");
+    let socket = private.join("ctrl");
+    let launch = |name: &str, image: &Path, tpm: bool, expected: i32| -> String {
+        let emulator = tpm.then(|| {
+            let state = private.join(name);
+            std::fs::create_dir(&state).unwrap();
+            let _ = std::fs::remove_file(&socket);
+            let log = std::fs::File::create(dir.join(format!("{name}-swtpm.log"))).unwrap();
+            let guard = QemuVivo(Command::new("swtpm")
+                .args(["socket", "--tpm2", "--tpmstate", &format!("dir={}", state.display())])
+                .args(["--ctrl", &format!("type=unixio,path={}", socket.display())])
+                .stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().expect("launch swtpm"));
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !socket.exists() {
+                assert!(Instant::now() < limit, "swtpm did not start; logs: {}", dir.display());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            guard
+        });
+        let serial = dir.join(format!("{name}.log"));
+        let stderr = std::fs::File::create(dir.join(format!("{name}.err"))).unwrap();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu, image, &format!("OVMF_VARS-v12-measured-{name}.fd"));
+        if tpm {
+            qemu.args(["-chardev", &format!("socket,id=chrtpm,path={}", socket.display())])
+                .args(["-tpmdev", "emulator,id=tpm0,chardev=chrtpm"])
+                .args(["-device", "tpm-tis,tpmdev=tpm0"]);
+        }
+        // The firmware may restart once to adjust the banks of a new TPM, so
+        // no -no-reboot here; the time limit covers a loop.
+        qemu.args(["-drive", &format!("format=raw,file={},snapshot=on", image.display())])
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+            .args(["-serial", &format!("file:{}", serial.display()), "-display", "none"])
+            .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+        let mut guest = QemuVivo(qemu.spawn().expect("launch measured QEMU"));
+        let result = espera_salida(&mut guest.0, Duration::from_secs(240));
+        drop(guest);
+        drop(emulator);
+        let output = String::from_utf8_lossy(&std::fs::read(&serial).expect("serial log")).into_owned();
+        assert_eq!(result, Some(expected), "measured boot {name}; logs: {}", dir.display());
+        assert!(output.contains("V12_SHIM_SERVED kernel-x86_64"),
+            "{name}: the bootloader did not read from memory; logs: {}", dir.display());
+        output
+    };
+    let register = |output: &str, pcr: u32| -> String {
+        let tag = format!("V12_PCR{pcr} ");
+        let at = output.find(&tag).unwrap_or_else(|| panic!("missing {tag}; logs: {}", dir.display()));
+        output[at + tag.len()..].chars().take(64).collect()
+    };
+    let mut loaders = Vec::new();
+    for (name, image, kernel) in [("original", &boot, &kernel), ("altered", &altered, &altered_kernel)] {
+        let output = launch(name, image, true, 33);
+        for marker in ["V12_SHIM_MEASURED", "V12_MEASURED_KEYRING_OK"] {
+            assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
+        }
+        assert_eq!(register(&output, PCR), hex(&pcr_value(&measurement(&describe(kernel, None)))),
+            "{name}: the register does not name this kernel; logs: {}", dir.display());
+        loaders.push(register(&output, 4));
+    }
+    // The firmware measures the shim and the bootloader, and only them: the
+    // other kernel is invisible without our measurement.
+    assert_ne!(loaders[0], "0".repeat(64), "the firmware measured nothing");
+    assert_eq!(loaders[0], loaders[1]);
+    let output = launch("without-tpm", &boot, false, 35);
+    assert!(output.contains("V12_SHIM_UNMEASURED") && output.contains("V12_MEASURED_KEYRING_FAILED"),
+        "without a TPM; logs: {}", dir.display());
+    let _ = std::fs::remove_dir_all(&private);
+    println!("Measured boot OK; logs: {}", dir.display());
+}
+
 pub fn run_storage_pool_nvme() {
     const PAGE: usize = 4096;
     const POOL_END: usize = 1023;
