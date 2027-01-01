@@ -341,3 +341,85 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         })();if result.is_err(){self.fenced=true;}result
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn scope()->Scope{
+        Scope{context:Context{config:Config{source:[0;32],pool:[2;32],request:GenesisRequest{
+            device:[3;16],binding:[4;32],key_epoch:1,layout:crate::block::Layout::Pairs,
+            physical_blocks:64},guarantee:64,floor:0},profile:[5;32],
+            owner:[6;32],device:[7;32],start:16,blocks:512,baseline:[8;32],
+            location_binding:[9;32],reserved:(0..=9).map(|i|[i;32]).collect()},inventory:[10;32]}
+    }
+    fn id(n:u8)->Identity{Identity{transaction:[n;32],anchor:[11;32],release:[12;32]}}
+    #[test]
+    fn logical_authorities_keep_independent_monotonic_histories(){
+        let c=scope();
+        let mut s=State::empty();
+        // Many transactions, more than one physical checkpoint page.
+        // Deliberately enroll in reverse order to test canonical ordering.
+        for n in (20..84).rev(){
+            s=c.successor(&s,&Change::Enroll(id(n))).unwrap();
+        }
+        let mut bindings=BTreeSet::new();
+        for e in &s.entries{
+            for d in DOMAINS{
+                let observed=c.observe(e,d).unwrap();
+                assert!(bindings.insert(observed.pin.binding));
+                assert_eq!(observed.pin.revision,0);
+                assert!(observed.checkpoint.is_none());
+            }
+        }
+        assert_eq!(bindings.len(),64*5);
+        let before=s.clone();
+        let expected=c.observe(c.entry(&s,id(20)).unwrap(),Domain::OtaRetention).unwrap().pin;
+        let change=Change::Advance{identity:id(20),domain:Domain::OtaRetention,expected,
+            next:Checkpoint{revision:1,payload:alloc::vec![0xa1;17]}};
+        s=c.successor(&s,&change).unwrap();
+        c.selected_effect(&s,&change).unwrap();
+        assert!(c.successor(&s,&change).is_err());
+        assert!(c.successor(&s,&Change::Enroll(id(20))).is_err());
+        for e in &s.entries{
+            for d in DOMAINS{
+                let old=c.observe(c.entry(&before,e.id).unwrap(),d).unwrap();
+                let new=c.observe(e,d).unwrap();
+                if e.id==id(20) && d==Domain::OtaRetention{
+                    assert_eq!(new.pin.revision,1);assert_ne!(new.pin.digest,old.pin.digest);
+                }else{assert_eq!(new,old);}
+            }
+        }
+        let next=c.observe(c.entry(&s,id(20)).unwrap(),Domain::OtaRetention).unwrap().pin;
+        let wrong=Change::Advance{identity:id(21),domain:Domain::OtaRetention,expected:next,
+            next:Checkpoint{revision:2,payload:alloc::vec![1]}};
+        assert!(c.successor(&s,&wrong).is_err());
+        let wrong=Change::Advance{identity:id(20),domain:Domain::OtaRestore,expected:next,
+            next:Checkpoint{revision:2,payload:alloc::vec![1]}};
+        assert!(c.successor(&s,&wrong).is_err());
+        let mut changed=id(20);changed.release=[99;32];
+        assert!(c.entry(&s,changed).is_err());
+        let second=Change::Advance{identity:id(20),domain:Domain::OtaRetention,expected:next,
+            next:Checkpoint{revision:2,payload:alloc::vec![2]}};
+        s=c.successor(&s,&second).unwrap();
+        assert!(c.selected_effect(&s,&change).is_err());
+        c.selected_effect(&s,&second).unwrap();
+        let bytes=c.encode(&s).unwrap();
+        assert!(bytes.len()>BLOCK_SIZE);
+        assert_eq!(c.decode(&bytes).unwrap(),s);
+        assert!(c.decode(&bytes[..bytes.len()-1]).is_err());
+        let mut wrong=bytes.clone();wrong[72]^=1;
+        assert!(c.decode(&wrong).is_err());
+        let mut wrong=bytes.clone();wrong[104]^=1;
+        assert!(c.decode(&wrong).is_err());
+        let mut wrong=bytes.clone();wrong.push(0);
+        assert!(c.decode(&wrong).is_err());
+        let mut wrong=bytes.clone();wrong[HEADER+96]=2;
+        assert!(c.decode(&wrong).is_err());
+        let mut wrong=bytes.clone();
+        // The first cell is selected. Its canonical checkpoint carries
+        // the logical domain, so a domain swap is not a valid encoding.
+        wrong[HEADER+97+8]=Domain::OtaRestore as u8;
+        assert!(c.decode(&wrong).is_err());
+    }
+}
