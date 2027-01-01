@@ -996,3 +996,4 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
 }
 mod ota_selector;
 mod selector_custody;
+mod boot_keyring;

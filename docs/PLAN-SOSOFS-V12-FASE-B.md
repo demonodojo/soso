@@ -1847,6 +1847,20 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Prueba `swtpm_ota_admission_resumes_after_every_cut`: respuesta perdida en cada una de las cuatro selecciones, con un reinicio del emulador en medio; otra release rechazada mientras hay una abierta; reintento tras revertir como intento 1; rechazo de la ya confirmada y admisión de la siguiente. Los cierres de la prueba son simulados.
 - **Límites:** el coordinador no está conectado a la syscall. Para eso hacen falta un kernel que arranque desde la raíz cifrada, una fuente de los once secretos de arranque y los slots nuevos en el adaptador NVMe.
 
-**Validación:** en el CI sobre `abc0e083b`: fase B 53164720946 verde entera, con `swtpm_ota_admission_resumes_after_every_cut` en las dos fases; `storage-pool` 53164723578 y `qemu-sys` 53164726476, verdes. `test-update` (53164729229) estaba en marcha al escribir esto.
+**Validación:** en el CI sobre `abc0e083b`: fase B 53164720946 verde entera, con `swtpm_ota_admission_resumes_after_every_cut` en las dos fases; `storage-pool` 53164723578 y `qemu-sys` 53164726476, verdes. `test-update` 53164729229, verde.
 
 **Pendiente:** decidir de dónde salen los secretos de arranque; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima segunda iteración, llavero de arranque: TPM más clave de recuperación
+
+- **Decisión del propietario:** los secretos de arranque salen del TPM, con una clave de recuperación guardada fuera de la máquina. Los reinicios siguen siendo automáticos; la clave es la salida si el TPM falla o cambia lo medido.
+- `boot_keyring::Keyring` (SOSOBK01, 4096 bytes) cifra con una clave aleatoria la credencial y el protector de los once custodios. Esa clave se guarda envuelta hasta tres veces: una con la clave de recuperación y dos selladas al TPM, para el software en marcha y para el que va a arrancar una actualización. AES-256-GCM con clave derivada por HKDF, sal y nonce propios; dispositivo, compromiso del medio de custodia y generación van autenticados en cada caja.
+- La clave de recuperación son 256 bits en once grupos de cinco símbolos, sin letras que se confundan y con comprobación de errores al teclear. Se entrega una sola vez. Cambiarla exige haber abierto el llavero; la anterior sigue abriendo las copias viejas.
+- `boot_keyring::tpm` sella a valores de PCR SHA-256, actuales o previstos. El objeto no admite contraseña, sólo la política de PCR, y no deja nada cargado en el TPM. `measure` permite cerrar las ranuras tras sacar los secretos, hasta el siguiente arranque.
+- Prueba `swtpm_boot_keyring_follows_the_measured_kernel`, añadida a `test-swtpm-pool.sh`: sellado antes de medir, kernel siguiente sellado desde el actual, reinicio del emulador, negativa del propio TPM con otra medida, kernel ajeno y vuelta con la clave de recuperación.
+- **Límites:** ningún arranque lo usa. Falta elegir los PCR: si no cubren el kernel y su configuración, el TPM entregaría los secretos a cualquier kernel. El llavero no prueba que sea el último: una copia antigua se abre con el software antiguo al que se selló. Exige que la jerarquía de propietario del TPM no tenga contraseña. El secreto cruza el bus del TPM en claro, así que un chip separado con sondas en el bus no queda cubierto. No es un TPM real.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** averiguar qué miden el firmware y el boot-shim del kernel de soso, y cómo prever esa medida antes de una actualización; dónde vive el llavero y cómo se pide la clave en el arranque; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel. Mantener primary-offline y producción cerrados.
