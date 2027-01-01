@@ -1461,27 +1461,32 @@ mod tests{
         }}}
         // A complete second update from the state which a closed one
         // leaves behind: same selectors, EFI files and kernel slots.
-        macro_rules! second_update{($from:expr,$before:expr,$installed:expr,$pair:ident)=>{{
+        macro_rules! release_1_2{($empty:expr)=>{{
+            let kernel:&[u8]=b"next kernel";
+            let kh=hex_sha256(kernel);let app=hex_sha256(b"newer");
+            let manifest=alloc::format!("SOSOREL v1\nversion=1.2.0\nbuild=test\nfecha=now\nkernel {kh} 11\npack {app} 5\nf {app} 0 5 bin/app\n");
+            let identity=alloc::format!("version=1.2.0\nbuild=test\nfecha=now\nkernel={kh}\n");
+            let after=BTreeMap::from([
+                ("bin/app".into(),image(b"newer",0o755,4)),
+                ("bin/empty".into(),$empty),
+                ("etc/soso-release".into(),image(identity.as_bytes(),0o644,2))]);
+            ("1.2.0",manifest,identity,after,kernel)
+        }}}
+        macro_rules! next_update{($release:expr,$attempt:expr,$from:expr,$before:expr,$installed:expr,$pair:ident)=>{{
             use relocation::inventory::{trial as second_trial,Health};
             use soso_update_core::txn::kernel_pair::ShimAction;
             let old_kernel:&[u8]=$installed;
-            let next_kernel:&[u8]=b"next kernel";
             let before:BTreeMap<alloc::string::String,FileImage>=$before.clone();
-            let kh=hex_sha256(next_kernel);let app=hex_sha256(b"newer");
-            let manifest=alloc::format!("SOSOREL v1\nversion=1.2.0\nbuild=test\nfecha=now\nkernel {kh} 11\npack {app} 5\nf {app} 0 5 bin/app\n");
-            let identity=alloc::format!("version=1.2.0\nbuild=test\nfecha=now\nkernel={kh}\n");
-            let after:BTreeMap<alloc::string::String,FileImage>=BTreeMap::from([
-                ("bin/app".into(),image(b"newer",0o755,4)),
-                ("bin/empty".into(),before["bin/empty"].clone()),
-                ("etc/soso-release".into(),image(identity.as_bytes(),0o644,2))]);
+            let (version,manifest,identity,after,next_kernel):(&str,alloc::string::String,alloc::string::String,
+                BTreeMap<alloc::string::String,FileImage>,&[u8])=$release;
             let release_raw=ReleaseMetadata::new(manifest.as_bytes(),after.iter()
                 .filter(|(path,_)|path.as_str()!="bin/empty")
                 .map(|(path,img)|(path.clone(),img.metadata)).collect()).unwrap()
                 .format(manifest.as_bytes()).unwrap();
             let release=sha256(&release_raw);
-            let id=TxnId::from_manifest(manifest.as_bytes());
-            let plan=native_plan::build(id,"1.2.0",$from,Contenido::de(next_kernel),
+            let plan=native_plan::build_attempt(manifest.as_bytes(),$attempt,version,$from,Contenido::de(next_kernel),
                 Contenido::de(old_kernel),&before,&after).unwrap();
+            let id=plan.journal.id;
             let mut j=plan.journal;j.estado=TxnState::Preparado;j.seq=1;
             for e in &mut j.entradas{e.progreso=Progreso::Respaldado;}
             let metadata_raw=plan.metadata.format(&j).unwrap();
@@ -1489,7 +1494,7 @@ mod tests{
             for e in &mut entries{e.nuevo=None;}
             let point=Punto::nuevo(id,$from,"fixture","esp",Contenido::de(old_kernel),entries);
             let closed=BoundBootRecord::pick(&boot).unwrap();
-            let mut armed=BootRecord::nuevo(Decision::Armado,id,"1.2.0",$from,closed.decision().seq+1).con_punto(id);
+            let mut armed=BootRecord::nuevo(Decision::Armado,id,version,$from,closed.decision().seq+1).con_punto(id);
             armed.elevar_suelo("1.0.0").unwrap();
             let bound=BoundBootRecord::new(armed,release,sha256(&metadata_raw)).unwrap();
             let read_next=|offset:u64,out:&mut [u8]|{
@@ -1499,20 +1504,23 @@ mod tests{
                 let at=offset as usize;out.copy_from_slice(&old_kernel[at..at+out.len()]);Ok(())
             };
             let logical_writes=logical_nv.writes;
-            let (first,revision,logical_id)=with_mux!(inventory,pool,root,location,logical,{
+            let (earlier,revision,logical_id)=with_mux!(inventory,pool,root,location,logical,{
                 let history=inventory.current(&mut pool).unwrap();
-                let first=history.entries()[0];
+                let earlier=history.entries().to_vec();
+                // The inventory gives the attempt: an unused identity.
+                assert_eq!(inventory.next_attempt(&mut pool,manifest.as_bytes()).unwrap(),($attempt,id));
                 let live=root.current().unwrap();
-                // The closed release cannot be begun again.
-                let stale=Transition::Begin(first.transaction);
-                assert!(inventory.preview(&mut pool,stale).is_err());
+                // A closed transaction cannot be begun again.
+                for e in &earlier{
+                    assert!(inventory.preview(&mut pool,Transition::Begin(e.transaction)).is_err());
+                }
                 let anchor=location.ota_anchor(&mut pool,&mut root,&key,id.0,live).unwrap();
                 let logical_id=LogicalIdentity::new(anchor,release).unwrap();
                 let transition=Transition::Begin(Transaction{anchor,release,
                     authorities:logical.authorities(logical_id).unwrap()});
                 let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
                 inventory.publish(&mut location,&mut pool,&mut root,&key,transition,plan,approval).unwrap();
-                (first,history.revision(),logical_id)
+                (earlier,history.revision(),logical_id)
             });
             with_mux!(inventory,pool,root,location,logical,{
                 let (plan,approval)=logical.preview_enrollment(&mut pool,&mut inventory,logical_id).unwrap();
@@ -1569,8 +1577,10 @@ mod tests{
             });
             // The pair file is full with the closed transaction. Lose the
             // response of each of its four erasures and of the new slot.
-            let mut pair=kernel_pair::Record::new(id,"1.2.0",$from,
+            let mut pair=kernel_pair::Record::new(id,version,$from,
                 Contenido::de(next_kernel),Contenido::de(old_kernel)).unwrap();
+            // The slot holds other bytes, also when the kernel is the same.
+            staged.fill(0xa5);
             for attempt in 0..6{
                 let lose=attempt<5;
                 let mut io=StageDisk{pair:&mut $pair,stage:&mut staged,lose,
@@ -1629,7 +1639,7 @@ mod tests{
             {
                 let application=preparation::ApplyEvidence{boot:&boot,pair:&$pair,running:&running,
                     esp_guid:"esp",exclusion:[88;32]};
-                let observed=second_trial::Evidence{application:&application,session:[95;32],esp:[89;32]};
+                let observed=second_trial::Evidence{application:&application,session:[120+earlier.len() as u8;32],esp:[89;32]};
                 let health=Health{report:[96;32],policy:[97;32]};
                 with_mux!(inventory,pool,root,location,logical,{
                     let attempt=inventory.verified_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
@@ -1667,10 +1677,10 @@ mod tests{
                 let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
                 let h=inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
                     &mut logical,&confirmed,read_next,read_old,plan,approval).unwrap();
-                assert_eq!(h.revision(),revision+6);assert_eq!(h.entries().len(),2);
-                // The first transaction's history is untouched.
-                assert_eq!(h.entries()[0],first);
-                assert_eq!(h.entries()[1].terminal.unwrap().outcome,Outcome::Confirmed);
+                assert_eq!(h.revision(),revision+6);assert_eq!(h.entries().len(),earlier.len()+1);
+                // Earlier transactions' history is untouched.
+                assert_eq!(&h.entries()[..earlier.len()],&earlier[..]);
+                assert_eq!(h.entries()[earlier.len()].terminal.unwrap().outcome,Outcome::Confirmed);
             });
             with_mux!(inventory,pool,root,location,logical,{
                 let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
@@ -1680,7 +1690,7 @@ mod tests{
                 assert_eq!(view.ota_inventory().unwrap(),after);
                 assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
             });
-            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().version_efectiva(),"1.2.0");
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().version_efectiva(),version);
             assert_eq!(logical_nv.writes,logical_writes+3);
             id
         }}}
@@ -2016,9 +2026,15 @@ mod tests{
                 assert!(inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
                     &mut logical,&binding,approval,prepared.exclusion,read_old).is_err());
             });
-            // A reverted update does not block the next release.
-            let second=second_update!("1.0.0",&before,old_kernel.as_slice(),old_pair);
-            multiplexed_retire!(second.0,1,Outcome::Confirmed);
+            // The reverted release can be installed again, as another
+            // attempt, and does not block the following one.
+            let retry=next_update!(("1.1.0",manifest.clone(),release_identity.clone(),after.clone(),
+                new_kernel.as_slice()),1,"1.0.0",&before,old_kernel.as_slice(),old_pair);
+            assert!(retry!=id && retry==TxnId::for_attempt(manifest.as_bytes(),1));
+            multiplexed_retire!(retry.0,1,Outcome::Confirmed);
+            let next=next_update!(release_1_2!(after["bin/empty"].clone()),0,
+                "1.1.0",&after,new_kernel.as_slice(),old_pair);
+            multiplexed_retire!(next.0,2,Outcome::Confirmed);
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }}}
         if revert && multiplexed{
@@ -2754,7 +2770,8 @@ mod tests{
             assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
             // Update again before retiring the first copy, then retire
             // both: the live root is already later than the first closure.
-            let second=second_update!("1.1.0",&after,new_kernel.as_slice(),pair_image);
+            let second=next_update!(release_1_2!(after["bin/empty"].clone()),0,
+                "1.1.0",&after,new_kernel.as_slice(),pair_image);
             multiplexed_retire!(id.0,0,Outcome::Confirmed);
             multiplexed_retire!(second.0,1,Outcome::Confirmed);
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));

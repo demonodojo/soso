@@ -182,6 +182,36 @@ impl TxnId {
         TxnId(crate::hash::sha256(manifest))
     }
 
+    /// Identidad del intento `attempt` de instalar este manifiesto. El 0 es la
+    /// de siempre. Los siguientes permiten repetir una release ya revertida:
+    /// diarios, decisiones y puntos del intento anterior no sirven para el
+    /// nuevo. El número queda en los metadatos nativos de la operación.
+    pub fn for_attempt(manifest: &[u8], attempt: u64) -> Self {
+        let plain = Self::from_manifest(manifest);
+        if attempt == 0 {
+            return plain;
+        }
+        const LABEL: &[u8] = b"soso OTA attempt identity v1\0";
+        let mut bytes = alloc::vec::Vec::with_capacity(LABEL.len() + 40);
+        bytes.extend_from_slice(LABEL);
+        bytes.extend_from_slice(&plain.0);
+        bytes.extend_from_slice(&attempt.to_le_bytes());
+        TxnId(crate::hash::sha256(&bytes))
+    }
+
+    /// Primer intento sin usar. `used` dice si una identidad ya consta en la
+    /// historia; como ésta es finita, el bucle termina.
+    pub fn next_attempt(manifest: &[u8], mut used: impl FnMut(TxnId) -> bool) -> (u64, Self) {
+        let mut attempt = 0;
+        loop {
+            let id = Self::for_attempt(manifest, attempt);
+            if !used(id) {
+                return (attempt, id);
+            }
+            attempt += 1;
+        }
+    }
+
     pub fn from_hex(hex: &str) -> Option<Self> {
         decode_hex_sha256(hex).map(TxnId)
     }
@@ -323,4 +353,25 @@ pub fn preflight(n: &Necesidad, c: &Capacidad) -> Result<(), PreflightError> {
         return Err(PreflightError::RegistroNoCabe { size: c.meta_kernel });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    #[test]
+    fn each_attempt_has_its_own_identity_and_the_first_is_unchanged() {
+        let m = b"release";
+        assert_eq!(TxnId::for_attempt(m, 0), TxnId::from_manifest(m));
+        let ids: [TxnId; 4] = core::array::from_fn(|n| TxnId::for_attempt(m, n as u64));
+        for (i, a) in ids.iter().enumerate() {
+            assert!(ids[..i].iter().all(|b| b != a && b.dir() != a.dir()));
+            assert_ne!(*a, TxnId::for_attempt(b"another release", i as u64));
+        }
+        for n in 0..4 {
+            assert_eq!(TxnId::next_attempt(m, |id| ids[..n].contains(&id)), (n as u64, ids[n]));
+        }
+        // A gap is not skipped.
+        assert_eq!(TxnId::next_attempt(m, |id| id == ids[0] || id == ids[2]), (1, ids[1]));
+    }
 }

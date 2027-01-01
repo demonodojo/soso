@@ -320,7 +320,6 @@ pub fn run_bound_with_inventory<S:Store>(store:&mut S,
     let journal=select(&copies(store,&base)?)?;
     if journal.id!=record.id || journal.version_nueva!=record.version_nueva
         || journal.version_anterior!=record.version_anterior
-        || crate::sha256(manifest_bytes)!=journal.id.0
         || crate::sha256(release_metadata_raw)!=bound.release_metadata_digest() {
         return Err(Error::Journal);
     }
@@ -329,6 +328,7 @@ pub fn run_bound_with_inventory<S:Store>(store:&mut S,
     if stored.as_slice()!=transaction_metadata_raw {return Err(Error::Journal);}
     let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
         .map_err(|_|Error::Journal)?;
+    metadata.verify_manifest(manifest_bytes).map_err(|_|Error::Journal)?;
     run_with_metadata(store,record,guid,active_kernel,retained_kernel,direction,&metadata)
 }
 
@@ -356,7 +356,7 @@ pub fn run_bound_with_release<S:Store>(store:&mut S,
     let metadata=bound.verify_inventory(&journal,transaction_metadata_raw)
         .map_err(|_|Error::Journal)?;
     let release=super::metadata::release::ReleaseMetadata::admit(
-        release_metadata_raw,manifest_bytes,journal.id.0,bound.release_metadata_digest())
+        release_metadata_raw,manifest_bytes,crate::sha256(manifest_bytes),bound.release_metadata_digest())
         .map_err(|_|Error::Journal)?;
     release.validate_transaction(manifest_bytes,&journal,&metadata)
         .map_err(|_|Error::Journal)?;

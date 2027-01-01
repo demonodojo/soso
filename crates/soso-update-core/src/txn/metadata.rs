@@ -90,6 +90,7 @@ const NATIVE_FORMAT:u16=1;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct NativeMetadata {
     id:TxnId,
+    attempt:u64,
     inventory:String,
     before:BTreeMap<String,FileMetadata>,
     after:BTreeMap<String,FileMetadata>,
@@ -122,11 +123,20 @@ fn inventory_hash(j:&super::journal::Journal)->Result<String,MetadataError> {
 impl NativeMetadata {
     pub fn new(j:&super::journal::Journal,before:BTreeMap<String,FileMetadata>,
         after:BTreeMap<String,FileMetadata>)->Result<Self,MetadataError> {
-        let m=Self{id:j.id,inventory:inventory_hash(j)?,before,after};
+        let m=Self{id:j.id,attempt:0,inventory:inventory_hash(j)?,before,after};
         m.validate(j)?;
         Ok(m)
     }
     pub fn id(&self)->TxnId {self.id}
+    pub fn attempt(&self)->u64 {self.attempt}
+    /// Declare which attempt the journal's identity belongs to. A wrong
+    /// number is caught by `verify_manifest`, never trusted.
+    pub fn with_attempt(mut self,attempt:u64)->Self {self.attempt=attempt;self}
+    /// The identity must be that of this exact manifest and attempt.
+    pub fn verify_manifest(&self,manifest:&[u8])->Result<(),MetadataError> {
+        if TxnId::for_attempt(manifest,self.attempt)!=self.id {return Err(MetadataError::Inventory);}
+        Ok(())
+    }
     pub fn before(&self,path:&str)->Option<&FileMetadata> {self.before.get(path)}
     pub fn after(&self,path:&str)->Option<&FileMetadata> {self.after.get(path)}
     pub fn validate(&self,j:&super::journal::Journal)->Result<(),MetadataError> {
@@ -157,7 +167,10 @@ impl NativeMetadata {
     }
     pub fn format(&self,j:&super::journal::Journal)->Result<Vec<u8>,MetadataError> {
         self.validate(j)?;
-        let mut body=format!("id={}\ninventory={}\n",self.id.to_hex(),self.inventory);
+        // The first attempt keeps the original bytes. A reader without
+        // this field rejects a retry instead of misreading it.
+        let attempt=if self.attempt==0 {String::new()}else{format!("attempt={}\n",self.attempt)};
+        let mut body=format!("id={}\n{attempt}inventory={}\n",self.id.to_hex(),self.inventory);
         for (side,files) in [("old",&self.before),("new",&self.after)] {
             for (path,m) in files {
                 body.push_str(&format!("{side} {} {} {:o} {} {}\n",m.uid,m.gid,m.mode,m.mtime,path));
@@ -174,8 +187,13 @@ impl NativeMetadata {
         let mut lines=f.body.lines();
         let id=lines.next().and_then(|l|l.strip_prefix("id="))
             .and_then(TxnId::from_hex).ok_or(MetadataError::Invalid)?;
-        let inventory=lines.next().and_then(|l|l.strip_prefix("inventory="))
-            .ok_or(MetadataError::Invalid)?.into();
+        let mut line=lines.next().ok_or(MetadataError::Invalid)?;
+        let mut attempt=0;
+        if let Some(value)=line.strip_prefix("attempt=") {
+            attempt=value.parse().map_err(|_|MetadataError::Invalid)?;
+            line=lines.next().ok_or(MetadataError::Invalid)?;
+        }
+        let inventory=line.strip_prefix("inventory=").ok_or(MetadataError::Invalid)?.into();
         let mut before=BTreeMap::new();
         let mut after=BTreeMap::new();
         for line in lines {
@@ -194,7 +212,7 @@ impl NativeMetadata {
                 return Err(MetadataError::Duplicate);
             }
         }
-        let m=Self{id,inventory,before,after};
+        let m=Self{id,attempt,inventory,before,after};
         m.validate(j)?;
         // Reject noncanonical forms and unexpected fields, even with valid CRC.
         if m.format(j)?.as_slice()!=raw {return Err(MetadataError::Invalid);}
@@ -275,7 +293,9 @@ pub mod release {
         journal.validate_native().map_err(|_|MetadataError::Inventory)?;
         let metadata=bound.verify_inventory(journal,transaction_raw)
             .map_err(|_|MetadataError::Inventory)?;
-        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,decision.id.0,
+        // Through its attempt, the decision identity pins the manifest.
+        metadata.verify_manifest(manifest_bytes)?;
+        let release=ReleaseMetadata::admit(release_raw,manifest_bytes,crate::sha256(manifest_bytes),
             bound.release_metadata_digest())?;
         release.validate_transaction(manifest_bytes,journal,&metadata)?;
         let manifest=release.check_manifest(manifest_bytes)?;
@@ -301,7 +321,7 @@ pub mod release {
             journal.kernel_nuevo.clone().ok_or(MetadataError::Inventory)?,
             journal.kernel_anterior.clone().ok_or(MetadataError::Inventory)?,before,&target)
             .map_err(|_|MetadataError::Inventory)?;
-        if plan.metadata!=metadata || plan.journal.entradas.len()!=journal.entradas.len(){
+        if plan.metadata.with_attempt(metadata.attempt())!=metadata || plan.journal.entradas.len()!=journal.entradas.len(){
             return Err(MetadataError::Inventory);
         }
         for (planned,actual) in plan.journal.entradas.iter().zip(&journal.entradas){
@@ -457,7 +477,8 @@ pub mod release {
             metadata:&NativeMetadata)->Result<(),MetadataError> {
             let manifest=self.check_manifest(manifest_bytes)?;
             metadata.validate(j)?;
-            if j.id!=TxnId(self.manifest) || j.version_nueva!=manifest.version_raw
+            metadata.verify_manifest(manifest_bytes)?;
+            if j.version_nueva!=manifest.version_raw
                 || !j.kernel_nuevo.as_ref().is_some_and(|k|
                     k.size==manifest.kernel_size && k.hash==manifest.kernel_hash) {
                 return Err(MetadataError::Inventory);
@@ -628,6 +649,30 @@ mod tests {
         assert!(admitted.validate_transaction(manifest,&j,&wrong).is_err());
         assert!(super::release::bind_armed_decision(decision,&j,manifest,&raw,
             &wrong.format(&j).unwrap(),crate::sha256(manifest),crate::sha256(&raw)).is_err());
+        // A retry of the same release: own identity, same admission.
+        let mut again=j.clone();again.id=TxnId::for_attempt(manifest,1);
+        let plain=NativeMetadata::new(&again,BTreeMap::from([("bin/app".into(),identity)]),
+            BTreeMap::from([("bin/app".into(),m)])).unwrap();
+        for n in [0,2] {
+            let wrong=plain.clone().with_attempt(n);
+            assert!(wrong.verify_manifest(manifest).is_err());
+            assert!(admitted.validate_transaction(manifest,&again,&wrong).is_err());
+        }
+        let retry=plain.with_attempt(1);
+        assert!(admitted.validate_transaction(manifest,&again,&retry).is_ok());
+        assert!(retry.verify_manifest(b"another").is_err());
+        assert!(!transaction.windows(8).any(|w|w==b"attempt="));
+        let bytes=retry.format(&again).unwrap();
+        assert_eq!(NativeMetadata::parse(&bytes,&again).unwrap(),retry);
+        // Only the canonical form of the number is accepted.
+        let text=core::str::from_utf8(&bytes).unwrap();
+        let body=&text[text.find("id=").unwrap()..];
+        let body=&body[..body.rfind("sum=").unwrap()];
+        assert_eq!(record::frame(NATIVE_MAGIC,NATIVE_FORMAT,1,body),bytes);
+        for bad in ["attempt=0\n","attempt=01\n","attempt=+1\n","attempt=\n"] {
+            let forged=record::frame(NATIVE_MAGIC,NATIVE_FORMAT,1,&body.replace("attempt=1\n",bad));
+            assert!(NativeMetadata::parse(&forged,&again).is_err());
+        }
         let mut altered=raw.clone();altered[0]^=1;
         assert!(ReleaseMetadata::admit(&altered,manifest,crate::sha256(manifest),crate::sha256(&raw)).is_err());
     }

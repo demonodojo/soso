@@ -1782,4 +1782,18 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 
 **Validación:** pendiente de CI.
 
-**Pendiente:** reintento de una release revertida; liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+**Pendiente:** reintento de una release revertida (resuelto en la iteración 57); liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima séptima iteración, identidad propia por intento
+
+- Decisión: una release revertida se puede volver a instalar, y cada intento es una transacción distinta, con su copia, registros y decisión EFI.
+- `TxnId::for_attempt(manifiesto, n)`: el intento 0 conserva la identidad actual (hash del manifiesto); los siguientes la derivan del manifiesto y del número. `metadata.native.rec` lleva `attempt=n` sólo si n>0, así que los registros existentes no cambian. Un lector anterior a este campo rechaza el reintento.
+- El número no se cree por sí solo: `NativeMetadata::verify_manifest` recalcula la identidad. Lo usan la publicación EFI, la aplicación, la admisión de la release y la reversión A2, en lugar de comparar el hash del manifiesto con la identidad.
+- `Inventory::next_attempt` da el número y la identidad. La preparación exige que sean correlativos: no se salta ni se repite ninguno.
+- Pruebas: identidades distintas y primer intento sin cambios; número falso o no canónico rechazado; tras cada tipo de reversión, la misma release se instala como intento 1 hasta `Confirmado` y después se instala la siguiente. Falta una prueba que presente a la preparación un número saltado.
+- **Ruta de producción sin cambios:** `soso-update` y las comprobaciones de `kernel/src/task/v12_io.rs` sólo admiten el intento 0, y `soso-update` sigue negándose a repetir la última release.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel. Mantener primary-offline y producción cerrados.

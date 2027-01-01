@@ -6,7 +6,7 @@ pub mod firmware;
 pub mod restore;
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
-    TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
+    TxnId,TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
     kernel_pair::{self,Phase},
     history::{BASE,MAX_RECORD},punto::Punto,
     native_apply::{NATIVE_MANIFEST_NAME,NATIVE_RELEASE_METADATA_NAME,NATIVE_TRANSACTION_METADATA_NAME},
@@ -156,7 +156,20 @@ impl<R:NvDigest,U:Slots> RequestEvidence for MultiplexedRequest<'_,'_,R,U>{
     }
 }
 
+fn next_attempt(entries:&[Entry],manifest:&[u8])->(u64,TxnId){
+    TxnId::next_attempt(manifest,|id|entries.iter().any(|e|e.transaction.anchor.transaction==id.0))
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
+    /// Number and identity for the next attempt to install this exact
+    /// manifest. A release which was reverted is installed again as a new
+    /// transaction, with its own copy, records and firmware decision.
+    pub fn next_attempt(&mut self,pool:&mut impl RegistryPool,manifest:&[u8])->Result<(u64,TxnId),Error>{
+        let history=self.current(pool)?;
+        if history.pending().is_some(){return Err(Error::Authentication);}
+        Ok(next_attempt(&history.entries,manifest))
+    }
+
     /// Reconstruct the historical inventory from the selected retained
     /// allocation, and inspect the actual staged root. Before admitting
     /// it, every managed image must still be the historical image.
@@ -258,6 +271,12 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let manifest=read(NATIVE_MANIFEST_NAME)?.ok_or(Error::Authentication)?;
                 let release=read(NATIVE_RELEASE_METADATA_NAME)?.ok_or(Error::Authentication)?;
                 let metadata=read(NATIVE_TRANSACTION_METADATA_NAME)?.ok_or(Error::Authentication)?;
+                // Attempts of one manifest are consecutive in this
+                // inventory: none is skipped and none is repeated.
+                let attempt=bound.verify_inventory(&j,&metadata).map_err(|_|Error::Authentication)?.attempt();
+                if next_attempt(&history.entries[..history.entries.len()-1],&manifest)!=(attempt,decision.id){
+                    return Err(Error::Authentication);
+                }
                 let point=read("punto.rec")?.ok_or(Error::Authentication)?;
                 Punto::parse(&point).map_err(|_|Error::Authentication)?
                     .validar_inventario_nativo(&j,evidence.esp_guid).map_err(|_|Error::Authentication)?;

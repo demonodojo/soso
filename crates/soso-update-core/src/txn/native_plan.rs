@@ -300,6 +300,24 @@ pub fn build(
     Ok(plan)
 }
 
+/// Plan of one numbered attempt: derives the identity and records the number
+/// together, so that they cannot disagree.
+pub fn build_attempt(
+    manifest: &[u8],
+    attempt: u64,
+    version_new: &str,
+    version_old: &str,
+    kernel_new: Contenido,
+    kernel_old: Contenido,
+    before: &BTreeMap<String, FileImage>,
+    after: &BTreeMap<String, FileImage>,
+) -> Result<Plan, PlanError> {
+    let id = TxnId::for_attempt(manifest, attempt);
+    let mut plan = build(id, version_new, version_old, kernel_new, kernel_old, before, after)?;
+    plan.metadata = plan.metadata.with_attempt(attempt);
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

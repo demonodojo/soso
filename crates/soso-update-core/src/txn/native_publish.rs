@@ -136,12 +136,13 @@ impl BoundPublication {
         // sidecar before arming. Early boot rechecks the exact durable hashes
         // bound into format 4, then validates the local before/after inventory.
         // This keeps the kernel on the txn-only feature set (no manifest parser).
-        if crate::sha256(manifest)!=journal.id.0
-            || crate::sha256(release_raw)!=current.release_metadata_digest() {
+        if crate::sha256(release_raw)!=current.release_metadata_digest() {
             return Err(PublishError::Journal);
         }
-        current.verify_inventory(journal,transaction_raw)
-            .map_err(|_|PublishError::Journal)
+        let metadata=current.verify_inventory(journal,transaction_raw)
+            .map_err(|_|PublishError::Journal)?;
+        metadata.verify_manifest(manifest).map_err(|_|PublishError::Journal)?;
+        Ok(metadata)
     }
 
     /// Initial A2 arm from either a closed legacy format-3 decision or a
@@ -182,12 +183,13 @@ impl BoundPublication {
         if journal.estado!=expected_state ||
             journal.entradas.iter().any(|e|e.progreso!=super::journal::Progreso::Respaldado) ||
             journal.kernel_anterior.is_none()
-            || journal.kernel_nuevo.is_none() || crate::sha256(manifest)!=journal.id.0
+            || journal.kernel_nuevo.is_none()
             || crate::sha256(release_raw)!=expected_release_digest {
             return Err(PublishError::Journal);
         }
         let metadata=super::metadata::NativeMetadata::parse(transaction_raw,&journal)
             .map_err(|_|PublishError::Journal)?;
+        metadata.verify_manifest(manifest).map_err(|_|PublishError::Journal)?;
         let current_bound=BoundBootRecord::pick(before).ok();
         let current=if let Some(bound)=&current_bound {bound.decision().clone()}
             else {super::bootrec::closed_predecessor(before,&journal.version_anterior,journal.id)

@@ -67,12 +67,12 @@ impl Binding{
             !matches!(pair.phase,Phase::Reverting|Phase::Restored) ||
             j.kernel_anterior.as_ref()!=Some(&pair.old_kernel) ||
             j.kernel_nuevo.as_ref()!=Some(&pair.new_kernel) ||
-            sha256(manifest)!=decision.id.0 ||
             sha256(release_metadata)!=expected_release ||
             bound.release_metadata_digest()!=expected_release{
             return Err(Error::Authentication);
         }
-        bound.verify_inventory(&j,transaction_metadata).map_err(|_|Error::Authentication)?;
+        bound.verify_inventory(&j,transaction_metadata).map_err(|_|Error::Authentication)?
+            .verify_manifest(manifest).map_err(|_|Error::Authentication)?;
         verify_image(&pair.old_kernel,read_retained)?;
         // Stable across Reverting -> Restored and journal progress.
         // Include both images, exact inventory, publisher and ESP identity;
