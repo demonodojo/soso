@@ -1752,7 +1752,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - `Access::Reverting` admite la relectura de una reversión cerrada; aplicación, confirmación, petición y restauración no la admiten.
 - Pruebas: los dos recorridos multiplexados (aplicación cortada y prueba consumida) llegan a `VerifyClosed(Reverted)`, con respuesta perdida en cada registro, en el diario, en EFI y en el cierre. Rechazos: kernel sin restaurar o con otros bytes, diario antes de `KernelMeasured`, `PairVerified` antes del diario, EFI antes de `PairVerified`, cierre con EFI en `Revertir` y registros posteriores al cierre. UEFI sigue simulado.
 
-**Validación:** `host`, `swtpm-restart` y `experimental-kernel` en verde sobre `f088e7bcc` (ejecución 53139840897). `ota-confirmation-host` agotó los 2 MiB de pila del hilo de prueba; `0b82b0f53` ejecuta ese fixture con 32 MiB, pendiente de CI. Estas pruebas no miden la pila que necesitaría el kernel.
+**Validación:** `host`, `swtpm-restart` y `experimental-kernel` en verde sobre `f088e7bcc` (ejecución 53139840897). `ota-confirmation-host` agotó los 2 MiB de pila del hilo de prueba; `0b82b0f53` ejecuta ese fixture con 32 MiB y `ota-confirmation-host` pasa sobre `df93aa54c` (ejecución 53141637409). Estas pruebas no miden la pila que necesitaría el kernel.
 
 **Pendiente:** retiro y reclaim multiplexados; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.
 
@@ -1766,7 +1766,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - La raíz viva puede ser posterior a la del cierre: una interrupción seguida de uso normal no bloquea el retiro.
 - Pruebas: retiro completo tras confirmar y tras las dos reversiones, con respuesta perdida en cada registro y en el CAS del mapa; rechazo de pasos fuera de orden, liberación sin intención, recibo con la copia presente y otra política de exclusión.
 
-**Validación:** pendiente de CI.
+**Validación:** `ota-confirmation-host`, `swtpm-restart` y `experimental-kernel` en verde en CI sobre `df93aa54c` (ejecución 53141637409).
 
 **Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
 
