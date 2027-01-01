@@ -3824,8 +3824,12 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
     super::with_current_memoria(|p,available| {
         let space = p.space.as_ref().ok_or(-abi::ENOMEM)?;
         let end = addr.checked_add(len_aligned).filter(|end| *end <= USER_MAX).ok_or(-abi::EINVAL)?;
-        let pin_start = addr & !0xfff;
-        let pin_end = end.checked_next_multiple_of(4096).ok_or(-abi::EINVAL)?;
+        // Cortar una página de 2 MiB de solo lectura la suelta entera: un DMA
+        // en curso sobre el resto de esa página también lo impide.
+        const HUGE: u64 = 2 * 1024 * 1024;
+        let pin_start = if space.corta_huge_ro(addr) { addr & !(HUGE - 1) } else { addr & !0xfff };
+        let pin_end = end.checked_next_multiple_of(if space.corta_huge_ro(end) { HUGE } else { 4096 })
+            .ok_or(-abi::EINVAL)?;
         let _pin_guard = crate::mm::reclaim::guard_unpinned_range(space, pin_start, pin_end - pin_start)
             .ok_or(-abi::EBUSY)?;
         // The current cross-CPU shootdown is asynchronous. Do not recycle
@@ -3872,18 +3876,21 @@ fn sys_munmap(addr: u64, len: u64) -> Result<u64, i64> {
         if !ok {
             return Err(-abi::EINVAL);
         }
+        // Por tramos enteros, nunca de 4 KiB en 4 KiB: así no se reconocía
+        // ninguna página de 2 MiB, y se quedaba mapeada bajo el mmap siguiente.
         let mut va = addr;
         while va < end {
-            let len_page = 4096.min(end - va);
-            let is_shm = shm_touch.iter().any(|r| {
-                r.shm_id != 0 && va >= r.virt_start && va < r.virt_start.saturating_add(r.len)
-            });
-            if is_shm {
-                space.unmap_range_keep_frames(va, len_page);
+            let shm = shm_touch.iter().find(|r| va >= r.virt_start && va < r.virt_start.saturating_add(r.len));
+            let next = match shm {
+                Some(r) => r.virt_start.saturating_add(r.len),
+                None => shm_touch.iter().map(|r| r.virt_start).filter(|&s| s > va).min().unwrap_or(end),
+            }.min(end);
+            if shm.is_some() {
+                space.unmap_range_keep_frames(va, next - va);
             } else {
-                space.unmap_range(va, len_page);
+                space.unmap_range(va, next - va);
             }
-            va += len_page;
+            va = next;
         }
         for r in &shm_touch {
             if r.virt_start >= addr && r.virt_start.saturating_add(r.len) <= end {
