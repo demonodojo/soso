@@ -1832,7 +1832,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Pruebas: compromisos, slots y secretos reutilizados sin tocar TPM ni disco; y en `test-swtpm-pool.sh`, creación con cortes de escritura y de flush, respuesta del TPM perdida, génesis del selector con la credencial recuperada, reinicio del emulador y rechazo de un medio de custodia antiguo.
 - **Límites:** material de arranque y aprobaciones los pone la prueba. El adaptador NVMe del kernel aún no reserva los slots del undécimo custodio ni los del selector. Sin rotación de la credencial. No es un TPM real.
 
-**Validación:** pendiente de CI.
+**Validación:** en el CI sobre `abc0e083b` (fase B 53164720946, verde entera): la custodia del selector pasa en las dos fases de `swtpm-restart`. Las dos ejecuciones anteriores fallaron por errores de la propia prueba: un import y un rango de páginas antiguo.
 
 **Pendiente:** dispatcher real y conexión con SystemUpdate/soso-update, incluidos el adaptador NVMe y el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
 
@@ -1847,6 +1847,6 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Prueba `swtpm_ota_admission_resumes_after_every_cut`: respuesta perdida en cada una de las cuatro selecciones, con un reinicio del emulador en medio; otra release rechazada mientras hay una abierta; reintento tras revertir como intento 1; rechazo de la ya confirmada y admisión de la siguiente. Los cierres de la prueba son simulados.
 - **Límites:** el coordinador no está conectado a la syscall. Para eso hacen falta un kernel que arranque desde la raíz cifrada, una fuente de los once secretos de arranque y los slots nuevos en el adaptador NVMe.
 
-**Validación:** pendiente de CI.
+**Validación:** en el CI sobre `abc0e083b`: fase B 53164720946 verde entera, con `swtpm_ota_admission_resumes_after_every_cut` en las dos fases; `storage-pool` 53164723578 y `qemu-sys` 53164726476, verdes. `test-update` (53164729229) estaba en marcha al escribir esto.
 
 **Pendiente:** decidir de dónde salen los secretos de arranque; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
