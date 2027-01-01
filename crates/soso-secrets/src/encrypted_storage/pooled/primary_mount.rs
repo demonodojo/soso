@@ -1808,6 +1808,193 @@ mod tests{
     }
 
     #[test]
+    fn primary_auxiliary_selector_recovers_logical_journal_cas(){
+        use relocation::inventory::{Inventory,Transaction,Transition,auxiliary::{Auxiliary,Identity,Change}};
+        use crate::nv_checkpoint::Checkpoint;
+        use block_dev::MemBlockDevice;
+        let mut p=profile();p.config.source=[0;32];
+        p.geometry=DynamicGeometry::new(2064,(16,2048),(0,2)).unwrap();
+        let profile_pin=p.commitment().unwrap();
+        let (_,map_genesis)=p.preview_empty_map().unwrap();
+        let request=p.config.request;
+        let key=DataKey::generate(request.device,request.binding,request.key_epoch).unwrap();
+        let permissions=layout::InodePermissions{uid:0,gid:0,mode:0o755};
+        let slots=validate_floor(request,p.config.floor).unwrap().slots();
+        let mut clients=core::array::from_fn(|i|GenesisNv{domain:DOMAINS[i],
+            binding:p.authorities[i].definition.binding().unwrap(),
+            value:p.authorities[i].initial,fail:0,writes:0});
+        let mut disk=MemBlockDevice::new(p.geometry.device_blocks());
+        p.initialize_empty_map(&mut disk,p.device,profile_pin,map_genesis,&mut clients).unwrap();
+        let prepared=p.prepare_direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,permissions).unwrap();
+        let mut plan=prepared.plan;
+        let reserved=prepared.reservation;
+        p.direct_catalog(&mut disk,p.device,profile_pin,&mut clients,&key,&mut plan,
+            permissions,DirectCatalogStep::Reserve{authorized:reserved}).unwrap();
+        let DirectCatalogResult::Placement(placement)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::RecoverReservation{authorized:reserved})
+            .unwrap() else{panic!("placement expected");};
+        let DirectCatalogResult::Selected(initial_root)=p.direct_catalog(&mut disk,p.device,profile_pin,
+            &mut clients,&key,&mut plan,permissions,DirectCatalogStep::ResumePlacement{
+                placement,authorized:placement.commitment(&p).unwrap()}).unwrap()
+            else{panic!("root expected");};
+        let migration=p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Preview{root:initial_root}).unwrap();
+        let authorized=migration.commitment(&p).unwrap();
+        p.direct_primary_migration(&mut disk,p.device,profile_pin,&mut clients,&key,
+            DirectMigrationStep::Resume{plan:migration,authorized}).unwrap();
+        p.direct_initial_retention(&mut disk,p.device,profile_pin,&mut clients,&key,
+            migration,authorized,migration.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+
+        // Separate disposable inventory authority/slots. No changes to
+        // the seven baseline profile authorities or to firmware.
+        let mut nv=GenesisNv{domain:Domain::OtaInventory,binding:[80;32],value:[81;32],fail:0,writes:0};
+        let mut nv_disk=MemBlockDevice::new(2);
+        macro_rules! open{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{{
+                let mut lease=DeviceLease::new(&mut disk,p.geometry.device_blocks()).unwrap();
+                let (region,mut map_region,regions)=lease.split_primary(p.geometry,&[
+                    (2,2),(4,2),(6,2),(8,2),(10,2),(12,2)]).unwrap();
+                let [mut rr,mut lr,_,_,_,_]=regions.try_into().ok().unwrap();
+                let [map_nv,root_nv,location_nv,_,_,_,_]=&mut clients;
+                let mut ms=BlockSlots::new(&mut map_region).unwrap();
+                let mut rs=BlockSlots::new(&mut rr).unwrap();
+                let mut ls=BlockSlots::new(&mut lr).unwrap();
+                let map=crate::nv_dynamic::Authority::new(nv_checkpoint::Journal::new(map_nv,&mut ms,
+                    DOMAINS[0],p.authorities[0].definition.binding().unwrap()).unwrap(),p.device,
+                    p.config.pool,p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $pool=Primary::open_leased(region,map,p.device,p.config.pool,p.geometry.device_blocks(),
+                    p.geometry.data_start(),p.geometry.data_blocks()).unwrap();
+                let mut $root=crate::nv_root::Authority::new(nv_checkpoint::Journal::new(root_nv,&mut rs,
+                    DOMAINS[1],p.authorities[1].definition.binding().unwrap()).unwrap(),
+                    crate::nv_root::Config{request,initial:p.authorities[1].initial}).unwrap();
+                let mut $location=Relocation::new(nv_checkpoint::Journal::new(location_nv,&mut ls,
+                    DOMAINS[2],p.authorities[2].definition.binding().unwrap()).unwrap(),p.config).unwrap();
+                let mut is=BlockSlots::new(&mut nv_disk).unwrap();
+                let mut $inventory=Inventory::new(nv_checkpoint::Journal::new(&mut nv,&mut is,
+                    Domain::OtaInventory,[80;32]).unwrap(),&p).unwrap();
+                $body
+            }}
+        }
+        open!(inventory,pool,root,location,{
+            let approval=inventory.genesis_commitment().unwrap();
+            inventory.initialize(&mut pool,[81;32],approval).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().entries().is_empty());
+        });
+        let mut auxiliary_nv=GenesisNv{domain:Domain::OtaAuxiliary,binding:[84;32],
+            value:[85;32],fail:0,writes:0};
+        let mut auxiliary_disk=MemBlockDevice::new(2);
+        macro_rules! auxiliary{
+            ($aux:ident,$inventory:ident,$pool:ident,$root:ident,$location:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut slots=BlockSlots::new(&mut auxiliary_disk).unwrap();
+                    let mut $aux=Auxiliary::new(nv_checkpoint::Journal::new(&mut auxiliary_nv,&mut slots,
+                        Domain::OtaAuxiliary,[84;32]).unwrap(),&p,[80;32]).unwrap();
+                    $body
+                })
+            }
+        }
+        let genesis=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let candidate=aux.preview_genesis(&mut pool,[85;32]).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);candidate
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.initialize(&mut pool,[85;32],genesis).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.initialize(&mut pool,[85;32],genesis).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,1);
+        let (id,transaction)=auxiliary!(aux,inventory,pool,root,location,{
+            let live=root.current().unwrap();
+            let anchor=location.ota_anchor(&mut pool,&mut root,&key,[100;32],live).unwrap();
+            let id=Identity::new(anchor,[120;32]).unwrap();
+            let transaction=Transaction{anchor,release:[120;32],authorities:aux.authorities(id).unwrap()};
+            let map=pool.pin().unwrap();
+            assert!(aux.preview(&mut pool,&mut inventory,&Change::Enroll(id)).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+            (id,transaction)
+        });
+        let begin=Transition::Begin(transaction);
+        auxiliary!(aux,inventory,pool,root,location,{
+            let (plan,approved)=inventory.preview(&mut pool,begin).unwrap();
+            inventory.publish(&mut location,&mut pool,&mut root,&key,begin,plan,approved).unwrap();
+        });
+        let enroll=Change::Enroll(id);
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            aux.preview(&mut pool,&mut inventory,&enroll).unwrap()
+        });
+        auxiliary_nv.fail=1;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).unwrap();
+            let map=pool.pin().unwrap();
+            aux.publish(&mut pool,&mut inventory,&enroll,plan,approved).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,2);
+        let prior=auxiliary!(aux,inventory,pool,root,location,{
+            aux.observe(&mut pool,id,Domain::OtaRetention).unwrap()
+        });
+        assert_eq!(prior.pin.binding,transaction.authorities[0]);
+        assert_eq!(prior.pin.revision,0);
+        let advance=Change::Advance{identity:id,domain:Domain::OtaRetention,expected:prior.pin,
+            next:Checkpoint{revision:1,payload:alloc::vec![0xaa;17]}};
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            aux.preview(&mut pool,&mut inventory,&advance).unwrap()
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.publish(&mut pool,&mut inventory,&advance,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        let selected=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.publish(&mut pool,&mut inventory,&advance,plan,approved).unwrap();
+            let selected=aux.observe(&mut pool,id,Domain::OtaRetention).unwrap();
+            assert_eq!(selected.pin.revision,1);
+            assert_eq!(selected.checkpoint.as_ref().unwrap().payload,alloc::vec![0xaa;17]);
+            assert_eq!(aux.observe(&mut pool,id,Domain::OtaRestore).unwrap().pin.revision,0);
+            assert_eq!(pool.pin().unwrap(),map);
+            assert_eq!(root.current().unwrap(),initial_root);
+            selected
+        });
+        assert_eq!(auxiliary_nv.writes,3);
+        let successor=Change::Advance{identity:id,domain:Domain::OtaRetention,expected:selected.pin,
+            next:Checkpoint{revision:2,payload:alloc::vec![0xbb;17]}};
+        auxiliary!(aux,inventory,pool,root,location,{
+            let (p,a)=aux.preview(&mut pool,&mut inventory,&successor).unwrap();
+            aux.publish(&mut pool,&mut inventory,&successor,p,a).unwrap();
+        });
+        assert_eq!(auxiliary_nv.writes,4);
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.publish(&mut pool,&mut inventory,&advance,plan,approved).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.preview_genesis(&mut pool,[85;32]).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,4);
+        assert_eq!(nv.writes,2);
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert_eq!(root.current().unwrap(),initial_root);
+            pool.audit().unwrap();
+        });
+        // The payload above is opaque test data, not a retained-root
+        // receipt. No real retention/A2 operation consumes it yet.
+    }
+
+    #[test]
     fn primary_ota_inventory_reopens_exact_successor_after_nv_response_loss(){
         use relocation::inventory::{Inventory,Transaction,Transition,Terminal,Outcome};
         use block_dev::MemBlockDevice;
