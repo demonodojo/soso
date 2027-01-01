@@ -1648,3 +1648,31 @@ scripts/test-swtpm-pool.sh
 Validar kernel storage-pool-nvme-offline y QEMU 512/4096. Las pruebas escritas no acreditan todavía persistencia real ni seguridad integral.
 
 **Pendiente:** multiplexar las autoridades auxiliares de transacción en un selector físico monotónico con separación de dominios y recuperación exacta (sin reset/reutilización insegura de índices ni límite fijo arbitrario); integración de custodia y ciclo de vida de esas autoridades, dispatcher privilegiado, salud efectiva, dos actualizaciones sucesivas, retiro/reclaim, conexión SystemUpdate/soso-update. Ejecutar y corregir fixtures, estabilizar mremap de main separadamente y validar QEMU dos NVMe + swtpm persistente. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — cuadragésima octava iteración, selector auxiliar multiplexado
+
+Entrada 584d1b972088e96ce15f578cfe6d0e8ec8cfe4e6, PR #268 draft. Todos los nuevos commits [skip ci]; no merge, dispatch manual, release, actualización ROG ni OTA productiva.
+
+- 6a79136a introduce Domain::OtaAuxiliary=18, registro inmutable pool-backed SOSOAX01 y cinco dominios lógicos por transacción (retención, recibo de restore, coordinator, grant de retiro y reclaim). Un selector físico independiente del inventario y mapa selecciona el registro entero. Identidades derivadas de perfil, selector físico, binding de inventario, ancla y release; revisiones lógicas y digest inicial propios, encoding de checkpoint canónico y CAS exacto con plan aprobado. No implementa NvDigest para simular una lectura de TPM. Estado variable ordenado por ID, sin límite arbitrario de número de transacciones; coste actual O(n) de decodificación, clonación y publicación del snapshot, con espacio y memoria finitos. Conserva última celda por dominio, no cada checkpoint histórico; no implementa compactación de transacciones cerradas.
+- 9e1b1e29 exige que la mutación corresponda a una identidad y cinco bindings de la historia realmente seleccionada por el inventario; alta tras Begin, no antes; después de cierre sólo permite mutaciones genéricas de retiro/reclaim. Semántica de cada payload aún corresponde al caller privilegiado.
+- 77117b78 prueba codec y aislamiento de 64 transacciones y 320 identidades lógicas, secuencias, cambios de dominio/release, replays y corrupción. 7ec99dbf escribe fixture Primary con selector auxiliar simulado, génesis y enrollment interrumpidos y avances lógicos opacos con pérdida de respuesta. Las pruebas no fueron ejecutadas.
+
+## Checkpoint 2027-01-01 — cuadragésima novena iteración, retención lógica tipada y CAS ligado al inventario
+
+Entrada 7ec99dbfda8fe3f30348a604c1e11454fa5a6e9e, PR #268 draft.
+
+- 46f39858 incluye digest del inventario seleccionado en Plan y aprobación v2 del CAS auxiliar; exige igualdad exacta antes y después, rechaza plan obsoleto aunque el selector auxiliar no haya avanzado. Reintento de un CAS con respuesta perdida requiere el mismo inventario y efecto seleccionado; no vuelve a escribir.
+- 342caed3 extrae stage_retained_copy y verify_retained_copy del mecanismo físico existente, conserva el gate NV del camino clásico. Sólo prepara copia cifrada en rol de retención con ancla actual autenticada; no selecciona recibo ni modifica root. Helpers internos, no son autorización autónoma.
+- 4b83d7e9 añade camino tipado stage_retention, preview_retention, select_retention y bind_retention. Revalida ambos selectores, transacción pendiente, configuración, ubicación, root exacto, role y grafo histórico; aprobación independiente del ancla antes de copiar y del CAS de recibo después de verificar la copia. Selección del recibo lógico y enlace al inventario son CAS separados con aprobaciones distintas. Recibo seleccionado se recupera sin recapturar. Bind exige recibo real seleccionado y bytes exactos. No crea cliente TPM virtual. No autoriza restore, mount, aplicación o reclaim. Los métodos genéricos de mutación quedan internos al crate; 1c0ca15d expone sólo el enrollment tipado para esta fase.
+- 2ca97ad9 amplía fixture Primary: avance genérico sobre coordinator con datos opacos para probar CAS, y retención real mediante API tipada. Rechaza Bind antes de seleccionar recibo, pierde respuesta del CAS auxiliar y del CAS de inventario, reabre sin repetir escrituras, rechaza una aprobación anterior a Bind aunque el estado auxiliar siga igual, conserva root y audita pool. No son resultados ejecutados; el payload de coordinator no es evidencia A2.
+- Límites: selector auxiliar físico aún requiere layout, custodia, provisión y prueba swtpm; los callers de forward/restore/coordinator/retirement/reclaim aún esperan diarios NV independientes y no usan estos recibos lógicos. Falta su adaptación semántica y recuperación en frío. No se conectan permisos de boot, SystemUpdate o soso-update. El registro creciente es una primera implementación, no una optimización definitiva de metadatos. No se acredita seguridad integral.
+
+**Validación:** HEAD real, checkpoint 47 y cambios de iteraciones 48/49 revisados; comprobación estática focalizada de nv_checkpoint, Records, Inventory, retention, Auxiliary y fixture. git en /usr/bin/git; cargo, rustc, qemu-system-x86_64 y swtpm ausentes de PATH en el entorno comprobado. No compilación, ejecución de pruebas ni dispatch CI de #268. No se ha completado auditoría de compilación de checkpoints anteriores. Reproducir:
+```sh
+cargo test --locked -p soso-secrets logical_authorities_keep_independent_monotonic_histories
+cargo test --locked -p soso-secrets primary_auxiliary_selector_recovers_logical_journal_cas
+cargo test --locked -p soso-secrets primary_ota_inventory
+```
+
+**Siguiente:** integrar lectura tipada de retención lógica en preparación y forward, recibos restore y coordinator con selección monotónica sin falsos clientes TPM, grant/reclaim y estados de recuperación; layout y custodia del selector auxiliar, dos actualizaciones reales consecutivas, retiro seguro y dispatcher físico. Ejecutar y corregir fixtures, QEMU/swtpm persistente 512/4096, estabilizar mremap de main separadamente, conexión SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.
