@@ -646,7 +646,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         // the actual TPM extend succeed and lose its response. The
         // next iteration reopens every lease and observes that selection.
         // No resetting or redefining any index between these failures.
-        let mut selected=Vec::<(u64,Block)>::new();
+        let mut selected=Vec::<(u64,block_dev::Block)>::new();
         for i in [8usize,0,1,2,3,4,5,6,7]{
             let placement=&media.custody[i];
             for target in [placement.seed_slot,placement.provider_slot]{
