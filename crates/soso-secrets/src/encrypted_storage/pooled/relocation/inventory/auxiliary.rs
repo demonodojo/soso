@@ -278,18 +278,56 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         let result=(||{let (_,s,_)=self.current(pool)?;self.scope.observe(self.scope.entry(&s,id)?,domain)})();
         if result.is_err(){self.fenced=true;}result
     }
-    pub fn preview(&mut self,pool:&mut impl RegistryPool,c:&Change)->Result<(Plan,[u8;32]),Error>{
+    // Do not admit an arbitrary caller-supplied History snapshot.
+    // Reopen the independently selected inventory under the same pool
+    // lease. The physical selector bindings must be different.
+    fn admission<I:NvDigest,V:Slots>(&self,pool:&mut impl RegistryPool,
+        inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<(),Error>{
+        if inventory.context.owner!=self.scope.inventory ||
+            inventory.context.profile!=self.scope.context.profile ||
+            inventory.context.config!=self.scope.context.config{return Err(Error::Authentication);}
+        let id=match c{Change::Enroll(id)=>*id,Change::Advance{identity,..}=>*identity};
+        let history=inventory.current(pool)?;
+        let e=history.entries().iter().find(|e|e.transaction.anchor.transaction==id.transaction)
+            .ok_or(Error::Authentication)?;
+        if Identity::new(e.transaction.anchor,e.transaction.release)?!=id ||
+            self.authorities(id)?!=e.transaction.authorities{return Err(Error::Authentication);}
+        match c{
+            Change::Enroll(_)=>{
+                if e.retained.is_some() || e.prepared.is_some() || e.terminal.is_some(){
+                    return Err(Error::Authentication);
+                }
+            },
+            Change::Advance{domain,..}=>{
+                Scope::index(*domain)?;
+                if e.terminal.is_some() && !matches!(domain,Domain::OtaRetire|Domain::OtaReclaim){
+                    return Err(Error::Authentication);
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// The selected inventory supplies the identity, not the
+    /// checkpoint's semantic authorization. The caller still must
+    /// verify the corresponding retention or A2 receipt and approve
+    /// the exact logical operation before publication.
+    pub fn preview<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+        inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<(Plan,[u8;32]),Error>{
         let result=(||{
+            self.admission(pool,inventory,c)?;
             let (_,s,b)=self.current(pool)?;
             let next=self.scope.encode(&self.scope.successor(&s,c)?)?;
             let plan=Plan{prior:digest(&b),next:digest(&next),operation:self.scope.operation(c)?};
             Ok((plan,self.scope.approval(plan)))
         })();if result.is_err(){self.fenced=true;}result
     }
-    pub fn publish(&mut self,pool:&mut impl RegistryPool,c:&Change,plan:Plan,approved:[u8;32])->Result<(),Error>{
+    pub fn publish<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+        inventory:&mut Inventory<'_,I,V>,c:&Change,plan:Plan,approved:[u8;32])->Result<(),Error>{
         let result=(||{
             if self.scope.approval(plan)!=approved || approved==[0;32] ||
                 self.scope.operation(c)?!=plan.operation{return Err(Error::Authentication);}
+            self.admission(pool,inventory,c)?;
             let (selected,s,b)=self.current(pool)?;
             if digest(&b)==plan.next{return self.scope.selected_effect(&s,c);}
             if digest(&b)!=plan.prior{return Err(Error::Authentication);}
@@ -298,6 +336,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             self.records.publish(pool,&selected,&next,&[])?;
             let (_,_,actual)=self.current(pool)?;
             if actual!=next{return Err(Error::Authentication);}
+            self.admission(pool,inventory,c)?;
             Ok(())
         })();if result.is_err(){self.fenced=true;}result
     }
