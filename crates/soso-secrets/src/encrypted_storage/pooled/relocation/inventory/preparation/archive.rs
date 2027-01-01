@@ -151,6 +151,53 @@ pub(in crate::encrypted_storage::pooled::relocation::inventory) fn check_binding
     Bundle::decode(&plain)?.check_binding(e.prepared.ok_or(Error::Authentication)?,binding,terminal)
 }
 
+// What the terminal EFI writer needs from either authority layout: a
+// fresh verified old pair before the write, and the complete terminal
+// evidence after it. Private: no caller supplies its own verifier.
+pub(super) trait TerminalEvidence{
+    fn pair_verified<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&mut Inventory<'_,N,S>,reloc:&mut Relocation<'_,M,T>,pool:&mut P,
+        root:&mut A,key:&DataKey,binding:&Binding,approval:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>;
+    fn reverted<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&mut Inventory<'_,N,S>,reloc:&mut Relocation<'_,M,T>,pool:&mut P,
+        root:&mut A,key:&DataKey,predecessor:RootPin,binding:&Binding,approval:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<(),Error>;
+}
+struct PhysicalReversal<'a,'r,'q,'c,R,U,Q,V,K,W>{
+    retention:&'a mut Retention<'r,R,U>,
+    receipt:&'a mut nv_checkpoint::Journal<'q,Q,V>,
+    coordinator:&'a mut nv_checkpoint::Journal<'c,K,W>,
+}
+impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots,K:NvDigest,W:Slots> TerminalEvidence
+    for PhysicalReversal<'_,'_,'_,'_,R,U,Q,V,K,W>{
+    fn pair_verified<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&mut Inventory<'_,N,S>,reloc:&mut Relocation<'_,M,T>,pool:&mut P,
+        root:&mut A,key:&DataKey,binding:&Binding,approval:[u8;32],
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        use super::super::super::retention::a2::{coordinator::Stage,Recovery};
+        match inventory.recover_archived_reversal(reloc,pool,root,key,self.retention,self.receipt,
+            self.coordinator,binding,approval,read_installed)?{
+            (Stage::PairVerified,Recovery::OldPairVerified{root})=>Ok(root),
+            _=>Err(Error::Authentication),
+        }
+    }
+    fn reverted<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&mut Inventory<'_,N,S>,reloc:&mut Relocation<'_,M,T>,pool:&mut P,
+        root:&mut A,key:&DataKey,predecessor:RootPin,binding:&Binding,approval:[u8;32],
+        exclusion:[u8;32],read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<(),Error>{
+        inventory.verified_reversal(reloc,pool,root,key,self.retention,self.receipt,self.coordinator,
+            predecessor,binding,approval,exclusion,read_installed).map(|_|())
+    }
+}
+
+/// Digest of the canonical terminal journal held by the selected archive.
+pub(super) fn completed_digest(c:&Context,pool:&mut impl RegistryPool,key:&DataKey,e:&Entry)
+    ->Result<[u8;32],Error>{
+    let plain=load(c,pool,key,e,e.archive.ok_or(Error::Authentication)?)?;
+    Ok(digest(&Bundle::decode(&plain)?.completed()?.format()))
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     fn observe_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
@@ -659,6 +706,34 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         coordinator:&mut nv_checkpoint::Journal<'_,C,W>,evidence:&ReversalEvidence<'_>,
         restore_approval:[u8;32],start_bytes:u64,failure_unit:u64,
         io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        let mut gate=PhysicalReversal{retention,receipt,coordinator};
+        self.publish_reverted_with_evidence(reloc,pool,root,key,&mut gate,evidence,restore_approval,
+            start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    /// Same terminal writer with the logical restore and coordinator
+    /// records. PairVerified must already be selected with its approval.
+    pub fn publish_archived_reverted_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&ReversalEvidence<'_>,
+        restore_approval:[u8;32],start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        self.publish_reverted_with_evidence(reloc,pool,root,key,&mut restore::MultiplexedReversal(auxiliary),
+            evidence,restore_approval,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    fn publish_reverted_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        gate:&mut impl TerminalEvidence,evidence:&ReversalEvidence<'_>,
+        restore_approval:[u8;32],start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<BoundBootRecord,Error>{
@@ -679,8 +754,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             if current.decision().decision==Decision::Revertido{
                 // Read-only retry after response loss, including after
                 // the inventory close, with fresh terminal evidence.
-                self.verified_reversal(reloc,pool,root,key,retention,receipt,coordinator,
-                    a.predecessor,&binding,restore_approval,p.exclusion,&mut read_installed)?;
+                gate.reverted(self,reloc,pool,root,key,a.predecessor,&binding,restore_approval,
+                    p.exclusion,&mut read_installed)?;
                 if io.read_image().map_err(|_|Error::Authentication)?!=before ||
                     self.current(pool)?!=history{return Err(Error::Authentication);}
                 return Ok(current);
@@ -688,10 +763,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             if e.terminal.is_some() || current.decision().decision!=Decision::Revertir{
                 return Err(Error::Authentication);
             }
-            use super::super::super::retention::a2::{coordinator::Stage,Recovery};
-            if self.recover_archived_reversal(reloc,pool,root,key,retention,receipt,coordinator,
-                &binding,restore_approval,&mut read_installed)?
-                !=(Stage::PairVerified,Recovery::OldPairVerified{root:completed.root}){
+            if gate.pair_verified(self,reloc,pool,root,key,&binding,restore_approval,
+                &mut read_installed)?!=completed.root{
                 return Err(Error::Authentication);
             }
             let plain=load(&self.context,pool,key,&e,a)?;
@@ -731,8 +804,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let fresh=ReversalEvidence{boot:&after,pair:evidence.pair,esp:evidence.esp,
                 esp_guid:evidence.esp_guid,exclusion_policy:evidence.exclusion_policy};
             let binding=self.recover_archived_binding(pool,key,&fresh,&mut read_retained)?;
-            self.verified_reversal(reloc,pool,root,key,retention,receipt,coordinator,
-                a.predecessor,&binding,restore_approval,p.exclusion,&mut read_installed)?;
+            gate.reverted(self,reloc,pool,root,key,a.predecessor,&binding,restore_approval,
+                p.exclusion,&mut read_installed)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(next)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result

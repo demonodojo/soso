@@ -85,6 +85,22 @@ impl Progress{
     }
 }
 
+// Commitment of a closed reversal: the terminal EFI decision, the
+// exclusion policy, and the exact selected records with the identities
+// (retention, location, receipt, coordinator) which selected them.
+fn reverted_evidence(terminal:[u8;32],exclusion:[u8;32],ids:[[u8;32];4],
+    coordinator:&Checkpoint,receipt:&Checkpoint,retained:&Checkpoint)->[u8;32]{
+    use sha2::{Digest,Sha256};
+    let mut h=Sha256::new();
+    h.update(b"soso OTA inventory verified reverted pair v1\0");
+    h.update(terminal);h.update(exclusion);
+    for id in ids{h.update(id);}
+    h.update(coordinator.revision.to_le_bytes());h.update(digest(&coordinator.payload));
+    h.update(receipt.revision.to_le_bytes());h.update(digest(&receipt.payload));
+    h.update(digest(&retained.payload));
+    h.finalize().into()
+}
+
 // Journal-free steps for the auxiliary selector, which stores the same
 // records but selects them together with the rest of its state. The
 // bindings are the logical ones; each must be distinct from the others.
@@ -97,11 +113,12 @@ pub(in crate::encrypted_storage::pooled::relocation) struct LogicalBindings{
 }
 #[cfg(feature="a2-confirmation")]
 pub(in crate::encrypted_storage::pooled::relocation) fn logical_intent(config:Config,
-    ids:&LogicalBindings,expected:RootPin,binding:&Binding,authorized:[u8;32])->Result<Checkpoint,Error>{
+    ids:&LogicalBindings,expected:RootPin,binding:&Binding,authorized:[u8;32],completed:bool)->Result<Checkpoint,Error>{
+    let state=if completed{TxnState::Revertido}else{TxnState::Revirtiendo};
     let other=[config.binding()?,config.pool,config.request.binding,ids.retention,ids.location,
         config.source,[0;32]];
     if ids.coordinator==ids.receipt || other.contains(&ids.coordinator) || other.contains(&ids.receipt) ||
-        binding.state!=TxnState::Revirtiendo || authorized==[0;32]{return Err(Error::Authentication);}
+        binding.state!=state || authorized==[0;32]{return Err(Error::Authentication);}
     Progress::initial(Intent{transaction:binding.id.0,kernel:binding.commitment,receipt:ids.receipt,
         authorization:authorized,predecessor:expected}).checkpoint(config)
 }
@@ -118,6 +135,28 @@ pub(in crate::encrypted_storage::pooled::relocation) fn logical_observe(config:C
     selected:&Checkpoint,intent:&Checkpoint,observed:Recovery)->Result<Checkpoint,Error>{
     logical_stage(config,selected,intent)?;
     Progress::decode(config,selected)?.observe(observed)?.checkpoint(config)
+}
+
+/// The old kernel must be the installed one, freshly measured, and the
+/// pair Restored. A durable phase alone does not prove the bytes.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn logical_kernel(binding:&Binding,
+    read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<(),Error>{
+    if binding.phase!=Phase::Restored{return Err(Error::Authentication);}
+    verify_image(&binding.kernel,read_installed)
+}
+/// Evidence of a closed reversal. Only a binding read back from the
+/// terminal EFI decision carries one.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn logical_reverted(config:Config,
+    ids:&LogicalBindings,binding:&Binding,exclusion:[u8;32],coordinator:&Checkpoint,
+    receipt:&Checkpoint,retained:&Checkpoint)->Result<[u8;32],Error>{
+    let terminal=binding.terminal.ok_or(Error::Authentication)?;
+    if exclusion==[0;32] || Progress::decode(config,coordinator)?.stage!=Stage::PairVerified{
+        return Err(Error::Authentication);
+    }
+    Ok(reverted_evidence(terminal,exclusion,
+        [ids.retention,ids.location,ids.receipt,ids.coordinator],coordinator,receipt,retained))
 }
 
 // The external boot/recovery administrator supplies a commitment to
@@ -315,17 +354,10 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
             let retained=self.selected()?.1;
             if coordinator.current()?!=before || receipt.current()?!=old_receipt ||
                 authority.current()?!=live{return Err(Error::Authentication);}
-            use sha2::{Digest,Sha256};
-            let mut h=Sha256::new();
-            h.update(b"soso OTA inventory verified reverted pair v1\0");
-            h.update(terminal);h.update(exclusion);
-            for id in [self.journal.binding(),reloc.journal.binding(),receipt.binding(),coordinator.binding()]{
-                h.update(id);
-            }
-            h.update(before.revision.to_le_bytes());h.update(digest(&before.payload));
-            h.update(old_receipt.revision.to_le_bytes());h.update(digest(&old_receipt.payload));
-            h.update(digest(&retained.checkpoint(self.config,self.transaction)?.payload));
-            Ok((retained,live,h.finalize().into()))
+            let evidence=reverted_evidence(terminal,exclusion,
+                [self.journal.binding(),reloc.journal.binding(),receipt.binding(),coordinator.binding()],
+                &before,&old_receipt,&retained.checkpoint(self.config,self.transaction)?);
+            Ok((retained,live,evidence))
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 

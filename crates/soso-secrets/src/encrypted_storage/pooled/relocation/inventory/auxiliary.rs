@@ -46,7 +46,7 @@ pub enum Change{
 // become readable through the forward or confirmation gates.
 #[cfg(feature="a2-confirmation")]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Access{Forward,Confirmation,ReversalRequest,Restore}
+enum Access{Forward,Confirmation,ReversalRequest,Restore,Reverting}
 #[cfg(feature="a2-confirmation")]
 impl Access{
     fn admits(self,e:&super::Entry)->bool{
@@ -59,15 +59,18 @@ impl Access{
             Self::ReversalRequest=>e.prepared.is_some() && e.health.is_none() &&
                 e.restored_journal.is_none() && e.terminal.is_none(),
             Self::Restore=>e.archive.is_some() && Self::ReversalRequest.admits(e),
+            // From the restored root to the readback of its own closure.
+            Self::Reverting=>e.prepared.is_some() && e.archive.is_some() && e.health.is_none() &&
+                e.terminal.is_none_or(|t|t.outcome==Outcome::Reverted && e.restored_journal.is_some()),
         }
     }
     // Logical records this phase may already have selected. Its caller
     // authenticates their contents; all others must still be unused.
     fn holds(self,domain:Domain)->bool{
-        self==Self::Restore && matches!(domain,Domain::OtaRestore|Domain::OtaCoordinator)
+        matches!(self,Self::Restore|Self::Reverting) && matches!(domain,Domain::OtaRestore|Domain::OtaCoordinator)
     }
     fn follows(self,predecessor:RootPin,live:RootPin)->bool{
-        live==predecessor || (self==Self::Restore &&
+        live==predecessor || (matches!(self,Self::Restore|Self::Reverting) &&
             predecessor.generation.checked_add(1)==Some(live.generation))
     }
 }
@@ -463,8 +466,9 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     #[cfg(feature="a2-confirmation")]
     pub(super) fn verify_restore<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
-        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
-        self.verify_receipt(context,e,reloc,pool,root,key,Access::Restore)
+        pool:&mut P,root:&mut A,key:&DataKey,reverting:bool)->Result<RetainedRoot,Error>{
+        self.verify_receipt(context,e,reloc,pool,root,key,
+            if reverting{Access::Reverting}else{Access::Restore})
     }
 
     /// The change which selects `next`. If it is already selected after

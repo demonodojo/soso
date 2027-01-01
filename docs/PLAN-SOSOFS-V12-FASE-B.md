@@ -1742,3 +1742,16 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** pendiente de CI.
 
 **Pendiente:** recuperación del kernel (`KernelMeasured`, `PairVerified`), diario restaurado, EFI `Revertido` y cierre, retiro/reclaim; lo demás, como en el checkpoint anterior.
+
+
+## Checkpoint 2027-01-01 — quincuagésima cuarta iteración, reversión multiplexada completa
+
+- `Step::KernelMeasured` y `Step::PairVerified` completan el coordinador lógico. `measured_pair` reúne en un solo sitio la evidencia que exigen los pasos finales: raíz viva nombrada por el recibo, grafo verificado, par `Restored` y kernel anterior medido de nuevo en la ESP.
+- `publish_restored_journal_multiplexed` selecciona el diario terminal fuera del catálogo restaurado, sólo después de `KernelMeasured`. `close_reverted_multiplexed` cierra el inventario sólo con la decisión EFI `Revertido` releída.
+- El escritor EFI de `Revertido` es único. `TerminalEvidence`, interfaz privada, le da la evidencia del camino físico o la del multiplexado. El compromiso terminal usa la misma función en los dos.
+- `Access::Reverting` admite la relectura de una reversión cerrada; aplicación, confirmación, petición y restauración no la admiten.
+- Pruebas: los dos recorridos multiplexados (aplicación cortada y prueba consumida) llegan a `VerifyClosed(Reverted)`, con respuesta perdida en cada registro, en el diario, en EFI y en el cierre. Rechazos: kernel sin restaurar o con otros bytes, diario antes de `KernelMeasured`, `PairVerified` antes del diario, EFI antes de `PairVerified`, cierre con EFI en `Revertir` y registros posteriores al cierre. UEFI sigue simulado.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** retiro y reclaim multiplexados; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.

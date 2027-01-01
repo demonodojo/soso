@@ -1346,8 +1346,8 @@ mod tests{
             clients[1].fail=0;
         }
         // Reversal through the single auxiliary selector: archive, the
-        // restricted EFI slot, and the root-only restore. Kernel recovery
-        // and terminal closure are not multiplexed yet.
+        // restricted EFI slots, root, kernel, terminal journal and close.
+        // Retirement and reclaim are not multiplexed yet.
         macro_rules! multiplexed_request{($live:expr,$revision:expr)=>{{
             use preparation::archive::ReversalEvidence;
             use relocation::inventory::recovery::Action;
@@ -1475,7 +1475,7 @@ mod tests{
                     with_mux!(inventory,pool,root,location,logical,{
                         let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                         assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,&binding,approval,Step::RootPublished).is_err());
+                            &mut logical,&binding,approval,Step::RootPublished,read_old).is_err());
                     });
                     for lose in [true,false]{
                         clients[1].fail=if lose{2}else{0};
@@ -1492,14 +1492,14 @@ mod tests{
                 let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
                     let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                     inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
-                        &mut logical,&binding,approval,step).unwrap()
+                        &mut logical,&binding,approval,step,read_old).unwrap()
                 });
                 for lose in [true,false]{
                     logical_nv.fail=if lose{2}else{0};
                     with_mux!(inventory,pool,root,location,logical,{
                         let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
                         assert_eq!(inventory.select_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
-                            &mut logical,&binding,approval,step,plan,authorized).is_ok(),!lose);
+                            &mut logical,&binding,approval,step,read_old,plan,authorized).is_ok(),!lose);
                     });
                     assert_eq!(logical_nv.writes,logical_writes+n+1);
                 }
@@ -1522,6 +1522,155 @@ mod tests{
                 assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
             });
             assert_eq!(nv.writes,writes);assert_eq!(clients[1].writes,root_writes+1);
+            let restored=restored.unwrap().successor;
+            let refuse_terminal_efi=();
+            let _=refuse_terminal_efi;
+            // UEFI has not restored the kernel yet: no measured stage.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::KernelMeasured,read_old).is_err());
+            });
+            let mut old_pair=reverting.clone();
+            let next=kernel_pair::Publication::prepare(&old_pair,
+                kernel_pair::pick(&reverting).unwrap().advance(Phase::Restored).unwrap()).unwrap();
+            old_pair[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            let reversal=ReversalEvidence{boot:&boot,pair:&old_pair,..request};
+            // A Restored phase with other installed bytes is not enough,
+            // and the terminal journal cannot skip KernelMeasured.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let wrong=|_offset:u64,out:&mut [u8]|{out.fill(0);Ok(())};
+                assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::KernelMeasured,wrong).is_err());
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.verified_restored_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,read_old).is_err());
+            });
+            let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::KernelMeasured,read_old).unwrap()
+            });
+            for lose in [true,false]{
+                logical_nv.fail=if lose{2}else{0};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                    assert_eq!(inventory.select_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&binding,approval,Step::KernelMeasured,read_old,plan,authorized).is_ok(),!lose);
+                });
+                assert_eq!(logical_nv.writes,logical_writes+4);
+            }
+            // PairVerified needs the selected terminal journal first.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::PairVerified,read_old).is_err());
+            });
+            let (journal,plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let journal=inventory.verified_restored_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,read_old).unwrap();
+                assert_eq!(journal.root,restored);
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::RecordRestored(journal)).unwrap();
+                (journal,plan,authorized)
+            });
+            for lose in [true,false]{
+                nv.fail=if lose{2}else{0};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                    let result=inventory.publish_restored_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&binding,approval,read_old,plan,authorized);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().pending().unwrap().restored_journal,Some(journal));}
+                });
+                assert_eq!(nv.writes,writes+1);
+            }
+            with_mux!(inventory,pool,root,location,logical,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::CompleteReversal);
+            });
+            // The terminal decision is refused before PairVerified.
+            {
+                let mut image=boot.clone();
+                let mut io=EfiIo{image:&mut image,lose:false,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    assert!(inventory.publish_archived_reverted_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&reversal,approval,4096,4096,&mut io,read_old,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);
+            }
+            let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::PairVerified,read_old).unwrap()
+            });
+            for lose in [true,false]{
+                logical_nv.fail=if lose{2}else{0};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                    assert_eq!(inventory.select_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&binding,approval,Step::PairVerified,read_old,plan,authorized).is_ok(),!lose);
+                });
+                assert_eq!(logical_nv.writes,logical_writes+5);
+            }
+            // The inventory cannot close while EFI still says Revertir.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,prepared.exclusion,read_old).is_err());
+            });
+            for lose in [true,false]{
+                let bytes=boot.clone();
+                let evidence=ReversalEvidence{boot:&bytes,pair:&old_pair,..request};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let result=inventory.publish_archived_reverted_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&evidence,approval,4096,4096,&mut io,read_old,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertido);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            let reversal=ReversalEvidence{boot:&boot,pair:&old_pair,..request};
+            let (transition,plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let transition=inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,prepared.exclusion,read_old).unwrap();
+                let (plan,authorized)=inventory.preview(&mut pool,transition).unwrap();
+                (transition,plan,authorized)
+            });
+            for lose in [true,false]{
+                nv.fail=if lose{2}else{0};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                    let result=inventory.close_reverted_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&binding,approval,prepared.exclusion,read_old,plan,authorized);
+                    if lose{assert!(result.is_err());}else{
+                        let h=result.unwrap();
+                        let terminal=h.entries()[0].terminal.unwrap();
+                        assert_eq!(terminal.outcome,Outcome::Reverted);
+                        assert_eq!(terminal.root,restored);
+                        assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+                        assert!(h.pending().is_none());assert_eq!(h.revision(),$revision+2);
+                    }
+                });
+                assert_eq!(nv.writes,writes+2);
+            }
+            with_mux!(inventory,pool,root,location,logical,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::VerifyClosed(Outcome::Reverted));
+                assert_eq!(status.root,restored);
+            });
+            // A closed reversal accepts no further record.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,Step::PairVerified,read_old).is_err());
+            });
+            assert_eq!(logical_nv.writes,logical_writes+5);assert_eq!(clients[1].writes,root_writes+1);
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }}}
         if revert && multiplexed{
