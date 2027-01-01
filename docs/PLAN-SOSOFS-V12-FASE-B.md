@@ -1797,3 +1797,15 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 **Validación:** `ota-confirmation-host` en verde en CI sobre `bc4cbd3e4` (ejecución 53143087504), y `soso-update-core` en `pool-host` sobre `11a8168bf` (ejecución 53142957817).
 
 **Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima octava iteración, liberación del archivo cifrado
+
+- `Inventory::release_archive_multiplexed` devuelve al pool el archivo cifrado de una reversión cerrada. Sólo se admite cuando el selector auxiliar ya contiene el recibo de retiro de esa transacción (`Retirement::Completed`) y con la misma política de exclusión.
+- No hay registro nuevo: restaurar exige el archivo y la copia retenida, así que el recibo ya lo deja sin uso. El dueño del registro es único por transacción; se borra por dueño en un solo CAS del mapa, lo que incluye candidatos preparados y nunca seleccionados. Un reintento no encuentra nada y no escribe.
+- El inventario conserva el localizador y el digest como historia. `recover_archived_binding` deja de funcionar para esa transacción. Los bloques no se borran físicamente.
+- Pruebas: rechazo antes de cada paso del retiro y con otra exclusión; corte antes del CAS (no se libera nada) y respuesta perdida (se libera todo, sin segunda escritura); un candidato abandonado; transacción confirmada sin archivo; después se reinstala la misma release y la siguiente. Falta el caso de un candidato abandonado en una transacción que acaba confirmada.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.

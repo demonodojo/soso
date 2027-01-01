@@ -1384,6 +1384,13 @@ mod tests{
                 (retained,root.current().unwrap())
             });
             for (n,step) in [Step::Grant,Step::Intent,Step::Receipt].into_iter().enumerate(){
+                // The archive outlives the copy: not before the receipt.
+                with_mux!(inventory,pool,root,location,logical,{
+                    let map=pool.pin().unwrap();
+                    assert!(inventory.release_archive_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,$id,exclusion).is_err());
+                    assert_eq!(pool.pin().unwrap(),map);
+                });
                 // No later step is admitted before its turn.
                 for early in [Step::Intent,Step::Receipt].into_iter().skip(n){
                     with_mux!(inventory,pool,root,location,logical,{
@@ -1458,6 +1465,59 @@ mod tests{
                 pool.audit().unwrap();
             });
             assert_eq!(nv.writes,inventory_writes);assert_eq!(clients[1].writes,root_writes);
+        }}}
+        // Release the encrypted archive of a retired reversal. A confirmed
+        // transaction has none, and then nothing is written.
+        macro_rules! release_archive{($id:expr,$index:expr,$outcome:expr)=>{{
+            use relocation::inventory::{recovery::Action,retirement::Retirement};
+            let exclusion=[90;32];
+            let (inventory_writes,root_writes,logical_writes)=(nv.writes,clients[1].writes,logical_nv.writes);
+            let archive=with_mux!(inventory,pool,root,location,logical,{
+                let archive=inventory.current(&mut pool).unwrap().entries()[$index].archive.map(|a|a.allocation);
+                assert_eq!(archive.is_some(),$outcome==Outcome::Reverted);
+                // A candidate staged for it and never selected.
+                if let Some(a)=archive{pool.stage_registry(a.owner,b"abandoned").unwrap();}
+                archive
+            });
+            // Only under the exclusion policy which the grant fixed.
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.release_archive_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,$id,[91;32]).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            let map_writes=clients[0].writes;
+            if let Some(a)=archive{
+                // Without a response to the map CAS nothing is released;
+                // if only the response is lost, both allocations are gone.
+                for (fail,left,writes) in [(1,2,0),(2,0,1)]{
+                    clients[0].fail=fail;
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert!(inventory.release_archive_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,$id,exclusion).is_err());
+                    });
+                    clients[0].fail=0;
+                    assert_eq!(clients[0].writes,map_writes+writes);
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert_eq!(pool.snapshot().unwrap().volumes.iter()
+                            .filter(|v|v.registry.is_some_and(|tag|tag.owner==a.owner)).count(),left);
+                    });
+                }
+            }
+            let released=clients[0].writes;
+            with_mux!(inventory,pool,root,location,logical,{
+                assert_eq!(inventory.release_archive_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,$id,exclusion).unwrap(),0);
+                assert!(matches!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,$id,exclusion).unwrap(),Retirement::Completed{..}));
+                assert_eq!(inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap().action,
+                    Action::VerifyClosed($outcome));
+                assert_eq!(inventory.current(&mut pool).unwrap().entries()[$index].archive.map(|a|a.allocation),archive);
+                pool.audit().unwrap();
+            });
+            assert_eq!(clients[0].writes,released);
+            assert_eq!(nv.writes,inventory_writes);assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(logical_nv.writes,logical_writes);
         }}}
         // A complete second update from the state which a closed one
         // leaves behind: same selectors, EFI files and kernel slots.
@@ -2027,12 +2087,17 @@ mod tests{
                 assert!(inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
                     &mut logical,&binding,approval,prepared.exclusion,read_old).is_err());
             });
+            release_archive!(id.0,0,Outcome::Reverted);
+            with_mux!(inventory,pool,root,location,logical,{
+                assert!(inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).is_err());
+            });
             // The reverted release can be installed again, as another
             // attempt, and does not block the following one.
             let retry=next_update!(("1.1.0",manifest.clone(),release_identity.clone(),after.clone(),
                 new_kernel.as_slice()),1,"1.0.0",&before,old_kernel.as_slice(),old_pair);
             assert!(retry!=id && retry==TxnId::for_attempt(manifest.as_bytes(),1));
             multiplexed_retire!(retry.0,1,Outcome::Confirmed);
+            release_archive!(retry.0,1,Outcome::Confirmed);
             let next=next_update!(release_1_2!(after["bin/empty"].clone()),0,
                 "1.1.0",&after,new_kernel.as_slice(),old_pair);
             multiplexed_retire!(next.0,2,Outcome::Confirmed);

@@ -14,7 +14,9 @@
 //! receipt itself may take the one just freed.
 //!
 //! The live root may be later than the closed one. No root or EFI write.
-//! The archive of a reversal is not released here.
+//! The encrypted archive of a reversal goes last. Restoring needs both the
+//! archive and the copy, so the selected receipt already makes it useless
+//! and no further record is needed: its registry owner is also unique.
 use super::*;
 use super::auxiliary::{Auxiliary,Change,Identity,Plan};
 
@@ -93,6 +95,11 @@ fn selected_reclaim(c:&Checkpoint,grant:&Checkpoint,binding:[u8;32],active:Encry
     let blocks=u64::from_le_bytes(c.payload[RECLAIM_BYTES-8..].try_into().unwrap());
     if reclaim(grant,binding,active,retained,blocks,completed)?!=*c{return Err(Error::Authentication);}
     Ok((blocks,completed))
+}
+
+fn owns_registry(pool:&impl RegistryPool,owner:[u8;32])->Result<bool,Error>{
+    Ok(pool.snapshot().map_err(|_|Error::Authentication)?.volumes.iter()
+        .any(|v|v.registry.is_some_and(|tag|tag.owner==owner)))
 }
 
 struct Progress{
@@ -262,6 +269,39 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             if after.state!=(Retirement::Released{blocks}) || after.history!=p.history || after.live!=p.live{
                 return Err(Error::Authentication);
             }
+            Ok(blocks)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Return to the pool the encrypted reversal archive of a transaction
+    /// whose retirement is complete, along with any candidate staged for it
+    /// and never selected. The inventory keeps its digest as history.
+    /// Blocks are not erased. Returns the blocks released, 0 if none were
+    /// left, so a retry after a lost response writes nothing.
+    pub fn release_archive_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut Auxiliary<'_,R,U>,transaction:[u8;32],exclusion:[u8;32])->Result<u64,Error>{
+        let result=(||{
+            let p=self.retirement_progress(reloc,pool,root,key,auxiliary,transaction,exclusion)?;
+            if !matches!(p.state,Retirement::Completed{..}){return Err(Error::Authentication);}
+            let e=p.history.entries.iter().find(|e|e.transaction.anchor.transaction==transaction)
+                .ok_or(Error::Authentication)?;
+            let owner=self.context.archive_owner(e.transaction);
+            if !owns_registry(pool,owner)?{return Ok(0);}
+            if let Some(a)=e.archive{
+                let len=usize::try_from(a.len).map_err(|_|Error::Authentication)?;
+                if a.allocation.owner!=owner || digest(&pool.read_registry(a.allocation,len)
+                    .map_err(|_|Error::Authentication)?)!=a.digest{return Err(Error::Authentication);}
+            }
+            let [a,b,c,d,f,g,h,i]=p.external;
+            let external=[a,b,c,d,f,g,h,i,owner];
+            pool.verify_reclaim_context(Self::primary_pin(pool)?,&external).map_err(|_|Error::Authentication)?;
+            let blocks=pool.reclaim_registries(owner,None).map_err(|_|Error::Authentication)?;
+            pool.verify_reclaim_context(Self::primary_pin(pool)?,&external).map_err(|_|Error::Authentication)?;
+            let after=self.retirement_progress(reloc,pool,root,key,auxiliary,transaction,exclusion)?;
+            if blocks==0 || owns_registry(pool,owner)? || after.state!=p.state ||
+                after.history!=p.history || after.live!=p.live{return Err(Error::Authentication);}
             Ok(blocks)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
