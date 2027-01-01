@@ -1205,6 +1205,11 @@ fn run_shard_sys(slot: &QemuSlot, key: &Path, report: &Report, filter: &TestFilt
                 ssh_socker_supervision(key, port)
             });
         });
+        filter.if_step(sid, "socker: compose recrea", || {
+            report.paso_ssh_sys(&mut qemu, slot, sid, "socker: compose recrea", || {
+                ssh_socker_recrear(key, port)
+            });
+        });
         filter.if_step(sid, "socker: logs -f", || {
             report.paso_ssh_sys(&mut qemu, slot, sid, "socker: logs -f", || {
                 ssh_socker_logs(key, port)
@@ -2628,6 +2633,83 @@ fn ssh_dos_sesiones(key: &Path, ssh_port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Prepare the pinned Alpine image on the host, under `dir/alpine-l12`.
+pub(crate) fn preparar_alpine(dir: &Path) -> Result<(), String> {
+    let status = Command::new("python3").arg("scripts/prepare-alpine-oci-fixture.py").arg(dir)
+        .status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err("Alpine OCI fixture preparation failed".into()) }
+}
+
+/// Copy the prepared Alpine image to the guest, run its dynamically linked
+/// BusyBox in containers and then as Compose services sharing one volume.
+pub(crate) fn aceptar_alpine(key: &Path, ssh_port: u16, dir: &Path) -> Result<(), String> {
+    let mut c=Command::new("scp");
+    c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
+        .arg("soso@localhost:/tmp/");
+    cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
+    let alpine=ssh_guion(key,ssh_port,
+        "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nexit\n",
+        Duration::from_secs(300))?;
+    for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
+                   "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
+        if !alpine.lines().any(|line|line.trim()==marker){
+            return Err(format!("missing Alpine OCI marker {marker}: {alpine}"))
+        }
+    }
+    if !alpine.lines().any(|line|line.trim().starts_with("3.22.")){
+        return Err(format!("Alpine release not read: {alpine}"))
+    }
+    // Run the same portable Compose syntax tested by socker-core
+    // against a real Alpine OCI userland, not just native binaries.
+    let yaml = include_str!("../../crates/socker-core/tests/fixtures/alpine-compose.yaml");
+    let mut compose = String::from("mkdir /tmp/alpine-compose\ncd /tmp/alpine-compose\n");
+    for linea in yaml.lines() {
+        compose.push_str(&format!("echo '{linea}' >> compose.yaml\n"));
+    }
+    compose.push_str(r#"socker compose config --quiet
+socker compose up -d
+socker-prueba espera 2
+echo ALPINE_COMPOSE_FIRST
+socker compose logs reader
+socker compose logs writer
+socker compose ps writer
+socker compose exec writer /bin/busybox sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
+socker compose down
+socker compose up -d
+socker-prueba espera 2
+echo ALPINE_COMPOSE_SECOND
+socker compose logs reader
+socker compose --profile debug up -d tools
+socker-prueba espera 1
+socker compose --profile debug logs tools
+socker compose --profile debug down
+socker volumen borrar alpine-compose-data
+cd /
+rm -r /tmp/alpine-compose
+rm -r /var/imagenes/alpine-l12
+exit
+"#);
+    let compose = ssh_guion(key, ssh_port, &compose, Duration::from_secs(300))?;
+    let first = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST")
+        .skip(1).take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+        .any(|l| l.trim() == "ALPINE_COMPOSE_PERSIST");
+    let second = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+        .skip(1).any(|l| l.trim() == "ALPINE_COMPOSE_UPDATED");
+    let first_log: Vec<_> = compose.lines()
+        .skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST").skip(1)
+        .take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
+        .map(str::trim).filter(|l| matches!(*l, "ALPINE_STDOUT_BEFORE" | "ALPINE_STDOUT_AFTER")).collect();
+    // The background writer's fd 1 is a buffered log. BusyBox saves
+    // and restores it around the file redirection via F_DUPFD/dup2.
+    // Both lines must survive, in order, at the same shared offset.
+    if first_log != ["ALPINE_STDOUT_BEFORE", "ALPINE_STDOUT_AFTER"]
+        || !first || !second
+        || !compose.lines().any(|l| l.trim() == "ALPINE_COMPOSE_PROFILE") {
+        return Err(format!("Alpine multi-service Compose acceptance: {compose:?}"));
+    }
+    Ok(())
+}
+
 /// `ssh soso 'orden'`: una orden por `exec`, sin pty y con stdin propio.
 /// Devuelve el código de salida y lo que salió por stdout, o error si no
 /// acabó en `limite` (el fallo típico de exec es colgarse sin EOF).
@@ -2851,9 +2933,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             }
         }
         if std::env::var("SOSO_ALPINE_OCI_FIXTURE").as_deref()==Ok("1") {
-            let status=Command::new("python3").arg("scripts/prepare-alpine-oci-fixture.py").arg(&dir)
-                .status().map_err(|e|e.to_string())?;
-            if !status.success(){return Err("Alpine OCI fixture preparation failed".into())}
+            preparar_alpine(&dir)?;
             // Exercise the guest's own TLS, Bearer exchange and manifest
             // digest verification against Docker Hub, not the host helper.
             let manifest=ssh_guion(key,ssh_port,
@@ -2886,70 +2966,7 @@ fn ssh_elf_pie(key: &Path, ssh_port: u16) -> Result<(), String> {
             if !layers.lines().any(|line|line.trim()=="OCI7_MANIFEST_LAYERS_OK") {
                 return Err(format!("manifest-driven layer fetch failed: {layers}"))
             }
-            let mut c=Command::new("scp");
-            c.args(opciones_ssh_host(key,ssh_port)).arg("-r").arg(dir.join("alpine-l12"))
-                .arg("soso@localhost:/tmp/");
-            cliente_ssh(c,"scp Alpine rootfs",Duration::from_secs(300))?;
-            let alpine=ssh_guion(key,ssh_port,
-                "socker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nrm -r /var/imagenes/alpine-l12\nsocker imagen instalar /tmp/alpine-l12 && echo L12_INSTALL_OK\nsocker run --name l12-echo alpine-l12 /bin/busybox echo L12_ALPINE_OK && echo L12_ECHO_EXIT_OK\nsocker run --name l12-release alpine-l12 /bin/busybox cat /etc/alpine-release && echo L12_RELEASE_OK\nsocker run --name l12-shell alpine-l12 /bin/sh -c 'echo L12_SHELL_OK' && echo L12_SHELL_EXIT_OK\nsocker rm --force l12-echo\nsocker rm --force l12-release\nsocker rm --force l12-shell\nexit\n",
-                Duration::from_secs(300))?;
-            for marker in ["L12_INSTALL_OK","L12_ALPINE_OK","L12_ECHO_EXIT_OK","L12_RELEASE_OK",
-                           "L12_SHELL_OK","L12_SHELL_EXIT_OK"]{
-                if !alpine.lines().any(|line|line.trim()==marker){
-                    return Err(format!("missing Alpine OCI marker {marker}: {alpine}"))
-                }
-            }
-            if !alpine.lines().any(|line|line.trim().starts_with("3.22.")){
-                return Err(format!("Alpine release not read: {alpine}"))
-            }
-            // Run the same portable Compose syntax tested by socker-core
-            // against a real Alpine OCI userland, not just native binaries.
-            let yaml = include_str!("../../crates/socker-core/tests/fixtures/alpine-compose.yaml");
-            let mut compose = String::from("mkdir /tmp/alpine-compose\ncd /tmp/alpine-compose\n");
-            for linea in yaml.lines() {
-                compose.push_str(&format!("echo '{linea}' >> compose.yaml\n"));
-            }
-            compose.push_str(r#"socker compose config --quiet
-socker compose up -d
-socker-prueba espera 2
-echo ALPINE_COMPOSE_FIRST
-socker compose logs reader
-socker compose logs writer
-socker compose ps writer
-socker compose exec writer /bin/busybox sh -c 'echo ALPINE_COMPOSE_UPDATED > /data/message'
-socker compose down
-socker compose up -d
-socker-prueba espera 2
-echo ALPINE_COMPOSE_SECOND
-socker compose logs reader
-socker compose --profile debug up -d tools
-socker-prueba espera 1
-socker compose --profile debug logs tools
-socker compose --profile debug down
-socker volumen borrar alpine-compose-data
-cd /
-rm -r /tmp/alpine-compose
-rm -r /var/imagenes/alpine-l12
-exit
-"#);
-            let compose = ssh_guion(key, ssh_port, &compose, Duration::from_secs(300))?;
-            let first = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST")
-                .skip(1).take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
-                .any(|l| l.trim() == "ALPINE_COMPOSE_PERSIST");
-            let second = compose.lines().skip_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
-                .skip(1).any(|l| l.trim() == "ALPINE_COMPOSE_UPDATED");
-            let first_log: Vec<_> = compose.lines()
-                .skip_while(|l| l.trim() != "ALPINE_COMPOSE_FIRST").skip(1)
-                .take_while(|l| l.trim() != "ALPINE_COMPOSE_SECOND")
-                .map(str::trim).filter(|l| matches!(*l, "ALPINE_STDOUT_BEFORE" | "ALPINE_STDOUT_AFTER")).collect();
-            // The background writer's fd 1 is a buffered log. BusyBox saves
-            // and restores it around the file redirection via F_DUPFD/dup2.
-            // Both lines must survive, in order, at the same shared offset.
-            if first_log != ["ALPINE_STDOUT_BEFORE", "ALPINE_STDOUT_AFTER"]
-                || !first || !second
-                || !compose.lines().any(|l| l.trim() == "ALPINE_COMPOSE_PROFILE") {
-                return Err(format!("Alpine multi-service Compose acceptance: {compose:?}"));
-            }
+            aceptar_alpine(key,ssh_port,&dir)?;
 
         }
         let mut c = Command::new("scp");
@@ -4580,6 +4597,112 @@ exit
     Ok(())
 }
 
+/// `up` recrea sólo lo que cambió y conserva los volúmenes; los huérfanos se
+/// retiran con `--remove-orphans`, salvo los servicios de un perfil inactivo.
+fn ssh_socker_recrear(key: &Path, ssh_port: u16) -> Result<(), String> {
+    let guion = r#"socker rm --forzar recrea-api
+socker rm --forzar recrea-fijo
+socker rm --forzar recrea-viejo
+socker rm --forzar recrea-aparte
+socker volumen borrar recrea-datos
+rm -r /tmp/recrea
+mkdir /tmp/recrea
+cd /tmp/recrea
+echo 'name: recrea' > compose.yml
+echo 'volumes:' >> compose.yml
+echo '  datos: {}' >> compose.yml
+echo 'services:' >> compose.yml
+echo '  api:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    volumes: [datos:/datos]' >> compose.yml
+echo '    environment: ["VER=${VER:-uno}"]' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+echo '  fijo:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+echo '  aparte:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    profiles: [extra]' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+cp compose.yml base.yml
+echo '  viejo:' >> compose.yml
+echo '    image: minima' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+socker compose --profile extra up -d
+socker exec recrea-api sosh -c 'echo persiste > /datos/marca'
+echo VER=dos > .env
+cp base.yml compose.yml
+echo RECREA_CAMBIO
+socker compose up -d
+socker compose exec api socker-prueba env VER
+socker compose exec api cat /datos/marca
+ls /var/contenedores
+echo RECREA_FORZAR
+socker compose up -d --force-recreate --remove-orphans fijo
+echo RECREA_FIN
+ls /var/contenedores
+echo RECREA_DOWN
+socker compose --profile extra down
+socker volumen borrar recrea-datos
+mkdir /tmp/recrea/img
+cd /tmp/recrea/img
+echo 'FROM minima' > Dockerfile
+echo 'COPY dato /dato' >> Dockerfile
+echo version-1 > dato
+echo 'name: recreaimg' > compose.yml
+echo 'services:' >> compose.yml
+echo '  app:' >> compose.yml
+echo '    build: .' >> compose.yml
+echo '    command: [socker-prueba, espera, 300]' >> compose.yml
+socker compose up -d
+echo RECREA_IGUAL
+socker compose up -d --build
+echo version-2 > dato
+echo RECREA_BUILD
+socker compose build
+socker compose exec app cat /dato
+echo RECREA_UP
+socker compose up -d
+socker compose exec app cat /dato
+echo RECREA_IMG_FIN
+socker compose down
+rm -r /var/imagenes/recreaimg-app
+exit
+"#;
+    let texto = ssh_guion(key, ssh_port, guion, Duration::from_secs(420))?;
+    let tramo = |desde: &str, hasta: &str| -> Result<String, String> {
+        let resto = texto.split_once(desde).ok_or(format!("recrea sin {desde}: {texto:?}"))?.1;
+        Ok(resto.split_once(hasta).ok_or(format!("recrea sin {hasta}: {texto:?}"))?.0.to_string())
+    };
+    let cambio = tramo("RECREA_CAMBIO", "RECREA_FORZAR")?;
+    let forzar = tramo("RECREA_FORZAR", "RECREA_FIN")?;
+    let fin = tramo("RECREA_FIN", "RECREA_DOWN")?;
+    if !cambio.contains("api: se recrea") || !cambio.contains("fijo: ya en marcha")
+        || !cambio.contains("ENV VER=dos") || !cambio.contains("persiste")
+        || !cambio.contains("recrea-viejo") {
+        return Err(format!("up tras un cambio: {cambio:?}"));
+    }
+    if !forzar.contains("fijo: se recrea") || forzar.contains("api: se recrea") || !forzar.contains("recrea-viejo") {
+        return Err(format!("--force-recreate o --remove-orphans: {forzar:?}"));
+    }
+    if fin.contains("recrea-viejo") || !fin.contains("recrea-aparte") {
+        return Err(format!("huérfanos: {fin:?}"));
+    }
+    let igual = tramo("RECREA_IGUAL", "RECREA_BUILD")?;
+    let build = tramo("RECREA_BUILD", "RECREA_UP")?;
+    let up = tramo("RECREA_UP", "RECREA_IMG_FIN")?;
+    if !igual.contains("sin cambios") || !igual.contains("app: ya en marcha") {
+        return Err(format!("up --build sin cambios: {igual:?}"));
+    }
+    if !build.contains("construida") || !build.contains("version-1") {
+        return Err(format!("build cambió un contenedor en marcha: {build:?}"));
+    }
+    if !up.contains("app: se recrea") || !up.contains("version-2") {
+        return Err(format!("up con imagen nueva: {up:?}"));
+    }
+    Ok(())
+}
+
 /// socker C2: dos contenedores de la misma imagen no se pisan. El primero
 /// hace copy-up de `/base.txt` y borra `/borrable.txt` (whiteout); el
 /// segundo ve la imagen intacta y el host tampoco ve nada. La capa de
@@ -5527,6 +5650,12 @@ socker build -f Derived -t sf-derived /tmp/sf-context
 socker run --name sf-derived-container --red compartida sf-derived
 socker run --name sf-derived-file --red compartida sf-derived cat env.txt
 socker run --name sf-derived-env --red compartida sf-derived socker-prueba env GREETING
+socker build -t sf-smoke /tmp/sf-context
+echo payload-nuevo > /tmp/sf-context/payload
+socker build -t sf-smoke /tmp/sf-context
+socker start -a sf-container
+socker run --name sf-nuevo --red compartida sf-smoke
+socker rm --forzar sf-nuevo
 socker rm --forzar sf-container
 socker rm --forzar sf-derived-container
 socker rm --forzar sf-smoke-file
@@ -5543,7 +5672,11 @@ exit
     if !texto.contains("socker: imagen «sf-smoke» construida") {
         return Err(format!("sockerfile: no se publicó la imagen; stdout: {texto:?}"));
     }
-    for marca in ["payload-sockerfile", "run-ok", "derived-ok", "ENV GREETING=hola", "SOCKERFILE_PASO_OK"] {
+    if !texto.contains("socker: imagen «sf-smoke» sin cambios")
+        || texto.lines().filter(|l| l.trim() == "payload-sockerfile").count() < 3 {
+        return Err(format!("sockerfile: reconstruir alteró un contenedor existente; stdout: {texto:?}"));
+    }
+    for marca in ["payload-nuevo", "payload-sockerfile", "run-ok", "derived-ok", "ENV GREETING=hola", "SOCKERFILE_PASO_OK"] {
         if !texto.lines().any(|l| l.trim() == marca) {
             return Err(format!("sockerfile: falta «{marca}»; stdout: {texto:?}"));
         }
@@ -8785,6 +8918,19 @@ pub fn run_sosofs_v12_overlay() {
         v.create("/overlay-base/sub/hidden",b"hidden",0,0o644,false).unwrap();
         v.create("/outside",b"secret",0,0o644,false).unwrap();
         v.symlink("/overlay-base/link","/sub/data",0).unwrap();
+        // The real shell and `socker`, plus what a minimal container needs.
+        v.create("/bin/socker-prueba",&executable,0,0o755,false).unwrap();
+        v.chmod("/bin/socker-prueba",0o755).unwrap();
+        for name in ["socker","sosh","cat","echo"] {
+            let path=format!("/bin/{name}");
+            v.create(&path,&std::fs::read(root.join("rootfs/bin").join(name)).unwrap(),0,0o755,false).unwrap();
+            v.chmod(&path,0o755).unwrap();
+        }
+        for p in ["/var","/tmp","/contexto"] {v.create(p,b"",0,0o755,true).unwrap();}
+        v.create("/contexto/Sockerfile",b"FROM minima\nCOPY hola /hola\nCOPY privado /privado\nRUN echo construido > /hecho\n",0,0o644,false).unwrap();
+        v.create("/contexto/hola",b"hola",0,0o644,false).unwrap();
+        v.create("/contexto/privado",b"",0,0o700,true).unwrap();
+        v.create("/contexto/privado/nota",b"nota",0,0o600,false).unwrap();
     }
     drop(fs);
     let initial=check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap();
@@ -8804,7 +8950,8 @@ pub fn run_sosofs_v12_overlay() {
             .args(["-serial",&format!("file:{}",serial.display()),"-display","none","-no-reboot"])
             .stdout(Stdio::null()).stderr(Stdio::null());
         let guest=QemuVivo(qemu.spawn().unwrap());
-        let result=esperar_en_fichero(&serial,"V12_OVERLAY_HOST_OK",Duration::from_secs(240));
+        let result=esperar_en_fichero(&serial,"V12_OVERLAY_HOST_OK",Duration::from_secs(240))
+            .and_then(|_|esperar_socker_v12(&serial,Duration::from_secs(900)));
         drop(guest);
         result.unwrap();
         let log=std::fs::read_to_string(&serial).unwrap();
@@ -8819,8 +8966,34 @@ pub fn run_sosofs_v12_overlay() {
             v.path_metadata("/overlay-b/moved/alias",true).unwrap().0);
         assert!(v.path_metadata("/overlay-b/moved/hidden",false).is_err());
         assert_eq!(v.read("/outside").unwrap(),b"secret");
+        // What `socker` left behind: data and image kept, containers gone.
+        assert_eq!(v.read("/var/volumenes/datos/datos/hecho").unwrap(),b"guardado");
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/hola").unwrap(),b"hola");
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/hecho").unwrap(),b"construido\n");
+        assert_eq!(v.path_metadata("/var/imagenes/imagen/rootfs/bin/cat",false).unwrap().2.mode,0o755);
+        assert_eq!(v.path_metadata("/var/imagenes/imagen/rootfs/privado",false).unwrap().2.mode,0o700);
+        assert_eq!(v.read("/var/imagenes/imagen/rootfs/privado/nota").unwrap(),b"nota");
+        for name in ["uno","dos","tres","cuatro"] {
+            assert!(v.path_metadata(&format!("/var/contenedores/{name}"),false).is_err(),"{name} left behind");
+        }
     }
     assert_eq!(check_v12(FileBlockDevice::open(&template).unwrap(),4096).unwrap(),initial);
+}
+
+/// Wait for the `socker` part of the overlay fixture; stop at its first failure.
+fn esperar_socker_v12(serial:&Path,limite:Duration)->Result<(),String> {
+    let fin=std::time::Instant::now()+limite;
+    loop {
+        let log=String::from_utf8_lossy(&std::fs::read(serial).unwrap_or_default()).into_owned();
+        if log.contains("V12_SOCKER_OK") {return Ok(());}
+        let fallo=log.lines().find(|l|l.contains("V12_SOCKER_FAIL") || l.contains("!!! panic"));
+        if fallo.is_some() || std::time::Instant::now()>=fin {
+            let cola:Vec<&str>=log.lines().rev().take(40).collect();
+            return Err(format!("socker on v12: {}\n{}",fallo.unwrap_or("timeout"),
+                cola.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// Real guest kernel test on a synthetic root with over 18k actual

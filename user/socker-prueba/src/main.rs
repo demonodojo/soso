@@ -85,6 +85,8 @@ fn main(args: &[String]) -> u8 {
         "v12-root-namespace" => v12_root_namespace(),
         "v12-root-overlay" => v12_root_overlay(),
         "v12-overlay-guest" => v12_overlay_guest(),
+        "v12-socker-dentro" => v12_socker_dentro(),
+        "v12-socker-servicio" => v12_socker_servicio(),
         "v12-namespace-rw" => v12_namespace_guest(false),
         "v12-namespace-ro" => v12_namespace_guest(true),
         "v12-namespace-path-leaf" => 0,
@@ -167,6 +169,29 @@ fn main(args: &[String]) -> u8 {
             }
             if sys::open("/run/secrets/other", abi::O_RDONLY) >= 0 { return 1; }
             println!("COMPOSE_EXPORTS_OK");
+            0
+        }
+        "v12-exports" => {
+            // Compose config/secret on v12: one host file each, read-only.
+            for path in ["/run/secrets/token", "/settings"] {
+                let fd = sys::open(path, abi::O_RDONLY);
+                let mut buf = [0; 8];
+                if fd < 0 || sys::read(fd as u64, &mut buf) != 5 || &buf[..5] != b"safe\n"
+                    || sys::close(fd as u64) < 0 { println!("V12_EXPORTS_FAIL read {path}"); return 1; }
+                for flags in [abi::O_WRONLY, abi::O_WRONLY | abi::O_TRUNC, abi::O_RDWR] {
+                    let rc = sys::open(path, flags);
+                    if rc != -abi::EACCES && rc != -abi::EROFS {
+                        println!("V12_EXPORTS_FAIL write {path} {rc}"); return 1;
+                    }
+                }
+                if sys::unlink(path) >= 0 || sys::rename(path, "/moved") >= 0 {
+                    println!("V12_EXPORTS_FAIL remove {path}"); return 1;
+                }
+            }
+            for path in ["/run/secrets/other", "/run/secrets/token/../other", "/var/socker-projects"] {
+                if sys::open(path, abi::O_RDONLY) >= 0 { println!("V12_EXPORTS_FAIL {path}"); return 1; }
+            }
+            println!("V12_EXPORTS_OK");
             0
         }
         "compose-ro-host" => compose_ro_host(),
@@ -3029,6 +3054,126 @@ fn v12_root_overlay()->u8 {
     if fd<0 || sys::read(fd as u64,&mut buf)!=5 || &buf!=b"upper"
         || sys::close(fd as u64)<0 {return 1;}
     println!("V12_OVERLAY_HOST_OK");
+    v12_socker()
+}
+
+/// The real `sosh` and `socker` on a v12 root, driven like an SSH session:
+/// uid 0 without capabilities. Every step runs through `sosh -c`, which asks
+/// for ContainerAdmin; the kernel grants it to the exact `/bin/socker` only.
+fn v12_socker()->u8 {
+    if sys::raw4(abi::SYS_CAP_DROP,abi::CAP_ALL,0,0,0)!=0 {println!("V12_SOCKER_FAIL cap-drop");return 1;}
+    // Exit status and stdout of a program, read to the end of its pipe.
+    let ejecutar=|argv:&[&str]|->(i64,alloc::string::String) {
+        let Ok((lee,escribe))=sys::pipe() else {return (-1,"pipe".into());};
+        let pid=sys::spawn_io_full(argv[0],argv,&["PATH=/bin"],
+            [abi::FD_INHERIT_TTY,escribe,abi::FD_INHERIT_TTY,abi::FD_KERNEL_LOG]);
+        let _=sys::close(escribe);
+        let mut salida=alloc::vec::Vec::new();
+        let mut buf=[0u8;512];
+        while pid>=0 {
+            let n=sys::read(lee,&mut buf);
+            if n==-abi::EINTR {continue;}
+            if n<=0 {break;}
+            salida.extend_from_slice(&buf[..n as usize]);
+        }
+        let _=sys::close(lee);
+        let codigo=if pid<0 {pid} else {match sys::waitpid(pid,0) {
+            Ok(Some((_,abi::WAIT_EXIT,c)))=>c as i64,
+            Ok(_)=>-1000,
+            Err(e)=>e,
+        }};
+        (codigo,alloc::string::String::from_utf8_lossy(&salida).into_owned())
+    };
+    // `sosh -c` gives its programs the terminal, not its own pipe, so each
+    // step writes to a file: also what a script on a v12 host would do.
+    let sesion=|orden:&str|->(i64,alloc::string::String) {
+        let linea=alloc::format!("{orden} > /tmp/salida");
+        let (codigo,propia)=ejecutar(&["/bin/sosh","-c",&linea]);
+        let fd=sys::open("/tmp/salida",abi::O_RDONLY);
+        if fd<0 {return (codigo,alloc::format!("{propia}[no output file {fd}]"));}
+        let mut salida=propia.into_bytes();
+        let mut buf=[0u8;512];
+        loop {
+            let n=sys::read(fd as u64,&mut buf);
+            if n==-abi::EINTR {continue;}
+            if n<=0 {break;}
+            salida.extend_from_slice(&buf[..n as usize]);
+        }
+        let _=sys::close(fd as u64);
+        (codigo,alloc::string::String::from_utf8_lossy(&salida).into_owned())
+    };
+    let paso=|orden:&str,contiene:&str|->bool {
+        let (codigo,salida)=sesion(orden);
+        let bien=codigo==0 && salida.contains(contiene);
+        println!("V12_SOCKER_{} [{orden}] code={codigo} output={salida:?}",if bien {"STEP"} else {"FAIL"});
+        bien
+    };
+    let espera=|orden:&str,cumple:&dyn Fn(&str)->bool|->bool {
+        let fin=sys::uptime_ms()+90_000;
+        loop {
+            let (codigo,salida)=sesion(orden);
+            if codigo==0 && cumple(&salida) {println!("V12_SOCKER_STEP [{orden}] wait");return true;}
+            if sys::uptime_ms()>=fin {
+                println!("V12_SOCKER_FAIL [{orden}] timeout code={codigo} output={salida:?}");
+                return false;
+            }
+            sys::sleep_ms(200);
+        }
+    };
+    let activo=|s:&str|s.lines().any(|l|l.trim()=="dos");
+    let listo=|s:&str|s.contains("V12_SOCKER_SERVICIO hola");
+    let reanudado=|s:&str|s.contains("V12_SOCKER_SERVICIO otra");
+    // No image: the container's own tree plus a named volume.
+    if !paso("socker volumen crear datos","datos")
+        || !paso("socker run --red compartida --name uno -v datos:/datos soso-minimal /bin/socker-prueba v12-socker-dentro","V12_SOCKER_DENTRO")
+        // An image with COPY and RUN, then a detached container over it.
+        || !paso("socker build -t imagen /contexto","imagen")
+        || !paso("socker run -d --red compartida --name dos imagen /bin/socker-prueba v12-socker-servicio","")
+        || !espera("socker logs dos",&listo)
+        || !paso("socker ps -q","dos")
+        || !paso("socker exec dos /bin/cat /hecho","construido")
+        // Same image at once, while the first container writes to its log.
+        || !paso("socker run --red compartida --name tres imagen /bin/cat /hola","hola") {return 1;}
+    // The same binary without a grant can neither start nor stop anything.
+    for argv in [&["/bin/socker","stop","dos"][..],
+        &["/bin/socker","run","--red","compartida","--name","cuatro","imagen","/bin/cat","/hola"][..]] {
+        let (codigo,salida)=ejecutar(argv);
+        if codigo==0 {println!("V12_SOCKER_FAIL ungranted {argv:?} output={salida:?}");return 1;}
+    }
+    if !paso("socker ps -q","dos") || !paso("socker stop dos","dos")
+        || !espera("socker ps -q",&|s|!activo(s))
+        || !paso("socker start dos","") || !espera("socker logs dos",&reanudado)
+        || !paso("socker rm -f dos","dos") || !paso("socker rm uno","uno")
+        || !paso("socker rm tres","tres") || !paso("socker rm cuatro","cuatro") {return 1;}
+    println!("V12_SOCKER_OK");
+    0
+}
+
+/// Inside a container without an image: confined, with its volume.
+fn v12_socker_dentro()->u8 {
+    if sys::getpid()!=1 || sys::open("/outside",abi::O_RDONLY)>=0
+        || sys::open("/var/volumenes/datos",abi::O_RDONLY)>=0 {return 1;}
+    let fd=sys::open("/datos/hecho",abi::O_WRONLY|abi::O_CREAT|abi::O_EXCL);
+    if fd<0 || sys::write_all(fd as u64,b"guardado").is_err() || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_SOCKER_DENTRO");
+    0
+}
+
+/// A detached service: changes its own copy of an image file, logs it once
+/// and then a line every second until somebody stops it.
+fn v12_socker_servicio()->u8 {
+    let mut buf=[0u8;4];
+    let fd=sys::open("/hola",abi::O_RDONLY);
+    if fd<0 || sys::read(fd as u64,&mut buf)!=4 || sys::close(fd as u64)<0 {return 1;}
+    // A second start finds what the first one wrote in its own layer.
+    let antes=match &buf {b"hola"=>"hola",b"otra"=>"otra",_=>return 1};
+    let fd=sys::open("/hola",abi::O_WRONLY|abi::O_CREAT|abi::O_TRUNC);
+    if fd<0 || sys::write_all(fd as u64,b"otra").is_err() || sys::close(fd as u64)<0 {return 1;}
+    println!("V12_SOCKER_SERVICIO {antes}");
+    for n in 0..600 {
+        sys::sleep_ms(1000);
+        println!("tic {n}");
+    }
     0
 }
 

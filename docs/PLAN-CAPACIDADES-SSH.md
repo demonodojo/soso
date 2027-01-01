@@ -119,6 +119,9 @@ lo contrario.
   pudiera instalar cualquier kernel podría cambiarlas, así que `arm_a2` exige
   que el siguiente también venga firmado y sea de la versión anunciada. No
   protege de quien tenga la máquina delante: eso es Secure Boot.
+- **Contenedores (2026-12-25):** entrada para `socker` (`ContainerAdmin`, sólo
+  uid 0), únicamente en kernels con `v12-containers`. La shell lo pide al
+  lanzarlo; si se deniega, lo lanza sin él para que `ls` y `logs` sirvan.
 - **Excepción para PID 1:** init tampoco tiene capacidades en v12, y es quien
   acredita la prueba. En la build `v12-test-ota-guest-write` se le admite
   únicamente `SYS_TXN_CONFIRM` (sin argumentos), en vez de darle

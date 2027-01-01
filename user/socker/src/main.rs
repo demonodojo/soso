@@ -23,6 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use libsoso::{abi, errno_str, println, sys};
+use socker_core::image_ref::{VERSIONES, dir_version, numero_version, version_de_capa};
 use socker_core::{self as core_, Base, CODIGO_ERROR, InstruccionBuild, Manifiesto, Red};
 
 libsoso::entry!(main);
@@ -227,7 +228,49 @@ fn copiar(origen: &str, destino: &str) -> Result<(), String> {
     if sys::close(dst as u64) < 0 || !ok {
         return Err(format!("no se pudo copiar {origen} → {destino}"));
     }
+    // SosoFS v12 crea todo fichero sin permiso de ejecución: sin esto, los
+    // programas copiados no arrancan dentro del contenedor.
+    let mut st = abi::StatV12::default();
+    if sys::stat_v12(origen, &mut st) >= 0 && st.file_type == abi::FT_FILE {
+        fijar_modo(destino, st.mode as u32)?;
+    }
     Ok(())
+}
+
+/// Lo mismo para un directorio: el dueño conserva siempre el acceso completo,
+/// porque `socker` aún tiene que llenarlo, y se admite el bit de `/tmp`.
+fn fijar_modo_dir(ruta: &str, modo: u32) -> Result<(), String> {
+    match sys::chmod(ruta, (modo & 0o1777) as u16 | 0o700) {
+        r if r >= 0 || r == -abi::ENOSYS => Ok(()),
+        r => Err(format!("permisos de {ruta}: {}", errno_str(r))),
+    }
+}
+
+/// Aplica los permisos de `modo` a un fichero recién creado en SosoFS v12. El
+/// dueño conserva siempre lectura y escritura (aquí root no se salta los
+/// permisos) y no se admiten setuid ni setgid. En v11 no hay modos.
+fn fijar_modo(ruta: &str, modo: u32) -> Result<(), String> {
+    let modo = (modo & 0o777) as u16 | 0o600;
+    if modo == 0o600 {
+        return Ok(());
+    }
+    match sys::chmod(ruta, modo) {
+        r if r >= 0 || r == -abi::ENOSYS => Ok(()),
+        r => Err(format!("permisos de {ruta}: {}", errno_str(r))),
+    }
+}
+
+/// En SosoFS v12 el kernel prepara la raíz sobre una generación del sistema de
+/// ficheros y devuelve `EAGAIN` si otro proceso escribe antes de publicarla.
+fn con_reintento(mut lanzar: impl FnMut() -> i64) -> i64 {
+    for _ in 0..50 {
+        let r = lanzar();
+        if r != -abi::EAGAIN {
+            return r;
+        }
+        let _ = sys::sleep_ms(20);
+    }
+    lanzar()
 }
 
 fn listar_dir(ruta: &str) -> Vec<String> {
@@ -322,7 +365,9 @@ fn pid_registrado(nombre: &str) -> Option<u64> {
 /// PID del proceso principal si sigue vivo en este mismo arranque.
 fn pid_vivo(nombre: &str) -> Option<u64> {
     let pid = pid_registrado(nombre)?;
-    (sys::kill(pid as i64, abi::SIGPROBE) >= 0).then_some(pid)
+    // EPERM: existe, pero esta sesión no tiene permiso para tocarlo.
+    let r = sys::kill(pid as i64, abi::SIGPROBE);
+    (r >= 0 || r == -abi::EPERM).then_some(pid)
 }
 
 fn crear_topes(
@@ -607,6 +652,8 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
         core_::capa_valida(v).map_err(|e| format!("--imagen: {e}"))
     } else {
         let dir = directorio_imagen(v)?;
+        let version = version_actual(&dir)?;
+        if version != 0 { return Ok(format!("{}/rootfs", dir_version(&dir, version))); }
         let anidada = format!("{dir}/rootfs");
         if dir.starts_with(&format!("{}/.oci/", core_::DIR_IMAGENES)) || es_dir(&anidada) {
             Ok(anidada)
@@ -618,6 +665,101 @@ fn normalizar_imagen(v: &str) -> Result<String, String> {
 
 fn directorio_imagen(referencia: &str) -> Result<String, String> {
     core_::image_ref::ImageRef::parse(referencia)?.local_tag_dir()
+}
+
+/// Published version of a rebuilt tag; 0 when it was never rebuilt.
+fn version_actual(dir: &str) -> Result<u32, String> {
+    let ruta = format!("{dir}/{VERSIONES}/actual");
+    if !existe(&ruta) { return Ok(0); }
+    leer_limitado(&ruta, 16).and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| numero_version(&t))
+        .ok_or_else(|| format!("versión de imagen no válida en {ruta}"))
+}
+
+/// Same names, kinds, modes, link targets and contents.
+fn arboles_iguales(a: &str, b: &str) -> bool {
+    let (mut sa, mut sb) = (abi::Stat::default(), abi::Stat::default());
+    if sys::lstat(a, &mut sa) < 0 || sys::lstat(b, &mut sb) < 0 || sa.file_type != sb.file_type { return false; }
+    if sa.file_type == 3 {
+        let (mut ta, mut tb) = (alloc::vec![0u8; 4096], alloc::vec![0u8; 4096]);
+        let (na, nb) = (sys::readlink(a, &mut ta), sys::readlink(b, &mut tb));
+        return na >= 0 && na == nb && ta[..na as usize] == tb[..na as usize];
+    }
+    let (mut ma, mut mb) = (abi::StatV12::default(), abi::StatV12::default());
+    let (ra, rb) = (sys::stat_v12(a, &mut ma), sys::stat_v12(b, &mut mb));
+    if (ra >= 0) != (rb >= 0) || (ra >= 0 && ma.mode != mb.mode) { return false; }
+    if sa.file_type == abi::FT_DIR {
+        let (mut ha, mut hb) = (listar_dir(a), listar_dir(b));
+        ha.sort_unstable();
+        hb.sort_unstable();
+        return ha == hb && ha.iter().all(|h| arboles_iguales(&format!("{a}/{h}"), &format!("{b}/{h}")));
+    }
+    if sa.size != sb.size { return false; }
+    let (fa, fb) = (sys::open(a, abi::O_RDONLY), sys::open(b, abi::O_RDONLY));
+    let mut iguales = fa >= 0 && fb >= 0;
+    let (mut ba, mut bb) = (alloc::vec![0u8; 64 * 1024], alloc::vec![0u8; 64 * 1024]);
+    while iguales {
+        let (na, nb) = (leer_lleno(fa as u64, &mut ba), leer_lleno(fb as u64, &mut bb));
+        iguales = na.is_some() && na == nb && ba[..na.unwrap_or(0)] == bb[..na.unwrap_or(0)];
+        if na == Some(0) { break; }
+    }
+    if fa >= 0 { let _ = sys::close(fa as u64); }
+    if fb >= 0 { let _ = sys::close(fb as u64); }
+    iguales
+}
+
+fn leer_lleno(fd: u64, buf: &mut [u8]) -> Option<usize> {
+    let mut leidos = 0;
+    while leidos < buf.len() {
+        let n = sys::read(fd, &mut buf[leidos..]);
+        if n == -abi::EINTR { continue; }
+        if n < 0 { return None; }
+        if n == 0 { break; }
+        leidos += n as usize;
+    }
+    Some(leidos)
+}
+
+/// Publish a finished build. Called with the image store lock held.
+fn publicar_imagen(temporal: &str, destino: &str) -> Result<bool, String> {
+    if !existe(destino) {
+        if sys::rename(temporal, destino) < 0 { return Err("no se pudo publicar".into()); }
+        return Ok(true);
+    }
+    let actual = version_actual(destino)?;
+    let vigente = dir_version(destino, actual);
+    let meta = |dir: &str| leer(&format!("{dir}/socker-image.txt"));
+    if meta(&vigente).is_some() && meta(&vigente) == meta(temporal)
+        && arboles_iguales(&format!("{vigente}/rootfs"), &format!("{temporal}/rootfs")) {
+        borrar_arbol(temporal);
+        return Ok(false);
+    }
+    let versiones = format!("{destino}/{VERSIONES}");
+    mkdir_p(&versiones)?;
+    let numeros = || listar_dir(&versiones).iter().filter_map(|n| numero_version(n)).collect::<Vec<_>>();
+    let nueva = numeros().into_iter().max().unwrap_or(0).max(actual)
+        .checked_add(1).ok_or("demasiadas versiones de la imagen")?;
+    let dir = dir_version(destino, nueva);
+    if sys::rename(temporal, &dir) < 0 { return Err("no se pudo publicar la versión nueva".into()); }
+    if let Err(e) = escribir_estado_atomico(&format!("{versiones}/actual"), nueva.to_string().as_bytes()) {
+        borrar_arbol(&dir);
+        return Err(e);
+    }
+    // Reclaim old contents only with a complete view of what containers use.
+    // A container without a readable manifest may be in the middle of `create`.
+    let mut capas = Vec::new();
+    for c in listar_dir(core_::DIR_CONTENEDORES) {
+        let Ok(m) = cargar(&c) else { return Ok(true); };
+        capas.extend(m.capas);
+    }
+    let mut existentes = numeros();
+    if es_dir(&format!("{destino}/rootfs")) { existentes.push(0); }
+    for n in core_::image_ref::versiones_sobrantes(destino, &existentes, nueva, &capas) {
+        // Version 0 shares its directory with the others and the marker.
+        if n == 0 { borrar_arbol(&format!("{destino}/rootfs")); }
+        else { borrar_arbol(&dir_version(destino, n)); }
+    }
+    Ok(true)
 }
 
 fn meta_imagen(capa: &str) -> Option<(Manifiesto, String)> {
@@ -655,7 +797,13 @@ fn validar_imagenes(capas: &[String]) -> Result<(), String> {
 }
 
 fn copiar_arbol(origen: &str, destino: &str) -> Result<(), String> {
+    let nuevo = !es_dir(destino);
     mkdir_p(destino)?;
+    // A directory that was already there keeps its own mode, as in Docker.
+    let mut dir = abi::StatV12::default();
+    if nuevo && sys::stat_v12(origen, &mut dir) >= 0 && dir.file_type == abi::FT_DIR {
+        fijar_modo_dir(destino, dir.mode as u32)?;
+    }
     for h in listar_dir(origen) {
         let o = format!("{origen}/{h}");
         let d = format!("{destino}/{h}");
@@ -899,11 +1047,11 @@ fn ejecutar_run_build(raiz: &str, cwd: &str, env: &[String], comando: &str) -> R
     }
     let argv = ["/bin/sosh", "-c", comando];
     let entorno: Vec<&str> = env.iter().map(String::as_str).collect();
-    let pid = sys::spawn_io_raiz(
+    let pid = con_reintento(|| sys::spawn_io_raiz(
         "/bin/sosh", &argv, &entorno,
         [abi::FD_CLOSED, abi::FD_INHERIT_TTY, abi::FD_INHERIT_TTY, abi::FD_KERNEL_LOG],
         cwd, raiz,
-    );
+    ));
     if pid < 0 {
         return Err(format!("no se pudo iniciar RUN: {}", errno_str(pid)));
     }
@@ -979,7 +1127,13 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
     let bytes = leer(&ruta_fichero).ok_or_else(|| format!("build: no se puede leer {ruta_fichero}"))?;
     let texto = core::str::from_utf8(&bytes).map_err(|_| "build: Sockerfile no es UTF-8")?;
     let instrucciones = core_::parsear_sockerfile(texto)?;
-    if existe(&destino) { return Err(format!("build: ya existe la imagen «{nombre}»")); }
+    // Only an image that was built here can be rebuilt. An installed one keeps
+    // its contents.
+    let construida = |dir: &str| leer(&format!("{dir}/socker-image.txt")).is_some_and(|b|
+        core::str::from_utf8(&b).is_ok_and(|t| t.lines().any(|l| l.starts_with("from="))));
+    if existe(&destino) && !construida(&dir_version(&destino, version_actual(&destino)?)) {
+        return Err(format!("build: «{nombre}» ya existe y no se construyó aquí, elige otra etiqueta"));
+    }
     mkdir_p(destino.rsplit_once('/').ok_or("build: ruta de imagen inválida")?.0)?;
     let temporal = format!("{}/.build-{}", core_::DIR_IMAGENES, sys::getpid());
     if sys::mkdir(&temporal) < 0 {
@@ -1037,19 +1191,19 @@ fn construir_imagen(args: &[&str], receta_compose: Option<&str>) -> Result<u8, S
         let lock = format!("{}/.oci-install.lock", core_::DIR_IMAGENES);
         let fd = sys::open(&lock, abi::O_WRONLY | abi::O_CREAT);
         if fd < 0 { return Err("build: no se pudo abrir el cerrojo".into()); }
-        let publicado = sys::flock(fd as u64, abi::LOCK_EX) >= 0
-            && !existe(&destino) && sys::rename(&temporal, &destino) >= 0;
+        let publicado = if sys::flock(fd as u64, abi::LOCK_EX) < 0 { Err("cerrojo".into()) }
+            else { publicar_imagen(&temporal, &destino) };
         let _ = sys::close(fd as u64);
-        if !publicado {
-            return Err(format!("build: no se pudo publicar la imagen «{nombre}»"));
-        }
-        Ok::<(), String>(())
+        publicado.map_err(|e| format!("build: no se pudo publicar la imagen «{nombre}»: {e}"))
     })();
-    if let Err(e) = resultado {
-        borrar_arbol(&temporal);
-        return Err(e);
+    match resultado {
+        Err(e) => {
+            borrar_arbol(&temporal);
+            return Err(e);
+        }
+        Ok(true) => println!("socker: imagen «{nombre}» construida desde {ruta_fichero}"),
+        Ok(false) => println!("socker: imagen «{nombre}» sin cambios"),
     }
-    println!("socker: imagen «{nombre}» construida desde {ruta_fichero}");
     Ok(0)
 }
 
@@ -1112,7 +1266,7 @@ fn terminal() -> [u64; 4] {
 fn entrar(nombre: &str, pid: u64, argv: &[&str], fds: [u64; 4], sonda: bool) -> i64 {
     let tipo = if sonda { "sonda" } else { "exec" };
     let bloque = format!("{}\n{tipo}={pid}", core_::raiz(nombre));
-    sys::spawn_io_raiz(argv[0], argv, &[], fds, "", &bloque)
+    con_reintento(|| sys::spawn_io_raiz(argv[0], argv, &[], fds, "", &bloque))
 }
 
 fn exec_cmd(args: &[&str]) -> Result<u8, String> {
@@ -1449,7 +1603,12 @@ fn lanzar_configurado(
     for (source,_,_) in m.binds() {if !es_dir(source){return Err(format!("bind: no existe el directorio {source}"));}}
     if let Some(s) = servicio {
         let layer=if s.v12_storage.is_some() || !s.v12_mounts.is_empty() {
-            Some(normalizar_imagen(&s.imagen)?)
+            // A restart keeps the version the container was created with.
+            let dir = directorio_imagen(&s.imagen)?;
+            match m.capas.first() {
+                Some(c) if version_de_capa(&dir, c).is_some() => Some(c.clone()),
+                _ => Some(normalizar_imagen(&s.imagen)?),
+            }
         } else {None};
         core_::compose::validar_almacenamiento_v12(s,m,layer.as_deref())?;
     }
@@ -1553,7 +1712,7 @@ fn lanzar_configurado(
             bloque.push_str(&format!("\nprivada={red}"));
         }
     }
-    let pid = sys::spawn_io_raiz_topes_capas(
+    let pid = con_reintento(|| sys::spawn_io_raiz_topes_capas(
         argv[0],
         argv,
         &env,
@@ -1563,12 +1722,15 @@ fn lanzar_configurado(
         &[],
         mem_paginas,
         m.cpu_pct,
-    );
+    ));
+    // En v12 el hijo recibe su propia copia y los originales siguen aquí: el
+    // supervisor de Compose perdería dos descriptores en cada reinicio. En v11
+    // ya se movieron al hijo y `close` responde EBADF.
+    if segundo_plano {
+        let _ = sys::close(fds[1]);
+        let _ = sys::close(fds[2]);
+    }
     if pid < 0 {
-        if segundo_plano {
-            let _ = sys::close(fds[1]);
-            let _ = sys::close(fds[2]);
-        }
         if pid == -abi::ENOENT {
             println!("socker: «{}» no existe dentro de «{nombre}»", argv[0]);
             return Ok(127);
@@ -1844,9 +2006,24 @@ fn borrar(args: &[&str]) -> Result<u8, String> {
         if !o.forzar {
             return Err(format!("«{nombre}» tiene en marcha el pid {pid} (usa --forzar)"));
         }
-        let _ = sys::kill(pid as i64, abi::SIGKILL);
+        // Todo el grupo, como `stop`: en SosoFS v12 la raíz queda reservada
+        // mientras viva cualquiera de sus procesos y no se puede borrar.
+        let grupo = -(pid as i64);
+        if sys::kill(grupo, abi::SIGKILL) < 0 {
+            let _ = sys::kill(pid as i64, abi::SIGKILL);
+        }
+        let fin = sys::uptime_ms() + 5000;
+        while (sys::kill(grupo, abi::SIGPROBE) >= 0 || pid_vivo(nombre).is_some())
+            && sys::uptime_ms() < fin {
+            let _ = sys::sleep_ms(20);
+        }
     }
     borrar_arbol(&dir);
+    for _ in 0..20 {
+        if !existe(&dir) { break; }
+        let _ = sys::sleep_ms(50);
+        borrar_arbol(&dir);
+    }
     if existe(&dir) {
         return Err(format!("no se pudo borrar {dir} entero"));
     }

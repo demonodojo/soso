@@ -85,7 +85,7 @@ impl TarSink for Extractor<'_> {
         self.expected=e.size;
         self.written=0;
         match &e.kind {
-            Kind::Directory=>{let path=self.parents(&e.path)?;checked_dir(&path)?;}
+            Kind::Directory=>{let path=self.parents(&e.path)?;checked_dir(&path)?;fijar_modo_dir(&path,e.mode)?;}
             Kind::File=>{
                 if e.size>MAX_FILE{return Err("TAR file exceeds legacy VFS staging limit".into());}
                 let path=self.parents(&e.path)?;
@@ -125,6 +125,8 @@ impl TarSink for Extractor<'_> {
             if sys::lstat(&path,&mut st)<0||st.file_type!=abi::FT_FILE||st.size!=e.size{
                 return Err("staged TAR file size mismatch".into());
             }
+            // The mode follows the inode through the later renames and links.
+            fijar_modo(&path,e.mode)?;
         }
         Ok(())
     }

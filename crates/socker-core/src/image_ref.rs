@@ -1,6 +1,6 @@
 //! Docker/OCI image references, deliberately separate from container names
 //! and filesystem paths. Pure no_std code shared by Compose and Socker.
-use alloc::{format, string::{String, ToString}};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
@@ -139,6 +139,39 @@ impl ImageRef {
     }
 }
 
+/// Rebuilds of a tag live next to its first content, which is version 0:
+/// `DIR/rootfs`, then `DIR/.versiones/N/rootfs`. `DIR/.versiones/actual` names
+/// the version new containers use. A container records the exact layer it was
+/// created with, so a rebuild never changes the files under an existing one.
+pub const VERSIONES: &str = ".versiones";
+
+pub fn dir_version(dir: &str, version: u32) -> String {
+    if version == 0 { String::from(dir) } else { format!("{dir}/{VERSIONES}/{version}") }
+}
+
+/// Strict decimal without sign, spaces or leading zeros. Used both for the
+/// pointer and for directory names.
+pub fn numero_version(texto: &str) -> Option<u32> {
+    let n = texto.parse::<u32>().ok()?;
+    (format!("{n}") == texto).then_some(n)
+}
+
+/// Version of `dir` that owns this layer path, if any.
+pub fn version_de_capa(dir: &str, capa: &str) -> Option<u32> {
+    let resto = capa.strip_prefix(dir)?.strip_suffix("/rootfs")?;
+    if resto.is_empty() { return Some(0); }
+    let n = resto.strip_prefix('/')?.strip_prefix(VERSIONES)?.strip_prefix('/')?;
+    numero_version(n).filter(|n| *n > 0)
+}
+
+/// Versions that may be deleted: neither current, nor the one before it, nor
+/// the layer of any container.
+pub fn versiones_sobrantes(dir: &str, existentes: &[u32], actual: u32, capas: &[String]) -> Vec<u32> {
+    let anterior = existentes.iter().copied().filter(|n| *n < actual).max();
+    existentes.iter().copied().filter(|n| *n < actual && Some(*n) != anterior
+        && !capas.iter().any(|c| version_de_capa(dir, c) == Some(*n))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +190,25 @@ mod tests {
         assert_eq!(c.canonical(), "localhost:5000/team/app:RC_1");
         assert_ne!(c.local_tag_dir(), ImageRef::parse("localhost:5001/team/app:RC_1").unwrap().local_tag_dir());
         assert_ne!(c.local_tag_dir(), ImageRef::parse("localhost:5000/team/app/rc_1:latest").unwrap().local_tag_dir());
+    }
+
+    #[test]
+    fn versions_are_exact_and_used_ones_are_kept() {
+        let d = "/var/imagenes/app";
+        assert_eq!(dir_version(d, 0), d);
+        for n in [0, 1, 12] {
+            assert_eq!(version_de_capa(d, &format!("{}/rootfs", dir_version(d, n))), Some(n));
+        }
+        for otra in ["/var/imagenes/app", "/var/imagenes/app2/rootfs", "/var/imagenes/app/.versiones/0/rootfs",
+                     "/var/imagenes/app/.versiones/01/rootfs", "/var/imagenes/app/.versiones/1", "/var/imagenes/app/x/rootfs"] {
+            assert_eq!(version_de_capa(d, otra), None, "{otra}");
+        }
+        for malo in ["", "+1", "01", " 1", "1\n", "actual"] { assert_eq!(numero_version(malo), None); }
+        let capas = [format!("{d}/.versiones/1/rootfs"), String::from("/var/imagenes/otra/rootfs")];
+        assert_eq!(versiones_sobrantes(d, &[0, 1, 2, 3, 4], 4, &capas), [0, 2]);
+        assert!(versiones_sobrantes(d, &[0, 1], 1, &[]).is_empty());
+        // An unpublished newer version is not ours to delete.
+        assert_eq!(versiones_sobrantes(d, &[0, 1, 2, 5], 2, &[]), [0]);
     }
 
     #[test]

@@ -269,7 +269,9 @@ pub fn run(test_v12: bool) {
     }
 
     // --- 6. la propia máquina pasa su disco a v12 --------------------------
-    if fallos == 0 {
+    // `test-install` rehearses it with the desktop; the container suite converts
+    // offline below and needs neither the Sal desktop nor those ten boots.
+    if fallos == 0 && std::env::var_os("SOSO_V12_TEST_CONTAINERS").is_none() {
         match conversion::run(&ovmf_code, &vars, &dir, &target, &key, None, None) {
             Ok(()) => marca("conversión a v12 pedida desde soso, con vuelta a v11", true),
             Err(e) => {
@@ -1136,6 +1138,94 @@ Number  Start (sector)    End (sector)  Size       Code  Name\n\
 }
 
 
+/// `socker` over SSH on the installed v12 root. Each line is its own session,
+/// so what one starts another has to find, read and stop.
+fn comprobar_contenedores_v12(key: &Path) -> Result<(), String> {
+    let orden = |linea: &str| -> Result<(i32, String), String> {
+        let (code, out) = crate::test::ssh_exec(key, SSH_PORT, linea, b"", Duration::from_secs(180))?;
+        Ok((code, String::from_utf8_lossy(&out).into_owned()))
+    };
+    let paso = |linea: &str, contiene: &str| -> Result<(), String> {
+        let (code, out) = orden(linea)?;
+        if code != 0 || !out.contains(contiene) {
+            return Err(format!("contenedores v12: «{linea}»: status {code}, output {out:?}"));
+        }
+        println!("contenedores v12: {linea}");
+        Ok(())
+    };
+    let espera = |linea: &str, cumple: &dyn Fn(&str) -> bool| -> Result<(), String> {
+        let fin = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            let (code, out) = orden(linea)?;
+            if code == 0 && cumple(&out) { return Ok(()); }
+            if std::time::Instant::now() >= fin {
+                return Err(format!("contenedores v12: «{linea}» no llegó: status {code}, output {out:?}"));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    paso("socker volumen crear datos", "datos")?;
+    // Default network: its own subnet, with the installed network stack.
+    paso("socker run --name uno -v datos:/datos soso-minimal /bin/socker-prueba v12-socker-dentro",
+        "V12_SOCKER_DENTRO")?;
+    paso("cat /var/volumenes/datos/datos/hecho", "guardado")?;
+    paso("mkdir /contexto; echo hola > /contexto/hola; echo FROM minima > /contexto/Sockerfile; \
+        echo COPY hola /hola >> /contexto/Sockerfile; socker build -t imagen /contexto", "imagen")?;
+    paso("socker run -d --name dos imagen /bin/socker-prueba v12-socker-servicio", "")?;
+    espera("socker logs dos", &|s| s.contains("V12_SOCKER_SERVICIO hola"))?;
+    paso("socker exec dos /bin/cat /hola", "otra")?;
+    paso("socker run --name tres imagen /bin/cat /hola", "hola")?;
+    // Two containers write to the same volume while both are alive.
+    paso("socker volumen crear comun", "comun")?;
+    paso("socker run -d --name cinco -v comun:/datos imagen /bin/socker-prueba v12-socker-servicio", "")?;
+    paso("socker run --name seis -v comun:/datos imagen /bin/socker-prueba v12-socker-dentro",
+        "V12_SOCKER_DENTRO")?;
+    paso("socker exec cinco /bin/cat /datos/hecho", "guardado")?;
+    // The disk quota is the container's own; its volume stays writable.
+    paso("rm /var/volumenes/comun/datos/hecho", "")?;
+    paso("socker run --name siete --disco 1 -v comun:/datos imagen /bin/socker-prueba v12-socker-dentro",
+        "V12_SOCKER_DENTRO")?;
+    for name in ["cinco", "seis", "siete"] { paso(&format!("socker rm -f {name}"), name)?; }
+    paso("socker volumen rm comun", "comun")?;
+    // Compose configs and secrets: single host files, read-only and pinned.
+    paso("mkdir /var/socker-projects; mkdir /var/socker-projects/exports; \
+        cd /var/socker-projects/exports; echo safe > token; echo safe > settings; \
+        echo 'name: exports' > compose.yaml; echo 'services:' >> compose.yaml; \
+        echo '  app:' >> compose.yaml; echo '    image: imagen' >> compose.yaml; \
+        echo '    command: [/bin/socker-prueba, espera, \"${SEG:-600}\"]' >> compose.yaml; \
+        echo '    secrets: [token]' >> compose.yaml; echo '    configs: [settings]' >> compose.yaml; \
+        echo 'secrets:' >> compose.yaml; echo '  token:' >> compose.yaml; \
+        echo '    file: ./token' >> compose.yaml; echo 'configs:' >> compose.yaml; \
+        echo '  settings:' >> compose.yaml; echo '    file: ./settings' >> compose.yaml; \
+        cat compose.yaml", "file: ./settings")?;
+    let compose = "socker compose -f /var/socker-projects/exports/compose.yaml";
+    paso(&format!("{compose} up -d"), "")?;
+    paso(&format!("{compose} exec app /bin/socker-prueba v12-exports"), "V12_EXPORTS_OK")?;
+    let (code, out) = orden("rm /var/socker-projects/exports/token")?;
+    if code == 0 { return Err(format!("contenedores v12: secreto montado borrado: {out:?}")); }
+    paso("cat /var/socker-projects/exports/token", "safe")?;
+    // An in-place change on the host is visible at once inside.
+    paso("echo nuevo > /var/socker-projects/exports/token", "")?;
+    paso(&format!("{compose} exec app /bin/cat /run/secrets/token"), "nuevo")?;
+    // up replaces a container whose configuration changed, and only then.
+    paso("echo SEG=601 > /var/socker-projects/exports/.env", "")?;
+    paso(&format!("{compose} up -d"), "app: se recrea")?;
+    paso(&format!("{compose} up -d"), "app: ya en marcha")?;
+    // A rebuilt tag is a new version; containers keep the one they started with.
+    paso("echo hola2 > /contexto/hola; socker build -t imagen /contexto", "construida")?;
+    paso("socker exec dos /bin/cat /hola", "otra")?;
+    paso(&format!("{compose} up -d"), "app: se recrea")?;
+    paso(&format!("{compose} exec app /bin/cat /hola"), "hola2")?;
+    paso(&format!("{compose} exec app /bin/cat /run/secrets/token"), "nuevo")?;
+    paso(&format!("{compose} down"), "")?;
+    paso("rm /var/socker-projects/exports/token", "")?;
+    paso("socker stop dos", "dos")?;
+    espera("socker ps -q", &|s| !s.lines().any(|l| l.trim() == "dos"))?;
+    for name in ["uno", "dos", "tres"] { paso(&format!("socker rm -f {name}"), name)?; }
+    paso("socker volumen rm datos", "datos")?;
+    Ok(())
+}
+
 /// Exercise the public migration CLI on a disposable copy of the actual
 /// installer output, never the running guest or the original installation.
 /// Optional V3 acceptance test. Use an independently cloned, migrated
@@ -1267,7 +1357,8 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
     }
     let desktop_apps = std::env::var("SOSO_V12_TEST_DESKTOP_APPS").as_deref() == Ok("1");
     let desktop = desktop_apps || std::env::var("SOSO_V12_TEST_DESKTOP").as_deref() == Ok("1");
-    if a1 && (terminal_rehearsal || model_reclaim || desktop || stream_mib.is_some()
+    let containers = std::env::var("SOSO_V12_TEST_CONTAINERS").as_deref() == Ok("1");
+    if a1 && (containers || terminal_rehearsal || model_reclaim || desktop || stream_mib.is_some()
         || std::env::var_os("SOSO_KERNEL_ELF").is_some()) {
         return Err("A1 requires the ordinary installed-root build without experimental guest writers, desktop or model features".into());
     }
@@ -1296,6 +1387,7 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         crate::desktop_digests(root)?;
         features.clear();
     }
+    if containers { features.push("v12-containers"); }
     if guest_write { features.push("v12-test-ota-guest-write"); }
     else if terminal_rehearsal { features.push("v12-ota"); }
     let profile=if a1 {crate::drivers::preset_live_usb()} else {crate::drivers::profile_from_env_or_args()};
@@ -1440,6 +1532,12 @@ fn comprobar_arranque_v12(root: &Path, dir: &Path, migrated: &Path) -> Result<()
         }
         Ok(())
     };
+    if containers {
+        comprobar_contenedores_v12(&key)?;
+        // Dynamically linked Linux programs and Compose, with a real image.
+        crate::test::preparar_alpine(dir)?;
+        crate::test::aceptar_alpine(&key, SSH_PORT, dir)?;
+    }
     probe("v12-candidate-native-apps", &["V12_CANDIDATE_NATIVE_APPS_OK"], 240)?;
     probe("v12-candidate-tls", &["V12_CANDIDATE_TLS_SERVICE_OK"], 60)?;
     probe("v12-candidate-models", &["V12_CANDIDATE_MODELS_IO_OK",

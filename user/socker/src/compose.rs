@@ -11,8 +11,10 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   config [-q|--profiles|--services|--volumes|--images]
                          valida o lista recursos de la configuración
   pull [--policy missing] [servicio ...] instala las imágenes OCI ausentes
-  build [servicio ...]   construye las imágenes que falten
-  up [-d] [--wait [--wait-timeout SEG]] [--scale SERVICIO=N] [servicio ...] arranca y reconcilia réplicas
+  build [servicio ...]   construye o reconstruye las imágenes
+  up [-d] [--wait [--wait-timeout SEG]] [--scale SERVICIO=N] [--build] [--force-recreate]
+     [--remove-orphans] [servicio ...]
+                         arranca, recrea lo que cambió y reconcilia réplicas
   create [--scale SERVICIO=N] [servicio ...] crea contenedores sin arrancarlos
   start [servicio ...]   arranca contenedores ya creados
   ps [-q] [servicio ...] muestra contenedores y PID del proyecto
@@ -27,7 +29,8 @@ const AYUDA: &str = "uso: socker compose [-f compose.yaml ...] [-p proyecto] [--
   restart [servicio ...] reinicia los servicios seleccionados
   recover [servicio ...] recupera contenedores autorizados de otro arranque
   rm [servicio ...]      borra sólo contenedores parados
-  down [-v|--volumes]    detiene y borra sus contenedores; -v elimina volúmenes propios";
+  down [-v|--volumes] [--remove-orphans]
+                         detiene y borra sus contenedores; -v elimina volúmenes propios";
 
 pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut boot_hash = None;
@@ -52,6 +55,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
     let mut run_rm = false;
     let mut run_name = None;
     let mut no_deps = false;
+    let mut forzar = false;
+    let mut reconstruir = false;
+    let mut huerfanos = false;
     let mut it = args.iter().copied();
     while let Some(arg) = it.next() {
         // After the exec service, every token belongs to the guest command.
@@ -118,6 +124,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             "-s" | "--signal" if senal.is_none() => senal = Some(it.next().ok_or("falta señal")?),
             a if a.starts_with("--signal=") && senal.is_none() => senal = Some(&a["--signal=".len()..]),
             "-v" | "--volumes" if posicion.first() == Some(&"down") && !borrar_volumenes => borrar_volumenes = true,
+            "--force-recreate" if posicion.first() == Some(&"up") && !forzar => forzar = true,
+            "--build" if posicion.first() == Some(&"up") && !reconstruir => reconstruir = true,
+            "--remove-orphans" if matches!(posicion.first(), Some(&"up" | &"down")) && !huerfanos => huerfanos = true,
             "--env-file" => archivos_env.push(it.next().ok_or("falta la ruta de --env-file")?),
             a if a.starts_with("--env-file=") => archivos_env.push(&a["--env-file=".len()..]),
             "--profile" => perfiles_cli.push(it.next().ok_or("falta el nombre de --profile")?),
@@ -299,6 +308,13 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
             for (src, _) in &s.archivos_ro { validar_exportacion(src, true)?; }
         }
     }
+    // Services of an inactive profile are not orphans, so compare with the
+    // complete model and never with the current selection.
+    let modelo = if huerfanos {
+        Some(core_::compose::parsear_seleccion(&textos, base, nombre, dotenv, entorno, &["*"],
+            core_::compose::Seleccion::ConDependencias(&[]), |archivo| leer_env_file(dir, archivo))
+            .map_err(|e| format!("--remove-orphans: {ruta}: {e}"))?)
+    } else { None };
     let deseadas = if (accion == "run" && !no_deps) || matches!(accion, "up" | "create" | "config") {
         escalado::materializar(&p, &escalas)?
     } else { Vec::new() };
@@ -314,6 +330,9 @@ pub fn orden(args: &[&str]) -> Result<u8, String> {
         perfiles: &perfiles,
         objetivos,
         dir,
+        forzar,
+        reconstruir: reconstruir || accion == "build",
+        modelo: modelo.as_ref(),
     };
     match accion {
         "__vigilar" | "__arrancar" => app.vigilar(posicion[1], posicion[2], accion == "__arrancar")?,
@@ -466,6 +485,11 @@ struct Aplicacion<'a> {
     perfiles: &'a [&'a str],
     objetivos: &'a [&'a str],
     dir: &'a str,
+    forzar: bool,
+    /// Rebuild existing images too: `build` and `up --build`.
+    reconstruir: bool,
+    /// Every service of every profile, only with --remove-orphans.
+    modelo: Option<&'a Proyecto>,
 }
 
 fn marca(s: &Servicio) -> String {
@@ -610,12 +634,43 @@ impl Aplicacion<'_> {
         }
         if comprobar_config && bytes != self.registro(s).as_bytes() {
             return Err(format!(
-                "cambió «{}», ejecuta down y up para recrear sus contenedores",
+                "cambió la configuración de «{}», ejecuta up para recrear sus contenedores",
                 s.nombre
             ));
         }
         cargar(nombre)?;
         Ok(true)
+    }
+
+    /// `up` replaces a container whose effective configuration or image changed. With
+    /// explicit targets, --force-recreate leaves their dependencies alone.
+    fn recrear(&self, s: &Servicio) -> Result<bool, String> {
+        if s.imagen != "minima" {
+            let imagen = normalizar_imagen(&s.imagen)?;
+            if cargar(&s.contenedor)?.capas.last() != Some(&imagen) { return Ok(true); }
+        }
+        Ok((self.forzar && (self.objetivos.is_empty() || self.objetivos.contains(&s.nombre.as_str())))
+            || leer(&marca(s)).as_deref() != Some(self.registro(s).as_bytes()))
+    }
+
+    /// Containers of this file set and project without a service in the model.
+    /// The exact ownership marker decides, never the container name.
+    fn retirar_huerfanos(&self) -> Result<(), String> {
+        let Some(modelo) = self.modelo else { return Ok(()); };
+        let Some(plantilla) = modelo.servicios.first() else { return Ok(()); };
+        for contenedor in listar_dir(core_::DIR_CONTENEDORES) {
+            let mut s = plantilla.clone();
+            s.contenedor = contenedor;
+            let Some(texto) = leer(&marca(&s)).and_then(|b| String::from_utf8(b).ok()) else { continue };
+            let Some(servicio) = escalado::servicio_marcado(&texto, self.identidad, &self.proyecto.nombre) else { continue };
+            if !escalado::es_huerfano(modelo, servicio, &s.contenedor) { continue; }
+            s.nombre = servicio.into();
+            if self.propio(&s, false)? {
+                detener(&s)?;
+                borrar(&[&s.contenedor])?;
+            }
+        }
+        Ok(())
     }
 
     /// Inspect only canonical names and exact ownership markers. Never
@@ -794,9 +849,12 @@ impl Aplicacion<'_> {
         Ok(salida)
     }
 
-    fn construir(&self) -> Result<(), String> {
+    fn construir(&self, solo_objetivos: bool) -> Result<(), String> {
+        let mut hechas: Vec<(&str, String)> = Vec::new();
         for s in &self.proyecto.servicios {
             let Some(b) = &s.build else { continue };
+            // build names its targets; up needs the images of dependencies too.
+            if solo_objetivos && !self.objetivos.is_empty() && !self.objetivos.contains(&s.nombre.as_str()) { continue; }
             let contexto = if b.contexto.starts_with('/') {
                 ruta_absoluta(&b.contexto)?
             } else {
@@ -805,17 +863,22 @@ impl Aplicacion<'_> {
             let dir = directorio_imagen(&s.imagen)?;
             let origen = format!("{dir}/compose");
             let receta = format!("{contexto}\n{}\n", b.fichero);
+            // Services sharing one image and recipe build it once.
+            if hechas.iter().any(|(i, r)| *i == s.imagen && *r == receta) { continue; }
+            hechas.push((&s.imagen, receta.clone()));
             if existe(&dir) {
                 if leer(&origen).as_deref() != Some(receta.as_bytes())
-                    || !es_dir(&format!("{dir}/rootfs"))
+                    || !es_dir(&normalizar_imagen(&s.imagen)?)
                 {
                     return Err(format!(
                         "«{}» ya existe con otro origen, elige otra etiqueta en image",
                         s.imagen
                     ));
                 }
-                println!("{}: se reutiliza la imagen «{}»", s.nombre, s.imagen);
-                continue;
+                if !self.reconstruir {
+                    println!("{}: se reutiliza la imagen «{}»", s.nombre, s.imagen);
+                    continue;
+                }
             }
             construir_imagen(
                 &["-t", &s.imagen, "-f", &b.fichero, &contexto],
@@ -841,7 +904,7 @@ impl Aplicacion<'_> {
                 }
             }
         }
-        self.construir()?;
+        self.construir(false)?;
         for s in &self.proyecto.servicios {
             if s.imagen != "minima" && !es_dir(&normalizar_imagen(&s.imagen)?) {
                 return Err(format!(
@@ -986,7 +1049,7 @@ impl Aplicacion<'_> {
 
     fn aplicar(&self, accion: &str, senal: u64, borrar_volumenes: bool) -> Result<(), String> {
         if accion == "build" {
-            return self.construir();
+            return self.construir(true);
         }
         // The parser loads dependency closure for validation, but operations
         // on existing resources must not stop/restart/remove dependencies.
@@ -1026,7 +1089,8 @@ impl Aplicacion<'_> {
         // Comprueba todos los nombres antes de modificar el primer recurso.
         for &s in &servicios {
             if barrera(s) { continue; }
-            let existe = self.propio(s, arranque || accion == "create")?;
+            // up replaces changed containers itself, further down.
+            let existe = self.propio(s, (arranque && accion != "up") || accion == "create")?;
             if accion == "rm" && existe && grupo_vivo(s)?.is_some() {
                 return Err(format!("{}: detén el servicio antes de rm", s.nombre));
             }
@@ -1034,6 +1098,7 @@ impl Aplicacion<'_> {
                 return Err(format!("{}: contenedor no creado; usa create o up", s.nombre));
             }
         }
+        if accion == "down" { self.retirar_huerfanos()?; }
         let volumenes_borrar = if borrar_volumenes { self.volumenes_para_borrar(&servicios)? } else { Vec::new() };
         if accion == "kill" {
             // Terminal manual signals must withdraw restart permission first.
@@ -1054,6 +1119,7 @@ impl Aplicacion<'_> {
         if matches!(accion, "up" | "create" | "deps") {
             self.preparar()?;
         }
+        if accion == "up" { self.retirar_huerfanos()?; }
         if accion == "rm" {
             // Validate all selected services before removing any.
             for &s in servicios.iter().rev() {
@@ -1127,6 +1193,11 @@ impl Aplicacion<'_> {
                     self.esperar_salud(dep, origen)?;
                 }
                 if barrera(s) { return Ok(()); }
+                if accion == "up" && self.propio(s, false)? && self.recrear(s)? {
+                    println!("{}: se recrea «{}»", s.nombre, s.contenedor);
+                    detener(s)?;
+                    borrar(&[&s.contenedor])?;
+                }
                 if !self.propio(s, true)? {
                     if !matches!(accion, "up" | "deps") { return Err("el contenedor dejó de existir".into()); }
                     self.crear(s)?;
