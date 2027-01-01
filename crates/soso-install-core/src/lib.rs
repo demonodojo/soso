@@ -130,6 +130,10 @@ pub fn wifi_in_esp<D: Disk>(disk: &mut D, esp: Range) -> String {
     target::esp_wifi(disk, esp)
 }
 
+/// Copies of the root before giving up on a live which keeps writing. On a slow
+/// stick the desktop may still be saving its wallpaper during the first ones.
+const COPY_ATTEMPTS: u32 = 5;
+
 /// Install. Whoever calls has already asked for permission, retired a
 /// protected root and stopped writers of the live.
 pub fn install<S: Disk, T: Disk>(
@@ -159,7 +163,7 @@ pub fn install<S: Disk, T: Disk>(
             break files?;
         }
         attempts += 1;
-        if attempts == 3 {
+        if attempts == COPY_ATTEMPTS {
             return Err("el sistema del live no deja de cambiar; cierra programas y repite");
         }
         before = after;

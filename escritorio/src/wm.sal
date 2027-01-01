@@ -1252,13 +1252,20 @@ fn wm_fondo_vigilar(st: &mut Estado, sw: Int, sh: Int, fmt: Int) -> Int ! io, al
         f = bytes_get_u32(b, 16)
         gen = bytes_get_i64(b, 24)
         if gen != st.fondo_gen
+            sirve = 0
             if w == sw
                 if h == sh
                     if f == fmt
-                        _l = wm_fondo_leer(st, fd, w, h, gen)
+                        sirve = 1
+            if sirve != 0
+                _l = wm_fondo_leer(st, fd, w, h, gen)
+                # Una lectura a medias se repite; rehacer el fichero cambiaría
+                # la generación y, con el disco ocupado, no acabaría nunca.
+                if st.fondo_ok == 0
+                    st.fondo_chk = ahora + 4000
             # Otro tamaño o formato (otra pantalla): que `fondo` lo rehaga,
             # una vez por generación.
-            if gen != st.fondo_gen
+            if sirve == 0
                 if st.fondo_pedido != gen
                     st.fondo_pedido = gen
                     _s2 = wm_fondo_lanzar(d"--regenerar")
