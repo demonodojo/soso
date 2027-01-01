@@ -1780,7 +1780,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Pruebas: corte en cada escritura de la sustitución, entera y a medio sector, para los dos resultados; segunda actualización completa hasta `Confirmado` después de una confirmada y después de cada tipo de reversión, con los mismos selectores y ficheros EFI; retiro de la primera copia antes y después de la segunda actualización.
 - **Límite:** la identidad de una transacción es el hash de su manifiesto y no se puede repetir en el inventario, así que una release revertida no se puede reintentar tal cual. Decidir antes de conectar `soso-update` si el reintento necesita identidad propia.
 
-**Validación:** pendiente de CI.
+**Validación:** `ota-confirmation-host` en verde en CI sobre `bc4cbd3e4` (ejecución 53143087504), y `soso-update-core` en `pool-host` sobre `11a8168bf` (ejecución 53142957817).
 
 **Pendiente:** reintento de una release revertida (resuelto en la iteración 57); liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.
 
@@ -1794,6 +1794,6 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Pruebas: identidades distintas y primer intento sin cambios; número falso o no canónico rechazado; tras cada tipo de reversión, la misma release se instala como intento 1 hasta `Confirmado` y después se instala la siguiente. Falta una prueba que presente a la preparación un número saltado.
 - **Ruta de producción sin cambios:** `soso-update` y las comprobaciones de `kernel/src/task/v12_io.rs` sólo admiten el intento 0, y `soso-update` sigue negándose a repetir la última release.
 
-**Validación:** pendiente de CI.
+**Validación:** `ota-confirmation-host` en verde en CI sobre `bc4cbd3e4` (ejecución 53143087504), y `soso-update-core` en `pool-host` sobre `11a8168bf` (ejecución 53142957817).
 
 **Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel. Mantener primary-offline y producción cerrados.
