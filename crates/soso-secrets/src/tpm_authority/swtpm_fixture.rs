@@ -752,7 +752,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     use crate::encrypted_storage::pooled::primary_mount::ota::Placement;
     use media::ota::{self as extension_media,Extension,Recovery};
     let authority=AuthorityPlacement{definition:definition(0x01501271,Domain::OtaInventory,identity),
-        slot_start:14,initial:initial(&dir,"init-m17")};
+        slot_start:14,initial:self::initial(&dir,"init-m17")};
     let seed:Zeroizing<[u8;crate::SEED_BYTES]>=Zeroizing::new(fs::read(dir.join("media-seed-9")).unwrap().try_into().unwrap());
     let root=||Root::import(Zeroizing::new(bytes32(&dir,"media-root-9"))).unwrap();
     let public=crate::public_key(&seed).unwrap();
@@ -778,7 +778,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let bundle=SignedEnvelope{manifest:&raw,signature:&sig,envelope:&envelope,keys:&keys};
     let extension=Extension{inventory:Placement{authority},custody:CustodyPlacement{
         definition:definition(0x01501272,Domain::Custody,identity),
-        provider_slot:43,seed_slot:45,initial:initial(&dir,"init-m18"),
+        provider_slot:43,seed_slot:45,initial:self::initial(&dir,"init-m18"),
         genesis_pin_digest:digest(&pin.encode().unwrap())}};
     if create{
         let candidate=extension.commitment(&media,&profile,authorized,&keys,&bundle).unwrap();
