@@ -864,24 +864,31 @@ mod tests{
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_prepared_ota_applies_and_recovers_every_selected_root(){
-        primary_prepared_ota_fixture(false,false);
+        primary_prepared_ota_fixture(false,false,false);
     }
 
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_prepared_ota_reverts_partial_apply_from_detached_archive(){
-        primary_prepared_ota_fixture(true,false);
+        primary_prepared_ota_fixture(true,false,false);
     }
 
     #[cfg(feature="a2-confirmation")]
     #[test]
     fn primary_trial_response_loss_never_reissues_launch_permit(){
-        primary_prepared_ota_fixture(false,true);
+        primary_prepared_ota_fixture(false,true,false);
     }
 
     #[cfg(feature="a2-confirmation")]
-    fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool){
-        use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome};
+    #[test]
+    fn primary_multiplexed_ota_reaches_trial_with_one_auxiliary_selector(){
+        primary_prepared_ota_fixture(false,false,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
+        use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome,
+            auxiliary::{Auxiliary,Identity as LogicalIdentity}};
         use crate::encrypted_storage::read_view::ReadView;
         use block_dev::MemBlockDevice;
         use soso_update_core::{sha256,hex_sha256,txn::{
@@ -955,6 +962,21 @@ mod tests{
             }}
         }
 
+        let mut logical_nv=GenesisNv{domain:Domain::OtaAuxiliary,binding:[84;32],
+            value:[85;32],fail:0,writes:0};
+        let mut logical_disk=MemBlockDevice::new(2);
+        // Every operation reopens the two independent physical
+        // selectors. No per-transaction logical cell is an NvDigest.
+        macro_rules! with_mux{
+            ($inventory:ident,$pool:ident,$root:ident,$location:ident,$aux:ident,$body:block)=>{
+                open!($inventory,$pool,$root,$location,{
+                    let mut slots=BlockSlots::new(&mut logical_disk).unwrap();
+                    let mut $aux=Auxiliary::new(nv_checkpoint::Journal::new(&mut logical_nv,
+                        &mut slots,Domain::OtaAuxiliary,[84;32]).unwrap(),&p,[80;32]).unwrap();
+                    $body
+                })
+            }
+        }
         let image=|b:&[u8],mode:u16,mtime:u64|FileImage{
             content:Contenido::de(b),metadata:FileMetadata{uid:0,gid:0,mode,mtime}};
         let old_kernel=b"old kernel";
@@ -998,7 +1020,7 @@ mod tests{
         let mut pair=kernel_pair::Record::new(id,"1.1.0","1.0.0",
             Contenido::de(new_kernel),Contenido::de(old_kernel)).unwrap();
         let mut pair_image=alloc::vec![0;kernel_pair::IMAGE_SIZE];
-        let transaction=open!(inventory,pool,root,location,{
+        let transaction=with_mux!(inventory,pool,root,location,logical,{
             let approval=inventory.genesis_commitment().unwrap();
             inventory.initialize(&mut pool,[81;32],approval).unwrap();
             {
@@ -1016,8 +1038,13 @@ mod tests{
             };
             let live=root.current().unwrap();
             let anchor=location.ota_anchor(&mut pool,&mut root,&key,id.0,live).unwrap();
-            let transaction=Transaction{anchor,release:sha256(&release_raw),
-                authorities:core::array::from_fn(|i|[100+i as u8;32])};
+            let release=sha256(&release_raw);
+            let authorities=if multiplexed{
+                let approval=logical.preview_genesis(&mut pool,[85;32]).unwrap();
+                logical.initialize(&mut pool,[85;32],approval).unwrap();
+                logical.authorities(LogicalIdentity::new(anchor,release).unwrap()).unwrap()
+            }else{core::array::from_fn(|i|[100+i as u8;32])};
+            let transaction=Transaction{anchor,release,authorities};
             let transition=Transition::Begin(transaction);
             let (plan,approval)=inventory.preview(&mut pool,transition).unwrap();
             inventory.publish(&mut location,&mut pool,&mut root,&key,transition,plan,approval).unwrap();
@@ -1052,15 +1079,41 @@ mod tests{
                 })
             }
         }
-        with_txn!(inventory,pool,root,location,retention,journals,{
-            let record=inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
-                [82;32],id.0,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
-            let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
-            inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
-                record,plan,approval).unwrap();
-            assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
-                id.0,transaction.release).unwrap(),record);
-        });
+        if multiplexed{
+            let logical_id=LogicalIdentity::new(transaction.anchor,transaction.release).unwrap();
+            let (enroll,approval)=with_mux!(inventory,pool,root,location,logical,{
+                logical.preview_enrollment(&mut pool,&mut inventory,logical_id).unwrap()
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                logical.select_enrollment(&mut pool,&mut inventory,logical_id,enroll,approval).unwrap();
+            });
+            let record=with_mux!(inventory,pool,root,location,logical,{
+                logical.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap()
+            });
+            let (plan,approval)=with_mux!(inventory,pool,root,location,logical,{
+                logical.preview_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record).unwrap()
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                logical.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+                logical.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                    logical_id,record,plan,approval).unwrap();
+            });
+            assert_eq!(logical_nv.writes,3);
+        }else{
+            with_txn!(inventory,pool,root,location,retention,journals,{
+                let record=inventory.capture_pending(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    [82;32],id.0,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+                let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
+                inventory.bind_retention(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    record,plan,approval).unwrap();
+                assert_eq!(inventory.verify_ready(&mut location,&mut pool,&mut root,&key,&mut retention,
+                    id.0,transaction.release).unwrap(),record);
+            });
+        }
         open!(inventory,pool,root,location,{
             let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
             let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
@@ -1087,25 +1140,39 @@ mod tests{
             file!(bb,"app",b"old");file!(bb,"remove",b"remove");file!(be,"soso-release",old_release);
         });
         let evidence=preparation::Evidence{bound:&bound,esp_guid:"esp",exclusion:[88;32]};
-        let (prepared,publication,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (prepared,publication,approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let prepared=inventory.verified_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
+            (prepared,publication,approval)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let prepared=inventory.verified_preparation(&mut location,&mut pool,&mut root,&key,
                 &mut retention,&evidence).unwrap();
             let (publication,approval)=inventory.preview(&mut pool,Transition::Prepare(prepared)).unwrap();
             (prepared,publication,approval)
-        });
+        })};
         nv.fail=2;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
                 &mut retention,&evidence,publication,approval).is_err());
-        });
+        })};
         nv.fail=0;let nv_writes=nv.writes;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let before=pool.pin().unwrap();
+            let h=inventory.publish_preparation_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,publication,approval).unwrap();
+            assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+            assert_eq!(pool.pin().unwrap(),before);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let before=pool.pin().unwrap();
             let h=inventory.publish_preparation(&mut location,&mut pool,&mut root,&key,
                 &mut retention,&evidence,publication,approval).unwrap();
             assert_eq!(h.pending().unwrap().prepared,Some(prepared));
             assert_eq!(pool.pin().unwrap(),before);
-        });
+        })};
         assert_eq!(nv.writes,nv_writes);
         let running=Contenido::de(new_kernel);
         let read_new=|offset:u64,out:&mut [u8]|{
@@ -1159,14 +1226,21 @@ mod tests{
         for lose in [true,false]{
             let mut io=StageDisk{pair:&mut pair_image,stage:&mut staged,lose,
                 data_writes:0,pair_writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.stage_prepared_kernel_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,&running_old,
+                    4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_new);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),pair);assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
                 let result=inventory.stage_prepared_kernel(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,&running_old,
                     4096,65536,4096,||Ok(boot.clone()),&mut io,read_old,read_new);
                 if lose{assert!(result.is_err());}
                 else{assert_eq!(result.unwrap(),pair);assert_eq!(pool.pin().unwrap(),map);}
-            });
+            })};
             assert_eq!(io.data_writes,if lose{1}else{0});
             assert_eq!(io.pair_writes,if lose{1}else{0});
             assert_eq!(io.fenced,lose);
@@ -1185,10 +1259,13 @@ mod tests{
                 prepared:&evidence,running:&running_old};
             let mut io=EfiIo{image:&mut boot,lose:false,writes:0,fenced:false};
             let wrong=|_:u64,out:&mut [u8]|{out.fill(0);Ok(())};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_prepared_arm_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_old,wrong).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,wrong).is_err());
-            });
+            })};
             assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
             assert_eq!(boot,observed);
         }
@@ -1198,13 +1275,19 @@ mod tests{
             let evidence=preparation::firmware::ArmEvidence{boot:&observed,pair:&pair_image,
                 prepared:&evidence,running:&running_old};
             let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_arm_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_old,read_staged);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
                 let result=inventory.publish_prepared_arm(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_old,read_staged);
                 if lose{assert!(result.is_err());}
                 else{assert_eq!(result.unwrap(),bound);assert_eq!(pool.pin().unwrap(),map);}
-            });
+            })};
             assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
         }
         assert_eq!(clients[1].writes,root_writes);
@@ -1224,10 +1307,13 @@ mod tests{
             let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
                 esp_guid:"esp",exclusion:[88;32]};
             let mut io=EfiIo{image:&mut trial_image,lose:false,writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_prepared_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
-            });
+            })};
             assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
             assert_eq!(trial_image,observed);
         }
@@ -1236,10 +1322,12 @@ mod tests{
         // was lost, including the final root journal Probando.
         for _ in 0..if revert{3}else{2*count+3}{
             clients[1].fail=2;let writes=clients[1].writes;
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&apply,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
                     &mut journals,initials,&apply,read_new,read_old).is_err());
-            });
+            })};
             assert_eq!(clients[1].writes,writes+1);
             clients[1].fail=0;
         }
@@ -1589,13 +1677,18 @@ mod tests{
             return;
         }
         let writes=clients[1].writes;
-        let (live,trial)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (live,trial)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let before=pool.pin().unwrap();
+            let result=inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&apply,read_new,read_old).unwrap();
+            assert_eq!(pool.pin().unwrap(),before);
+            result
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let before=pool.pin().unwrap();
             let result=inventory.apply_prepared(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&apply,read_new,read_old).unwrap();
             assert_eq!(pool.pin().unwrap(),before);
             result
-        });
+        })};
         assert_eq!(clients[1].writes,writes);
         assert_eq!(trial.estado,TxnState::Probando);
         assert_eq!(live.generation,prepared.root.generation+2*count as u64+3);
@@ -1606,15 +1699,41 @@ mod tests{
             let evidence=preparation::ApplyEvidence{boot:&observed,pair:&pair_image,running:&running,
                 esp_guid:"esp",exclusion:[88;32]};
             let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let map=pool.pin().unwrap();
+                let result=inventory.publish_prepared_trial_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Probando);
+                    assert_eq!(pool.pin().unwrap(),map);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
                 let result=inventory.publish_prepared_trial(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
                 if lose{assert!(result.is_err());}
                 else{assert_eq!(result.unwrap().decision().decision,Decision::Probando);
                     assert_eq!(pool.pin().unwrap(),map);}
-            });
+            })};
             assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+        }
+        if multiplexed{
+            assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().decision,Decision::Probando);
+            with_mux!(inventory,pool,root,location,logical,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().prepared,Some(prepared));
+                assert!(h.pending().unwrap().trial.is_none());
+                assert_eq!(root.current().unwrap(),live);
+                let mut device=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device.0,&mut device.1).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut device.1,&key,identity,1,slots).unwrap();
+                assert_eq!(view.ota_inventory().unwrap(),after);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            assert_eq!(logical_nv.writes,3);
+            assert_eq!(retain_nv.writes,0);
+            assert!(auxiliary.iter().all(|n|n.writes==0));
+            return;
         }
         armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
         use relocation::inventory::{trial as trial_admission,Health};
