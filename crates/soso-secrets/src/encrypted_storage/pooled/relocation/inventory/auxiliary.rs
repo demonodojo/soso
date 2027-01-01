@@ -1,0 +1,304 @@
+//! Experimental pooled logical OTA journals. A dedicated physical
+//! OtaAuxiliary selector commits the entire logical state atomically.
+//! This is NOT a raw NvDigest implementation: logical digests are
+//! derived evidence, not independent TPM reads. Only a trusted
+//! coordinator holding pool, inventory and selector leases may approve
+//! transitions. Integration with retention/restore is a separate step.
+use super::*;
+use block_dev::BLOCK_SIZE;
+use crate::nv_checkpoint::Checkpoint;
+
+const MAGIC:&[u8;8]=b"SOSOAX01";
+const HEADER:usize=120;
+const DOMAINS:[Domain;5]=[Domain::OtaRetention,Domain::OtaRestore,
+    Domain::OtaCoordinator,Domain::OtaRetire,Domain::OtaReclaim];
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Identity{
+    pub transaction:[u8;32],
+    pub anchor:[u8;32],
+    pub release:[u8;32],
+}
+impl Identity{
+    pub fn new(anchor:OtaAnchor,release:[u8;32])->Result<Self,Error>{
+        if release==[0;32]{return Err(Error::Authentication);}
+        Ok(Self{transaction:anchor.transaction,anchor:anchor.commitment()?,release})
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct LogicalPin{
+    pub binding:[u8;32],
+    pub digest:[u8;32],
+    pub revision:u64,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Observation{
+    pub pin:LogicalPin,
+    pub checkpoint:Option<Checkpoint>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Change{
+    Enroll(Identity),
+    Advance{identity:Identity,domain:Domain,expected:LogicalPin,next:Checkpoint},
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Plan{pub prior:[u8;32],pub next:[u8;32],pub operation:[u8;32]}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Entry{
+    id:Identity,
+    cells:[Option<Vec<u8>>;5],
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct State{revision:u64,entries:Vec<Entry>}
+impl State{
+    fn empty()->Self{Self{revision:1,entries:Vec::new()}}
+}
+struct Scope{context:Context,inventory:[u8;32]}
+impl Scope{
+    fn new(profile:&MountProfile,owner:[u8;32],inventory:[u8;32])->Result<Self,Error>{
+        let context=Context::new(profile,owner)?;
+        if context.reserved.contains(&inventory){return Err(Error::Authentication);}
+        Ok(Self{context,inventory})
+    }
+    fn id_bytes(id:Identity)->[u8;96]{
+        let mut b=[0;96];b[..32].copy_from_slice(&id.transaction);
+        b[32..64].copy_from_slice(&id.anchor);b[64..].copy_from_slice(&id.release);b
+    }
+    fn check_id(&self,id:Identity)->Result<(),Error>{
+        if self.context.reserved.contains(&id.transaction) || id.transaction==self.inventory ||
+            id.anchor==[0;32] || id.release==[0;32]{return Err(Error::Authentication);}
+        Ok(())
+    }
+    fn hash(&self,label:&[u8],parts:&[&[u8]])->[u8;32]{
+        use sha2::{Digest,Sha256};
+        let mut h=Sha256::new();
+        h.update(label);h.update(self.context.profile);h.update(self.context.owner);
+        h.update(self.inventory);
+        for p in parts{h.update(p);}
+        h.finalize().into()
+    }
+    fn binding(&self,id:Identity,domain:Domain)->[u8;32]{
+        self.hash(b"soso logical OTA authority v1\0",&[&Self::id_bytes(id),&[domain as u8]])
+    }
+    fn initial(&self,id:Identity,domain:Domain)->[u8;32]{
+        self.hash(b"soso logical OTA unused v1\0",&[&self.binding(id,domain)])
+    }
+    fn index(domain:Domain)->Result<usize,Error>{
+        DOMAINS.iter().position(|d|*d==domain).ok_or(Error::InvalidContext)
+    }
+    fn observe(&self,e:&Entry,domain:Domain)->Result<Observation,Error>{
+        let binding=self.binding(e.id,domain);
+        let initial=self.initial(e.id,domain);
+        if binding==[0;32] || initial==[0;32] || binding==initial{return Err(Error::Authentication);}
+        let Some(raw)=&e.cells[Self::index(domain)?]else{
+            return Ok(Observation{pin:LogicalPin{binding,digest:initial,revision:0},checkpoint:None});
+        };
+        let block:&[u8;BLOCK_SIZE]=raw.as_slice().try_into().map_err(|_|Error::InvalidEnvelope)?;
+        let (previous,c)=nv_checkpoint::decode(domain,block)?;
+        if (c.revision==1)!=(previous==initial){return Err(Error::Authentication);}
+        let value=nv_checkpoint::extended(previous,nv_checkpoint::commitment(domain,binding,block));
+        if value==initial || value==[0;32]{return Err(Error::Authentication);}
+        Ok(Observation{pin:LogicalPin{binding,digest:value,revision:c.revision},checkpoint:Some(c)})
+    }
+    fn validate(&self,s:&State)->Result<(),Error>{
+        let mut revision=1u64;
+        let mut previous=None;
+        let mut used=BTreeSet::new();
+        used.extend(self.context.reserved.iter().copied());used.insert(self.inventory);
+        for e in &s.entries{
+            self.check_id(e.id)?;
+            if previous.is_some_and(|p|p>=e.id.transaction) || !used.insert(e.id.transaction){
+                return Err(Error::Authentication);
+            }
+            previous=Some(e.id.transaction);
+            revision=revision.checked_add(1).ok_or(Error::InvalidContext)?;
+            for d in DOMAINS{
+                let pin=self.observe(e,d)?.pin;
+                if !used.insert(pin.binding){return Err(Error::Authentication);}
+                revision=revision.checked_add(pin.revision).ok_or(Error::InvalidContext)?;
+            }
+        }
+        if revision!=s.revision{return Err(Error::Authentication);}
+        Ok(())
+    }
+    fn encode(&self,s:&State)->Result<Vec<u8>,Error>{
+        self.validate(s)?;
+        let mut len=HEADER;
+        for e in &s.entries{
+            len=len.checked_add(101).ok_or(Error::InvalidContext)?;
+            for b in e.cells.iter().flatten(){len=len.checked_add(b.len()).ok_or(Error::InvalidContext)?;}
+        }
+        let mut b=Vec::new();b.try_reserve_exact(len).map_err(|_|Error::InvalidContext)?;
+        b.extend_from_slice(MAGIC);b.extend_from_slice(&self.context.profile);
+        b.extend_from_slice(&self.context.owner);b.extend_from_slice(&self.inventory);
+        b.extend_from_slice(&s.revision.to_le_bytes());
+        b.extend_from_slice(&u64::try_from(s.entries.len()).map_err(|_|Error::InvalidContext)?.to_le_bytes());
+        for e in &s.entries{
+            b.extend_from_slice(&Self::id_bytes(e.id));
+            for cell in &e.cells{
+                b.push(u8::from(cell.is_some()));
+                if let Some(raw)=cell{b.extend_from_slice(raw);}
+            }
+        }
+        Ok(b)
+    }
+    fn decode(&self,b:&[u8])->Result<State,Error>{
+        if b.len()<HEADER || &b[..8]!=MAGIC || b[8..40]!=self.context.profile ||
+            b[40..72]!=self.context.owner || b[72..104]!=self.inventory{return Err(Error::Authentication);}
+        let revision=u64::from_le_bytes(b[104..112].try_into().unwrap());
+        let count=usize::try_from(u64::from_le_bytes(b[112..120].try_into().unwrap()))
+            .map_err(|_|Error::InvalidEnvelope)?;
+        if count>(b.len()-HEADER)/101{return Err(Error::InvalidEnvelope);}
+        let mut at=HEADER;
+        fn take<'a>(b:&'a [u8],at:&mut usize,n:usize)->Result<&'a [u8],Error>{
+            let end=at.checked_add(n).ok_or(Error::InvalidEnvelope)?;
+            let raw=b.get(*at..end).ok_or(Error::InvalidEnvelope)?;*at=end;Ok(raw)
+        }
+        let mut entries=Vec::new();entries.try_reserve_exact(count).map_err(|_|Error::InvalidContext)?;
+        for _ in 0..count{
+            let raw=take(b,&mut at,96)?;
+            let id=Identity{transaction:raw[..32].try_into().unwrap(),anchor:raw[32..64].try_into().unwrap(),
+                release:raw[64..96].try_into().unwrap()};
+            let mut cells=core::array::from_fn(|_|None);
+            for c in &mut cells{
+                match take(b,&mut at,1)?[0]{
+                    0=>{},
+                    1=>{let raw=take(b,&mut at,BLOCK_SIZE)?;
+                        let mut v=Vec::new();v.try_reserve_exact(BLOCK_SIZE).map_err(|_|Error::InvalidContext)?;
+                        v.extend_from_slice(raw);*c=Some(v);},
+                    _=>return Err(Error::InvalidEnvelope),
+                }
+            }
+            entries.push(Entry{id,cells});
+        }
+        if at!=b.len(){return Err(Error::InvalidEnvelope);}
+        let state=State{revision,entries};
+        self.validate(&state)?;Ok(state)
+    }
+    fn entry<'a>(&self,s:&'a State,id:Identity)->Result<&'a Entry,Error>{
+        let at=s.entries.binary_search_by_key(&id.transaction,|e|e.id.transaction)
+            .map_err(|_|Error::Authentication)?;
+        let e=&s.entries[at];if e.id!=id{return Err(Error::Authentication);}Ok(e)
+    }
+    fn successor(&self,s:&State,c:&Change)->Result<State,Error>{
+        let mut next=s.clone();
+        match c{
+            Change::Enroll(id)=>{
+                self.check_id(*id)?;
+                let at=match next.entries.binary_search_by_key(&id.transaction,|e|e.id.transaction){
+                    Ok(_)=>return Err(Error::Authentication),Err(i)=>i};
+                next.entries.try_reserve(1).map_err(|_|Error::InvalidContext)?;
+                next.entries.insert(at,Entry{id:*id,cells:core::array::from_fn(|_|None)});
+            },
+            Change::Advance{identity,domain,expected,next:value}=>{
+                let at=next.entries.binary_search_by_key(&identity.transaction,|e|e.id.transaction)
+                    .map_err(|_|Error::Authentication)?;
+                let e=&mut next.entries[at];
+                if e.id!=*identity || self.observe(e,*domain)?.pin!=*expected ||
+                    expected.revision.checked_add(1)!=Some(value.revision){return Err(Error::Authentication);}
+                let block=nv_checkpoint::encode(*domain,expected.digest,value)?;
+                e.cells[Self::index(*domain)?]=Some(block.to_vec());
+            },
+        }
+        next.revision=next.revision.checked_add(1).ok_or(Error::InvalidContext)?;
+        self.validate(&next)?;Ok(next)
+    }
+    fn operation(&self,c:&Change)->Result<[u8;32],Error>{
+        match c{
+            Change::Enroll(id)=>Ok(self.hash(b"soso logical OTA enroll v1\0",&[&Self::id_bytes(*id)])),
+            Change::Advance{identity,domain,expected,next}=>{
+                let block=nv_checkpoint::encode(*domain,expected.digest,next)?;
+                Ok(self.hash(b"soso logical OTA advance v1\0",&[&Self::id_bytes(*identity),
+                    &[ *domain as u8 ],&expected.binding,&expected.revision.to_le_bytes(),&block]))
+            }
+        }
+    }
+    fn approval(&self,p:Plan)->[u8;32]{
+        self.hash(b"soso logical OTA approved CAS v1\0",&[&p.prior,&p.next,&p.operation])
+    }
+    fn selected_effect(&self,s:&State,c:&Change)->Result<(),Error>{
+        match c{
+            Change::Enroll(id)=>{
+                if self.entry(s,*id)?.cells.iter().any(Option::is_some){return Err(Error::Authentication);}
+            },
+            Change::Advance{identity,domain,expected,next}=>{
+                let e=self.entry(s,*identity)?;
+                let raw=e.cells[Self::index(*domain)?].as_ref().ok_or(Error::Authentication)?;
+                if expected.binding!=self.binding(*identity,*domain) ||
+                    expected.revision.checked_add(1)!=Some(next.revision) ||
+                    raw.as_slice()!=nv_checkpoint::encode(*domain,expected.digest,next)?.as_slice(){
+                    return Err(Error::Authentication);
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+/// A dedicated physically selected registry, not a second view of
+/// inventory NV. The supplied inventory binding must be independently
+/// pinned. Enrollment/advance approval must originate from a trusted
+/// coordinator that has verified the selected inventory and receipts.
+/// These low-level methods do not interpret retention or A2 payloads.
+pub struct Auxiliary<'a,N,S>{scope:Scope,records:Records<'a,N,S>,fenced:bool}
+impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
+    pub fn new(journal:nv_checkpoint::Journal<'a,N,S>,profile:&MountProfile,
+        inventory_binding:[u8;32])->Result<Self,Error>{
+        let scope=Scope::new(profile,journal.binding(),inventory_binding)?;
+        let records=Records::new(journal,Domain::OtaAuxiliary,scope.context.config.pool)?;
+        Ok(Self{scope,records,fenced:false})
+    }
+    pub fn authorities(&self,id:Identity)->Result<[[u8;32];5],Error>{
+        self.scope.check_id(id)?;
+        Ok(core::array::from_fn(|i|self.scope.binding(id,DOMAINS[i])))
+    }
+    pub fn preview_genesis(&mut self,pool:&mut impl RegistryPool,initial:[u8;32])->Result<[u8;32],Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{self.scope.context.check_pool(pool)?;
+            self.records.preview_initialize(pool,initial,&self.scope.encode(&State::empty())?,&[])})();
+        if result.is_err(){self.fenced=true;}result
+    }
+    pub fn initialize(&mut self,pool:&mut impl RegistryPool,initial:[u8;32],approved:[u8;32])->Result<(),Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        let result=(||{self.scope.context.check_pool(pool)?;
+            self.records.resume_initialize(pool,initial,approved,&self.scope.encode(&State::empty())?,&[])?;
+            Ok(())})();
+        if result.is_err(){self.fenced=true;}result
+    }
+    fn current(&mut self,pool:&mut impl RegistryPool)->Result<(crate::pool_records::Selected,State,Vec<u8>),Error>{
+        if self.fenced{return Err(Error::Authentication);}
+        self.scope.context.check_pool(pool)?;
+        let (selected,b)=self.records.recover(pool)?;
+        let state=self.scope.decode(&b)?;
+        if selected.revision!=state.revision || !selected.authorization.is_empty(){return Err(Error::Authentication);}
+        Ok((selected,state,b))
+    }
+    pub fn observe(&mut self,pool:&mut impl RegistryPool,id:Identity,domain:Domain)->Result<Observation,Error>{
+        let result=(||{let (_,s,_)=self.current(pool)?;self.scope.observe(self.scope.entry(&s,id)?,domain)})();
+        if result.is_err(){self.fenced=true;}result
+    }
+    pub fn preview(&mut self,pool:&mut impl RegistryPool,c:&Change)->Result<(Plan,[u8;32]),Error>{
+        let result=(||{
+            let (_,s,b)=self.current(pool)?;
+            let next=self.scope.encode(&self.scope.successor(&s,c)?)?;
+            let plan=Plan{prior:digest(&b),next:digest(&next),operation:self.scope.operation(c)?};
+            Ok((plan,self.scope.approval(plan)))
+        })();if result.is_err(){self.fenced=true;}result
+    }
+    pub fn publish(&mut self,pool:&mut impl RegistryPool,c:&Change,plan:Plan,approved:[u8;32])->Result<(),Error>{
+        let result=(||{
+            if self.scope.approval(plan)!=approved || approved==[0;32] ||
+                self.scope.operation(c)?!=plan.operation{return Err(Error::Authentication);}
+            let (selected,s,b)=self.current(pool)?;
+            if digest(&b)==plan.next{return self.scope.selected_effect(&s,c);}
+            if digest(&b)!=plan.prior{return Err(Error::Authentication);}
+            let next=self.scope.encode(&self.scope.successor(&s,c)?)?;
+            if digest(&next)!=plan.next{return Err(Error::Authentication);}
+            self.records.publish(pool,&selected,&next,&[])?;
+            let (_,_,actual)=self.current(pool)?;
+            if actual!=next{return Err(Error::Authentication);}
+            Ok(())
+        })();if result.is_err(){self.fenced=true;}result
+    }
+}

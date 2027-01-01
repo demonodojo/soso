@@ -74,7 +74,7 @@ pub(crate) struct Records<'a,N,S>{
 impl<'a,N:NvDigest,S:Slots> Records<'a,N,S>{
     pub(crate) fn new(journal:nv_checkpoint::Journal<'a,N,S>,domain:Domain,pool:[u8;32])
         ->Result<Self,Error>{
-        if !matches!(domain,Domain::Capacity|Domain::Quota|Domain::OtaInventory) || journal.domain()!=domain ||
+        if !matches!(domain,Domain::Capacity|Domain::Quota|Domain::OtaInventory|Domain::OtaAuxiliary) || journal.domain()!=domain ||
             pool==[0;32] || journal.binding()==pool{return Err(Error::InvalidContext);}
         Ok(Self{journal,pool,fenced:false})
     }
