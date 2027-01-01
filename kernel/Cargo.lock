@@ -982,7 +982,6 @@ dependencies = [
  "soso-firma",
  "soso-hw",
  "soso-storage-pool",
- "soso-update-core",
  "sosofs",
  "zeroize",
 ]
