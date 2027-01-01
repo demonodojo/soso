@@ -899,6 +899,17 @@ mod tests{
 
     #[cfg(feature="a2-confirmation")]
     fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
+        // Every scenario is expanded in one unoptimized function, whose
+        // frame alone exceeds the 2 MiB of a test thread. This says nothing
+        // about the kernel stack, which these tests do not measure.
+        extern crate std;
+        let run=std::thread::Builder::new().stack_size(32*1024*1024)
+            .spawn(move||primary_prepared_ota_scenario(revert,lose_trial,multiplexed)).unwrap().join();
+        if let Err(panic)=run{std::panic::resume_unwind(panic);}
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    fn primary_prepared_ota_scenario(revert:bool,lose_trial:bool,multiplexed:bool){
         use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome,
             auxiliary::{Auxiliary,Identity as LogicalIdentity}};
         use crate::encrypted_storage::read_view::ReadView;
