@@ -41,7 +41,7 @@ pub struct Status{
     pub action:Action,
 }
 
-fn at_or_after(current:RootPin,floor:RootPin)->bool{
+pub(super) fn at_or_after(current:RootPin,floor:RootPin)->bool{
     current.device==floor.device && current.binding==floor.binding &&
         current.key_epoch==floor.key_epoch &&
         (current.generation>floor.generation || current==floor)

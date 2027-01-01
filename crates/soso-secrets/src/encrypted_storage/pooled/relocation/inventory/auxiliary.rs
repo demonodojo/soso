@@ -333,7 +333,9 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             },
             Change::Advance{domain,..}=>{
                 Scope::index(*domain)?;
-                if e.terminal.is_some() && !matches!(domain,Domain::OtaRetire|Domain::OtaReclaim){
+                // Retirement records exist only after the closure, and
+                // after it nothing else may change.
+                if e.terminal.is_some()!=matches!(domain,Domain::OtaRetire|Domain::OtaReclaim){
                     return Err(Error::Authentication);
                 }
             },
@@ -470,6 +472,35 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         self.verify_receipt(context,e,reloc,pool,root,key,
             if reverting{Access::Reverting}else{Access::Restore})
     }
+
+    /// Selected retirement grant and reclaim record of a closed entry.
+    /// The restore pair must be there exactly when it was reversed. Does
+    /// not open the retained copy, which may already be released.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_closed(&mut self,context:&Context,e:&super::Entry,pool:&mut impl RegistryPool)
+        ->Result<(Option<Checkpoint>,Option<Checkpoint>),Error>{
+        let result=(||{
+            let t=e.transaction;
+            let id=Identity::new(t.anchor,t.release)?;
+            if context.owner!=self.scope.inventory || context.profile!=self.scope.context.profile ||
+                context.config!=self.scope.context.config || e.terminal.is_none() ||
+                self.authorities(id)?!=t.authorities{return Err(Error::Authentication);}
+            let (_,state,_)=self.current(pool)?;
+            let cell=self.scope.entry(&state,id)?;
+            let record=e.retained.ok_or(Error::Authentication)?;
+            if self.scope.observe(cell,Domain::OtaRetention)?.checkpoint!=
+                Some(record.checkpoint(context.config,id.transaction)?){return Err(Error::Authentication);}
+            for d in [Domain::OtaRestore,Domain::OtaCoordinator]{
+                if self.scope.observe(cell,d)?.checkpoint.is_some()!=e.archive.is_some(){
+                    return Err(Error::Authentication);
+                }
+            }
+            Ok((self.scope.observe(cell,Domain::OtaRetire)?.checkpoint,
+                self.scope.observe(cell,Domain::OtaReclaim)?.checkpoint))
+        })();if result.is_err(){self.fenced=true;}result
+    }
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn owner(&self)->[u8;32]{self.scope.context.owner}
 
     /// The change which selects `next`. If it is already selected after
     /// a lost response, rebuild the very same change from its stored

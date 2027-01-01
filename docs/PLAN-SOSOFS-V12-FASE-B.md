@@ -1739,7 +1739,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - `inventory/preparation/restore.rs`: `preview_restore_multiplexed` y `select_restore_multiplexed` (pasos `Intent`, `Receipt`, `RootPublished`, cada uno con su aprobación), `stage_restore_multiplexed` y `publish_restored_root_multiplexed`. La admisión `Access::Restore` sólo permite ocupados los registros de restauración y coordinador; retiro y reclaim siguen sin usar. Una raíz posterior a la archivada sólo se acepta si la nombra el recibo seleccionado.
 - Pruebas: los dos recorridos multiplexados continúan hasta la raíz restaurada, con respuesta perdida en cada registro y en el CAS de la raíz, preparación repetida, y rechazo de preparar sin intención, publicar sin recibo y avanzar el coordinador antes que la raíz.
 
-**Validación:** pendiente de CI.
+**Validación:** `ota-confirmation-host`, `swtpm-restart`, `experimental-kernel` y `host` en verde en CI sobre `845091f77` (ejecución 53138635439).
 
 **Pendiente:** recuperación del kernel (`KernelMeasured`, `PairVerified`), diario restaurado, EFI `Revertido` y cierre, retiro/reclaim; lo demás, como en el checkpoint anterior.
 
@@ -1752,6 +1752,20 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - `Access::Reverting` admite la relectura de una reversión cerrada; aplicación, confirmación, petición y restauración no la admiten.
 - Pruebas: los dos recorridos multiplexados (aplicación cortada y prueba consumida) llegan a `VerifyClosed(Reverted)`, con respuesta perdida en cada registro, en el diario, en EFI y en el cierre. Rechazos: kernel sin restaurar o con otros bytes, diario antes de `KernelMeasured`, `PairVerified` antes del diario, EFI antes de `PairVerified`, cierre con EFI en `Revertir` y registros posteriores al cierre. UEFI sigue simulado.
 
-**Validación:** pendiente de CI.
+**Validación:** `host`, `swtpm-restart` y `experimental-kernel` en verde sobre `f088e7bcc` (ejecución 53139840897). `ota-confirmation-host` agotó los 2 MiB de pila del hilo de prueba; `0b82b0f53` ejecuta ese fixture con 32 MiB, pendiente de CI. Estas pruebas no miden la pila que necesitaría el kernel.
 
 **Pendiente:** retiro y reclaim multiplexados; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima quinta iteración, retiro y liberación multiplexados
+
+- `inventory/retirement.rs` retira la copia retenida de una transacción cerrada, `Confirmado` o `Revertido`, y devuelve sus bloques al pool. Orden: permiso (`Step::Grant`), intención (`Step::Intent`), CAS del mapa (`release_retired_multiplexed`) y recibo (`Step::Receipt`), con aprobación propia para cada registro. `retirement_multiplexed` da el estado para recuperar en frío.
+- Formatos nuevos `SOSOLG01`, `SOSOLI01` y `SOSOLC01`. Los físicos no sirven aquí: fijan el mapa exacto anterior y posterior, y el selector auxiliar guarda sus registros en el mismo pool, así que cada selección mueve el mapa. Los nuevos fijan las dos asignaciones y el número de bloques.
+- La liberación se reconoce por la ausencia del propietario de la copia, único por ancla, y sólo bajo una intención seleccionada. El número de volumen no sirve: el pool lo reutiliza y el propio recibo puede ocuparlo.
+- Seleccionado el permiso, aplicación, confirmación y reversión dejan de admitir la copia. El selector sólo acepta registros de retiro en transacciones cerradas. Ningún retiro coincide con una actualización en curso.
+- La raíz viva puede ser posterior a la del cierre: una interrupción seguida de uso normal no bloquea el retiro.
+- Pruebas: retiro completo tras confirmar y tras las dos reversiones, con respuesta perdida en cada registro y en el CAS del mapa; rechazo de pasos fuera de orden, liberación sin intención, recibo con la copia presente y otra política de exclusión.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** liberar el archivo cifrado de las reversiones cerradas; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update; medir la pila en kernel. Mantener primary-offline y producción cerrados.

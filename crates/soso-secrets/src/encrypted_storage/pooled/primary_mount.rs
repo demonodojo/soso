@@ -1356,9 +1356,97 @@ mod tests{
             assert_eq!(clients[1].writes,writes+1);
             clients[1].fail=0;
         }
+        // Retire the retained copy of the closed transaction and release
+        // its blocks. Every selector is reopened after each cut.
+        macro_rules! multiplexed_retire{($outcome:expr)=>{{
+            use relocation::inventory::{recovery::Action,retirement::{Retirement,Step}};
+            let exclusion=[90;32];
+            let (inventory_writes,root_writes,logical_writes)=(nv.writes,clients[1].writes,logical_nv.writes);
+            let (retained,live)=with_mux!(inventory,pool,root,location,logical,{
+                let retained=inventory.current(&mut pool).unwrap().entries()[0].retained.unwrap().allocation;
+                assert_eq!(pool.encrypted_allocation(retained.owner).unwrap(),retained);
+                assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,id.0,exclusion).unwrap(),Retirement::Unstarted);
+                (retained,root.current().unwrap())
+            });
+            for (n,step) in [Step::Grant,Step::Intent,Step::Receipt].into_iter().enumerate(){
+                // No later step is admitted before its turn.
+                for early in [Step::Intent,Step::Receipt].into_iter().skip(n){
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert!(inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion,early).is_err());
+                    });
+                }
+                if step==Step::Receipt{
+                    // The pool map moves, but its response is lost. The
+                    // retry sees the copy gone and writes nothing.
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert!(inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion,step).is_err());
+                    });
+                    let map_writes=clients[0].writes;
+                    clients[0].fail=2;
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert!(inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion).is_err());
+                    });
+                    clients[0].fail=0;
+                    assert_eq!(clients[0].writes,map_writes+1);
+                    with_mux!(inventory,pool,root,location,logical,{
+                        let blocks=inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion).unwrap();
+                        assert!(blocks>0 && blocks<=retained.blocks);
+                        assert!(pool.encrypted_allocation(retained.owner).is_err());
+                        assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion).unwrap(),Retirement::Released{blocks});
+                    });
+                    assert_eq!(clients[0].writes,map_writes+1);
+                }else{
+                    // Nothing is released without a selected intent.
+                    with_mux!(inventory,pool,root,location,logical,{
+                        let map=pool.pin().unwrap();
+                        assert!(inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion).is_err());
+                        assert_eq!(pool.pin().unwrap(),map);
+                    });
+                }
+                let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                    let map=pool.pin().unwrap();
+                    let plan=inventory.preview_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,id.0,exclusion,step).unwrap();
+                    assert_eq!(pool.pin().unwrap(),map);
+                    plan
+                });
+                for lose in [true,false]{
+                    logical_nv.fail=if lose{2}else{0};
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert_eq!(inventory.select_retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,id.0,exclusion,step,plan,authorized).is_ok(),!lose);
+                    });
+                    assert_eq!(logical_nv.writes,logical_writes+n+1);
+                }
+                // The grant fixes the exclusion policy.
+                with_mux!(inventory,pool,root,location,logical,{
+                    assert!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,id.0,[91;32]).is_err());
+                });
+            }
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let blocks=inventory.release_retired_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,id.0,exclusion).unwrap();
+                assert_eq!(inventory.retirement_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,id.0,exclusion).unwrap(),Retirement::Completed{blocks});
+                assert_eq!(pool.pin().unwrap(),map);
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::VerifyClosed($outcome));
+                assert_eq!(status.root,live);
+                pool.audit().unwrap();
+            });
+            assert_eq!(nv.writes,inventory_writes);assert_eq!(clients[1].writes,root_writes);
+        }}}
         // Reversal through the single auxiliary selector: archive, the
         // restricted EFI slots, root, kernel, terminal journal and close.
-        // Retirement and reclaim are not multiplexed yet.
         macro_rules! multiplexed_request{($live:expr,$revision:expr)=>{{
             use preparation::archive::ReversalEvidence;
             use relocation::inventory::recovery::Action;
@@ -1682,6 +1770,13 @@ mod tests{
                     &mut logical,&binding,approval,Step::PairVerified,read_old).is_err());
             });
             assert_eq!(logical_nv.writes,logical_writes+5);assert_eq!(clients[1].writes,root_writes+1);
+            multiplexed_retire!(Outcome::Reverted);
+            // The retired copy no longer supports any reversal evidence.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                assert!(inventory.verified_reversal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval,prepared.exclusion,read_old).is_err());
+            });
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }}}
         if revert && multiplexed{
@@ -2415,6 +2510,12 @@ mod tests{
                 assert_eq!(pool.pin().unwrap(),map);
             });
             assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+            multiplexed_retire!(Outcome::Confirmed);
+            with_mux!(inventory,pool,root,location,logical,{
+                assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,
+                    &mut root,&key,&mut logical,&confirmed,read_new,read_old).is_err());
+            });
+            assert_eq!(retain_nv.writes,0);
         }
     }
 

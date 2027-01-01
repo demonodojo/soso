@@ -23,6 +23,9 @@ pub mod auxiliary;
 #[cfg(feature="a2-confirmation")]
 pub mod preparation;
 
+#[cfg(feature="a2-confirmation")]
+pub mod retirement;
+
 const MAGIC:&[u8;8]=b"SOSOTI05";
 const HEADER:usize=56;
 const RETAINED_BYTES:usize=248;
