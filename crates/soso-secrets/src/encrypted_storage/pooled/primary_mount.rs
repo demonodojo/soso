@@ -1691,7 +1691,8 @@ mod tests{
                 assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
             });
             assert_eq!(BoundBootRecord::pick(&boot).unwrap().decision().version_efectiva(),version);
-            assert_eq!(logical_nv.writes,logical_writes+3);
+            // Enrollment and retention: the selector already exists.
+            assert_eq!(logical_nv.writes,logical_writes+2);
             id
         }}}
         // Reversal through the single auxiliary selector: archive, the
