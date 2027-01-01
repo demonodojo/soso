@@ -84,7 +84,7 @@ impl<R:NvDigest,U:Slots> RetentionEvidence for auxiliary::Auxiliary<'_,R,U>{
     }
 }
 trait ForwardEvidence:RetentionEvidence{
-    fn unused(&mut self,e:&Entry)->Result<(),Error>;
+    fn unused(&mut self,_pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>;
 }
 struct PhysicalForward<'a,'r,'b,'q,R,U,Q,V>{
     retention:&'a mut Retention<'r,R,U>,
@@ -99,14 +99,14 @@ impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> RetentionEvidence for PhysicalForwar
     }
 }
 impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> ForwardEvidence for PhysicalForward<'_,'_,'_,'_,R,U,Q,V>{
-    fn unused(&mut self,e:&Entry)->Result<(),Error>{
+    fn unused(&mut self,_pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
         super::confirmation::unused(e,self.journals,self.initials)
     }
 }
 impl<R:NvDigest,U:Slots> ForwardEvidence for auxiliary::Auxiliary<'_,R,U>{
-    // verify_forward above reads all five cells from the SAME selected
-    // snapshot, before and after each catalog/firmware observation.
-    fn unused(&mut self,_:&Entry)->Result<(),Error>{Ok(())}
+    fn unused(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
+        self.verify_unused_forward(pool,e)
+    }
 }
 
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
@@ -293,7 +293,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 (trial && pair.phase!=Phase::Booted) ||
                 !matches!(pair.phase,Phase::Installed|Phase::Booted) ||
                 evidence.running!=&pair.new_kernel{return Err(Error::Authentication);}
-            retention.unused(e)?;
+            retention.unused(pool,e)?;
             let prepared=Evidence{bound:&bound,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
             let live=root.current()?;
             let (_,j)=self.observe_application(reloc,pool,root,key,retention,&prepared,true)?;
@@ -302,7 +302,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 j.kernel_anterior.as_ref()!=Some(&pair.old_kernel){return Err(Error::Authentication);}
             super::confirmation::measure(&pair.new_kernel,read_installed)?;
             super::confirmation::measure(&pair.old_kernel,read_retained)?;
-            retention.unused(e)?;
+            retention.unused(pool,e)?;
             if self.current(pool)?!=history || root.current()?!=live{return Err(Error::Authentication);}
             Ok((live,j))
         })();if result.is_err(){self.fenced=true;}result

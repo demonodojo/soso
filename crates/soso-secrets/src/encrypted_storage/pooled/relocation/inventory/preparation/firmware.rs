@@ -41,6 +41,34 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
         evidence:&Evidence<'_>,running:&Contenido,
         decision_start:u64,pair_start:u64,failure_unit:u64,
+        read_boot:impl FnMut()->Result<Vec<u8>,Error>,
+        io:&mut impl kernel_pair::StageIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        source:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<kernel_pair::Record,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.stage_prepared_kernel_with_evidence(reloc,pool,root,key,&mut gate,evidence,running,decision_start,pair_start,failure_unit,read_boot,io,read_installed,source)
+    }
+
+    pub fn stage_prepared_kernel_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&Evidence<'_>,running:&Contenido,
+        decision_start:u64,pair_start:u64,failure_unit:u64,
+        read_boot:impl FnMut()->Result<Vec<u8>,Error>,
+        io:&mut impl kernel_pair::StageIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        source:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<kernel_pair::Record,Error>{
+        self.stage_prepared_kernel_with_evidence(reloc,pool,root,key,retention,evidence,running,decision_start,pair_start,failure_unit,read_boot,io,read_installed,source)
+    }
+
+    fn stage_prepared_kernel_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&Evidence<'_>,running:&Contenido,
+        decision_start:u64,pair_start:u64,failure_unit:u64,
         mut read_boot:impl FnMut()->Result<Vec<u8>,Error>,
         io:&mut impl kernel_pair::StageIo,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
@@ -63,7 +91,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let e=history.pending().ok_or(Error::Authentication)?;
             let selected=e.prepared.ok_or(Error::Authentication)?;
             if e.archive.is_some(){return Err(Error::Authentication);}
-            super::super::confirmation::unused(e,journals,initials)?;
+            retention.unused(pool,e)?;
             let (p,j)=self.observe_application(reloc,pool,root,key,retention,evidence,false)?;
             if p!=selected || root.current()?!=p.root{return Err(Error::Authentication);}
             let next=kernel_pair::Record::new(j.id,&j.version_nueva,&j.version_anterior,
@@ -112,7 +140,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 .map_err(|_|Error::Authentication)?!=next ||
                 read_boot()?!=before{return Err(Error::Authentication);}
             super::super::confirmation::measure(&next.old_kernel,&mut read_installed)?;
-            super::super::confirmation::unused(e,journals,initials)?;
+            retention.unused(pool,e)?;
             if self.observe_application(reloc,pool,root,key,retention,evidence,false)?!=(p,j) ||
                 self.current(pool)?!=history || root.current()?!=p.root{
                 return Err(Error::Authentication);
@@ -132,6 +160,28 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         retention:&mut Retention<'_,R,U>,
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
         evidence:&ArmEvidence<'_>,start_bytes:u64,failure_unit:u64,io:&mut impl DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_staged:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.publish_prepared_arm_with_evidence(reloc,pool,root,key,&mut gate,evidence,start_bytes,failure_unit,io,read_installed,read_staged)
+    }
+
+    pub fn publish_prepared_arm_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&ArmEvidence<'_>,start_bytes:u64,failure_unit:u64,io:&mut impl DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_staged:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        self.publish_prepared_arm_with_evidence(reloc,pool,root,key,retention,evidence,start_bytes,failure_unit,io,read_installed,read_staged)
+    }
+
+    fn publish_prepared_arm_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&ArmEvidence<'_>,start_bytes:u64,failure_unit:u64,io:&mut impl DecisionIo,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_staged:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<BoundBootRecord,Error>{
@@ -146,7 +196,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let e=history.pending().ok_or(Error::Authentication)?;
             let selected=e.prepared.ok_or(Error::Authentication)?;
             if e.archive.is_some(){return Err(Error::Authentication);}
-            super::super::confirmation::unused(e,journals,initials)?;
+            retention.unused(pool,e)?;
             let (p,j)=self.observe_application(reloc,pool,root,key,retention,evidence.prepared,false)?;
             if p!=selected || root.current()?!=p.root{return Err(Error::Authentication);}
             let bound=evidence.prepared.bound;
@@ -199,7 +249,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             }
             super::super::confirmation::measure(&pair.old_kernel,&mut read_installed)?;
             super::super::confirmation::measure(&pair.new_kernel,&mut read_staged)?;
-            super::super::confirmation::unused(e,journals,initials)?;
+            retention.unused(pool,e)?;
             if self.current(pool)?!=history || root.current()?!=p.root{return Err(Error::Authentication);}
             Ok(bound.clone())
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
@@ -224,6 +274,30 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
         evidence:&ApplyEvidence<'_>,start_bytes:u64,failure_unit:u64,
         io:&mut impl DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.publish_prepared_trial_with_evidence(reloc,pool,root,key,&mut gate,evidence,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    pub fn publish_prepared_trial_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&ApplyEvidence<'_>,start_bytes:u64,failure_unit:u64,
+        io:&mut impl DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<BoundBootRecord,Error>{
+        self.publish_prepared_trial_with_evidence(reloc,pool,root,key,retention,evidence,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    fn publish_prepared_trial_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&ApplyEvidence<'_>,start_bytes:u64,failure_unit:u64,
+        io:&mut impl DecisionIo,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<BoundBootRecord,Error>{
@@ -235,7 +309,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let before=io.read_image().map_err(|_|Error::Authentication)?;
             if before!=evidence.boot{return Err(Error::Authentication);}
             let history=self.current(pool)?;
-            let (live,j)=self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,
+            let (live,j)=self.observe_forward(reloc,pool,root,key,retention,
                 evidence,&mut read_installed,&mut read_retained,true)?;
             let current=BoundBootRecord::pick(&before).map_err(|_|Error::Authentication)?;
             if current.decision().decision==Decision::Probando{
@@ -278,7 +352,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             }
             let selected=ApplyEvidence{boot:&after,pair:evidence.pair,running:evidence.running,
                 esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
-            if self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,
+            if self.observe_forward(reloc,pool,root,key,retention,
                 &selected,&mut read_installed,&mut read_retained,true)?!=(live,j) ||
                 self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(next)

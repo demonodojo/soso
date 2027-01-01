@@ -401,6 +401,32 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
     }
 
+    /// Re-read all logical auxiliaries under the selected physical
+    /// checkpoint after kernel measurements as well as before writes.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_unused_forward(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
+        ->Result<(),Error>{
+        let result=(||{
+            let t=e.transaction;
+            let id=Identity::new(t.anchor,t.release)?;
+            if self.authorities(id)?!=t.authorities || e.archive.is_some() || e.terminal.is_some(){
+                return Err(Error::Authentication);
+            }
+            let (_,state,_)=self.current(pool)?;
+            let cell=self.scope.entry(&state,id)?;
+            let record=e.retained.ok_or(Error::Authentication)?;
+            if self.scope.observe(cell,Domain::OtaRetention)?.checkpoint!=
+                Some(record.checkpoint(self.scope.context.config,id.transaction)?){
+                return Err(Error::Authentication);
+            }
+            for d in DOMAINS.into_iter().skip(1){
+                let o=self.scope.observe(cell,d)?;
+                if o.pin.revision!=0 || o.checkpoint.is_some(){return Err(Error::Authentication);}
+            }
+            Ok(())
+        })();if result.is_err(){self.fenced=true;}result
+    }
+
     fn retention_change(&self,id:Identity,c:Checkpoint)->Change{
         Change::Advance{identity:id,domain:Domain::OtaRetention,
             expected:LogicalPin{binding:self.scope.binding(id,Domain::OtaRetention),
