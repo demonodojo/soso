@@ -265,6 +265,7 @@ struct Estado
     fondo_gen: Int
     fondo_chk: Int
     fondo_pedido: Int
+    fondo_fmt: Int
     # Botón de la barra bajo el puntero (-1 ninguno).
     lanz_hov: Int
     # Reloj de la barra: minuto pintado, búfer de `clock_gettime` y zona
@@ -1199,8 +1200,10 @@ fn wm_fondo_cambiado(st: &mut Estado) -> Int ! alloc
     st.fondo = 0
     wm_pedir_repintar(st)
 
-fn wm_fondo_lanzar(arg: String) -> Int ! io, alloc
-    spawn_io_argv(d"/bin/fondo", arg, d"", d"", d"", d"", 2, fd_tty_heredado(), fd_tty_heredado(), fd_tty_heredado(), fd_kernel_log())
+# El tamaño va en la orden: en SosoFS v12 `fondo` no puede preguntar por la
+# pantalla y lo haría siempre de 1920×1080.
+fn wm_fondo_lanzar(arg: String, sw: Int, sh: Int, fmt: Int) -> Int ! io, alloc
+    spawn_io_argv(d"/bin/fondo", arg, int_to_str(sw), int_to_str(sh), int_to_str(fmt), d"", 5, fd_tty_heredado(), fd_tty_heredado(), fd_tty_heredado(), fd_kernel_log())
 
 # Carga los píxeles (y las medias por fila) que siguen a la cabecera.
 fn wm_fondo_leer(st: &mut Estado, fd: Int, w: Int, h: Int, gen: Int) -> Int ! io, alloc
@@ -1213,12 +1216,15 @@ fn wm_fondo_leer(st: &mut Estado, fd: Int, w: Int, h: Int, gen: Int) -> Int ! io
         st.fondo_ok = 1
         st.fondo_filas = w * h * 4
         st.fondo_gen = gen
+        # Ya encaja uno: si luego llega otro que no, se puede volver a pedir.
+        st.fondo_pedido = -1
     else
         # A medias el búfer ya no vale: degradado hasta el próximo intento.
         st.fondo_ok = 0
     wm_fondo_cambiado(st)
 
 fn wm_fondo_vigilar(st: &mut Estado, sw: Int, sh: Int, fmt: Int) -> Int ! io, alloc
+    st.fondo_fmt = fmt
     if st.fondo_auto == 0
         return 0
     ahora = uptime_ms()
@@ -1235,7 +1241,7 @@ fn wm_fondo_vigilar(st: &mut Estado, sw: Int, sh: Int, fmt: Int) -> Int ! io, al
             _c = wm_fondo_cambiado(st)
         if st.fondo_pedido == 0
             st.fondo_pedido = -1
-            _s = wm_fondo_lanzar(d"--inicial")
+            _s = wm_fondo_lanzar(d"--inicial", sw, sh, fmt)
         return 0
     cab_own = bytes_new(32)
     cab = bytes_ptr(cab_own)
@@ -1263,12 +1269,14 @@ fn wm_fondo_vigilar(st: &mut Estado, sw: Int, sh: Int, fmt: Int) -> Int ! io, al
                 # la generación y, con el disco ocupado, no acabaría nunca.
                 if st.fondo_ok == 0
                     st.fondo_chk = ahora + 4000
-            # Otro tamaño o formato (otra pantalla): que `fondo` lo rehaga,
-            # una vez por generación.
+            # Otro tamaño o formato (otra pantalla, o `fondo` desde una
+            # terminal): que se rehaga. No se repite hasta que encaje uno: pedirlo
+            # por generación escribía 4 MB sin parar.
             if sirve == 0
-                if st.fondo_pedido != gen
-                    st.fondo_pedido = gen
-                    _s2 = wm_fondo_lanzar(d"--regenerar")
+                if st.fondo_pedido != -2
+                    st.fondo_pedido = -2
+                    _l1 = print_str(d"soso-wm: el fondo es de " + int_to_str(w) + d"x" + int_to_str(h) + d" formato " + int_to_str(f) + d" y la pantalla de " + int_to_str(sw) + d"x" + int_to_str(sh) + d" formato " + int_to_str(fmt) + d"; se rehace\n")
+                    _s2 = wm_fondo_lanzar(d"--regenerar", sw, sh, fmt)
     _cf = close_fd(fd)
     0
 
@@ -1744,7 +1752,7 @@ fn wm_ejecutar(st: &mut Estado, accion: Int, sw: Int, sh: Int) -> Int ! io, allo
             _tm = wm_cambiar_tema(st)
         if accion == lanz_fondo()
             # `fondo` escribe el siguiente y `wm_fondo_vigilar` lo ve en <1 s.
-            _fs = wm_fondo_lanzar(d"siguiente")
+            _fs = wm_fondo_lanzar(d"siguiente", sw, sh, st.fondo_fmt)
             st.fondo_auto = 1
         if accion == lanz_salir()
             st.salir = 1
