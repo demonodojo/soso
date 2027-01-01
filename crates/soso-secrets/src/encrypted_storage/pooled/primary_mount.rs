@@ -1941,11 +1941,11 @@ mod tests{
         });
         assert_eq!(auxiliary_nv.writes,2);
         let prior=auxiliary!(aux,inventory,pool,root,location,{
-            aux.observe(&mut pool,id,Domain::OtaRetention).unwrap()
+            aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap()
         });
-        assert_eq!(prior.pin.binding,transaction.authorities[0]);
+        assert_eq!(prior.pin.binding,transaction.authorities[2]);
         assert_eq!(prior.pin.revision,0);
-        let advance=Change::Advance{identity:id,domain:Domain::OtaRetention,expected:prior.pin,
+        let advance=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected:prior.pin,
             next:Checkpoint{revision:1,payload:alloc::vec![0xaa;17]}};
         let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
             aux.preview(&mut pool,&mut inventory,&advance).unwrap()
@@ -1958,7 +1958,7 @@ mod tests{
         let selected=auxiliary!(aux,inventory,pool,root,location,{
             let map=pool.pin().unwrap();
             aux.publish(&mut pool,&mut inventory,&advance,plan,approved).unwrap();
-            let selected=aux.observe(&mut pool,id,Domain::OtaRetention).unwrap();
+            let selected=aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap();
             assert_eq!(selected.pin.revision,1);
             assert_eq!(selected.checkpoint.as_ref().unwrap().payload,alloc::vec![0xaa;17]);
             assert_eq!(aux.observe(&mut pool,id,Domain::OtaRestore).unwrap().pin.revision,0);
@@ -1967,7 +1967,7 @@ mod tests{
             selected
         });
         assert_eq!(auxiliary_nv.writes,3);
-        let successor=Change::Advance{identity:id,domain:Domain::OtaRetention,expected:selected.pin,
+        let successor=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected:selected.pin,
             next:Checkpoint{revision:2,payload:alloc::vec![0xbb;17]}};
         auxiliary!(aux,inventory,pool,root,location,{
             let (p,a)=aux.preview(&mut pool,&mut inventory,&successor).unwrap();
@@ -1990,8 +1990,75 @@ mod tests{
             assert_eq!(root.current().unwrap(),initial_root);
             pool.audit().unwrap();
         });
-        // The payload above is opaque test data, not a retained-root
-        // receipt. No real retention/A2 operation consumes it yet.
+        // The opaque coordinator payload above tests CAS only. Now
+        // exercise real ciphertext retention through its typed path.
+        let record=auxiliary!(aux,inventory,pool,root,location,{
+            let record=aux.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap();
+            assert!(inventory.current(&mut pool).unwrap().pending().unwrap().retained.is_none());
+            assert!(aux.observe(&mut pool,id,Domain::OtaRetention).unwrap().checkpoint.is_none());
+            record
+        });
+        let (bind_plan,bind_approval)=auxiliary!(aux,inventory,pool,root,location,{
+            inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap()
+        });
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            assert!(aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        let (plan,approved)=auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let candidate=aux.preview_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record).unwrap();
+            assert_eq!(pool.pin().unwrap(),map);candidate
+        });
+        auxiliary_nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,plan,approved).is_err());
+        });
+        auxiliary_nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            aux.select_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,plan,approved).unwrap();
+            assert_eq!(aux.stage_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,transaction.anchor.commitment().unwrap(),8*BLOCK_SIZE).unwrap(),record);
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,5);
+        // A plan produced before a separate inventory CAS cannot
+        // authorize a later mutation, even when its logical cell and
+        // the auxiliary registry itself still match.
+        let (stale,stale_plan,stale_approval)=auxiliary!(aux,inventory,pool,root,location,{
+            let expected=aux.observe(&mut pool,id,Domain::OtaCoordinator).unwrap().pin;
+            let c=Change::Advance{identity:id,domain:Domain::OtaCoordinator,expected,
+                next:Checkpoint{revision:3,payload:alloc::vec![0xcc;17]}};
+            let (p,a)=aux.preview(&mut pool,&mut inventory,&c).unwrap();
+            (c,p,a)
+        });
+        nv.fail=2;
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert!(aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).is_err());
+        });
+        nv.fail=0;
+        auxiliary!(aux,inventory,pool,root,location,{
+            let map=pool.pin().unwrap();
+            let h=aux.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
+                id,record,bind_plan,bind_approval).unwrap();
+            assert_eq!(h.pending().unwrap().retained,Some(record));
+            assert_eq!(pool.pin().unwrap(),map);
+            assert!(aux.publish(&mut pool,&mut inventory,&stale,stale_plan,stale_approval).is_err());
+            assert_eq!(pool.pin().unwrap(),map);
+        });
+        assert_eq!(auxiliary_nv.writes,5);assert_eq!(nv.writes,3);
+        auxiliary!(aux,inventory,pool,root,location,{
+            assert_eq!(root.current().unwrap(),initial_root);
+            pool.audit().unwrap();
+        });
     }
 
     #[test]
