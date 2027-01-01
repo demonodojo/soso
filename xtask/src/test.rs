@@ -7567,6 +7567,9 @@ pub fn run_encrypted_root() {
             "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_INIT_EXIT 0"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
+        // Init sleeps past the time a confirmation lasts and reads again.
+        let run = output.lines().find(|l| l.contains("V12_ENCRYPTED_COST run")).expect("cost report");
+        assert!(!run.contains("rechecks=0"), "{name}: the root was never confirmed again: {run}");
         for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
             || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_COST")) {
             println!("{name}: {line}");

@@ -82,6 +82,10 @@ fn main(args: &[String]) -> u8 {
     exige!(20, espera_hijo(sys::spawn("init", "hijo"), 42));
     exige!(21, sys::spawn("/persistent", "") == -abi::EACCES);
     println!("V12_ENCRYPTED_RING3_MS {}", sys::uptime_ms() - inicio);
+
+    // Pasado el plazo, el kernel vuelve a preguntar al TPM y sigue sirviendo.
+    sys::sleep_ms(10_500);
+    exige!(22, lee("/second", b"durable COW"));
     println!("V12_ENCRYPTED_RING3_OK");
     0
 }

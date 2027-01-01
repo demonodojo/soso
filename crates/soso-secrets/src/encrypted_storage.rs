@@ -2383,6 +2383,48 @@ mod tests {
     }
 
     #[test]
+    fn mounted_root_asks_the_authority_on_recheck_and_closes_on_a_newer_root(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        use core::cell::Cell;
+        struct Watched<'a>{inner:FreshAuthority,asked:&'a Cell<u32>,newer:&'a Cell<bool>}
+        impl RootAuthority for Watched<'_>{
+            fn current(&mut self)->Result<RootPin,Error>{
+                self.asked.set(self.asked.get()+1);
+                let mut pin=self.inner.current()?;
+                if self.newer.get(){pin.generation+=1;}
+                Ok(pin)
+            }
+            fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+                self.inner.compare_exchange(old,next)
+            }
+            fn physical_floor(&mut self,root:RootCommitment,blocks:u64)->Result<u64,Error>{
+                self.inner.physical_floor(root,blocks)
+            }
+        }
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut inner=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut inner,&key,request,80,root_permissions()).unwrap();
+        let (asked,newer)=(Cell::new(0),Cell::new(false));
+        let mut authority=Watched{inner,asked:&asked,newer:&newer};
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let mut root=RootView::open(&mut s,&mut authority,&key,80).unwrap();
+        let admin=Identity{uid:0,gid:0,groups:&[]};
+        let mounted=asked.get();assert!(mounted>0);
+        root.lookup(admin,"/").unwrap();root.list(admin,layout::ROOT_INODE).unwrap();
+        assert_eq!(asked.get(),mounted);
+        root.recheck().unwrap();assert_eq!(asked.get(),mounted+1);
+        newer.set(true);
+        root.lookup(admin,"/").unwrap();
+        assert_eq!(root.recheck(),Err(ViewError::Storage(Error::Authentication)));
+        newer.set(false);
+        assert!(root.recheck().is_err() && root.lookup(admin,"/").is_err());
+    }
+
+    #[test]
     fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
         use super::read_view::{ReadView,ViewError};
         use sosofs::permissions::Identity;

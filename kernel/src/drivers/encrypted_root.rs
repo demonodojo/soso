@@ -59,7 +59,11 @@ fn open<C:Consumer>(consumer:&mut C)->Result<C::Output,(Step,Error)>{
 type Job=dyn FnMut(&mut dyn Root);
 /// Shared by both sides. Only one of them runs at a time.
 struct Exchange{job:Option<*mut Job>,mounted:bool,stopped:Option<(Step,Error)>}
-struct Session{coroutine:Corrutina,exchange:*mut Exchange}
+struct Session{coroutine:Corrutina,exchange:*mut Exchange,checked_ns:u64}
+/// No call is answered when the TPM confirmed the root longer ago than this.
+/// Each confirmation takes three TPM commands, a few milliseconds each on real
+/// hardware, and the caller may be holding the process table.
+const CONFIRMED_NS:u64=10_000_000_000;
 // The pointers lead to heap that only this session uses, under its lock.
 unsafe impl Send for Session{}
 static SESSION:spin::Once<spin::Mutex<Session>>=spin::Once::new();
@@ -92,25 +96,37 @@ pub(crate) fn with<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
     let mut session=SESSION.get()?.lock();
     #[cfg(feature="v12-test-encrypted-root")]
     let _time=cost::ALL.start();
-    let (mut f,mut out)=(Some(f),None);
-    let mut job=|root:&mut dyn Root|if let Some(f)=f.take(){out=Some(f(root));};
+    let now=crate::arch::tsc::now_ns();
+    let stale=now.saturating_sub(session.checked_ns)>=CONFIRMED_NS;
+    let (mut f,mut out,mut confirmed)=(Some(f),None,false);
+    let mut job=|root:&mut dyn Root|{
+        // A refusal closes the mount, and the call then fails by itself.
+        if stale{confirmed=root.recheck().is_ok();}
+        if let Some(f)=f.take(){out=Some(f(root));}
+    };
     let job:&mut (dyn FnMut(&mut dyn Root)+'_)=&mut job;
     // The coroutine takes it and gives it up before this frame goes on.
     let job=unsafe{core::mem::transmute::<*mut (dyn FnMut(&mut dyn Root)+'_),*mut Job>(job)};
     unsafe{(*session.exchange).job=Some(job);}
     session.coroutine.entrar();
+    if confirmed{
+        session.checked_ns=now;
+        #[cfg(feature="v12-test-encrypted-root")]
+        cost::CHECKS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+    }
     drop(session);
     out
 }
 
 fn mount()->Result<(),(Step,Error)>{
+    let checked_ns=crate::arch::tsc::now_ns();
     let exchange=Box::into_raw(Box::new(Exchange{job:None,mounted:false,stopped:None}));
     let mut coroutine=Corrutina::nueva(STACK,serve,exchange);
     coroutine.entrar();
     let (mounted,stopped)=unsafe{((*exchange).mounted,(*exchange).stopped)};
     // A coroutine that stopped is kept as well: it may hold secrets, and
     // freeing its stack would hand them to the next allocation.
-    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange}));
+    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange,checked_ns}));
     match stopped{
         Some(e)=>Err(e),
         None if mounted=>Ok(()),
@@ -185,6 +201,7 @@ pub(crate) mod cost{
     pub(crate) static ALL:Meter=Meter::new();
     pub(crate) static TPM:Meter=Meter::new();
     pub(crate) static DISK:Meter=Meter::new();
+    pub(crate) static CHECKS:AtomicU64=AtomicU64::new(0);
     impl Meter{
         const fn new()->Self{Self{times:AtomicU64::new(0),ns:AtomicU64::new(0)}}
         pub(crate) fn start(&'static self)->Running{Running{meter:self,since:now_ns()}}
@@ -199,7 +216,7 @@ pub(crate) mod cost{
     pub(super) fn show(stage:&str){
         let ((n,all),(tn,tpm),(dn,disk))=(ALL.take(),TPM.take(),DISK.take());
         crate::println!("V12_ENCRYPTED_COST {stage} calls={n} us={all} tpm={tn} tpm_us={tpm} \
-            disk={dn} disk_us={disk}");
+            disk={dn} disk_us={disk} rechecks={}",CHECKS.swap(0,Relaxed));
     }
 }
 

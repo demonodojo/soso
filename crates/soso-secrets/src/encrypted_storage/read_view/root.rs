@@ -5,6 +5,12 @@
 //! Inode numbers leave this module because the kernel keeps them in its own
 //! descriptors. They must never be accepted from user space. Nothing changes
 //! under a mounted root, so a number and a path keep naming the same object.
+//!
+//! Every block is still opened against the digests verified at the mount, so
+//! a disk that changes is caught by the read itself. The root authority only
+//! tells whether a newer root was selected elsewhere. Asking it costs several
+//! TPM commands, so it is asked at the mount and on every `recheck`, and the
+//! caller decides how old that answer may be.
 use super::*;
 
 pub struct Found{
@@ -24,8 +30,19 @@ pub trait Root{
     fn read(&mut self,id:Identity<'_>,ino:u64,offset:u64,out:&mut [u8])->Result<usize>;
     /// Names and inodes in lexical order. Requires LIST_DIRECTORY.
     fn list(&mut self,id:Identity<'_>,ino:u64)->Result<Vec<(String,u64)>>;
+    /// Ask the root authority again. A failure closes the mount for good.
+    fn recheck(&mut self)->Result<()>;
     /// A whole program. Requires READ and EXECUTE.
     fn load(&mut self,id:Identity<'_>,path:&str,max:u64)->Result<Vec<u8>>;
+}
+
+/// What the authority answered last. It cannot publish anything.
+struct Confirmed(RootPin);
+impl RootAuthority for Confirmed{
+    fn current(&mut self)->core::result::Result<RootPin,Error>{Ok(self.0)}
+    fn compare_exchange(&mut self,_:RootPin,_:RootPin)->core::result::Result<(),Error>{
+        Err(Error::Authentication)
+    }
 }
 
 pub struct RootView<'s,'d,D,A>{
@@ -43,9 +60,11 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
         Ok(Self{storage,authority,key,graph:Some(graph)})
     }
     fn with<T>(&mut self,identity:Identity<'_>,
-        f:impl FnOnce(&mut ReadView<'_,'d,'_,D,A>)->Result<T>)->Result<T>{
+        f:impl FnOnce(&mut ReadView<'_,'d,'_,D,Confirmed>)->Result<T>)->Result<T>{
         let graph=self.graph.take().ok_or(ViewError::Storage(Error::Authentication))?;
-        let mut view=ReadView{storage:&mut *self.storage,authority:&mut *self.authority,key:self.key,
+        // The pin that the mount and every recheck compared with the authority.
+        let mut confirmed=Confirmed(self.storage.active_pin);
+        let mut view=ReadView{storage:&mut *self.storage,authority:&mut confirmed,key:self.key,
             graph,identity,root:layout::ROOT_INODE,mounts:Vec::new()};
         let result=f(&mut view);
         self.graph=Some(view.graph);
@@ -93,6 +112,12 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
             let result=(||{view.check()?;walk(view,path)})();
             view.finish(result)
         })
+    }
+    fn recheck(&mut self)->Result<()>{
+        let graph=self.graph.as_ref().ok_or(ViewError::Storage(Error::Authentication))?;
+        let result=self.storage.check_catalog(self.authority,graph,self.key);
+        if result.is_err(){self.storage.fenced=true;}
+        Ok(result?)
     }
     fn stat(&mut self,ino:u64)->Result<Stat>{
         self.with(Identity{uid:0,gid:0,groups:&[]},|view|view.direct_stat(ino))
