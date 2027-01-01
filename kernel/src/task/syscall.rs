@@ -6395,13 +6395,19 @@ fn sys_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, 
             return Err(-abi::EINVAL);
         }
         if new>old{
-            let tables=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old)
-                .ok_or(-abi::ENOMEM)?;
+            let Some(tables)=space.range_table_pages(addr.checked_add(old).ok_or(-abi::EINVAL)?,new-old) else {
+                crate::klogln!("mremap: {addr:#x}: las tablas no admiten páginas de 4 KiB tras {old:#x}");
+                return Err(-abi::ENOMEM);
+            };
             if (new-old)/4096>available.saturating_sub(tables) || tables>available{
+                crate::klogln!("mremap: {addr:#x}: {tables} tablas de más para {available} páginas");
                 return Err(-abi::ENOMEM);
             }
         }
-        space.grow_anon(addr, old, new).ok_or(-abi::ENOMEM)
+        space.grow_anon(addr, old, new).ok_or_else(|| {
+            crate::klogln!("mremap: {addr:#x} de {old:#x} a {new:#x}: rechazado");
+            -abi::ENOMEM
+        })
     })
 }
 

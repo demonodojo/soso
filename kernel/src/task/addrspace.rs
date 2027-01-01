@@ -1269,6 +1269,7 @@ impl AddrSpace {
                 }
                 let rend = r.virt_start.saturating_add(r.len);
                 if start < rend && r.virt_start < grow_end {
+                    crate::klogln!("mremap: {addr:#x} no crece a {grow_end:#x}: ocupa {:#x}+{:#x}", r.virt_start, r.len);
                     return None;
                 }
             }
@@ -1288,7 +1289,9 @@ impl AddrSpace {
         while va < grow_end {
             // Una página ya presente en el hueco significa que el mapa y el
             // libro no concuerdan: se aborta sin adoptarla ni liberarla.
-            if self.is_mapped(va) || self.ensure_mapped(va).is_none() {
+            let ocupada = self.is_mapped(va);
+            if ocupada || self.ensure_mapped(va).is_none() {
+                crate::klogln!("mremap: {va:#x} no se puede mapear (ya ocupada={ocupada})");
                 self.rollback_grow(addr, start, va, old_len, new_len);
                 return None;
             }

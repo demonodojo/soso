@@ -2148,7 +2148,7 @@ fn suite() -> u8 {
         let base = sys::mmap(0, 4096, u64::MAX, 0);
         check!(base > 0, "mmap anónimo para mremap");
         let grown = sys::mremap(base as u64, 4096, 8192, 0);
-        check!(grown == base, "mremap grow in-place");
+        check!(grown == base, "mremap grow in-place (base {base:#x}, devuelve {grown:#x})");
         check!(
             sys::mremap(base as u64, 9999, 8192, 0) < 0,
             "mremap old_len inventada rechazada"

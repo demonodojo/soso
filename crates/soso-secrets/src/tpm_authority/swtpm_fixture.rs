@@ -787,7 +787,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     }
     let extra=||Recovery{extension:&extension,authorized:bytes32(&dir,"ota-extension-pin"),bundle:&bundle,
         secrets:BootstrapSecrets{auth:Zeroizing::new(bytes32(&dir,"auth-m18")),
-            protector:Zeroizing::new(bytes32(&dir,"media-protector-9")))}};
+            protector:Zeroizing::new(bytes32(&dir,"media-protector-9"))}};
     let plan=||extension_media::GenesisPlan{authorized:bytes32(&dir,"ota-extension-genesis-pin"),
         custodian:Genesis{root:root(),pin,record}};
     use crate::encrypted_storage::pooled::{primary_mount::ota::{Phase,ResultState},relocation::inventory::recovery::Action};
