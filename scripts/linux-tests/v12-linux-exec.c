@@ -23,7 +23,8 @@ void _start(void) {
     // Closing fd 10 at exec must not invalidate its unmarked duplicate 12.
     if(sc(59,(I)"/@v12/bin/linux-noexec",(I)args,(I)env)!=-13) fail();
     if(sc(72,10,1,0)!=1 || sc(72,12,1,0)!=0 || sc(0,10,(I)buf,1)!=1 || buf[0]!='v') fail();
-    if(sc(59,(I)"/@v12/bin/linux-interp",(I)args,(I)env)!=-38) fail();
+    // Interpreters are allowed, but this one is absent: ENOEXEC.
+    if(sc(59,(I)"/@v12/bin/linux-interp",(I)args,(I)env)!=-8) fail();
     // Failed exec must leave both legacy descriptors and their flags intact.
     if(sc(72,20,1,0)!=1 || sc(72,21,1,0)!=0) fail();
     if(sc(0,fd,(I)buf,4)!=4 || buf[0]!='v' || sc(33,fd,9,0)!=9) fail();
