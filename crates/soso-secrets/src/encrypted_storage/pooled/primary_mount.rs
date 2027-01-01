@@ -1101,6 +1101,8 @@ mod tests{
                 let (plan,approval)=inventory.preview(&mut pool,Transition::BindRetention(record)).unwrap();
                 logical.bind_retention(&mut inventory,&mut location,&mut pool,&mut root,&key,
                     logical_id,record,plan,approval).unwrap();
+                assert_eq!(inventory.verify_ready_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,id.0,transaction.release).unwrap(),record);
             });
             assert_eq!(logical_nv.writes,3);
         }else{
@@ -1723,10 +1725,10 @@ mod tests{
                 assert_eq!(h.pending().unwrap().prepared,Some(prepared));
                 assert!(h.pending().unwrap().trial.is_none());
                 assert_eq!(root.current().unwrap(),live);
-                let mut device=location.attach_pooled(&mut pool,&mut root).unwrap();
-                let mut storage=Storage::attach_current(&mut device.0,&mut device.1).unwrap();
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
                 let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
-                let mut view=ReadView::open(&mut storage,&mut device.1,&key,identity,1,slots).unwrap();
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
                 assert_eq!(view.ota_inventory().unwrap(),after);
                 assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
             });
@@ -2174,6 +2176,16 @@ mod tests{
             assert_eq!(pool.pin().unwrap(),map);
         });
         assert_eq!(auxiliary_nv.writes,5);assert_eq!(nv.writes,3);
+        #[cfg(feature="a2-confirmation")]
+        auxiliary!(aux,inventory,pool,root,location,{
+            // The real retained receipt is selected, but the opaque
+            // coordinator is already occupied. No forward admission.
+            let map=pool.pin().unwrap();
+            assert!(inventory.verify_ready_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut aux,id.transaction,transaction.release).is_err());
+            assert_eq!(root.current().unwrap(),initial_root);
+            assert_eq!(pool.pin().unwrap(),map);
+        });
         auxiliary!(aux,inventory,pool,root,location,{
             assert_eq!(root.current().unwrap(),initial_root);
             pool.audit().unwrap();

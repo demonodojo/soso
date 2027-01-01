@@ -121,6 +121,26 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         self.observe_application(reloc,pool,root,key,retention,evidence,false).map(|(p,_)|p)
     }
 
+    /// Pre-staging admission requires the captured root still to be
+    /// live, the exact logical retention receipt selected and all
+    /// remaining auxiliary domains unused. No root/EFI write.
+    pub fn verify_ready_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,transaction:[u8;32],release:[u8;32])
+        ->Result<RetainedRoot,Error>{
+        let result=(||{
+            let history=self.current(pool)?;
+            let e=history.pending().ok_or(Error::Authentication)?;
+            let t=e.transaction;
+            if t.anchor.transaction!=transaction || t.release!=release ||
+                e.prepared.is_some() || e.trial.is_some(){return Err(Error::Authentication);}
+            let record=auxiliary.verify_forward(&self.context,e,reloc,pool,root,key)?;
+            reloc.verify_ota_anchor(pool,root,key,t.anchor,t.anchor.commitment()?)?;
+            if self.current(pool)?!=history{return Err(Error::Authentication);}
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// Multiplex-aware preparation. Checks the same historical/live
     /// inventory, with an authenticated logical retention receipt and
     /// four unused auxiliary domains.
@@ -255,6 +275,18 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         ->Result<(RootPin,A2Journal),Error>{
         self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,evidence,
             read_installed,read_retained,false)
+    }
+
+    /// Read-only admission of a resumed forward application using
+    /// the authenticated auxiliary registry rather than raw NV clients.
+    pub fn verify_resumable_application_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&ApplyEvidence<'_>,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<(RootPin,A2Journal),Error>{
+        self.observe_forward(reloc,pool,root,key,auxiliary,evidence,read_installed,read_retained,false)
     }
 
     // Only the EFI trial publisher may re-observe an already selected
