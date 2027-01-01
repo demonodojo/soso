@@ -308,11 +308,144 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         Ok(digest(&inventory.context.encode(&history)?))
     }
 
+    /// Get the exact pending capture context from both authorities.
+    /// No new copy can be prepared after forward progress or a terminal
+    /// decision. The live root must still be the captured anchor.
+    fn retention_context<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,I:NvDigest,V:Slots>(
+        &mut self,inventory:&mut Inventory<'_,I,V>,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,id:Identity)->Result<(History,Transaction,Observation),Error>{
+        if self.fenced || inventory.context.owner!=self.scope.inventory ||
+            inventory.context.profile!=self.scope.context.profile ||
+            inventory.context.config!=self.scope.context.config ||
+            reloc.config!=self.scope.context.config ||
+            reloc.journal.binding()!=self.scope.context.location_binding{
+            return Err(Error::Authentication);
+        }
+        let history=inventory.current(pool)?;
+        let e=history.pending().ok_or(Error::Authentication)?;
+        let t=e.transaction;
+        if Identity::new(t.anchor,t.release)?!=id || self.authorities(id)?!=t.authorities ||
+            e.prepared.is_some() || e.archive.is_some() || e.trial.is_some(){
+            return Err(Error::Authentication);
+        }
+        reloc.verify_ota_anchor(pool,root,key,t.anchor,t.anchor.commitment()?)?;
+        let observed=self.observe(pool,id,Domain::OtaRetention)?;
+        if let Some(record)=e.retained{
+            let checkpoint=observed.checkpoint.as_ref().ok_or(Error::Authentication)?;
+            if RetainedRoot::decode(reloc.config,id.transaction,checkpoint)?!=record{
+                return Err(Error::Authentication);
+            }
+        }
+        Ok((history,t,observed))
+    }
+
+    fn verify_capture<P:EncryptedPool>(config:Config,pool:&mut P,key:&DataKey,
+        t:Transaction,record:RetainedRoot)->Result<Checkpoint,Error>{
+        if record.anchor!=t.anchor ||
+            pool.encrypted_role(record.allocation).map_err(|_|Error::Authentication)?
+                !=soso_storage_pool::EncryptedRole::Retention{
+            return Err(Error::Authentication);
+        }
+        let c=record.checkpoint(config,t.anchor.transaction)?;
+        super::super::retention::verify_retained_copy(config,pool,key,record)?;
+        Ok(c)
+    }
+    fn retention_change(&self,id:Identity,c:Checkpoint)->Change{
+        Change::Advance{identity:id,domain:Domain::OtaRetention,
+            expected:LogicalPin{binding:self.scope.binding(id,Domain::OtaRetention),
+                digest:self.scope.initial(id,Domain::OtaRetention),revision:0},next:c}
+    }
+
+    /// Prepare a real retained ciphertext graph. The exact anchor
+    /// requires separate approval before allocating or copying pages.
+    /// A selected logical receipt is recovered, never rewritten.
+    /// A staged copy is not authority to restore or prepare the root.
+    pub fn stage_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,I:NvDigest,V:Slots>(
+        &mut self,inventory:&mut Inventory<'_,I,V>,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,id:Identity,authorized_anchor:[u8;32],
+        copy_memory_bytes:usize)->Result<RetainedRoot,Error>{
+        let result=(||{
+            let (before,t,observed)=self.retention_context(inventory,reloc,pool,root,key,id)?;
+            if t.anchor.commitment()?!=authorized_anchor{return Err(Error::Authentication);}
+            let record=if let Some(c)=&observed.checkpoint{
+                RetainedRoot::decode(reloc.config,id.transaction,c)?
+            }else{
+                super::super::retention::stage_retained_copy(reloc.config,reloc,pool,root,key,
+                    t.anchor,authorized_anchor,copy_memory_bytes)?
+            };
+            Self::verify_capture(reloc.config,pool,key,t,record)?;
+            reloc.verify_ota_anchor(pool,root,key,t.anchor,authorized_anchor)?;
+            if inventory.current(pool)?!=before || self.observe(pool,id,Domain::OtaRetention)?!=observed{
+                return Err(Error::Authentication);
+            }
+            Ok(record)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Read-only candidate for the exact first logical retention
+    /// receipt. Approval of the anchor is not approval of this CAS.
+    pub fn preview_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,I:NvDigest,V:Slots>(
+        &mut self,inventory:&mut Inventory<'_,I,V>,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,id:Identity,record:RetainedRoot)
+        ->Result<(Plan,[u8;32]),Error>{
+        let result=(||{
+            let (before,t,observed)=self.retention_context(inventory,reloc,pool,root,key,id)?;
+            let c=Self::verify_capture(reloc.config,pool,key,t,record)?;
+            if observed.checkpoint.is_some(){return Err(Error::Authentication);}
+            if inventory.current(pool)?!=before{return Err(Error::Authentication);}
+            let change=self.retention_change(id,c);
+            self.preview(pool,inventory,&change)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Select only the verified exact graph under the approved CAS.
+    /// Lost response is recovered by the original plan; no new
+    /// retention index, no root CAS and no EFI operation.
+    pub fn select_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,I:NvDigest,V:Slots>(
+        &mut self,inventory:&mut Inventory<'_,I,V>,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,id:Identity,record:RetainedRoot,plan:Plan,
+        approved:[u8;32])->Result<(),Error>{
+        let result=(||{
+            let (before,t,observed)=self.retention_context(inventory,reloc,pool,root,key,id)?;
+            let c=Self::verify_capture(reloc.config,pool,key,t,record)?;
+            if observed.checkpoint.as_ref().is_some_and(|old|old!=&c){
+                return Err(Error::Authentication);
+            }
+            let change=self.retention_change(id,c.clone());
+            self.publish(pool,inventory,&change,plan,approved)?;
+            if self.observe(pool,id,Domain::OtaRetention)?.checkpoint!=Some(c) ||
+                inventory.current(pool)?!=before{return Err(Error::Authentication);}
+            reloc.verify_ota_anchor(pool,root,key,t.anchor,t.anchor.commitment()?)?;
+            Ok(())
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Bind the independently selected logical receipt into the
+    /// inventory, with its own separate approval. This is equivalent
+    /// to the physical retention receipt gate for this capture phase;
+    /// forward application still needs a multiplex-aware verifier.
+    pub fn bind_retention<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,I:NvDigest,V:Slots>(
+        &mut self,inventory:&mut Inventory<'_,I,V>,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey,id:Identity,record:RetainedRoot,
+        plan:TransitionPlan,approved:[u8;32])->Result<History,Error>{
+        let result=(||{
+            let (_,t,observed)=self.retention_context(inventory,reloc,pool,root,key,id)?;
+            let c=Self::verify_capture(reloc.config,pool,key,t,record)?;
+            if observed.checkpoint!=Some(c){return Err(Error::Authentication);}
+            let h=inventory.publish_inner(reloc,pool,root,key,Transition::BindRetention(record),plan,approved)?;
+            if h.pending().and_then(|e|e.retained)!=Some(record) ||
+                self.observe(pool,id,Domain::OtaRetention)?.pin!=observed.pin{
+                return Err(Error::Authentication);
+            }
+            Ok(h)
+        })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
     /// The selected inventory supplies the identity, not the
     /// checkpoint's semantic authorization. The caller still must
     /// verify the corresponding retention or A2 receipt and approve
     /// the exact logical operation before publication.
-    pub fn preview<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+    pub(crate) fn preview<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
         inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<(Plan,[u8;32]),Error>{
         let result=(||{
             let inventory_pin=self.admission(pool,inventory,c)?;
@@ -322,7 +455,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             Ok((plan,self.scope.approval(plan)))
         })();if result.is_err(){self.fenced=true;}result
     }
-    pub fn publish<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+    pub(crate) fn publish<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
         inventory:&mut Inventory<'_,I,V>,c:&Change,plan:Plan,approved:[u8;32])->Result<(),Error>{
         let result=(||{
             if self.scope.approval(plan)!=approved || approved==[0;32] ||
