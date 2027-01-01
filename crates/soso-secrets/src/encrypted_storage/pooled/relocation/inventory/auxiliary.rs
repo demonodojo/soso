@@ -308,6 +308,18 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         Ok(digest(&inventory.context.encode(&history)?))
     }
 
+    /// Typed enrollment: five logical identities are authorized only
+    /// after the exact Begin is independently selected. No additional
+    /// TPM index or slot pair is created for the transaction.
+    pub fn preview_enrollment<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+        inventory:&mut Inventory<'_,I,V>,id:Identity)->Result<(Plan,[u8;32]),Error>{
+        self.preview(pool,inventory,&Change::Enroll(id))
+    }
+    pub fn select_enrollment<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
+        inventory:&mut Inventory<'_,I,V>,id:Identity,plan:Plan,approved:[u8;32])->Result<(),Error>{
+        self.publish(pool,inventory,&Change::Enroll(id),plan,approved)
+    }
+
     /// Get the exact pending capture context from both authorities.
     /// No new copy can be prepared after forward progress or a terminal
     /// decision. The live root must still be the captured anchor.
