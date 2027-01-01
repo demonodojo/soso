@@ -892,6 +892,12 @@ mod tests{
     }
 
     #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_multiplexed_partial_apply_selects_reversal_before_firmware(){
+        primary_prepared_ota_fixture(true,false,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
     fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
         use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome,
             auxiliary::{Auxiliary,Identity as LogicalIdentity}};
@@ -1338,6 +1344,107 @@ mod tests{
             })};
             assert_eq!(clients[1].writes,writes+1);
             clients[1].fail=0;
+        }
+        // Reversal request through the single auxiliary selector: archive
+        // first, then the restricted EFI slot. It ends before restore,
+        // which still needs its own logical receipt and coordinator.
+        macro_rules! multiplexed_request{($live:expr,$revision:expr)=>{{
+            use preparation::archive::ReversalEvidence;
+            use relocation::inventory::recovery::Action;
+            let live=$live;
+            let forward_boot=boot.clone();let forward_pair=pair_image.clone();
+            let request=ReversalEvidence{boot:&forward_boot,pair:&forward_pair,esp:[89;32],
+                esp_guid:"esp",exclusion_policy:[88;32]};
+            let wrong=ReversalEvidence{exclusion_policy:[99;32],..request};
+            let root_writes=clients[1].writes;let logical_writes=logical_nv.writes;
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.stage_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&wrong,&running,read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            let (archive,plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                let archive=inventory.stage_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&request,&running,read_new,read_old).unwrap();
+                assert_eq!(archive.predecessor,live);
+                let (plan,authorized)=inventory.preview(&mut pool,Transition::ArchiveReversal(archive)).unwrap();
+                (archive,plan,authorized)
+            });
+            // EFI cannot be asked to revert before the archive is selected.
+            {
+                let mut image=forward_boot.clone();
+                let mut io=EfiIo{image:&mut image,lose:false,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    assert!(inventory.publish_archived_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&request,&running,4096,4096,&mut io,read_new,read_old).is_err());
+                });
+                assert_eq!(io.writes,0);assert!(io.fenced);
+            }
+            nv.fail=2;
+            with_mux!(inventory,pool,root,location,logical,{
+                assert!(inventory.select_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&request,&running,read_new,read_old,archive,plan,authorized).is_err());
+            });
+            nv.fail=0;let writes=nv.writes;
+            // The lost response is recovered with the archive selected.
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let h=inventory.select_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&request,&running,read_new,read_old,archive,plan,authorized).unwrap();
+                assert_eq!(h.pending().unwrap().archive,Some(archive));
+                assert_eq!(h.revision(),$revision);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::ResumeReversal);
+                assert_eq!(status.root,live);
+            });
+            // The same valid forward firmware can no longer apply.
+            let stale=preparation::ApplyEvidence{boot:&forward_boot,pair:&forward_pair,
+                running:&running,esp_guid:"esp",exclusion:[88;32]};
+            with_mux!(inventory,pool,root,location,logical,{
+                assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&stale,read_new,read_old).is_err());
+                assert_eq!(root.current().unwrap(),live);
+            });
+            for lose in [true,false]{
+                let bytes=boot.clone();
+                let evidence=ReversalEvidence{boot:&bytes,..request};
+                let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
+                with_mux!(inventory,pool,root,location,logical,{
+                    let result=inventory.publish_archived_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&evidence,&running,4096,4096,&mut io,read_new,read_old);
+                    if lose{assert!(result.is_err());}
+                    else{assert_eq!(result.unwrap().decision().decision,Decision::Revertir);}
+                });
+                assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
+            }
+            // Only the UEFI phase advance makes the archive a Binding.
+            let mut reverting=forward_pair.clone();
+            let next=kernel_pair::Publication::prepare(&reverting,
+                kernel_pair::pick(&forward_pair).unwrap().advance(Phase::Reverting).unwrap()).unwrap();
+            reverting[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
+            for (pair,ready) in [(&forward_pair,false),(&reverting,true)]{
+                let evidence=ReversalEvidence{boot:&boot,pair,..request};
+                with_mux!(inventory,pool,root,location,logical,{
+                    assert_eq!(inventory.recover_archived_binding(&mut pool,&key,&evidence,read_old).is_ok(),ready);
+                });
+            }
+            assert_eq!(nv.writes,writes);assert_eq!(clients[1].writes,root_writes);
+            assert_eq!(logical_nv.writes,logical_writes);
+            assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
+        }}}
+        if revert && multiplexed{
+            let live=with_mux!(inventory,pool,root,location,logical,{
+                let (pin,partial)=inventory.verify_resumable_application_multiplexed(&mut location,&mut pool,
+                    &mut root,&key,&mut logical,&apply,read_new,read_old).unwrap();
+                assert_eq!(partial.estado,TxnState::Aplicando);
+                assert!(partial.entradas.iter().all(|e|e.progreso==Progreso::Respaldado));
+                pin
+            });
+            multiplexed_request!(live,5);
+            return;
         }
         if revert{
             use relocation::retention::a2::{Recovery,coordinator::Stage};
@@ -1819,6 +1926,16 @@ mod tests{
                 assert_eq!(nv.writes,writes);
                 assert_eq!(logical_nv.writes,3);assert_eq!(retain_nv.writes,0);
                 assert!(auxiliary.iter().all(|n|n.writes==0));
+                // A consumed trial is bound to the ESP it was tested on.
+                {
+                    let wrong=preparation::archive::ReversalEvidence{boot:&boot,pair:&pair_image,
+                        esp:[99;32],esp_guid:"esp",exclusion_policy:[88;32]};
+                    with_mux!(inventory,pool,root,location,logical,{
+                        assert!(inventory.stage_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,&wrong,&running,read_new,read_old).is_err());
+                    });
+                }
+                multiplexed_request!(live,6);
                 return;
             }
             use preparation::archive::ReversalEvidence;

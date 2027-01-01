@@ -152,9 +152,9 @@ pub(in crate::encrypted_storage::pooled::relocation::inventory) fn check_binding
 }
 
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
-    fn observe_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,R:NvDigest,U:Slots>(
+    fn observe_archive<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
-        retention:&mut Retention<'_,R,U>,evidence:&ReversalEvidence<'_>,
+        retention:&mut impl RetentionEvidence,evidence:&ReversalEvidence<'_>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<(Entry,RootPin,zeroize::Zeroizing<Vec<u8>>),Error>{
         let history=self.current(pool)?;
@@ -244,11 +244,9 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// firmware still selects Armado/Probando. The archived Reverting
     /// pair is likewise a candidate, not an observation of UEFI.
     /// No Binding derived from these candidate bytes escapes admission.
-    fn observe_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
-        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+    fn observe_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
-        retention:&mut Retention<'_,R,U>,
-        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        retention:&mut impl RequestEvidence,
         evidence:&ReversalEvidence<'_>,running:&Contenido,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
@@ -257,7 +255,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         let history=self.current(pool)?;
         let e=history.pending().ok_or(Error::Authentication)?;
         if e.health.is_some() || e.restored_journal.is_some(){return Err(Error::Authentication);}
-        super::super::confirmation::unused(e,journals,initials)?;
+        retention.request_unused(pool,e)?;
         let selected=BoundBootRecord::pick(evidence.boot).map_err(|_|Error::Authentication)?;
         if !matches!(selected.decision().decision,Decision::Armado|Decision::Probando){
             return Err(Error::Authentication);
@@ -309,7 +307,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         }
         b.parts[8]=evidence.boot;b.parts[9]=evidence.pair;
         super::super::confirmation::measure(&pair.new_kernel,&mut read_installed)?;
-        super::super::confirmation::unused(e,journals,initials)?;
+        retention.request_unused(pool,e)?;
         if self.current(pool)?!=history || root.current()?!=predecessor{return Err(Error::Authentication);}
         Ok((entry,predecessor,b.encode()?))
     }
@@ -323,9 +321,29 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         initials:[[u8;32];4],evidence:&ReversalEvidence<'_>,running:&Contenido,
         read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Archive,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.stage_reversal_request_with_evidence(reloc,pool,root,key,&mut gate,evidence,running,read_installed,read_retained)
+    }
+
+    /// Same checked request, with the logical receipt and the four
+    /// unused logical records of the single auxiliary selector.
+    pub fn stage_reversal_request_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Archive,Error>{
+        self.stage_reversal_request_with_evidence(reloc,pool,root,key,&mut MultiplexedRequest(auxiliary),evidence,running,read_installed,read_retained)
+    }
+
+    fn stage_reversal_request_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl RequestEvidence,evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<Archive,Error>{
         let result=(||{
-            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,journals,
-                initials,evidence,running,read_installed,read_retained)?;
+            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,
+                evidence,running,read_installed,read_retained)?;
             if let Some(a)=e.archive{
                 if a.predecessor!=predecessor || load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){
                     return Err(Error::Authentication);
@@ -354,9 +372,31 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         a:Archive,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.select_reversal_request_with_evidence(reloc,pool,root,key,&mut gate,evidence,running,read_installed,read_retained,a,plan,authorized)
+    }
+
+    /// Same checked request, with the logical receipt and the four
+    /// unused logical records of the single auxiliary selector.
+    pub fn select_reversal_request_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        a:Archive,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        self.select_reversal_request_with_evidence(reloc,pool,root,key,&mut MultiplexedRequest(auxiliary),evidence,running,read_installed,read_retained,a,plan,authorized)
+    }
+
+    fn select_reversal_request_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl RequestEvidence,evidence:&ReversalEvidence<'_>,running:&Contenido,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        a:Archive,plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
         let result=(||{
-            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,journals,
-                initials,evidence,running,read_installed,read_retained)?;
+            let (e,predecessor,plain)=self.observe_request(reloc,pool,root,key,retention,
+                evidence,running,read_installed,read_retained)?;
             if a.predecessor!=predecessor || e.archive.is_some_and(|old|old!=a) ||
                 load(&self.context,pool,key,&e,a)?.as_slice()!=plain.as_slice(){
                 return Err(Error::Authentication);
@@ -375,6 +415,28 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         retention:&mut Retention<'_,R,U>,journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],
         initials:[[u8;32];4],evidence:&ReversalEvidence<'_>,running:&Contenido,
+        start_bytes:u64,failure_unit:u64,io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.publish_archived_request_with_evidence(reloc,pool,root,key,&mut gate,evidence,running,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    /// Same checked request, with the logical receipt and the four
+    /// unused logical records of the single auxiliary selector.
+    pub fn publish_archived_request_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        auxiliary:&mut auxiliary::Auxiliary<'_,R,U>,evidence:&ReversalEvidence<'_>,running:&Contenido,
+        start_bytes:u64,failure_unit:u64,io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        self.publish_archived_request_with_evidence(reloc,pool,root,key,&mut MultiplexedRequest(auxiliary),evidence,running,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    fn publish_archived_request_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl RequestEvidence,evidence:&ReversalEvidence<'_>,running:&Contenido,
         start_bytes:u64,failure_unit:u64,io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
         read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
@@ -399,8 +461,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             // original predecessor, without mistaking it for current EFI.
             let original=ReversalEvidence{boot:b.parts[8],pair:b.parts[9],esp:evidence.esp,
                 esp_guid:evidence.esp_guid,exclusion_policy:evidence.exclusion_policy};
-            let (_,predecessor,observed)=self.observe_request(reloc,pool,root,key,retention,journals,
-                initials,&original,running,read_installed,read_retained)?;
+            let (_,predecessor,observed)=self.observe_request(reloc,pool,root,key,retention,
+                &original,running,read_installed,read_retained)?;
             if predecessor!=a.predecessor || observed.as_slice()!=plain.as_slice(){
                 return Err(Error::Authentication);
             }
@@ -431,7 +493,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let after=io.read_image().map_err(|_|Error::Authentication)?;
             if after.as_slice()!=b.parts[5] || root.current()?!=predecessor ||
                 self.current(pool)?!=history{return Err(Error::Authentication);}
-            super::super::confirmation::unused(&e,journals,initials)?;
+            retention.request_unused(pool,&e)?;
             Ok(next)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;io.fence_uncertain();}result
     }

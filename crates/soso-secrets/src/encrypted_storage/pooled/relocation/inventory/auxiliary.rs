@@ -41,6 +41,26 @@ pub enum Change{
     Enroll(Identity),
     Advance{identity:Identity,domain:Domain,expected:LogicalPin,next:Checkpoint},
 }
+// Which inventory states may use the selected logical receipt. Each
+// caller names its own phase: a selected reversal archive must never
+// become readable through the forward or confirmation gates.
+#[cfg(feature="a2-confirmation")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Access{Forward,Confirmation,ReversalRequest}
+#[cfg(feature="a2-confirmation")]
+impl Access{
+    fn admits(self,e:&super::Entry)->bool{
+        match self{
+            Self::Forward=>e.archive.is_none() && e.terminal.is_none(),
+            Self::Confirmation=>e.archive.is_none() &&
+                e.terminal.is_none_or(|t|t.outcome==Outcome::Confirmed),
+            // The archive may already be selected after a lost response,
+            // but no restore has begun and health was never accredited.
+            Self::ReversalRequest=>e.prepared.is_some() && e.health.is_none() &&
+                e.restored_journal.is_none() && e.terminal.is_none(),
+        }
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Plan{pub prior:[u8;32],pub next:[u8;32],pub operation:[u8;32],pub inventory:[u8;32]}
 
@@ -370,26 +390,35 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     pub(super) fn verify_forward<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
         pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
-        self.verify_forward_inner(context,e,reloc,pool,root,key,false)
+        self.verify_receipt(context,e,reloc,pool,root,key,Access::Forward)
     }
 
     #[cfg(feature="a2-confirmation")]
     pub(super) fn verify_confirmation<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
         pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
-        self.verify_forward_inner(context,e,reloc,pool,root,key,true)
+        self.verify_receipt(context,e,reloc,pool,root,key,Access::Confirmation)
+    }
+
+    /// Receipt gate of a reversal REQUEST only. The live root must
+    /// still be the archived predecessor. It grants no restore: the
+    /// logical restore and coordinator records must remain unused.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_reversal_request<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_receipt(context,e,reloc,pool,root,key,Access::ReversalRequest)
     }
 
     #[cfg(feature="a2-confirmation")]
-    fn verify_forward_inner<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+    fn verify_receipt<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
-        pool:&mut P,root:&mut A,key:&DataKey,terminal_readback:bool)->Result<RetainedRoot,Error>{
+        pool:&mut P,root:&mut A,key:&DataKey,access:Access)->Result<RetainedRoot,Error>{
         let result=(||{
             if context.owner!=self.scope.inventory || context.profile!=self.scope.context.profile ||
                 context.config!=self.scope.context.config || reloc.config!=context.config ||
                 reloc.journal.binding()!=context.location_binding ||
-                e.terminal.is_some_and(|t|!terminal_readback || t.outcome!=Outcome::Confirmed) ||
-                e.archive.is_some(){return Err(Error::Authentication);}
+                !access.admits(e){return Err(Error::Authentication);}
             let t=e.transaction;
             let id=Identity::new(t.anchor,t.release)?;
             if self.authorities(id)?!=t.authorities{return Err(Error::Authentication);}
@@ -406,6 +435,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             }
             let live=root.current()?;
             if e.terminal.is_some_and(|t|t.root!=live) ||
+                e.archive.is_some_and(|a|a.predecessor!=live) ||
                 live.generation<record.anchor.root.generation ||
                 (live.generation==record.anchor.root.generation && live!=record.anchor.root){
                 return Err(Error::Authentication);
@@ -422,23 +452,28 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     #[cfg(feature="a2-confirmation")]
     pub(super) fn verify_unused_forward(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
         ->Result<(),Error>{
-        self.unused_initials(pool,e,false).map(|_|())
+        self.unused_initials(pool,e,Access::Forward).map(|_|())
+    }
+
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_unused_reversal_request(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
+        ->Result<(),Error>{
+        self.unused_initials(pool,e,Access::ReversalRequest).map(|_|())
     }
 
     #[cfg(feature="a2-confirmation")]
     pub(super) fn confirmation_initials(&mut self,pool:&mut impl RegistryPool,e:&super::Entry)
         ->Result<[[u8;32];4],Error>{
-        self.unused_initials(pool,e,true)
+        self.unused_initials(pool,e,Access::Confirmation)
     }
 
     #[cfg(feature="a2-confirmation")]
-    fn unused_initials(&mut self,pool:&mut impl RegistryPool,e:&super::Entry,terminal_readback:bool)
+    fn unused_initials(&mut self,pool:&mut impl RegistryPool,e:&super::Entry,access:Access)
         ->Result<[[u8;32];4],Error>{
         let result=(||{
             let t=e.transaction;
             let id=Identity::new(t.anchor,t.release)?;
-            if self.authorities(id)?!=t.authorities || e.archive.is_some() ||
-                e.terminal.is_some_and(|t|!terminal_readback || t.outcome!=Outcome::Confirmed){
+            if self.authorities(id)?!=t.authorities || !access.admits(e){
                 return Err(Error::Authentication);
             }
             let (_,state,_)=self.current(pool)?;

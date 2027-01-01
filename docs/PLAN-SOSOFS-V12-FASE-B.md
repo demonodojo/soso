@@ -1716,3 +1716,17 @@ cargo test --locked -p soso-secrets --features a2-confirmation,host-tpm
 ```
 
 **Pendiente:** multiplexar archivo de reversión y publicación Revertir, recibo restore y coordinador A2, retiro/reclaim y recovery asociado; layout/custodia física OtaAuxiliary y prueba swtpm; dos actualizaciones completas consecutivas y dispatcher real que autentique sesión, salud, exclusión y dispositivos. Ejecutar y corregir fixtures, QEMU/swtpm persistente 512/4096, estabilizar mremap de main separadamente, conectar SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima segunda iteración, petición de reversión multiplexada
+
+Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta iteración los checkpoints se ejecutan en CI; los anteriores (48–51) se escribieron sin compilar.
+
+- `stage_reversal_request_multiplexed`, `select_reversal_request_multiplexed` y `publish_archived_request_multiplexed` usan el recibo lógico de retención y los cuatro registros lógicos sin usar del selector OtaAuxiliary único. Comparten con el camino físico la construcción del archivo, el CAS y el escritor EFI restringido; las firmas físicas no cambian.
+- La petición tiene su propia admisión (`RequestEvidence`, `Access::ReversalRequest`): sigue leyendo con el archivo ya seleccionado, lo que hace falta para recuperar una respuesta perdida, y exige que la raíz viva sea la predecesora archivada, sin salud acreditada ni restauración empezada. Las admisiones de aplicación y confirmación siguen rechazando cualquier archivo seleccionado.
+- Pruebas: `primary_multiplexed_partial_apply_selects_reversal_before_firmware` (corte a mitad de aplicación) y `primary_multiplexed_trial_response_loss_never_reissues_permit`, que ahora continúa desde la prueba consumida hasta EFI `Revertir`. Cubren respuesta perdida del CAS de inventario y de EFI, política de exclusión y ESP ajenas, EFI antes de seleccionar el archivo y aplicación posterior al archivo. UEFI y el escritor EFI siguen simulados.
+- Terminan antes de restaurar: la restauración necesita el recibo y el coordinador A2 como registros lógicos.
+
+**Validación:** pendiente de CI (`ota-confirmation-host` en `sosofs-phase-b.yml`). Las cifras y fallos se anotarán con la ejecución real.
+
+**Pendiente:** recibo de restauración y coordinador A2 lógicos, diario restaurado y cierre Revertido, retiro/reclaim; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.

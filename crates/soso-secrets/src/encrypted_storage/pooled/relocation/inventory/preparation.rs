@@ -129,6 +129,32 @@ impl<R:NvDigest,U:Slots> ForwardEvidence for auxiliary::Auxiliary<'_,R,U>{
     }
 }
 
+// A reversal request keeps reading after its archive is selected, which
+// the forward gate refuses. It is a separate interface so that no
+// forward path can obtain that wider admission.
+pub(super) trait RequestEvidence:RetentionEvidence{
+    fn request_unused(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>;
+}
+impl<R:NvDigest,U:Slots,Q:NvDigest,V:Slots> RequestEvidence for PhysicalForward<'_,'_,'_,'_,R,U,Q,V>{
+    fn request_unused(&mut self,_pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
+        super::confirmation::unused(e,self.journals,self.initials)
+    }
+}
+pub(super) struct MultiplexedRequest<'a,'r,R:NvDigest,U:Slots>(
+    pub(super) &'a mut auxiliary::Auxiliary<'r,R,U>);
+impl<R:NvDigest,U:Slots> RetentionEvidence for MultiplexedRequest<'_,'_,R,U>{
+    fn verify<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,N:NvDigest,S:Slots>(
+        &mut self,inventory:&Inventory<'_,N,S>,e:&Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.0.verify_reversal_request(&inventory.context,e,reloc,pool,root,key)
+    }
+}
+impl<R:NvDigest,U:Slots> RequestEvidence for MultiplexedRequest<'_,'_,R,U>{
+    fn request_unused(&mut self,pool:&mut impl RegistryPool,e:&Entry)->Result<(),Error>{
+        self.0.verify_unused_reversal_request(pool,e)
+    }
+}
+
 impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     /// Reconstruct the historical inventory from the selected retained
     /// allocation, and inspect the actual staged root. Before admitting
