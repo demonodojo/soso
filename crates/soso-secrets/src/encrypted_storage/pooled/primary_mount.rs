@@ -1345,9 +1345,9 @@ mod tests{
             assert_eq!(clients[1].writes,writes+1);
             clients[1].fail=0;
         }
-        // Reversal request through the single auxiliary selector: archive
-        // first, then the restricted EFI slot. It ends before restore,
-        // which still needs its own logical receipt and coordinator.
+        // Reversal through the single auxiliary selector: archive, the
+        // restricted EFI slot, and the root-only restore. Kernel recovery
+        // and terminal closure are not multiplexed yet.
         macro_rules! multiplexed_request{($live:expr,$revision:expr)=>{{
             use preparation::archive::ReversalEvidence;
             use relocation::inventory::recovery::Action;
@@ -1433,6 +1433,95 @@ mod tests{
             }
             assert_eq!(nv.writes,writes);assert_eq!(clients[1].writes,root_writes);
             assert_eq!(logical_nv.writes,logical_writes);
+            use preparation::restore::Step;
+            let reversal=ReversalEvidence{boot:&boot,pair:&reverting,..request};
+            let approval=with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let retained=inventory.current(&mut pool).unwrap().pending().unwrap().retained.unwrap();
+                binding.authorize(retained,p.config,live,transaction.authorities[1]).unwrap()
+            });
+            // Nothing may be staged before the intent is selected.
+            with_mux!(inventory,pool,root,location,logical,{
+                let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                let map=pool.pin().unwrap();
+                assert!(inventory.stage_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&binding,approval).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            let mut restored=None;
+            for n in 0..3{
+                if n==1{
+                    // Staging is repeatable until a receipt is selected.
+                    for _ in 0..2{
+                        restored=Some(with_mux!(inventory,pool,root,location,logical,{
+                            let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                            let r=inventory.stage_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                                &mut logical,&binding,approval).unwrap();
+                            assert_eq!(root.current().unwrap(),live);
+                            r
+                        }));
+                    }
+                    assert_eq!(clients[1].writes,root_writes);
+                    // No receipt, no root.
+                    with_mux!(inventory,pool,root,location,logical,{
+                        let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                        assert!(inventory.publish_restored_root_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,&binding,approval).is_err());
+                        assert_eq!(root.current().unwrap(),live);
+                    });
+                }
+                if n==2{
+                    // The coordinator cannot run ahead of the live root.
+                    with_mux!(inventory,pool,root,location,logical,{
+                        let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                        assert!(inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,&binding,approval,Step::RootPublished).is_err());
+                    });
+                    for lose in [true,false]{
+                        clients[1].fail=if lose{2}else{0};
+                        with_mux!(inventory,pool,root,location,logical,{
+                            let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                            let result=inventory.publish_restored_root_multiplexed(&mut location,&mut pool,
+                                &mut root,&key,&mut logical,&binding,approval);
+                            if lose{assert!(result.is_err());}else{assert_eq!(Some(result.unwrap()),restored);}
+                        });
+                        assert_eq!(clients[1].writes,root_writes+1);
+                    }
+                }
+                let step=match n{0=>Step::Intent,1=>Step::Receipt(restored.unwrap()),_=>Step::RootPublished};
+                let (plan,authorized)=with_mux!(inventory,pool,root,location,logical,{
+                    let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                    inventory.preview_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                        &mut logical,&binding,approval,step).unwrap()
+                });
+                for lose in [true,false]{
+                    logical_nv.fail=if lose{2}else{0};
+                    with_mux!(inventory,pool,root,location,logical,{
+                        let binding=inventory.recover_archived_binding(&mut pool,&key,&reversal,read_old).unwrap();
+                        assert_eq!(inventory.select_restore_multiplexed(&mut location,&mut pool,&mut root,&key,
+                            &mut logical,&binding,approval,step,plan,authorized).is_ok(),!lose);
+                    });
+                    assert_eq!(logical_nv.writes,logical_writes+n+1);
+                }
+            }
+            with_mux!(inventory,pool,root,location,logical,{
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,Action::VerifyRestoredSuccessor);
+                assert_eq!(status.root,restored.unwrap().successor);
+                assert_eq!(status.root.generation,live.generation+1);
+                // A selected restore is not an open reversal request.
+                assert!(inventory.select_reversal_request_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&request,&running,read_new,read_old,archive,plan,authorized).is_err());
+            });
+            with_mux!(inventory,pool,root,location,logical,{
+                let (mut device,mut authority)=location.attach_pooled(&mut pool,&mut root).unwrap();
+                let mut storage=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                let mut view=ReadView::open(&mut storage,&mut authority,&key,identity,1,slots).unwrap();
+                assert_eq!(view.ota_inventory().unwrap(),before);
+                assert_eq!(view.ota_record("/etc/wifi.conf",64).unwrap().unwrap(),b"private");
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(clients[1].writes,root_writes+1);
             assert_eq!(retain_nv.writes,0);assert!(auxiliary.iter().all(|n|n.writes==0));
         }}}
         if revert && multiplexed{

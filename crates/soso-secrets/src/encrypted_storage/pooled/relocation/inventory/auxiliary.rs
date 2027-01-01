@@ -46,7 +46,7 @@ pub enum Change{
 // become readable through the forward or confirmation gates.
 #[cfg(feature="a2-confirmation")]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Access{Forward,Confirmation,ReversalRequest}
+enum Access{Forward,Confirmation,ReversalRequest,Restore}
 #[cfg(feature="a2-confirmation")]
 impl Access{
     fn admits(self,e:&super::Entry)->bool{
@@ -58,7 +58,17 @@ impl Access{
             // but no restore has begun and health was never accredited.
             Self::ReversalRequest=>e.prepared.is_some() && e.health.is_none() &&
                 e.restored_journal.is_none() && e.terminal.is_none(),
+            Self::Restore=>e.archive.is_some() && Self::ReversalRequest.admits(e),
         }
+    }
+    // Logical records this phase may already have selected. Its caller
+    // authenticates their contents; all others must still be unused.
+    fn holds(self,domain:Domain)->bool{
+        self==Self::Restore && matches!(domain,Domain::OtaRestore|Domain::OtaCoordinator)
+    }
+    fn follows(self,predecessor:RootPin,live:RootPin)->bool{
+        live==predecessor || (self==Self::Restore &&
+            predecessor.generation.checked_add(1)==Some(live.generation))
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -429,13 +439,13 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             if self.scope.observe(cell,Domain::OtaRetention)?.checkpoint!=Some(c){
                 return Err(Error::Authentication);
             }
-            for d in DOMAINS.into_iter().skip(1){
+            for d in DOMAINS.into_iter().skip(1).filter(|d|!access.holds(*d)){
                 let o=self.scope.observe(cell,d)?;
                 if o.pin.revision!=0 || o.checkpoint.is_some(){return Err(Error::Authentication);}
             }
             let live=root.current()?;
             if e.terminal.is_some_and(|t|t.root!=live) ||
-                e.archive.is_some_and(|a|a.predecessor!=live) ||
+                e.archive.is_some_and(|a|!access.follows(a.predecessor,live)) ||
                 live.generation<record.anchor.root.generation ||
                 (live.generation==record.anchor.root.generation && live!=record.anchor.root){
                 return Err(Error::Authentication);
@@ -445,6 +455,37 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
                 root.current()?!=live{return Err(Error::Authentication);}
             Ok(record)
         })();if result.is_err(){self.fenced=true;reloc.fenced=true;}result
+    }
+
+    /// Receipt gate while restoring. The live root is the archived
+    /// predecessor or one generation later; only the selected logical
+    /// restore receipt tells whether that successor is the right one.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn verify_restore<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,context:&Context,e:&super::Entry,reloc:&mut Relocation<'_,M,T>,
+        pool:&mut P,root:&mut A,key:&DataKey)->Result<RetainedRoot,Error>{
+        self.verify_receipt(context,e,reloc,pool,root,key,Access::Restore)
+    }
+
+    /// The change which selects `next`. If it is already selected after
+    /// a lost response, rebuild the very same change from its stored
+    /// predecessor, so that only the original approval matches.
+    #[cfg(feature="a2-confirmation")]
+    pub(super) fn advance_to(&mut self,pool:&mut impl RegistryPool,id:Identity,domain:Domain,
+        next:Checkpoint)->Result<Change,Error>{
+        let result=(||{
+            let (_,state,_)=self.current(pool)?;
+            let cell=self.scope.entry(&state,id)?;
+            let o=self.scope.observe(cell,domain)?;
+            let mut expected=o.pin;
+            if o.checkpoint.as_ref()==Some(&next){
+                let raw=cell.cells[Scope::index(domain)?].as_ref().ok_or(Error::Authentication)?;
+                let block:&[u8;BLOCK_SIZE]=raw.as_slice().try_into().map_err(|_|Error::InvalidEnvelope)?;
+                expected.digest=nv_checkpoint::decode(domain,block)?.0;
+                expected.revision=next.revision.checked_sub(1).ok_or(Error::Authentication)?;
+            }
+            Ok(Change::Advance{identity:id,domain,expected,next})
+        })();if result.is_err(){self.fenced=true;}result
     }
 
     /// Re-read all logical auxiliaries under the selected physical

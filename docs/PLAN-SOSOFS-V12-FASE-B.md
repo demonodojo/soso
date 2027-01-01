@@ -1727,6 +1727,18 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Pruebas: `primary_multiplexed_partial_apply_selects_reversal_before_firmware` (corte a mitad de aplicación) y `primary_multiplexed_trial_response_loss_never_reissues_permit`, que ahora continúa desde la prueba consumida hasta EFI `Revertir`. Cubren respuesta perdida del CAS de inventario y de EFI, política de exclusión y ESP ajenas, EFI antes de seleccionar el archivo y aplicación posterior al archivo. UEFI y el escritor EFI siguen simulados.
 - Terminan antes de restaurar: la restauración necesita el recibo y el coordinador A2 como registros lógicos.
 
-**Validación:** pendiente de CI (`ota-confirmation-host` en `sosofs-phase-b.yml`). Las cifras y fallos se anotarán con la ejecución real.
+**Validación:** `ota-confirmation-host`, `swtpm-restart` y `experimental-kernel` en verde en CI sobre `a8355f2f5` (ejecución 53137462667).
 
 **Pendiente:** recibo de restauración y coordinador A2 lógicos, diario restaurado y cierre Revertido, retiro/reclaim; layout y custodia física de OtaAuxiliary con prueba swtpm; dos actualizaciones completas consecutivas; dispatcher real y conexión con SystemUpdate/soso-update. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — quincuagésima tercera iteración, restauración de la raíz multiplexada
+
+- El camino físico escribe el recibo de restauración desde dentro del CAS de la raíz. Con el selector único no se puede: el recibo lógico necesita el pool, prestado en ese momento al escritor del catálogo. La secuencia pasa a ser intención del coordinador, grafo preparado, recibo, CAS de la raíz y avance del coordinador.
+- `CapturingRoot` captura la raíz nueva en el punto de publicación y rechaza el CAS. Para entonces el grafo ya está escrito, sincronizado y verificado, pero sin seleccionar. `staged_successor` lo autentica y lo selecciona a partir del recibo; es el mismo código que usa la reanudación física tras un corte.
+- `inventory/preparation/restore.rs`: `preview_restore_multiplexed` y `select_restore_multiplexed` (pasos `Intent`, `Receipt`, `RootPublished`, cada uno con su aprobación), `stage_restore_multiplexed` y `publish_restored_root_multiplexed`. La admisión `Access::Restore` sólo permite ocupados los registros de restauración y coordinador; retiro y reclaim siguen sin usar. Una raíz posterior a la archivada sólo se acepta si la nombra el recibo seleccionado.
+- Pruebas: los dos recorridos multiplexados continúan hasta la raíz restaurada, con respuesta perdida en cada registro y en el CAS de la raíz, preparación repetida, y rechazo de preparar sin intención, publicar sin recibo y avanzar el coordinador antes que la raíz.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** recuperación del kernel (`KernelMeasured`, `PairVerified`), diario restaurado, EFI `Revertido` y cierre, retiro/reclaim; lo demás, como en el checkpoint anterior.

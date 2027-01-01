@@ -5,7 +5,7 @@
 use super::*;
 const MAGIC:&[u8;8]=b"SOSOOR01";
 const BYTES:usize=248;
-mod receipt;
+pub(super) mod receipt;
 pub mod retirement;
 pub mod role_migration;
 pub use receipt::{RestoreReceipt,RestoreOutcome};
@@ -279,6 +279,25 @@ pub(super) fn verify_retained_copy<P:EncryptedPool>(config:Config,pool:&mut P,ke
     storage.verify_current(key,geometry.slots())?;Ok(())
 }
 
+// Write the retained catalog as the successor of `expected`. The caller
+// has authenticated the retention receipt and the live allocation. The
+// root CAS is the last step, after every durability barrier: an authority
+// which refuses it leaves a complete but unselected graph.
+fn write_restored_catalog<P:EncryptedPool,A:RootAuthority>(config:Config,pool:&mut P,
+    authority:&mut A,key:&DataKey,record:RetainedRoot,live:EncryptedAllocation,expected:RootPin)
+    ->Result<RootPin,Error>{
+    let geometry=validate_floor(config.request,config.floor)?;
+    let session=RestorePool{pool:core::cell::RefCell::new(pool),failed:core::cell::Cell::new(false)};
+    let mut src=RestoreDevice{session:&session,allocation:record.allocation,writable:false,sequence:None};
+    let mut dst=RestoreDevice{session:&session,allocation:live,writable:true,sequence:None};
+    let mut historical=HistoricalRoot{pin:record.anchor.root,config};
+    let mut root=PooledAuthority{root:authority,request:config.request,allocation:live};
+    let mut source=Storage::attach_current(&mut src,&mut historical)?;
+    let mut target=Storage::attach_current(&mut dst,&mut root)?;
+    target.restore_catalog_from(&mut root,key,&mut source,&mut historical,
+        record.anchor.root,expected,geometry.slots(),config.floor)
+}
+
 pub struct Retention<'a,N,S>{
     pub(super) journal:nv_checkpoint::Journal<'a,N,S>,pub(super) config:Config,pub(super) transaction:[u8;32],fenced:bool,
 }
@@ -422,19 +441,7 @@ impl<'a,N:NvDigest,S:Slots> Retention<'a,N,S>{
                 pool.encrypted_allocation(live.owner).map_err(|_|Error::Authentication)?!=live{
                 return Err(Error::Authentication);
             }
-            let geometry=validate_floor(config.request,config.floor)?;
-            let pin={
-                let session=RestorePool{pool:core::cell::RefCell::new(pool),
-                    failed:core::cell::Cell::new(false)};
-                let mut src=RestoreDevice{session:&session,allocation:record.allocation,writable:false,sequence:None};
-                let mut dst=RestoreDevice{session:&session,allocation:live,writable:true,sequence:None};
-                let mut historical=HistoricalRoot{pin:record.anchor.root,config};
-                let mut root=PooledAuthority{root:authority,request:config.request,allocation:live};
-                let mut source=Storage::attach_current(&mut src,&mut historical)?;
-                let mut target=Storage::attach_current(&mut dst,&mut root)?;
-                target.restore_catalog_from(&mut root,key,&mut source,&mut historical,
-                    record.anchor.root,expected,geometry.slots(),config.floor)?
-            };
+            let pin=write_restored_catalog(config,pool,authority,key,record,live,expected)?;
             if self.selected()?.0!=before || reloc.selected()?.0!=location ||
                 authority.current()?!=pin || expected.generation.checked_add(1)!=Some(pin.generation){
                 return Err(Error::Authentication);

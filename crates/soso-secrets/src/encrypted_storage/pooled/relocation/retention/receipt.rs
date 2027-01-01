@@ -18,7 +18,7 @@ pub struct RestoreReceipt{
 pub enum RestoreOutcome{NotPublished(RestoreReceipt),Published(RestoreReceipt)}
 
 impl RestoreReceipt{
-    fn checkpoint(self,config:Config,authorization:[u8;32])->Result<Checkpoint,Error>{
+    pub(in crate::encrypted_storage::pooled::relocation) fn checkpoint(self,config:Config,authorization:[u8;32])->Result<Checkpoint,Error>{
         config.check_root(self.predecessor)?;
         config.check_root(self.successor)?;
         if self.predecessor.generation.checked_add(1)!=Some(self.successor.generation) ||
@@ -34,7 +34,7 @@ impl RestoreReceipt{
         }
         Ok(Checkpoint{revision:1,payload:p})
     }
-    pub(super) fn decode(config:Config,c:&Checkpoint,authorization:[u8;32])->Result<Self,Error>{
+    pub(in crate::encrypted_storage::pooled::relocation) fn decode(config:Config,c:&Checkpoint,authorization:[u8;32])->Result<Self,Error>{
         let p=&c.payload;
         if p.len()!=SIZE || &p[..8]!=MAGIC{return Err(Error::Authentication);}
         let r=config.request;
@@ -86,6 +86,97 @@ impl<A:RootAuthority,N:NvDigest,S:Slots> RootAuthority for RecordingRoot<'_,'_,'
         self.root.compare_exchange(old,next)
     }
 }
+/// Authenticate the exact staged successor of a receipt next to the live
+/// predecessor graph, and optionally select it. `recheck` runs last,
+/// right before the root CAS. Never generates another candidate.
+pub(in crate::encrypted_storage::pooled::relocation) fn staged_successor<P:EncryptedPool,
+    A:RootAuthority,M:NvDigest,T:Slots>(config:Config,reloc:&mut Relocation<'_,M,T>,pool:&mut P,
+    authority:&mut A,key:&DataKey,receipt:RestoreReceipt,select:bool,
+    mut recheck:impl FnMut()->Result<(),Error>)->Result<(),Error>{
+    let slots=validate_floor(config.request,config.floor)?.slots();
+    {
+        let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
+        if root.current()?!=receipt.predecessor{return Err(Error::Authentication);}
+        let (previous,old_graph)={
+            let mut storage=Storage::attach_current(&mut device,&mut root)?;
+            let graph=storage.verify_current(key,slots)?;
+            storage.enforce_floor(&mut root,&graph,None)?;
+            (storage.active,graph)
+        };
+        {
+            // This is a private read-only attachment by the
+            // exact NV receipt, NOT an ordinary mount selector.
+            let mut staged=Storage::attach(&mut device,receipt.successor)?;
+            previous.successor(staged.active)?;
+            let graph=staged.verify_current(key,slots)?;
+            staged.enforce_floor(&mut root,&graph,None)?;
+            if old_graph.references().iter().any(|(slot,child)|
+                graph.references().get(slot).is_some_and(|new|new!=child)){
+                return Err(Error::Authentication);
+            }
+        }
+        recheck()?;
+        if root.current()?!=receipt.predecessor{return Err(Error::Authentication);}
+        if select{root.compare_exchange(receipt.predecessor,receipt.successor)?;}
+    }
+    Ok(())
+}
+
+// Records the successor offered at the publication point and refuses it.
+// By then the whole graph is durable and verified, but not selected.
+#[cfg(feature="a2-confirmation")]
+struct CapturingRoot<'r,A>{root:&'r mut A,expected:RootPin,offered:Option<RootPin>}
+#[cfg(feature="a2-confirmation")]
+impl<A:RootAuthority> RootAuthority for CapturingRoot<'_,A>{
+    fn current(&mut self)->Result<RootPin,Error>{self.root.current()}
+    fn physical_floor(&mut self,root:RootCommitment,blocks:u64)->Result<u64,Error>{
+        self.root.physical_floor(root,blocks)
+    }
+    fn compare_exchange(&mut self,old:RootPin,next:RootPin)->Result<(),Error>{
+        if self.offered.is_none() && old==self.expected && self.root.current()?==old{
+            self.offered=Some(next);
+        }
+        Err(Error::Authentication)
+    }
+}
+
+/// Stage a restore whose receipt cannot be written from inside the root
+/// CAS: a logical receipt needs the pool, which is lent to the catalog
+/// writer at that point. The caller has authenticated the retained copy
+/// and an unused receipt. Select the returned receipt first, and only
+/// then the root. An unselected graph may be staged again.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn stage_recorded_restore<P:EncryptedPool,
+    A:RootAuthority,M:NvDigest,T:Slots>(config:Config,record:RetainedRoot,reloc:&mut Relocation<'_,M,T>,
+    pool:&mut P,authority:&mut A,key:&DataKey,expected:RootPin,kernel:[u8;32])
+    ->Result<RestoreReceipt,Error>{
+    config.check_root(expected)?;
+    if authority.current()?!=expected || expected.generation<=record.anchor.root.generation{
+        return Err(Error::Authentication);
+    }
+    let (location,selection)=reloc.selected()?;
+    let live=selection.allocation.ok_or(Error::Authentication)?;
+    config.check_allocation(live)?;
+    if live==record.allocation || digest(&location.payload)!=record.anchor.location ||
+        pool.encrypted_allocation(live.owner).map_err(|_|Error::Authentication)?!=live{
+        return Err(Error::Authentication);
+    }
+    let mut capture=CapturingRoot{root:&mut *authority,expected,offered:None};
+    let outcome=write_restored_catalog(config,pool,&mut capture,key,record,live,expected);
+    // The refused CAS always surfaces as an error. Any earlier failure
+    // leaves nothing captured.
+    let successor=match (outcome,capture.offered){
+        (Err(_),Some(next))=>next,
+        (Err(e),None)=>return Err(e),
+        (Ok(_),_)=>return Err(Error::Authentication),
+    };
+    let receipt=RestoreReceipt{retained:digest(&record.checkpoint(config,record.anchor.transaction)?.payload),
+        kernel,predecessor:expected,successor};
+    staged_successor(config,reloc,pool,authority,key,receipt,false,||Ok(()))?;
+    if reloc.selected()?.0!=location || authority.current()?!=expected{return Err(Error::Authentication);}
+    Ok(receipt)
+}
+
 impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
     fn check_receipt<M:NvDigest,T:Slots,R:NvDigest,U:Slots>(&self,
         reloc:&Relocation<'_,M,T>,journal:&nv_checkpoint::Journal<'_,R,U>)->Result<(),Error>{
@@ -141,34 +232,8 @@ impl<N:NvDigest,S:Slots> Retention<'_,N,S>{
                 RestoreOutcome::NotPublished(r)=>r,
             };
             let checkpoint=journal.current()?;
-            let config=self.config;
-            let slots=validate_floor(config.request,config.floor)?.slots();
-            {
-                let (mut device,mut root)=reloc.attach_pooled(pool,authority)?;
-                if root.current()?!=receipt.predecessor{return Err(Error::Authentication);}
-                let (previous,old_graph)={
-                    let mut storage=Storage::attach_current(&mut device,&mut root)?;
-                    let graph=storage.verify_current(key,slots)?;
-                    storage.enforce_floor(&mut root,&graph,None)?;
-                    (storage.active,graph)
-                };
-                {
-                    // This is a private read-only attachment by the
-                    // exact NV receipt, NOT an ordinary mount selector.
-                    let mut staged=Storage::attach(&mut device,receipt.successor)?;
-                    previous.successor(staged.active)?;
-                    let graph=staged.verify_current(key,slots)?;
-                    staged.enforce_floor(&mut root,&graph,None)?;
-                    if old_graph.references().iter().any(|(slot,child)|
-                        graph.references().get(slot).is_some_and(|new|new!=child)){
-                        return Err(Error::Authentication);
-                    }
-                }
-                if journal.current()?!=checkpoint || root.current()?!=receipt.predecessor{
-                    return Err(Error::Authentication);
-                }
-                root.compare_exchange(receipt.predecessor,receipt.successor)?;
-            }
+            staged_successor(self.config,reloc,pool,authority,key,receipt,true,
+                ||if journal.current()?==checkpoint{Ok(())}else{Err(Error::Authentication)})?;
             if self.recover_recorded(reloc,pool,authority,key,journal,expected,kernel,authorized)?
                 !=RestoreOutcome::Published(receipt) || journal.current()?!=checkpoint{
                 return Err(Error::Authentication);

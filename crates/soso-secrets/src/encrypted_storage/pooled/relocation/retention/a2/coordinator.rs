@@ -85,6 +85,41 @@ impl Progress{
     }
 }
 
+// Journal-free steps for the auxiliary selector, which stores the same
+// records but selects them together with the rest of its state. The
+// bindings are the logical ones; each must be distinct from the others.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) struct LogicalBindings{
+    pub(in crate::encrypted_storage::pooled::relocation) receipt:[u8;32],
+    pub(in crate::encrypted_storage::pooled::relocation) coordinator:[u8;32],
+    pub(in crate::encrypted_storage::pooled::relocation) retention:[u8;32],
+    pub(in crate::encrypted_storage::pooled::relocation) location:[u8;32],
+}
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn logical_intent(config:Config,
+    ids:&LogicalBindings,expected:RootPin,binding:&Binding,authorized:[u8;32])->Result<Checkpoint,Error>{
+    let other=[config.binding()?,config.pool,config.request.binding,ids.retention,ids.location,
+        config.source,[0;32]];
+    if ids.coordinator==ids.receipt || other.contains(&ids.coordinator) || other.contains(&ids.receipt) ||
+        binding.state!=TxnState::Revirtiendo || authorized==[0;32]{return Err(Error::Authentication);}
+    Progress::initial(Intent{transaction:binding.id.0,kernel:binding.commitment,receipt:ids.receipt,
+        authorization:authorized,predecessor:expected}).checkpoint(config)
+}
+/// Stage of a selected record, which must continue the exact intent.
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn logical_stage(config:Config,
+    selected:&Checkpoint,intent:&Checkpoint)->Result<Stage,Error>{
+    let p=Progress::decode(config,selected)?;
+    if Progress::initial(p.intent).checkpoint(config)?!=*intent{return Err(Error::Authentication);}
+    Ok(p.stage)
+}
+#[cfg(feature="a2-confirmation")]
+pub(in crate::encrypted_storage::pooled::relocation) fn logical_observe(config:Config,
+    selected:&Checkpoint,intent:&Checkpoint,observed:Recovery)->Result<Checkpoint,Error>{
+    logical_stage(config,selected,intent)?;
+    Progress::decode(config,selected)?.observe(observed)?.checkpoint(config)
+}
+
 // The external boot/recovery administrator supplies a commitment to
 // its durable terminal decision and exclusion of every consumer. This
 // is not derived from PairVerified, and is not an EFI or boot permit.

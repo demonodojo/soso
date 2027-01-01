@@ -3,6 +3,7 @@
 use super::*;
 pub mod archive;
 pub mod firmware;
+pub mod restore;
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
     TxnState,bootrec::{BoundBootRecord,Decision},journal::{Journal as A2Journal,Progreso,Contenido},
