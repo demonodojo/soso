@@ -82,7 +82,7 @@ fn guardar(ruta: &str, datos: &[u8], modo: u32) -> Result<(), String> {
     let fd = sys::open(&aparte, abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL);
     if fd < 0 { return Err(fallo(fd)); }
     let fd = fd as u64;
-    let modo = match sys::chmod(&aparte, modo) {
+    let modo = match sys::chmod(&aparte, (modo & 0o7777) as u16) {
         e if e < 0 && e != -abi::ENOSYS => Err(e),
         _ => Ok(()),
     };
