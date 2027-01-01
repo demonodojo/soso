@@ -133,12 +133,13 @@ fn read_bytes(io:&mut impl FifoIo,b:&mut Budget,out:&mut [u8])->Result<(),Error>
 }
 fn exchange(io:&mut impl FifoIo,b:&mut Budget,command:&[u8],out:&mut [u8])->Result<usize,Error>{
     io.write8(STS,READY);
-    status(io,b,VALID|READY,0,false)?;
+    // VALID only qualifies EXPECT and DATA: a TPM may be ready without it.
+    status(io,b,READY,0,false)?;
     // Send all but the last byte, observing the TPM's EXPECT handshake.
     let mut at=0;
     let last=command.len()-1;
     while at<last {
-        let s=status(io,b,VALID,0,true)?;
+        let s=status(io,b,if at==0{0}else{VALID},0,true)?;
         let count=(((s>>8)&0xffff) as usize).min(last-at);
         for &byte in &command[at..at+count]{io.write8(FIFO,byte);}
         at+=count;
@@ -169,9 +170,10 @@ pub fn transmit(io:&mut impl FifoIo,command:&[u8],out:&mut [u8],timeout_us:u64,m
     if id==0 || id==u32::MAX{return Err(Error::Absent);}
     let mut b=Budget{deadline:io.now_us().saturating_add(timeout_us),polls:max_polls};
     access(io,&mut b,ACCESS_VALID)?;
-    // Do not steal a locality already held by firmware or another driver.
-    if io.read8(ACCESS)&ACTIVE!=0{return Err(Error::Protocol);}
-    io.write8(ACCESS,REQUEST_USE);
+    // The firmware may leave locality 0 active when it hands over the machine.
+    // From then on it belongs to the system, and the caller is its only user:
+    // adopt it, abort whatever it was doing and release it at the end.
+    if io.read8(ACCESS)&ACTIVE==0{io.write8(ACCESS,REQUEST_USE);}
     let result=access(io,&mut b,ACCESS_VALID|ACTIVE)
         .and_then(|_|exchange(io,&mut b,command,out));
     let a=io.read8(ACCESS);
@@ -232,7 +234,8 @@ mod tests {
             match reg {
                 DID_VID=>0x1234_5678,
                 STS=>{
-                    let s=VALID|if self.go {
+                    // Like the QEMU model: no VALID before the first byte.
+                    let s=(if self.go||self.written>0{VALID}else{0})|if self.go {
                         if !self.blocked && self.read<self.response.len(){DATA}else{0}
                     }else{(if self.ready{READY}else{0})|
                         (if self.written<self.command.len(){EXPECT}else{0})};
@@ -285,8 +288,9 @@ mod tests {
         assert_eq!(io.released,1);
         let mut io=Mock::new();
         io.active=true;
-        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,100,100),Err(Error::Protocol));
-        assert_eq!(io.released,0);
+        // Left active by the firmware.
+        assert_eq!(transmit(&mut io,&GET_FAMILY,&mut out,100,100),Ok(27));
+        assert_eq!(io.released,1);
     }
     #[test]
     fn family_parser_refuses_wrong_family_and_malformed_results(){
