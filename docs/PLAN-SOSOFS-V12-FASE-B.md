@@ -1819,6 +1819,6 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Prueba `swtpm_ota_selector_survives_restart` (script `test-swtpm-pool.sh`), con nueve índices reales del emulador y una imagen en fichero: génesis, inscripción, recibo de retención y su enlace al inventario, cada uno con la respuesta del TPM perdida y reintento sin escribir. La inscripción queda sin respuesta antes de reiniciar el emulador y se resuelve después con el mismo plan guardado. Si se restauran sólo los slots antiguos del selector, el resto se abre y el selector se rechaza.
 - **Límites:** las credenciales de la prueba se cargan en claro; falta la custodia física de la del selector, como la que ya tiene el inventario. No es un TPM real ni el controlador del kernel. No cubre reversión, confirmación ni retiro con TPM emulado.
 
-**Validación:** pendiente de CI.
+**Validación:** `swtpm-restart` en verde en CI sobre `5db49dd84` (ejecución 53162959387), en las dos fases.
 
 **Pendiente:** custodia física de la credencial de OtaAuxiliary; dispatcher real y conexión con SystemUpdate/soso-update, incluido el número de intento; medir la pila en kernel; prueba de un número de intento saltado. Mantener primary-offline y producción cerrados.
