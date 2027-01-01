@@ -886,6 +886,12 @@ mod tests{
     }
 
     #[cfg(feature="a2-confirmation")]
+    #[test]
+    fn primary_multiplexed_trial_response_loss_never_reissues_permit(){
+        primary_prepared_ota_fixture(false,true,true);
+    }
+
+    #[cfg(feature="a2-confirmation")]
     fn primary_prepared_ota_fixture(revert:bool,lose_trial:bool,multiplexed:bool){
         use relocation::inventory::{Inventory,Transaction,Transition,preparation,confirmation,Outcome,
             auxiliary::{Auxiliary,Identity as LogicalIdentity}};
@@ -1735,7 +1741,6 @@ mod tests{
             assert_eq!(logical_nv.writes,3);
             assert_eq!(retain_nv.writes,0);
             assert!(auxiliary.iter().all(|n|n.writes==0));
-            return;
         }
         armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
         use relocation::inventory::{trial as trial_admission,Health};
@@ -1745,45 +1750,74 @@ mod tests{
         let application=preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
             esp_guid:"esp",exclusion:[88;32]};
         let observed=trial_admission::Evidence{application:&application,session:[91;32],esp:[89;32]};
-        let (attempt,plan,authorized)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (attempt,plan,authorized)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let attempt=inventory.verified_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,read_new,read_old).unwrap();
+            assert_eq!(attempt.root,live);
+            let (plan,authorized)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
+            (attempt,plan,authorized)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let attempt=inventory.verified_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&observed,read_new,read_old).unwrap();
             assert_eq!(attempt.root,live);
             let (plan,authorized)=inventory.preview(&mut pool,Transition::ConsumeTrial(attempt)).unwrap();
             (attempt,plan,authorized)
-        });
+        })};
         if lose_trial{nv.fail=2;}
-        let result=with_txn!(inventory,pool,root,location,retention,journals,{
+        let result=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            inventory.consume_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,read_new,read_old,plan,authorized)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&observed,read_new,read_old,plan,authorized)
-        });
+        })};
         nv.fail=0;let writes=nv.writes;
         // Identical and different session requests must both fail after
         // consumption, including a lost response after NV_Extend.
         for session in [[91;32],[92;32]]{
             let replay=trial_admission::Evidence{application:&application,session,esp:[89;32]};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let h=inventory.current(&mut pool).unwrap();
+                assert_eq!(h.pending().unwrap().trial,Some(attempt));
+                assert!(inventory.consume_trial_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&replay,read_new,read_old,plan,authorized).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 let h=inventory.current(&mut pool).unwrap();
                 assert_eq!(h.pending().unwrap().trial,Some(attempt));
                 assert!(inventory.consume_trial(&mut location,&mut pool,&mut root,&key,&mut retention,
                     &mut journals,initials,&replay,read_new,read_old,plan,authorized).is_err());
-            });
+            })};
         }
         assert_eq!(nv.writes,writes);
         let health=Health{report:[93;32],policy:[94;32]};
-        let (health_plan,health_approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (health_plan,health_approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
             inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap()
-        });
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
+            inventory.preview(&mut pool,Transition::AccreditHealth(health)).unwrap()
+        })};
         let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
             esp_guid:"esp",running:&running,exclusion:[88;32]};
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&evidence,read_new,read_old).is_err());
+            assert_eq!(root.current().unwrap(),live);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&evidence,read_new,read_old).is_err());
             assert_eq!(root.current().unwrap(),live);
-        });
+        })};
         if lose_trial{
             assert!(result.is_err());
             use relocation::inventory::recovery::Action;
+            if multiplexed{
+                with_mux!(inventory,pool,root,location,logical,{
+                    let map=pool.pin().unwrap();
+                    let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                    assert_eq!(status.action,Action::RequestReversal);
+                    assert_eq!(status.root,live);assert_eq!(status.revision,5);
+                    assert_eq!(pool.pin().unwrap(),map);
+                });
+                assert_eq!(nv.writes,writes);
+                assert_eq!(logical_nv.writes,3);assert_eq!(retain_nv.writes,0);
+                assert!(auxiliary.iter().all(|n|n.writes==0));
+                return;
+            }
             use preparation::archive::ReversalEvidence;
             with_txn!(inventory,pool,root,location,retention,journals,{
                 let map=pool.pin().unwrap();
@@ -1844,11 +1878,14 @@ mod tests{
         // Simulate health approval and lose the response of the
         // authenticated selection. Permit was consumed, not reconstructed.
         nv.fail=2;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.accredit_health_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&observed,permit,health,read_new,read_old,
+                health_plan,health_approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.accredit_health(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&observed,permit,health,read_new,read_old,
                 health_plan,health_approval).is_err());
-        });
+        })};
         nv.fail=0;
         // An already healthy trial is still not an EFI confirmation.
         {
@@ -1856,65 +1893,98 @@ mod tests{
             let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
                 esp_guid:"esp",running:&running,exclusion:[88;32]};
             let mut io=EfiIo{image:&mut premature,lose:false,writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                assert!(inventory.publish_healthy_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 assert!(inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old).is_err());
-            });
+            })};
             assert_eq!(io.writes,0);assert!(io.fenced);drop(io);
             assert_eq!(premature,bytes);
         }
         clients[1].fail=2;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,read_new,read_old).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
                 &mut retention,&mut journals,initials,&evidence,read_new,read_old).is_err());
-        });
+        })};
         clients[1].fail=0;let root_writes=clients[1].writes;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let map=pool.pin().unwrap();
+            let confirmed=inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
+                &mut retention,&evidence,read_new,read_old).unwrap();
+            assert_eq!(confirmed.generation,live.generation+1);
+            assert_eq!(pool.pin().unwrap(),map);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let map=pool.pin().unwrap();
             let confirmed=inventory.publish_healthy_journal(&mut location,&mut pool,&mut root,&key,
                 &mut retention,&mut journals,initials,&evidence,read_new,read_old).unwrap();
             assert_eq!(confirmed.generation,live.generation+1);
             assert_eq!(pool.pin().unwrap(),map);
-        });
+        })};
         assert_eq!(clients[1].writes,root_writes);
         for lose in [true,false]{
             let bytes=boot.clone();
             let evidence=confirmation::Evidence{boot:&bytes,pair:&pair_image,esp:[89;32],
                 esp_guid:"esp",running:&running,exclusion:[88;32]};
             let mut io=EfiIo{image:&mut boot,lose,writes:0,fenced:false};
-            with_txn!(inventory,pool,root,location,retention,journals,{
+            if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+                let result=inventory.publish_healthy_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut retention,&evidence,4096,4096,&mut io,read_new,read_old);
+                if lose{assert!(result.is_err());}
+                else{assert_eq!(result.unwrap().decision().decision,Decision::Confirmado);}
+            })}else{with_txn!(inventory,pool,root,location,retention,journals,{
                 let result=inventory.publish_healthy_confirmed(&mut location,&mut pool,&mut root,&key,
                     &mut retention,&mut journals,initials,&evidence,4096,4096,&mut io,read_new,read_old);
                 if lose{assert!(result.is_err());}
                 else{assert_eq!(result.unwrap().decision().decision,Decision::Confirmado);}
-            });
+            })};
             assert_eq!(io.writes,if lose{1}else{0});assert_eq!(io.fenced,lose);
         }
         // Physical pair confirmation is still owned by UEFI.
         let evidence=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
             esp_guid:"esp",running:&running,exclusion:[88;32]};
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&evidence,read_new,read_old).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&evidence,read_new,read_old).is_err());
-        });
+        })};
         pair=pair.advance(Phase::Confirmed).unwrap();
         let next=kernel_pair::Publication::prepare(&pair_image,pair.clone()).unwrap();
         pair_image[next.offset()..next.offset()+next.slot().len()].copy_from_slice(next.slot());
         let confirmed=confirmation::Evidence{boot:&boot,pair:&pair_image,esp:[89;32],
             esp_guid:"esp",running:&running,exclusion:[88;32]};
-        let (transition,publication,approval)=with_txn!(inventory,pool,root,location,retention,journals,{
+        let (transition,publication,approval)=if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let transition=inventory.verified_confirmation_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old).unwrap();
+            let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
+            (transition,publication,approval)
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let transition=inventory.verified_confirmation(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&confirmed,read_new,read_old).unwrap();
             let (publication,approval)=inventory.preview(&mut pool,transition).unwrap();
             (transition,publication,approval)
-        });
+        })};
         nv.fail=2;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            assert!(inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old,publication,approval).is_err());
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             assert!(inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&confirmed,read_new,read_old,publication,approval).is_err());
-        });
+        })};
         nv.fail=0;let writes=nv.writes;
-        with_txn!(inventory,pool,root,location,retention,journals,{
+        if multiplexed{with_mux!(inventory,pool,root,location,retention,{
+            let map=pool.pin().unwrap();
+            let h=inventory.close_confirmed_multiplexed(&mut location,&mut pool,&mut root,&key,&mut retention,&confirmed,read_new,read_old,publication,approval).unwrap();
+            let terminal=h.entries()[0].terminal.unwrap();
+            assert_eq!(terminal.outcome,Outcome::Confirmed);
+            assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
+            assert_eq!(h.revision(),7);assert!(h.pending().is_none());
+            assert_eq!(pool.pin().unwrap(),map);
+        })}else{with_txn!(inventory,pool,root,location,retention,journals,{
             let map=pool.pin().unwrap();
             let h=inventory.close_confirmed(&mut location,&mut pool,&mut root,&key,&mut retention,
                 &mut journals,initials,&confirmed,read_new,read_old,publication,approval).unwrap();
@@ -1923,9 +1993,21 @@ mod tests{
             assert_eq!(Transition::Close{transaction:id.0,terminal},transition);
             assert_eq!(h.revision(),7);assert!(h.pending().is_none());
             assert_eq!(pool.pin().unwrap(),map);
-        });
+        })};
         assert_eq!(nv.writes,writes);
         assert!(auxiliary.iter().all(|n|n.writes==0));
+        if multiplexed{
+            assert_eq!(logical_nv.writes,3);
+            assert_eq!(retain_nv.writes,0);
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                // A terminal retry is not permission to reapply.
+                assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,
+                    &mut logical,&preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+                        esp_guid:"esp",exclusion:[88;32]},read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+        }
     }
 
     #[test]
