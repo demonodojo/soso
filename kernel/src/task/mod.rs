@@ -3550,6 +3550,8 @@ pub fn exit_current(code: u8) -> ! {
     // neither the scheduler nor a remote death request can reap it and
     // wait cannot observe completion before the writeback.
     let exiting_pid = current_pid();
+    #[cfg(feature = "v12-test-encrypted-root")]
+    if exiting_pid == 1 { crate::drivers::encrypted_root::init_finished(code); }
     let exit_files = {
         let mut procs = PROCS.lock();
         let p = procs.iter_mut().find(|p| p.pid == exiting_pid).expect("exit sin proceso");

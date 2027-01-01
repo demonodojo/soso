@@ -9,6 +9,7 @@ use sosofs::permissions::{self,Access,Identity};
 pub const MAX_PATH_BYTES:usize=4096;
 
 pub mod namespace;
+pub mod root;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ViewError{Denied,InvalidPath,NotFound,Whiteout,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
@@ -270,33 +271,35 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     // SEARCH is checked on the actual parent, and no final READ/LIST
     // permission is needed until the visible winner has been selected.
     fn direct_child(&mut self,parent:u64,part:&str)->Result<(u64,Stat)>{
-        let result=(||{
-            self.check()?;
-            if !self.mounts.is_empty() || part.is_empty() || part=="." || part==".." ||
-                part==".socker-ocultos" || part.len()>layout::NAME_MAX ||
-                part.contains('/') || part.as_bytes().contains(&0){
-                return Err(ViewError::InvalidPath);
-            }
-            let stat=self.inode(parent)?;
-            if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
-            if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
-                return Err(ViewError::Denied);
-            }
-            let mut child=None;
-            self.storage.visit_dirents(&self.graph,self.key,parent,|ino,name|{
-                if name==part.as_bytes(){child=Some(ino);return Ok(false);}
-                Ok(true)
-            })?;
-            let ino=child.ok_or(ViewError::NotFound)?;
-            if ino==0{return Err(ViewError::Whiteout);}
-            // A present dirent with a missing inode is corruption, not
-            // absence. In particular it must never expose a lower layer.
-            let stat=self.inode(ino).map_err(|e|if e==ViewError::NotFound{
-                ViewError::Storage(Error::Authentication)
-            }else{e})?;
-            if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
-            Ok((ino,stat))
-        })();self.finish(result)
+        let result=(||{self.check()?;self.child(parent,part)})();
+        self.finish(result)
+    }
+    /// The caller checks the pin before and after.
+    fn child(&mut self,parent:u64,part:&str)->Result<(u64,Stat)>{
+        if !self.mounts.is_empty() || part.is_empty() || part=="." || part==".." ||
+            part==".socker-ocultos" || part.len()>layout::NAME_MAX ||
+            part.contains('/') || part.as_bytes().contains(&0){
+            return Err(ViewError::InvalidPath);
+        }
+        let stat=self.inode(parent)?;
+        if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
+        if !permissions::permits(self.identity,stat.permissions,Access::SEARCH){
+            return Err(ViewError::Denied);
+        }
+        let mut child=None;
+        self.storage.visit_dirents(&self.graph,self.key,parent,|ino,name|{
+            if name==part.as_bytes(){child=Some(ino);return Ok(false);}
+            Ok(true)
+        })?;
+        let ino=child.ok_or(ViewError::NotFound)?;
+        if ino==0{return Err(ViewError::Whiteout);}
+        // A present dirent with a missing inode is corruption, not
+        // absence. In particular it must never expose a lower layer.
+        let stat=self.inode(ino).map_err(|e|if e==ViewError::NotFound{
+            ViewError::Storage(Error::Authentication)
+        }else{e})?;
+        if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+        Ok((ino,stat))
     }
     fn direct_opaque(&mut self,ino:u64)->Result<bool>{
         let result=(||{

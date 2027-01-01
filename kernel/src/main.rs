@@ -243,8 +243,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("boot: nvme");
         drivers::nvme::init();
     }
-    #[cfg(feature = "v12-test-encrypted-root")]
-    drivers::encrypted_root::test();
+    // Before any other storage driver, and always before any user code.
+    #[cfg(feature = "v12-encrypted-root")]
+    drivers::encrypted_root::boot();
     // Dedicated fixture exits before any other storage driver or mount.
     #[cfg(feature = "storage-pool-nvme-test")]
     drivers::pool_test::run();
@@ -422,6 +423,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             }
         }
     }
+
+    #[cfg(feature = "v12-encrypted-root")]
+    if task::v12_io::encrypted_root() { drivers::encrypted_root::launch_init(); }
 
     #[cfg(any(feature = "v12-test-root", feature = "v12-root"))]
     if task::v12_io::root_test() {

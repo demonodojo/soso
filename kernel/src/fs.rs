@@ -740,6 +740,8 @@ fn pick_models_backend(root_on_virtio: bool) -> Option<ModelsDev> {
 }
 
 pub fn init() {
+    // The encrypted root is already mounted and there is no other one.
+    if crate::task::v12_io::encrypted_root() { return; }
     #[cfg(feature = "drv-live-disk")]
     if crate::drivers::live_disk::active() {
         mount_live();

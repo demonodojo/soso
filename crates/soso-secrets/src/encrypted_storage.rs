@@ -2331,6 +2331,58 @@ mod tests {
     }
 
     #[test]
+    fn mounted_root_serves_each_caller_with_its_own_permissions(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let mut device=MemBlockDevice::new(158);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:158};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut device,&mut authority,&key,request,80,root_permissions()).unwrap();
+        let program:Vec<u8>=(0..9000u32).map(|n|n as u8).collect();
+        {
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let bin=s.create_catalog_directory(&mut authority,&key,1,"bin",root_permissions(),1,80,0).unwrap().0;
+            s.create_catalog_file(&mut authority,&key,bin,"init",root_permissions(),2,&program,80,0).unwrap();
+            let private=layout::InodePermissions{uid:1000,gid:100,mode:0o700};
+            let home=s.create_catalog_directory(&mut authority,&key,1,"home",private,3,80,0).unwrap().0;
+            s.create_catalog_file(&mut authority,&key,home,"note",private,4,b"mine",80,0).unwrap();
+        }
+        let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+        let mut root=RootView::open(&mut s,&mut authority,&key,80).unwrap();
+        let admin=Identity{uid:0,gid:0,groups:&[]};
+        let user=Identity{uid:1000,gid:100,groups:&[]};
+        for (path,canonical) in [("/","/"),("/..","/"),("//bin/.//init","/bin/init"),
+            ("/bin/../bin/","/bin"),("/../bin/init","/bin/init")]{
+            assert_eq!(root.lookup(admin,path).unwrap().path,canonical);
+        }
+        for (path,error) in [("bin",ViewError::InvalidPath),("/bin/none",ViewError::NotFound),
+            ("/bin/init/",ViewError::NotDirectory),("/bin/init/..",ViewError::NotDirectory),
+            ("/home/note",ViewError::Denied),("/home/..",ViewError::Denied)]{
+            assert_eq!(root.lookup(admin,path).err(),Some(error),"{path}");
+        }
+        // The same mount, for somebody else.
+        let note=root.lookup(user,"/home/note").unwrap();
+        assert_eq!(note.stat.size,4);assert_eq!(root.stat(note.ino).unwrap(),note.stat);
+        let mut out=[9;8];
+        assert_eq!(root.read(user,note.ino,1,&mut out).unwrap(),3);
+        assert_eq!(&out,b"ine\0\0\0\0\0");
+        assert_eq!(root.read(admin,note.ino,0,&mut out),Err(ViewError::Denied));
+        assert_eq!(out,[0;8]);
+        let names=root.list(admin,layout::ROOT_INODE).unwrap();
+        assert_eq!(names.iter().map(|n|n.0.as_str()).collect::<Vec<_>>(),["bin","home"]);
+        assert_eq!(names[0].1,root.lookup(admin,"/bin").unwrap().ino);
+        assert_eq!(root.list(admin,names[1].1),Err(ViewError::Denied));
+        assert_eq!(root.load(user,"/bin/init",16384).unwrap(),program);
+        assert_eq!(root.load(user,"/bin/init",8999),Err(ViewError::Limit));
+        assert_eq!(root.load(user,"/bin",16384),Err(ViewError::Denied));
+        assert_eq!(root.load(user,"/home/nothing",16384),Err(ViewError::NotFound));
+        // Refusals do not close the mount for the others.
+        assert_eq!(root.load(admin,"/bin/init",16384).unwrap(),program);
+    }
+
+    #[test]
     fn catalog_read_view_enforces_scope_dac_and_zeroes_failed_reads(){
         use super::read_view::{ReadView,ViewError};
         use sosofs::permissions::Identity;

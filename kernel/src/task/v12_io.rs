@@ -139,6 +139,21 @@ static LIVE_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool:
 pub(crate) fn live_root() -> bool {
     LIVE_ROOT.load(core::sync::atomic::Ordering::Acquire)
 }
+#[cfg(feature="v12-encrypted-root")]
+mod encrypted;
+static ENCRYPTED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+/// The root is the encrypted one. It is read only and `VOLUME` stays empty.
+pub(crate) fn encrypted_root() -> bool {
+    ENCRYPTED_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
+/// Called once the mount is open and the boot secrets are out of reach.
+#[cfg(feature="v12-encrypted-root")]
+pub(crate) fn admit_encrypted_root() {
+    use core::sync::atomic::Ordering::Release;
+    ENCRYPTED_ROOT.store(true,Release);
+    RESERVED.store(true,Release);
+    ROOT_TEST.store(true,Release);
+}
 /// Total and free blocks of the mounted v12 root.
 pub(crate) fn root_space() -> Option<(u64, u64)> {
     #[cfg(feature = "drv-virtio-blk")]
@@ -179,7 +194,7 @@ pub(crate) fn ota_quarantined() -> bool {
 }
 
 fn writes_allowed() -> bool {
-    if ota_quarantined() { return false; }
+    if ota_quarantined() || encrypted_root() { return false; }
     if root_test() { primary_writable() } else { cfg!(feature = "v12-test-write") }
 }
 pub(crate) fn path(path: &str) -> Option<&str> {
@@ -191,6 +206,7 @@ pub(crate) fn reserved(name: &str) -> bool {
     RESERVED.load(core::sync::atomic::Ordering::Acquire) && path(name).is_some()
 }
 pub(crate) fn mounted() -> bool {
+    if encrypted_root() { return true; }
     #[cfg(feature = "drv-virtio-blk")]
     { VOLUME.get().is_some() }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -1392,6 +1408,8 @@ pub struct ReadLease {
     scope: Scope,
     overlay_directory: bool,
     model: bool,
+    /// On the encrypted root: `id` is an inode and nothing has to be closed.
+    encrypted: bool,
     /// Inode this description holds a `flock` on; 0 if none.
     flock_ino: core::sync::atomic::AtomicU64,
 }
@@ -1465,7 +1483,7 @@ fn open_model(path:&str,flags:u64,owner:DescriptorOwner,credentials:Credentials)
         (FileAccess::Read,None)
     };
     Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path,scope:None,
-        overlay_directory:false,model:true,flock_ino:NO_FLOCK}))
+        overlay_directory:false,model:true,encrypted:false,flock_ino:NO_FLOCK}))
 }
 impl ReadLease {
     /// Capture the immutable backing identity while the live lease is
@@ -1493,6 +1511,8 @@ impl ReadLease {
     pub(crate) fn read(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, out: &mut [u8]) -> Result<usize, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_read(owner,credentials,offset,out);}
         #[cfg(feature="v12-installed-root")]
         if self.model {self.check_model(owner,credentials)?;return crate::fs::candidate_model_read(self.id,offset,out);}
         #[cfg(feature = "drv-virtio-blk")]
@@ -1510,6 +1530,8 @@ impl ReadLease {
     pub(crate) fn metadata(&self, owner: DescriptorOwner, credentials: Credentials)
         -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_metadata(owner,credentials);}
         #[cfg(feature="v12-installed-root")]
         if self.model {self.check_model(owner,credentials)?;return crate::fs::candidate_model_metadata(self.id);}
         #[cfg(feature = "drv-virtio-blk")]
@@ -1534,6 +1556,11 @@ impl ReadLease {
         let mut bytes = alloc::vec::Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| -abi::ENOMEM)?;
         bytes.resize(len, 0);
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {
+            if self.encrypted_read(owner,credentials,offset,&mut bytes)?!=len {return Err(-abi::EINVAL);}
+            return Ok(bytes);
+        }
         #[cfg(feature="v12-installed-root")]
         if self.model {
             self.check_model(owner,credentials)?;
@@ -1658,6 +1685,8 @@ impl ReadLease {
     pub(crate) fn directory_page(&self, owner: DescriptorOwner, credentials: Credentials,
         skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_page(owner,credentials,skip,max,false);}
         #[cfg(feature="v12-installed-root")]
         if self.model {self.check_model(owner,credentials)?;return crate::fs::candidate_model_page(self.id,skip,max,false);}
         if !self.directory() { return Err(-abi::ENOTDIR); }
@@ -1682,6 +1711,8 @@ impl ReadLease {
     pub(crate) fn directory_page_posix(&self, owner: DescriptorOwner, credentials: Credentials,
         skip: usize, max: usize) -> Result<alloc::vec::Vec<(alloc::string::String, u64, u8)>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_page(owner,credentials,skip,max,true);}
         #[cfg(feature="v12-installed-root")]
         if self.model {self.check_model(owner,credentials)?;return crate::fs::candidate_model_page(self.id,skip,max,true);}
         if !self.directory() { return Err(-abi::ENOTDIR); }
@@ -1743,13 +1774,15 @@ impl ReadLease {
     pub(crate) fn delegate(&self, owner: DescriptorOwner, credentials: Credentials,
         target: DescriptorOwner, target_credentials: Credentials) -> Result<Arc<Self>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_delegate(owner,credentials,target,target_credentials);}
         #[cfg(feature="v12-installed-root")]
         if self.model {
             self.check_model(owner,credentials)?;
             if target.namespace!=0 {return Err(-abi::EACCES);}
             return Ok(Arc::new(Self{owner:target,credentials:target_credentials,id:self.id,
                 mode:self.mode,directory_path:self.directory_path.clone(),scope:None,
-                overlay_directory:false,model:true,flock_ino:NO_FLOCK}));
+                overlay_directory:false,model:true,encrypted:false,flock_ino:NO_FLOCK}));
         }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -1759,7 +1792,7 @@ impl ReadLease {
                 target, target_credentials.filesystem_identity()).map_err(errno)?;
             Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
                 mode: self.mode, directory_path: self.directory_path.clone(), scope:self.scope,
-                overlay_directory:self.overlay_directory,model:false,flock_ino:NO_FLOCK }))
+                overlay_directory:self.overlay_directory,model:false,encrypted:false,flock_ino:NO_FLOCK }))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
@@ -1785,13 +1818,15 @@ impl ReadLease {
                 target, target_credentials.filesystem_identity()).map_err(errno)?;
             Ok(Arc::new(Self { owner: target, credentials: target_credentials, id,
                 mode: self.mode, directory_path: None, scope: None,
-                overlay_directory: false, model:false,flock_ino:NO_FLOCK }))
+                overlay_directory: false, model:false,encrypted:false,flock_ino:NO_FLOCK }))
         }
         #[cfg(not(feature = "drv-virtio-blk"))]
         { let _ = (credentials, target, target_credentials); Err(-abi::ENOSYS) }
     }
     pub(crate) fn sync(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<(), i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.check_encrypted(owner,credentials);}
         #[cfg(feature="v12-installed-root")]
         if self.model {return self.check_model(owner,credentials);}
         #[cfg(feature = "drv-virtio-blk")]
@@ -1813,7 +1848,7 @@ impl ReadLease {
 
 impl Drop for ReadLease {
     fn drop(&mut self) {
-        if self.model {return;}
+        if self.model || self.encrypted {return;}
         #[cfg(feature = "drv-virtio-blk")]
         if let Some(fs) = VOLUME.get() {
             let _ = fs.lock().close_descriptor(self.owner, self.id, self.credentials.filesystem_identity());
@@ -1880,7 +1915,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
                 &path,mode,flags&abi::O_CREAT!=0,flags&abi::O_EXCL!=0,
                 flags&abi::O_TRUNC!=0,nofollow,requested,0o077,crate::time::wall_secs()).map_err(errno)?;
             return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
-                scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}));
+                scope,overlay_directory:false,model:false,encrypted:false,flock_ino:NO_FLOCK}));
         }
         // Exclusive creation already rejects any existing final entry with
         // EEXIST, including symlinks, without following it.
@@ -1892,7 +1927,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
             &path, mode, flags & abi::O_CREAT != 0, flags & abi::O_EXCL != 0,
             flags & abi::O_TRUNC != 0, requested, 0o077, crate::time::wall_secs(), scope)
             .map_err(errno)?;
-        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK }))
+        Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path: None, scope,overlay_directory:false,model:false,encrypted:false,flock_ino:NO_FLOCK }))
     }
     #[cfg(not(feature = "drv-virtio-blk"))]
     { let _ = (path, credentials, requested, mode, nofollow); Err(-abi::ENOSYS) }
@@ -1928,6 +1963,9 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         mode
     };
+    // A final symbolic link is refused there with or without `nofollow`.
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::open(path,flags,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -1967,7 +2005,7 @@ fn open_overlay_locked(fs:&mut Volume,scope:Scope,path:&str,
         let id=fs.open_mounted_mutating_descriptor(owner,identity,path,mode,
             false,false,false,nofollow,0,0o077,crate::time::wall_secs()).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode,directory_path:None,
-            scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}));
+            scope,overlay_directory:false,model:false,encrypted:false,flock_ino:NO_FLOCK}));
     }
     let (_,st,_)=fs.mounted_path_metadata(owner.namespace,identity,path,!nofollow).map_err(errno)?;
     if nofollow && st.file_type==sosofs::layout::FT_SYMLINK {return Err(-40);}
@@ -1975,12 +2013,12 @@ fn open_overlay_locked(fs:&mut Volume,scope:Scope,path:&str,
         let canonical=fs.canonical_overlay_mount_path(owner.namespace,identity,path,!nofollow,false).map_err(errno)?;
         let id=fs.open_overlay_directory_descriptor(owner,identity,path,nofollow).map_err(errno)?;
         return Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Directory,
-            directory_path:Some(canonical),scope,overlay_directory:true,model:false,flock_ino:NO_FLOCK}));
+            directory_path:Some(canonical),scope,overlay_directory:true,model:false,encrypted:false,flock_ino:NO_FLOCK}));
     }
     if directory_only {return Err(-abi::ENOTDIR);}
     let id=fs.open_mounted_read_descriptor(owner,identity,path,!nofollow).map_err(errno)?;
     Ok(Arc::new(ReadLease{owner,credentials,id,mode:FileAccess::Read,directory_path:None,
-        scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK}))
+        scope,overlay_directory:false,model:false,encrypted:false,flock_ino:NO_FLOCK}))
 }
 
 #[cfg(feature = "drv-virtio-blk")]
@@ -1991,7 +2029,7 @@ fn open_locked(fs: &mut Volume, path: &str, owner: DescriptorOwner, credentials:
         Some(fs.authorized_scoped(identity, 0o077,scope).map_err(errno)?.directory_path(path).map_err(errno)?)
     } else { None };
     let id = fs.open_scoped_descriptor(owner, identity, path, mode,scope).map_err(errno)?;
-    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope,overlay_directory:false,model:false,flock_ino:NO_FLOCK }))
+    Ok(Arc::new(ReadLease { owner, credentials, id, mode, directory_path,scope,overlay_directory:false,model:false,encrypted:false,flock_ino:NO_FLOCK }))
 }
 
 impl ReadLease {
@@ -2032,6 +2070,11 @@ impl ReadLease {
         relative: &str, directory_only: bool) -> Result<Arc<ReadLease>, i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
         if relative.is_empty() || relative.starts_with('/') || relative.len() > 4096 { return Err(-abi::EINVAL); }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {
+            return encrypted::open(AtPath::DirFd(self,relative),
+                if directory_only{DIRECTORY_OPEN}else{abi::O_RDONLY},owner,credentials,self.scope);
+        }
         let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -2068,6 +2111,8 @@ pub(crate) fn load_executable(path: &str, credentials: Credentials,scope:Scope) 
     load_executable_request(PathRequest::Absolute(path), credentials,scope)
 }
 pub(crate) fn load_executable_request(path: PathRequest<'_>, credentials: Credentials,scope:Scope) -> Result<alloc::vec::Vec<u8>, i64> {
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::load(path,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2095,6 +2140,8 @@ pub(crate) fn load_executable_on_path(name: &str, env: &str, credentials: Creden
         return Err(-abi::EINVAL);
     }
     let search = env.lines().find_map(|line| line.strip_prefix("PATH=")).unwrap_or("/bin:/sbin");
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::load_on_path(name,search,credentials,scope,cwd); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2433,6 +2480,8 @@ pub(crate) fn directory_path(path: PathRequest<'_>) -> Result<(u64, alloc::strin
 }
 pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials,scope:Scope)
     -> Result<(u64,alloc::string::String),i64> {
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::directory_path(path,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2458,6 +2507,8 @@ pub(crate) fn directory_path_as(path: PathRequest<'_>, credentials: Credentials,
 
 pub(crate) fn cwd_path(ino: u64, hint: &str) -> Result<alloc::string::String, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::cwd_path(ino,hint,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2487,6 +2538,8 @@ impl ReadLease {
         if owner != self.owner || !self.directory() {
             return Err(-abi::EACCES);
         }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_chdir(owner,credentials);}
         #[cfg(feature="v12-installed-root")]
         if self.model {self.check_model(owner,credentials)?;return Ok((self.id,crate::fs::candidate_model_path(self.id)?));}
         #[cfg(feature = "drv-virtio-blk")]
@@ -2514,6 +2567,8 @@ impl ReadLease {
 pub(crate) fn access_at(path: AtPath<'_>, mode: u64) -> Result<u64, i64> {
     if mode & !7 != 0 { return Err(-abi::EINVAL); }
     let (owner, credentials, scope) = super::current_v12_authority()?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::access(path,mode,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2555,6 +2610,8 @@ pub(crate) fn path_metadata(path: PathRequest<'_>, follow: bool) -> Result<(u64,
 pub(crate) fn path_metadata_at(path: AtPath<'_>, follow: bool)
     -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::path_metadata(path,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2579,6 +2636,8 @@ pub(crate) fn readlink(path: PathRequest<'_>) -> Result<alloc::string::String, i
 }
 pub(crate) fn readlink_at(path: AtPath<'_>) -> Result<alloc::string::String, i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::readlink(path,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();

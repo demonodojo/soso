@@ -23,6 +23,9 @@ pub(super) const DIR_BASE: &str = "/var/lib/soso-update";
 pub fn recuperar() -> bool {
     // A live medium is written whole: it has no update to finish or undo.
     if crate::task::v12_io::live_root() { return true; }
+    // The mount already refused a volume with update history, and the ESP side
+    // of an update is not connected to the encrypted root yet.
+    if crate::task::v12_io::encrypted_root() { return true; }
     if cfg!(feature="storage-pool-ota-offline") {
         crate::println!("PRIMARY_OTA_OFFLINE: conventional installed-root recovery refused");
         return false;

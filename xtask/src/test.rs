@@ -7471,6 +7471,11 @@ pub fn run_encrypted_root() {
     let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
     let altered = dir.join("altered-uefi.img");
     alter_kernel_in_image(&boot, &kernel, &altered);
+    // The only program of the encrypted root. It is not part of any rootfs.
+    let status = Command::new("cargo").current_dir(root.join("user"))
+        .args(["build", "--locked", "--release", "-p", "raiz-cifrada-prueba", "--target-dir"])
+        .arg(root.join("target/user")).status().expect("build the test init");
+    assert!(status.success(), "the test init does not build");
 
     // Short, because of the sockets, and outside the uploaded logs: it holds
     // the disposable secrets of this run.
@@ -7547,6 +7552,8 @@ pub fn run_encrypted_root() {
         ("boot-pcr11", pcr_value(&measurement(&describe(&kernel, None))))] {
         std::fs::write(out.join(name), bytes).unwrap();
     }
+    std::fs::copy(root.join("target/user/x86_64-soso-user/release/raiz-cifrada-prueba"),
+        out.join("boot-init")).expect("test init");
     let status = Command::new(root.join("scripts/test-swtpm-pool.sh"))
         .env("SOSO_BOOT_ROOT_DIR", &out).status().expect("provisioning script");
     assert!(status.success(), "provisioning failed");
@@ -7556,11 +7563,12 @@ pub fn run_encrypted_root() {
     let state = copy_state(&out.join("state"), "state");
     for name in ["open", "again"] {
         let output = launch(name, &boot, &state, &payload, &custody, 33);
-        for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_READ /persistent",
-            "V12_ENCRYPTED_ROOT_CLOSED", "V12_ENCRYPTED_ROOT_OK"] {
+        for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
+            "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_INIT_EXIT 0"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
-        if let Some(line) = output.lines().find(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")) {
+        for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
+            || l.contains("V12_ENCRYPTED_RING3_MS")) {
             println!("{name}: {line}");
         }
     }
@@ -7571,9 +7579,10 @@ pub fn run_encrypted_root() {
         let output = launch(name, image, &state, payload, &custody, 35);
         assert!(output.contains(&format!("V12_ENCRYPTED_ROOT_FAILED {step}")),
             "{name} did not stop at {step}; logs: {}", dir.display());
-        assert!(!output.contains("V12_ENCRYPTED_ROOT_READ"), "{name} read the root");
+        assert!(!output.contains("V12_ENCRYPTED_ROOT_MOUNTED") && !output.contains("V12_ENCRYPTED_INIT_STARTED"),
+            "{name} ran something from the root");
     }
-    // Opening wrote nothing on either disk.
+    // Neither opening nor running from the root wrote on a disk.
     assert!(std::fs::read(&payload).unwrap() == before.0 && std::fs::read(&custody).unwrap() == before.1,
         "a boot changed a disk");
     let _ = std::fs::remove_dir_all(&private);

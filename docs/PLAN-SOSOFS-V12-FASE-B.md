@@ -1879,7 +1879,7 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 
 - **Controlador TPM del kernel:** la primera ejecución contra el TPM de QEMU encontró dos fallos en la interfaz FIFO. El firmware entrega la máquina con la localidad 0 activa y el kernel la daba por ajena; ahora la adopta y la suelta al terminar. Además exigía `VALID` para dar el TPM por listo, cuando ese bit sólo califica `EXPECT` y `DATA`. La interfaz CRB conserva la misma negativa a adoptar una localidad ya asignada y no se ha probado contra ningún TPM.
 
-**Validación:** pendiente de CI.
+**Validación:** en el CI sobre `0ba65b59f`, fase B 53185780009: `measured-boot-qemu` verde, con los tres arranques, y también `swtpm-restart` y `experimental-kernel`.
 
 **Pendiente:** dónde vive el llavero y cómo se pide la clave en el arranque; sellar el kernel siguiente desde la actualización; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel. Mantener primary-offline y producción cerrados.
 
@@ -1896,6 +1896,20 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - `experimental-kernel` compila por primera vez las rutas `storage-pool-nvme-offline` y `storage-pool-ota-offline`.
 - **Límites:** no es todavía un arranque completo. El kernel lee un fichero de un catálogo de prueba pequeño y termina: detrás no hay VFS, ni `init`, ni escritura. La clave de recuperación no se pide en pantalla. Quien pueda sustituir los dos discos puede instalar un volumen entero suyo, sellado en ese TPM; eso no abre el original ni enseña sus secretos. TPM emulado, no real.
 
-**Validación:** pendiente de CI.
+**Validación:** en el CI sobre `930a23279`, fase B 53186008189: `encrypted-root-qemu` verde, con los cinco arranques, y también `swtpm-restart`, `experimental-kernel`, `measured-boot-qemu`, `host` y `ota-confirmation-host`. Abrir la raíz usa 220 KiB de pila.
 
 **Pendiente:** VFS sobre la raíz cifrada y lanzar `init` desde ella; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima quinta iteración, `init` arranca desde la raíz cifrada
+
+- El montaje cifrado toma prestados los dos discos, el TPM y los once custodios en llamadas anidadas, y no se puede guardar en una estructura global. Ahora vive en una corrutina del kernel (`task::pila::Corrutina`) con su propia pila de 2 MiB. Sólo corre mientras se busca o se lee un fichero. Esa pila no se libera nunca: contiene claves.
+- `read_view::root::RootView` sirve el catálogo entero a todos los procesos con una sola verificación al montar. Cada llamada trae la identidad de quien la hace y vuelve a comprobar los permisos; el UID 0 no los salta. Resuelve `.` y `..` sin salir de la raíz.
+- `v12_io` envía a esa raíz las aperturas, lecturas, listados, `stat`, `chdir`, `access` y la carga de ejecutables y bibliotecas. Toda escritura da `EROFS` y no hay espacios de nombres ni contenedores.
+- Un kernel con `v12-encrypted-root` no tiene otra raíz: si no la puede abrir, se para antes de ejecutar nada de usuario y sin consola de emergencia. Antes de montar comprueba que el llavero ya no se abre tras cerrar el PCR 11.
+- Prueba: `test-v12-encrypted-root` guarda en el catálogo un `/bin/init` propio (`user/raiz-cifrada-prueba`, fuera del rootfs). Corre como PID 1 y comprueba lectura, permisos, listado, rutas relativas y rechazo de escrituras, y se lanza a sí mismo por ruta y por `PATH`. Con otro kernel o con una copia antigua del disco no se ejecuta nada. Los dos discos quedan sin un solo byte cambiado.
+- **Límites:** sólo lectura y sin enlaces simbólicos, que se rechazan con `ELOOP`. Cada operación vuelve a comprobar la raíz con el TPM: la prueba imprime cuánto tarda, y habrá que decidir si eso es asumible en un TPM real. Un error de disco cierra la raíz hasta el siguiente arranque. No es el `init` normal de soso, que necesita escribir. TPM emulado, no real.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** escritura en la raíz cifrada y el `init` normal; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.

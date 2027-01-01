@@ -589,7 +589,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 encrypted_storage::{self,Storage,pooled::primary_mount::Consumer}};
             use sosofs::{layout::InodePermissions,permissions::Identity};
             p.check(p.device,pin,clients)?;
-            struct Mounted{create:bool}
+            struct Mounted{create:bool,init:Option<Vec<u8>>}
             impl Consumer for Mounted{
                 type Output=RootPin;
                 fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
@@ -599,6 +599,14 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                         let permissions=InodePermissions{uid:0,gid:0,mode:0o640};
                         s.create_catalog_file(root,key,1,"persistent",permissions,1,b"before restart",slots,0)?;
                         s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
+                    }
+                    // Only for the QEMU test that boots from this catalog.
+                    if let Some(init)=self.init.as_deref().filter(|_|self.create){
+                        let program=InodePermissions{uid:0,gid:0,mode:0o755};
+                        let other=InodePermissions{uid:1000,gid:1000,mode:0o600};
+                        let bin=s.create_catalog_directory(root,key,1,"bin",program,3,slots,0)?.0;
+                        s.create_catalog_file(root,key,bin,"init",program,4,init,slots,0)?;
+                        s.create_catalog_file(root,key,1,"private",other,5,b"of another user",slots,0)?;
                     }
                     {
                         let mut view=encrypted_storage::read_view::ReadView::open(s,root,key,identity,1,slots)
@@ -616,7 +624,8 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             let pages=p.geometry.device_blocks();
             let path=self.dir.join("media-primary.img");
             let mut disk=Image::open(&path,pages,false);
-            let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create})?;
+            let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create,
+                init:fs::read(self.dir.join("boot-init")).ok()})?;
             let mut bytes=[0;40];bytes[..8].copy_from_slice(&root.generation.to_le_bytes());
             bytes[8..].copy_from_slice(&root.digest);
             let root_path=self.dir.join("media-primary-root-pin");
