@@ -101,6 +101,7 @@ fn main() {
         "test-storage-pool-nvme" => test::run_storage_pool_nvme(),
         "test-v12-encrypted-ram" => test::run_encrypted_catalog_ram(),
         "test-v12-measured-boot" => test::run_measured_boot(),
+        "test-v12-encrypted-root" => test::run_encrypted_root(),
         "test" => {
             test::run();
             if matches!(
@@ -1219,7 +1220,8 @@ fn build_image_with_extra_features(profile: &drivers::DriverProfile,
     // efi/boot/bootsoso.efi y BOOTMARK.TXT recoge la marca de que el firmware
     // llegó a ejecutarnos. bootx64.efi se sustituye por el shim tras generar
     // la imagen (el builder no permite pisar sus ficheros internos).
-    let shim = if feats.iter().any(|f| f == "v12-test-measured-boot") {
+    let shim = if feats.iter()
+        .any(|f| f == "v12-test-measured-boot" || f == "v12-test-encrypted-root") {
         // The fixture is about the shim: never fall back to an image without it.
         Some(build_boot_shim_with(&root, &["measured-boot"]).expect("measured shim"))
     } else {

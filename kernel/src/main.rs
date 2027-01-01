@@ -243,6 +243,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         println!("boot: nvme");
         drivers::nvme::init();
     }
+    #[cfg(feature = "v12-test-encrypted-root")]
+    drivers::encrypted_root::test();
     // Dedicated fixture exits before any other storage driver or mount.
     #[cfg(feature = "storage-pool-nvme-test")]
     drivers::pool_test::run();

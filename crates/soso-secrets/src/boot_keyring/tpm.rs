@@ -67,6 +67,15 @@ impl Pcrs{
         r.end()?;
         Ok(Self{mask,values})
     }
+    /// Values known beforehand, in increasing order of PCR.
+    pub fn expected(known:&[(u32,[u8;32])])->Result<Self,Error>{
+        let (mut mask,mut values)=(0u32,Vec::new());
+        for &(pcr,value) in known{
+            if pcr>=24 || mask>>pcr!=0{return Err(Error::InvalidContext);}
+            mask|=1<<pcr;values.push(value);
+        }
+        valid_mask(mask)?;Ok(Self{mask,values})
+    }
     /// What these values become when one more measurement is taken.
     pub fn extended(&self,pcr:u32,measurement:[u8;32])->Result<Self,Error>{
         let at=self.position(pcr)?;

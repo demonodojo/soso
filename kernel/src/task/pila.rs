@@ -33,6 +33,18 @@ fn nueva() -> Box<[u8]> { alloc::vec![0u8; PILA].into_boxed_slice() }
 /// Ejecuta `f` sobre una pila de montón de 1 MiB.
 pub(crate) fn con_pila_propia<F: FnOnce() -> R, R>(f: F) -> R { ejecutar(&mut nueva(), f) }
 
+/// Como `con_pila_propia`, con el tamaño pedido. Devuelve también cuánta pila
+/// llegó a tocarse y la borra antes de soltarla.
+#[cfg(feature = "v12-encrypted-root")]
+pub(crate) fn con_pila_medida<F: FnOnce() -> R, R>(bytes: usize, f: F) -> (R, usize) {
+    let mut pila = alloc::vec![0u8; bytes].into_boxed_slice();
+    let r = ejecutar(&mut pila, f);
+    let libre = pila.iter().take_while(|&&b| b == 0).count();
+    pila.fill(0);
+    core::hint::black_box(&pila);
+    (r, bytes - libre)
+}
+
 fn ejecutar<F: FnOnce() -> R, R>(pila: &mut [u8], f: F) -> R {
     extern "C" fn trampolin<F: FnOnce() -> R, R>(dato: *mut (Option<F>, Option<R>)) {
         let (f, r) = unsafe { &mut *dato };

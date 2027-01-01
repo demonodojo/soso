@@ -50,6 +50,11 @@ storage-pool-nvme-offline = ["drv-nvme", "dep:soso-storage-pool", "tpm-storage-p
 # Dedicated offline OTA bring-up. Conventional writers stay closed even
 # if v12-ota is also selected. No installed Primary boot or write permit.
 storage-pool-ota-offline = ["storage-pool-nvme-offline", "drv-live-disk"]
+# Experimental opening of the encrypted root with the secrets sealed in the
+# TPM. Read-only and without a VFS behind it; never a release feature.
+v12-encrypted-root = ["storage-pool-nvme-offline"]
+# Disposable QEMU fixture of the above; selects the measuring shim and exits.
+v12-test-encrypted-root = ["v12-encrypted-root"]
 # Only for the disposable secondary-image QEMU migration test.
 v12-test-write = ["drv-virtio-blk"]
 # Read-only root bootstrap fixture; never a production root mount.

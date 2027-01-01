@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Disposable, opt-in host transport/NV persistence fixture. No real TPM.
+#
+# With SOSO_BOOT_ROOT_DIR it only provisions the disks and the TPM of the QEMU
+# test of the encrypted root. That directory gives pool-device, custody-device,
+# boot-pcr4 and boot-pcr11 (32 bytes each) and receives the result.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -55,6 +59,12 @@ for i in {0..10}; do
     for kind in root protector; do head -c 32 /dev/urandom > "$dir/media-$kind-$i"; done
     head -c 64 /dev/urandom > "$dir/media-seed-$i"
 done
+if [[ -n "${SOSO_BOOT_ROOT_DIR:-}" ]]; then
+    for name in pool-device custody-device boot-pcr4 boot-pcr11; do
+        [[ "$(stat -c %s "$SOSO_BOOT_ROOT_DIR/$name")" == 32 ]] || { echo "bad $name" >&2; exit 1; }
+        cp -- "$SOSO_BOOT_ROOT_DIR/$name" "$dir/$name"
+    done
+fi
 start
 # Every command explicitly addresses the private emulator; never default
 # to a resource-manager device or discover hardware from the host.
@@ -89,6 +99,20 @@ for set in x y; do for i in {0..8}; do
     tpm2_nvextend -T "$tcti" -C "$index" -P "$auth" -i "$dir/init-$set$i" "$index"
 done; done
 export SOSO_SWTPM_FIXTURE_DIR="$dir"
+# The custody test nests the largest unoptimized frames on a test thread.
+export RUST_MIN_STACK=33554432
+if [[ -n "${SOSO_BOOT_ROOT_DIR:-}" ]]; then
+    SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm,a2-confirmation \
+        swtpm_custody_media_genesis_resumes_and_recovers -- --ignored --test-threads=1
+    [[ -s "$dir/boot-custody.img" ]] || { echo "nothing was provisioned" >&2; exit 1; }
+    tpm2_shutdown -T "$tcti" -c
+    stop
+    cp -r -- "$dir/state" "$SOSO_BOOT_ROOT_DIR/state"
+    for name in boot-custody.img media-primary.img media-primary-before-write.img; do
+        cp -- "$dir/$name" "$SOSO_BOOT_ROOT_DIR/$name"
+    done
+    exit 0
+fi
 SOSO_SWTPM_FIXTURE_PHASE=write cargo test --locked -p soso-secrets --features host-tpm,a2-confirmation \
     swtpm_ -- --ignored --test-threads=1
 stop

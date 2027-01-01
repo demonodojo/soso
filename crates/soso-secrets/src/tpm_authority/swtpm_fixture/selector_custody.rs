@@ -209,4 +209,5 @@ pub(super) fn run(b:&Base<'_>,disk:&mut Image,path:&Path,create:bool){
     assert!(fs::read(&old_path).unwrap()==old_bytes);
     assert!(fs::read(path).unwrap()==custody_before);
     assert!(fs::read(&payload).unwrap()==payload_before);
+    boot_root::run(b,&extension,&bundle,&secrets,path,create);
 }

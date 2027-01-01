@@ -21,6 +21,7 @@ pub mod nv_root;
 pub mod independent_custody;
 pub mod tpm_authority;
 pub mod boot_keyring;
+pub mod boot_root;
 
 use aes_gcm::{Aes256Gcm,Nonce,Tag,aead::{AeadInPlace,KeyInit}};
 use hkdf::Hkdf;

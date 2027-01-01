@@ -7421,6 +7421,165 @@ pub fn run_encrypted_catalog_ram() {
     println!("Encrypted catalog kernel RAM smoke OK; logs: {}", dir.display());
 }
 
+/// The same image with one unused byte of the ELF identification changed: that
+/// kernel runs the same and must not measure the same. Returns it.
+fn alter_kernel_in_image(boot: &Path, kernel: &[u8], altered: &Path) -> Vec<u8> {
+    const PADDING: usize = 12;
+    let mut image = std::fs::read(boot).expect("boot image");
+    let head = &kernel[..4096];
+    let found: Vec<usize> = image.chunks_exact(512).enumerate()
+        .filter(|(_, sector)| *sector == &head[..512])
+        .map(|(i, _)| i * 512)
+        .filter(|&at| image.get(at..at + head.len()) == Some(head)).collect();
+    assert_eq!(found.len(), 1, "the kernel must be in the image once");
+    image[found[0] + PADDING] ^= 1;
+    std::fs::write(altered, &image).expect("altered image");
+    let mut altered_kernel = kernel.to_vec();
+    altered_kernel[PADDING] ^= 1;
+    altered_kernel
+}
+
+/// An emulated TPM over this state directory, ready for QEMU.
+fn launch_swtpm(state: &Path, socket: &Path, log: &Path) -> QemuVivo {
+    let _ = std::fs::remove_file(socket);
+    let stderr = std::fs::File::create(log).unwrap();
+    let guard = QemuVivo(Command::new("swtpm")
+        .args(["socket", "--tpm2", "--tpmstate", &format!("dir={}", state.display())])
+        .args(["--ctrl", &format!("type=unixio,path={}", socket.display())])
+        .stdout(Stdio::null()).stderr(Stdio::from(stderr)).spawn().expect("launch swtpm"));
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < limit, "swtpm did not start; log: {}", log.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    guard
+}
+
+/// The whole boot path of the encrypted root: measured kernel, keyring sealed
+/// in the TPM, eleven custodians on one NVMe and the catalog on another. The
+/// disks are provisioned on the host for this kernel and this emulated TPM.
+pub fn run_encrypted_root() {
+    use soso_update_core::boot_measure::{describe, measurement, pcr_value};
+    const PAYLOAD_PAGES: u64 = 544;
+    const CUSTODY_PAGES: u64 = 96;
+    let root = super::project_root();
+    let boot = super::build_image_with_extra_features(
+        &super::drivers::preset_qemu(), false, &["v12-test-encrypted-root"]);
+    assert!(boot.to_string_lossy().ends_with("uefi.img"), "measured boot needs OVMF");
+    let dir = root.join(format!("target/test-v12-encrypted-root-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
+    let altered = dir.join("altered-uefi.img");
+    alter_kernel_in_image(&boot, &kernel, &altered);
+
+    // Short, because of the sockets, and outside the uploaded logs: it holds
+    // the disposable secrets of this run.
+    let private = std::env::temp_dir().join(format!("soso-raiz-{}", std::process::id()));
+    std::fs::create_dir(&private).expect("private directory");
+    let socket = private.join("ctrl");
+    let blank = |name: &str, pages: u64| {
+        let path = private.join(name);
+        std::fs::File::create(&path).unwrap().set_len(pages * 4096).unwrap();
+        path
+    };
+    let launch = |name: &str, image: &Path, state: &Path, payload: &Path, custody: &Path, expected: i32| -> String {
+        let emulator = launch_swtpm(state, &socket, &dir.join(format!("{name}-swtpm.log")));
+        let serial = dir.join(format!("{name}.log"));
+        let stderr = std::fs::File::create(dir.join(format!("{name}.err"))).unwrap();
+        let mut qemu = Command::new("qemu-system-x86_64");
+        qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
+        super::apply_qemu_accel(&mut qemu);
+        super::apply_firmware_named(&mut qemu, image, &format!("OVMF_VARS-v12-encrypted-root-{name}.fd"));
+        qemu.args(["-chardev", &format!("socket,id=chrtpm,path={}", socket.display())])
+            .args(["-tpmdev", "emulator,id=tpm0,chardev=chrtpm"])
+            .args(["-device", "tpm-tis,tpmdev=tpm0"])
+            .args(["-drive", &format!("format=raw,file={},snapshot=on", image.display())]);
+        // Fixed identifiers: the placement is bound to these fingerprints.
+        for (id, disk, sector, eui) in [("payload", payload, 4096, "0x5254000000000a01"),
+            ("custody", custody, 512, "0x5254000000000a02")] {
+            qemu.args(["-drive", &format!("format=raw,if=none,id={id},file={}", disk.display())])
+                .args(["-device", &format!("nvme,id={id}ctl,serial=soso-root-{id}")])
+                .args(["-device", &format!("nvme-ns,bus={id}ctl,drive={id},nsid=1,shared=off,\
+                    uuid=5050a0a0-0000-4000-8000-5254{},eui64={eui},\
+                    logical_block_size={sector},physical_block_size={sector}", &eui[10..])]);
+        }
+        qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+            .args(["-serial", &format!("file:{}", serial.display()), "-display", "none"])
+            .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+        let mut guest = QemuVivo(qemu.spawn().expect("launch encrypted root QEMU"));
+        let result = espera_salida(&mut guest.0, Duration::from_secs(600));
+        drop(guest);
+        drop(emulator);
+        let output = String::from_utf8_lossy(&std::fs::read(&serial).expect("serial log")).into_owned();
+        assert_eq!(result, Some(expected), "encrypted root {name}; logs: {}", dir.display());
+        output
+    };
+    let printed = |output: &str, tag: &str| -> [u8; 32] {
+        let at = output.find(&format!("{tag} "))
+            .unwrap_or_else(|| panic!("missing {tag}; logs: {}", dir.display())) + tag.len() + 1;
+        core::array::from_fn(|i| u8::from_str_radix(&output[at + 2 * i..at + 2 * i + 2], 16).expect("hex"))
+    };
+    let copy_state = |from: &Path, name: &str| {
+        let to = private.join(name);
+        std::fs::create_dir(&to).unwrap();
+        for entry in std::fs::read_dir(from).expect("TPM state") {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+        to
+    };
+
+    // Empty disks: nothing to open, but it names them and what was measured.
+    let state = private.join("learn");
+    std::fs::create_dir(&state).unwrap();
+    let output = launch("learn", &boot, &state, &blank("payload.img", PAYLOAD_PAGES),
+        &blank("custody.img", CUSTODY_PAGES), 35);
+    assert!(output.contains("V12_ENCRYPTED_ROOT_FAILED Area"), "empty disks; logs: {}", dir.display());
+    let out = private.join("provisioned");
+    std::fs::create_dir(&out).unwrap();
+    // The kernel numbers the controllers by PCI position, as QEMU adds them.
+    for (name, bytes) in [("pool-device", printed(&output, "V12_NVME0")),
+        ("custody-device", printed(&output, "V12_NVME1")),
+        ("boot-pcr4", printed(&output, "V12_PCR4")),
+        // Predicted from the file, never copied from what ran.
+        ("boot-pcr11", pcr_value(&measurement(&describe(&kernel, None))))] {
+        std::fs::write(out.join(name), bytes).unwrap();
+    }
+    let status = Command::new(root.join("scripts/test-swtpm-pool.sh"))
+        .env("SOSO_BOOT_ROOT_DIR", &out).status().expect("provisioning script");
+    assert!(status.success(), "provisioning failed");
+
+    let (payload, custody) = (out.join("media-primary.img"), out.join("boot-custody.img"));
+    let before = (std::fs::read(&payload).unwrap(), std::fs::read(&custody).unwrap());
+    let state = copy_state(&out.join("state"), "state");
+    for name in ["open", "again"] {
+        let output = launch(name, &boot, &state, &payload, &custody, 33);
+        for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_READ /persistent",
+            "V12_ENCRYPTED_ROOT_CLOSED", "V12_ENCRYPTED_ROOT_OK"] {
+            assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
+        }
+        if let Some(line) = output.lines().find(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")) {
+            println!("{name}: {line}");
+        }
+    }
+    // Another kernel on the same machine and disks, and an older root disk.
+    let old = out.join("media-primary-before-write.img");
+    for (name, image, payload, step) in [("altered", &altered, &payload, "Keyring"), ("rollback", &boot, &old, "Mount")] {
+        let state = copy_state(&out.join("state"), &format!("state-{name}"));
+        let output = launch(name, image, &state, payload, &custody, 35);
+        assert!(output.contains(&format!("V12_ENCRYPTED_ROOT_FAILED {step}")),
+            "{name} did not stop at {step}; logs: {}", dir.display());
+        assert!(!output.contains("V12_ENCRYPTED_ROOT_READ"), "{name} read the root");
+    }
+    // Opening wrote nothing on either disk.
+    assert!(std::fs::read(&payload).unwrap() == before.0 && std::fs::read(&custody).unwrap() == before.1,
+        "a boot changed a disk");
+    let _ = std::fs::remove_dir_all(&private);
+    println!("Encrypted root OK; logs: {}", dir.display());
+}
+
 /// The shim that measures the kernel, with the firmware's own TPM support and
 /// an emulated TPM. No data disk and never the TPM of the host.
 pub fn run_measured_boot() {
@@ -7433,22 +7592,8 @@ pub fn run_measured_boot() {
     std::fs::create_dir_all(&dir).expect("fixture directory");
 
     let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
-    // Same kernel with one unused byte of the ELF identification changed, in
-    // the image only: it runs the same and must not measure the same.
-    const PADDING: usize = 12;
-    let mut altered_kernel = kernel.clone();
-    altered_kernel[PADDING] ^= 1;
-    let mut image = std::fs::read(&boot).expect("boot image");
-    let head = &kernel[..4096];
-    let found: Vec<usize> = image.chunks_exact(512).enumerate()
-        .filter(|(_, sector)| *sector == &head[..512])
-        .map(|(i, _)| i * 512)
-        .filter(|&at| image.get(at..at + head.len()) == Some(head)).collect();
-    assert_eq!(found.len(), 1, "the kernel must be in the image once");
-    image[found[0] + PADDING] ^= 1;
     let altered = dir.join("altered-uefi.img");
-    std::fs::write(&altered, &image).expect("altered image");
-    drop(image);
+    let altered_kernel = alter_kernel_in_image(&boot, &kernel, &altered);
 
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     // A short path: sockets limit its length.
@@ -7459,18 +7604,7 @@ pub fn run_measured_boot() {
         let emulator = tpm.then(|| {
             let state = private.join(name);
             std::fs::create_dir(&state).unwrap();
-            let _ = std::fs::remove_file(&socket);
-            let log = std::fs::File::create(dir.join(format!("{name}-swtpm.log"))).unwrap();
-            let guard = QemuVivo(Command::new("swtpm")
-                .args(["socket", "--tpm2", "--tpmstate", &format!("dir={}", state.display())])
-                .args(["--ctrl", &format!("type=unixio,path={}", socket.display())])
-                .stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().expect("launch swtpm"));
-            let limit = Instant::now() + Duration::from_secs(10);
-            while !socket.exists() {
-                assert!(Instant::now() < limit, "swtpm did not start; logs: {}", dir.display());
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            guard
+            launch_swtpm(&state, &socket, &dir.join(format!("{name}-swtpm.log")))
         });
         let serial = dir.join(format!("{name}.log"));
         let stderr = std::fs::File::create(dir.join(format!("{name}.err"))).unwrap();

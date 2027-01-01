@@ -476,7 +476,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
         signature:&material[i].1,envelope:&material[i].2,keys:&keys});
     let bootstrap=SignedEnvelope{manifest:&material[8].0,signature:&material[8].1,
         envelope:&material[8].2,keys:&keys};
-    let media=Media{device:bytes32(&dir,"custody-device"),blocks:64,policy_slot:1,selector,
+    let media=Media{device:bytes32(&dir,"custody-device"),blocks:96,policy_slot:1,selector,
         custody:core::array::from_fn(|i|CustodyPlacement{
             definition:definition(0x01501268+i as u32,Domain::Custody,identity),
             provider_slot:3+2*i as u64,seed_slot:23+2*i as u64,
@@ -997,3 +997,4 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
 mod ota_selector;
 mod selector_custody;
 mod boot_keyring;
+mod boot_root;

@@ -1877,6 +1877,25 @@ Rama `fase-b/ejecutar-pruebas`, sobre la integración del PR #269. Desde esta it
 - Prueba `cargo xtask test-v12-measured-boot`, trabajo `measured-boot-qemu`: OVMF con TPM emulado, el kernel de la imagen y el mismo con un byte cambiado. Comprueba desde el kernel que el PCR 11 nombra exactamente ese kernel, que el PCR 4 no los distingue y que el llavero se abre con el controlador TPM del kernel y deja de abrirse tras cerrar el registro. Tercer arranque sin TPM.
 - **Límites:** ninguna imagen normal lleva esta función. Los buzones de la ESP se procesan antes de medir y no se miden, sólo su resultado. Un cargador firmado por otro no se impide, sólo cambia el PCR 4. No es un TPM real ni el firmware de la ROG.
 
+- **Controlador TPM del kernel:** la primera ejecución contra el TPM de QEMU encontró dos fallos en la interfaz FIFO. El firmware entrega la máquina con la localidad 0 activa y el kernel la daba por ajena; ahora la adopta y la suelta al terminar. Además exigía `VALID` para dar el TPM por listo, cuando ese bit sólo califica `EXPECT` y `DATA`. La interfaz CRB conserva la misma negativa a adoptar una localidad ya asignada y no se ha probado contra ningún TPM.
+
 **Validación:** pendiente de CI.
 
 **Pendiente:** dónde vive el llavero y cómo se pide la clave en el arranque; sellar el kernel siguiente desde la actualización; arranque desde la raíz cifrada y adaptador NVMe; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; medir la pila en kernel. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-01 — sexagésima cuarta iteración, el kernel abre la raíz cifrada
+
+- **Dónde vive el llavero:** en los últimos 32 bloques del medio de custodia, fuera de los rangos de todos los custodios. Ahí van un descriptor público (`boot_root::Descriptor`, SOSOBD01) con colocación, compromisos, claves públicas, firma y los once sobres, y dos copias del llavero. Una copia dañada no impide abrir la otra.
+- El descriptor se lee de un disco y no vale por sí mismo: su resumen es el `binding` del llavero, autenticado junto a los secretos. Cambiar un byte hace que el llavero no abra, ni con el TPM ni con la clave de recuperación. Después, el montaje vuelve a comprobar firmas y compromisos.
+- Función `v12-encrypted-root` del kernel, apagada por defecto. Busca el área en los NVMe, abre el llavero con el TPM, **cierra el PCR 11 haya encontrado llavero o no**, elige los dos discos por su huella y recupera los once custodios. Ninguno de los dos discos se puede escribir por este camino.
+- Sólo monta un volumen sin historial de actualizaciones (`VerifyBaseline`). Una actualización a medias, o ya cerrada, se rechaza: su reconciliación en el arranque no está conectada.
+- El adaptador NVMe admite ya los rangos del undécimo custodio.
+- `swtpm_fixture/boot_root.rs` recorre en el host descriptor, área, clave de recuperación y montaje, antes y después de reiniciar el emulador, con los dos discos en sólo lectura.
+- Prueba `cargo xtask test-v12-encrypted-root`, trabajo `encrypted-root-qemu`: OVMF, shim medidor, TPM emulado y dos NVMe (4096 y 512 bytes por sector). Un primer arranque con discos vacíos da las huellas y el PCR 4; el PCR 11 se predice desde el fichero del kernel. Tras provisionar, el kernel abre la raíz y lee un fichero, dos veces seguidas. Otro kernel no abre el llavero y una copia antigua del disco raíz no se monta. Imprime también la pila que usa.
+- `experimental-kernel` compila por primera vez las rutas `storage-pool-nvme-offline` y `storage-pool-ota-offline`.
+- **Límites:** no es todavía un arranque completo. El kernel lee un fichero de un catálogo de prueba pequeño y termina: detrás no hay VFS, ni `init`, ni escritura. La clave de recuperación no se pide en pantalla. Quien pueda sustituir los dos discos puede instalar un volumen entero suyo, sellado en ese TPM; eso no abre el original ni enseña sus secretos. TPM emulado, no real.
+
+**Validación:** pendiente de CI.
+
+**Pendiente:** VFS sobre la raíz cifrada y lanzar `init` desde ella; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.

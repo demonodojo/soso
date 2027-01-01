@@ -1245,13 +1245,13 @@ struct OfflineCustodyDisk<'a>{
     lease:&'a PoolNamespaceLease,
     media:&'a soso_secrets::encrypted_storage::pooled::primary_mount::provision::media::Media,
     per_page:u64,
-    extra:Option<[(u64,u64);2]>,
+    extra:&'a [(u64,u64)],
 }
 #[cfg(feature = "storage-pool-nvme-offline")]
 impl OfflineCustodyDisk<'_>{
     fn lba(&self,n:u64)->Result<u64,block_dev::BlockError>{
         if n>=self.media.blocks || !(self.media.ranges().iter().any(|&(s,len)|n>=s && n-s<len) ||
-            self.extra.is_some_and(|ranges|ranges.iter().any(|&(s,len)|n>=s && n-s<len))){
+            self.extra.iter().any(|&(s,len)|n>=s && n-s<len)){
             return Err(block_dev::BlockError::OutOfRange);
         }
         n.checked_mul(self.per_page).ok_or(block_dev::BlockError::OutOfRange)
@@ -1320,7 +1320,7 @@ pub(crate) fn provision_primary_custody_media(
     let (_payload,_)=acquire_offline_primary(slot,profile)?;
     let (custody,per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=super::tpm::StorageTransport::acquire()?;
-    let mut disk=ProvisioningCustodyDisk(OfflineCustodyDisk{lease:&custody,media,per_page,extra:None});
+    let mut disk=ProvisioningCustodyDisk(OfflineCustodyDisk{lease:&custody,media,per_page,extra:&[]});
     let result=provision_media(media,profile,&mut disk,media.device,authorized_media,transport,secrets,
         keys,trusted_keyring,bundles,bootstrap,signature,genesis);
     // A failed extend can have reached the TPM. Never reopen the
@@ -1360,7 +1360,7 @@ pub(crate) fn initialize_provisioned_primary_map(
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&[]};
     struct Init<'a>{lease:&'a PoolNamespaceLease,per_page:u64,genesis:[u8;32],started:bool}
     impl AuthorizedConsumer<T> for Init<'_>{
         type Output=();
@@ -1412,7 +1412,7 @@ pub(crate) fn provision_direct_primary_catalog(
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&[]};
     struct Init<'a>{
         lease:&'a PoolNamespaceLease,per_page:u64,plan:&'a mut CatalogGenesisPlan,
         permissions:sosofs::layout::InodePermissions,step:DirectCatalogStep,started:bool,
@@ -1490,7 +1490,7 @@ pub(crate) fn provision_direct_primary_phase(
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&[]};
     struct Init<'a>{
         lease:&'a PoolNamespaceLease,per_page:u64,phase:Option<DirectPrimaryPhase>,started:bool,
     }
@@ -1556,7 +1556,7 @@ pub(crate) fn with_provisioned_primary_mount<
     let (payload,per_page)=acquire_offline_primary(slot,profile)?;
     let (custody,custody_per_page)=acquire_custody_media(custody_slot,media)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:None};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&[]};
     struct Mount<'a,C>{lease:&'a PoolNamespaceLease,per_page:u64,consumer:&'a mut C,started:bool}
     impl<C:Consumer> AuthorizedConsumer<T> for Mount<'_,C>{
         type Output=C::Output;
@@ -1590,7 +1590,7 @@ impl block_dev::BlockDevice for ProvisioningOtaCustodyDisk<'_>{
         block_dev::BlockDevice::read_block(&mut self.0,n,out)
     }
     fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
-        if !self.0.extra.is_some_and(|ranges|ranges.iter().any(|&(s,len)|n>=s && n-s<len)){
+        if !self.0.extra.iter().any(|&(s,len)|n>=s && n-s<len){
             return Err(block_dev::BlockError::OutOfRange);
         }
         self.0.lease.write(self.0.lba(n)?,bytes).map_err(|_|block_dev::BlockError::Io)
@@ -1631,7 +1631,7 @@ pub(crate) fn provision_primary_ota_custody(
     let (custody,per_page)=acquire_custody_media_extra(custody_slot,media,&custody_extra)?;
     let transport=super::tpm::StorageTransport::acquire()?;
     let mut disk=ProvisioningOtaCustodyDisk(OfflineCustodyDisk{
-        lease:&custody,media,per_page,extra:Some(custody_extra)});
+        lease:&custody,media,per_page,extra:&custody_extra});
     let result=ota::provision_ota_media(media,profile,&mut disk,media.device,authorized_media,
         transport,secrets,keys,trusted_keyring,bundles,bootstrap,signature,extension,genesis);
     if result.is_err(){
@@ -1716,7 +1716,7 @@ fn with_primary_ota_inventory(
     let (payload,per_page)=acquire_offline_primary_extra(slot,profile,Some(payload_extra))?;
     let (custody,custody_per_page)=acquire_custody_media_extra(custody_slot,media,&custody_extra)?;
     let transport=T::acquire()?;
-    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:Some(custody_extra)};
+    let mut disk=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&custody_extra};
     struct Inspect<'a>{lease:&'a PoolNamespaceLease,per_page:u64,started:bool,extra:(u64,u64),access:OtaInventoryAccess}
     impl AuthorizedConsumer<T> for Inspect<'_>{
         type Output=ResultState;
@@ -1826,3 +1826,60 @@ pub(crate) fn initialize_provisioned_primary_ota_inventory(
     }
 }
 
+/// Fingerprint of a namespace, for provisioning. Public, never a proof.
+#[cfg(feature = "v12-encrypted-root")]
+pub(super) fn offline_fingerprint(slot:usize)->Option<[u8;32]>{slot_ctrl(slot)?.lock().pool_identity}
+
+/// Read the boot area of a custody medium, if this namespace has one. Nothing
+/// read here is trusted: the keyring inside authenticates it.
+#[cfg(feature = "v12-encrypted-root")]
+pub(super) fn read_boot_area(slot:usize)->Result<Option<soso_secrets::boot_root::Area>,soso_secrets::Error>{
+    use soso_secrets::{Error,boot_root::{Area,AREA_BLOCKS}};
+    let (lease,per_page,start)={
+        let Some(ctrl)=slot_ctrl(slot) else{return Ok(None);};
+        let mut ctrl=ctrl.lock();
+        let (Some(evidence),Some(_))=(ctrl.pool_evidence,ctrl.pool_identity) else{return Ok(None);};
+        if ctrl.pool_exclusive || ctrl.averiado || ctrl.nsid!=1 || ctrl.max_req_bytes<4096 ||
+            evidence.namespace_lbas!=ctrl.n_lba || !matches!(evidence.lba_bytes,512|4096) ||
+            Some(evidence.lba_bytes)!=1u64.checked_shl(ctrl.lba_shift as u32){return Ok(None);}
+        #[cfg(feature = "v12-ota")]
+        if ctrl.ota_exclusive || ctrl.ota_uncertain{return Ok(None);}
+        let per_page=4096/evidence.lba_bytes;
+        let Some(start)=(ctrl.n_lba/per_page).checked_sub(AREA_BLOCKS) else{return Ok(None);};
+        ctrl.pool_exclusive=true;
+        (PoolNamespaceLease{slot},per_page,start)
+    };
+    let mut bytes=alloc::vec::Vec::new();
+    bytes.try_reserve_exact(AREA_BLOCKS as usize*4096).map_err(|_|Error::InvalidContext)?;
+    for n in start..start+AREA_BLOCKS{
+        let mut page=[0u8;4096];
+        lease.read(n*per_page,&mut page).map_err(|_|Error::Authentication)?;
+        if n==start && !Area::present(&page){return Ok(None);}
+        bytes.extend_from_slice(&page);
+    }
+    Area::parse(bytes).map(Some)
+}
+
+/// Open the encrypted root described by an already unlocked boot area. The
+/// two namespaces are chosen by their fingerprints, never by position, and
+/// neither can be written through this path.
+#[cfg(feature = "v12-encrypted-root")]
+pub(super) fn with_boot_root<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
+    descriptor:&soso_secrets::boot_root::Descriptor,secrets:soso_secrets::boot_keyring::BootSecrets,
+    consumer:&mut C)->Result<C::Output,soso_secrets::Error>{
+    use soso_secrets::Error;
+    let (profile,media)=(&descriptor.profile,&descriptor.media);
+    let find=|device:[u8;32]|(0..MAX_SLOTS).find(|&s|offline_fingerprint(s)==Some(device))
+        .ok_or(Error::Authentication);
+    let (slot,custody_slot)=(find(profile.device)?,find(media.device)?);
+    if slot==custody_slot{return Err(Error::Authentication);}
+    let inventory=(descriptor.inventory.inventory.authority.slot_start,2);
+    let extra=descriptor.extra_custody_ranges();
+    let (payload,per_page)=acquire_offline_primary_extra(slot,profile,Some(inventory))?;
+    let (custody,custody_per_page)=acquire_custody_media_extra(custody_slot,media,&extra)?;
+    let transport=super::tpm::StorageTransport::acquire()?;
+    let mut custody=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&extra};
+    let mut payload=OfflinePrimaryInspectDisk(OfflinePrimaryDisk{
+        lease:&payload,profile,per_page,extra:Some(inventory)});
+    descriptor.mount(&mut custody,&mut payload,transport,secrets,consumer)
+}

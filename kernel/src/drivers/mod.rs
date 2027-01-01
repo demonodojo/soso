@@ -76,3 +76,5 @@ pub mod virtio_net;
 
 #[cfg(feature = "storage-pool-nvme-test")]
 pub(crate) mod pool_test;
+#[cfg(feature = "v12-encrypted-root")]
+pub(crate) mod encrypted_root;
