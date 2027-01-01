@@ -42,7 +42,7 @@ pub enum Change{
     Advance{identity:Identity,domain:Domain,expected:LogicalPin,next:Checkpoint},
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Plan{pub prior:[u8;32],pub next:[u8;32],pub operation:[u8;32]}
+pub struct Plan{pub prior:[u8;32],pub next:[u8;32],pub operation:[u8;32],pub inventory:[u8;32]}
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Entry{
@@ -215,7 +215,7 @@ impl Scope{
         }
     }
     fn approval(&self,p:Plan)->[u8;32]{
-        self.hash(b"soso logical OTA approved CAS v1\0",&[&p.prior,&p.next,&p.operation])
+        self.hash(b"soso logical OTA approved CAS v2\0",&[&p.prior,&p.next,&p.operation,&p.inventory])
     }
     fn selected_effect(&self,s:&State,c:&Change)->Result<(),Error>{
         match c{
@@ -282,7 +282,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     // Reopen the independently selected inventory under the same pool
     // lease. The physical selector bindings must be different.
     fn admission<I:NvDigest,V:Slots>(&self,pool:&mut impl RegistryPool,
-        inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<(),Error>{
+        inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<[u8;32],Error>{
         if inventory.context.owner!=self.scope.inventory ||
             inventory.context.profile!=self.scope.context.profile ||
             inventory.context.config!=self.scope.context.config{return Err(Error::Authentication);}
@@ -305,7 +305,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
                 }
             },
         }
-        Ok(())
+        Ok(digest(&inventory.context.encode(&history)?))
     }
 
     /// The selected inventory supplies the identity, not the
@@ -315,10 +315,10 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
     pub fn preview<I:NvDigest,V:Slots>(&mut self,pool:&mut impl RegistryPool,
         inventory:&mut Inventory<'_,I,V>,c:&Change)->Result<(Plan,[u8;32]),Error>{
         let result=(||{
-            self.admission(pool,inventory,c)?;
+            let inventory_pin=self.admission(pool,inventory,c)?;
             let (_,s,b)=self.current(pool)?;
             let next=self.scope.encode(&self.scope.successor(&s,c)?)?;
-            let plan=Plan{prior:digest(&b),next:digest(&next),operation:self.scope.operation(c)?};
+            let plan=Plan{prior:digest(&b),next:digest(&next),operation:self.scope.operation(c)?,inventory:inventory_pin};
             Ok((plan,self.scope.approval(plan)))
         })();if result.is_err(){self.fenced=true;}result
     }
@@ -327,7 +327,9 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
         let result=(||{
             if self.scope.approval(plan)!=approved || approved==[0;32] ||
                 self.scope.operation(c)?!=plan.operation{return Err(Error::Authentication);}
-            self.admission(pool,inventory,c)?;
+            if plan.prior==plan.next || self.admission(pool,inventory,c)?!=plan.inventory{
+                return Err(Error::Authentication);
+            }
             let (selected,s,b)=self.current(pool)?;
             if digest(&b)==plan.next{return self.scope.selected_effect(&s,c);}
             if digest(&b)!=plan.prior{return Err(Error::Authentication);}
@@ -336,7 +338,7 @@ impl<'a,N:NvDigest,S:Slots> Auxiliary<'a,N,S>{
             self.records.publish(pool,&selected,&next,&[])?;
             let (_,_,actual)=self.current(pool)?;
             if actual!=next{return Err(Error::Authentication);}
-            self.admission(pool,inventory,c)?;
+            if self.admission(pool,inventory,c)?!=plan.inventory{return Err(Error::Authentication);}
             Ok(())
         })();if result.is_err(){self.fenced=true;}result
     }
