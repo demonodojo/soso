@@ -20,6 +20,8 @@
 /rootfs/etc/authorized_key
 /rootfs/etc/soso-release
 /rootfs/etc/ssh_host_key
+/rootfs/etc/ssh_host_mldsa
+/rootfs/etc/authorized_mldsa
 
 # Tamaño de la imagen live: lo reescribe `cargo xtask package-usb-live` en cada empaquetado
 /rootfs/etc/soso-live.bytes
