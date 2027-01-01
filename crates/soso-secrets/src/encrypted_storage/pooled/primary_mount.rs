@@ -1742,8 +1742,11 @@ mod tests{
             assert_eq!(retain_nv.writes,0);
             assert!(auxiliary.iter().all(|n|n.writes==0));
         }
+        // Preserve the formerly selected trial evidence for the
+        // terminal replay regression (not a fresh observation).
+        let trial_boot=boot.clone();let trial_pair=pair_image.clone();
         armed=BoundBootRecord::pick(&boot).unwrap().decision().clone();
-        use relocation::inventory::{trial as trial_admission,Health};
+        use relocation::inventory::{trial as trial_admission,Health,recovery::Action as RecoveryAction};
         // Trial consumption is independent of root publication.
         // Session/health accreditation are fixture-only trusted inputs;
         // the actual kernel dispatcher and health service remain absent.
@@ -1887,6 +1890,17 @@ mod tests{
                 health_plan,health_approval).is_err());
         })};
         nv.fail=0;
+        if multiplexed{
+            let writes=nv.writes;
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::CompleteHealthyJournal);
+                assert_eq!(status.root,live);assert_eq!(status.revision,6);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+        }
         // An already healthy trial is still not an EFI confirmation.
         {
             let bytes=boot.clone();let mut premature=bytes.clone();
@@ -1912,6 +1926,17 @@ mod tests{
                 &mut retention,&mut journals,initials,&evidence,read_new,read_old).is_err());
         })};
         clients[1].fail=0;let root_writes=clients[1].writes;
+        if multiplexed{
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::VerifyHealthySuccessor);
+                assert_eq!(status.root.generation,live.generation+1);
+                assert_eq!(status.revision,6);
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(clients[1].writes,root_writes);
+        }
         if multiplexed{with_mux!(inventory,pool,root,location,retention,{
             let map=pool.pin().unwrap();
             let confirmed=inventory.publish_healthy_journal_multiplexed(&mut location,&mut pool,&mut root,&key,
@@ -2001,12 +2026,29 @@ mod tests{
             assert_eq!(retain_nv.writes,0);
             with_mux!(inventory,pool,root,location,logical,{
                 let map=pool.pin().unwrap();
-                // A terminal retry is not permission to reapply.
+                let status=inventory.recovery_status(&mut location,&mut pool,&mut root,&key).unwrap();
+                assert_eq!(status.action,RecoveryAction::VerifyClosed(Outcome::Confirmed));
+                assert_eq!(status.revision,7);
+                assert_eq!(status.root.generation,live.generation+1);
+                assert_eq!(pool.pin().unwrap(),map);
+                // Even replay of the previously valid trial evidence
+                // cannot reopen a closed transaction.
                 assert!(inventory.apply_prepared_multiplexed(&mut location,&mut pool,&mut root,&key,
-                    &mut logical,&preparation::ApplyEvidence{boot:&boot,pair:&pair_image,running:&running,
+                    &mut logical,&preparation::ApplyEvidence{boot:&trial_boot,pair:&trial_pair,running:&running,
                         esp_guid:"esp",exclusion:[88;32]},read_new,read_old).is_err());
+                assert_eq!(root.current().unwrap(),status.root);
                 assert_eq!(pool.pin().unwrap(),map);
             });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
+            // Terminal readback must still authenticate the same ESP.
+            let wrong=confirmation::Evidence{esp:[99;32],..confirmed};
+            with_mux!(inventory,pool,root,location,logical,{
+                let map=pool.pin().unwrap();
+                assert!(inventory.verified_confirmation_multiplexed(&mut location,&mut pool,
+                    &mut root,&key,&mut logical,&wrong,read_new,read_old).is_err());
+                assert_eq!(pool.pin().unwrap(),map);
+            });
+            assert_eq!(nv.writes,writes);assert_eq!(logical_nv.writes,3);
         }
     }
 
