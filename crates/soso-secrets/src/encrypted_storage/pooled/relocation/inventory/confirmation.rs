@@ -2,6 +2,7 @@
 //! Offline read-only verification and inventory CAS only. Not a boot
 //! permit, health accreditation, EFI writer or grant to reclaim history.
 use super::*;
+use super::preparation::{ForwardEvidence,PhysicalForward};
 use crate::encrypted_storage::read_view::ReadView;
 use soso_update_core::{sha256,txn::{
     TxnState,bootrec::{BoundBootRecord,Decision},kernel_pair::{self,Phase},
@@ -98,8 +99,18 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
         ->Result<Transition,Error>{
-        self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
-            evidence,read_installed,read_retained,true)
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.observe_confirmed_root(reloc,pool,root,key,&mut gate,evidence,read_installed,read_retained,true)
+    }
+
+    pub fn verified_confirmation_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)
+        ->Result<Transition,Error>{
+        self.observe_confirmed_root(reloc,pool,root,key,retention,evidence,read_installed,read_retained,true)
     }
 
     // In the intermediate phase the root journal is already confirmed,
@@ -107,11 +118,9 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
     // Prospective terminal records are used only to verify the exact
     // successor; a Close transition is never returned to the caller
     // unless actual terminal firmware/pair evidence has been observed.
-    fn observe_confirmed_root<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
-        R:NvDigest,U:Slots,Q:NvDigest,V:Slots>(
+    fn observe_confirmed_root<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
-        retention:&mut Retention<'_,R,U>,
-        journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        retention:&mut impl ForwardEvidence,
         evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,terminal_only:bool)
         ->Result<Transition,Error>{
@@ -166,8 +175,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 sha256(&trial_record.format().map_err(|_|Error::Authentication)?)!=trial.decision ||
                 trial.esp!=evidence.esp{return Err(Error::Authentication);}
             let retained=e.retained.ok_or(Error::Authentication)?;
-            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
-            unused(e,journals,initials)?;
+            if retention.verify_terminal(self,e,reloc,pool,root,key)?!=retained{return Err(Error::Authentication);}
+            let initials=retention.terminal_initials(pool,e)?;
             let live=root.current()?;
             if live.generation<=retained.anchor.root.generation ||
                 trial.root.generation.checked_add(1)!=Some(live.generation){return Err(Error::Authentication);}
@@ -176,7 +185,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let slots=validate_floor(self.context.config.request,self.context.config.floor)?.slots();
             let identity=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
             let (before,historical_items)={
-                let (mut device,mut historical)=retention.open(reloc,pool,root,key)?;
+                let (mut device,mut historical)=super::super::retention::open_verified_retained(self.context.config,pool,retained)?;
                 let mut storage=Storage::attach_current(&mut device,&mut historical)?;
                 let items=storage.ota_scope_items(&mut historical,key,slots)?;
                 let mut view=ReadView::open(&mut storage,&mut historical,key,identity,1,slots)
@@ -233,8 +242,8 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             };
             measure(&pair.new_kernel,read_installed)?;
             measure(&pair.old_kernel,read_retained)?;
-            self.verify_retention(reloc,pool,root,key,retention,e,retained)?;
-            unused(e,journals,initials)?;
+            if retention.verify_terminal(self,e,reloc,pool,root,key)?!=retained{return Err(Error::Authentication);}
+            if retention.terminal_initials(pool,e)?!=initials{return Err(Error::Authentication);}
             reloc.verify_ota_anchor(pool,root,key,anchor,anchor.commitment()?)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             use sha2::{Digest,Sha256};
@@ -266,6 +275,24 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
         retention:&mut Retention<'_,R,U>,
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.publish_healthy_journal_with_evidence(reloc,pool,root,key,&mut gate,evidence,read_installed,read_retained)
+    }
+
+    pub fn publish_healthy_journal_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
+        self.publish_healthy_journal_with_evidence(reloc,pool,root,key,retention,evidence,read_installed,read_retained)
+    }
+
+    fn publish_healthy_journal_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
         evidence:&Evidence<'_>,mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<RootPin,Error>{
         let result=(||{
@@ -286,7 +313,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 }
                 let apply=super::preparation::ApplyEvidence{boot:evidence.boot,pair:evidence.pair,
                     running:evidence.running,esp_guid:evidence.esp_guid,exclusion:evidence.exclusion};
-                let (live,j)=self.verify_forward_observation(reloc,pool,root,key,retention,journals,initials,
+                let (live,j)=self.observe_forward(reloc,pool,root,key,retention,
                     &apply,&mut read_installed,&mut read_retained,true)?;
                 if live!=t.root || sha256(&j.format())!=t.journal || self.current(pool)?!=history{
                     return Err(Error::Authentication);
@@ -297,7 +324,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
                 let mut storage=Storage::attach_current(&mut device,&mut authority)?;
                 storage.ota_confirm_health(&mut authority,key,slots,self.context.config.floor,j,&bound,t.journal)?;
             }
-            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+            self.observe_confirmed_root(reloc,pool,root,key,retention,
                 evidence,&mut read_installed,&mut read_retained,false)?;
             if self.current(pool)?!=history{return Err(Error::Authentication);}
             root.current()
@@ -315,6 +342,28 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         journals:&mut [&mut nv_checkpoint::Journal<'_,Q,V>;4],initials:[[u8;32];4],
         evidence:&Evidence<'_>,start_bytes:u64,failure_unit:u64,
         io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        let mut gate=PhysicalForward{retention,journals,initials};
+        self.publish_healthy_confirmed_with_evidence(reloc,pool,root,key,&mut gate,evidence,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    pub fn publish_healthy_confirmed_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&Evidence<'_>,start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
+        read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
+        self.publish_healthy_confirmed_with_evidence(reloc,pool,root,key,retention,evidence,start_bytes,failure_unit,io,read_installed,read_retained)
+    }
+
+    fn publish_healthy_confirmed_with_evidence<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut impl ForwardEvidence,
+        evidence:&Evidence<'_>,start_bytes:u64,failure_unit:u64,
+        io:&mut impl soso_update_core::txn::native_publish::DecisionIo,
         mut read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
         mut read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>)->Result<BoundBootRecord,Error>{
         use soso_update_core::txn::{bootrec::BootLayout,native_publish::{BoundPublication,BoundSession}};
@@ -327,7 +376,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             let history=self.current(pool)?;
             let e=history.entries.last().ok_or(Error::Authentication)?;
             let live=root.current()?;
-            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+            self.observe_confirmed_root(reloc,pool,root,key,retention,
                 evidence,&mut read_installed,&mut read_retained,false)?;
             let current=BoundBootRecord::pick(&before).map_err(|_|Error::Authentication)?;
             if current.decision().decision==Decision::Confirmado{
@@ -372,7 +421,7 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
             }
             let fresh=Evidence{boot:&after,pair:evidence.pair,esp:evidence.esp,
                 esp_guid:evidence.esp_guid,running:evidence.running,exclusion:evidence.exclusion};
-            self.observe_confirmed_root(reloc,pool,root,key,retention,journals,initials,
+            self.observe_confirmed_root(reloc,pool,root,key,retention,
                 &fresh,&mut read_installed,&mut read_retained,false)?;
             if root.current()?!=live || self.current(pool)?!=history{return Err(Error::Authentication);}
             Ok(next)
@@ -392,6 +441,18 @@ impl<N:NvDigest,S:Slots> Inventory<'_,N,S>{
         plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
         let transition=self.verified_confirmation(reloc,pool,root,key,retention,journals,
             initials,evidence,read_installed,read_retained)?;
+        self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
+    }
+
+    pub fn close_confirmed_multiplexed<P:EncryptedPool,A:RootAuthority,M:NvDigest,T:Slots,
+        R:NvDigest,U:Slots>(
+        &mut self,reloc:&mut Relocation<'_,M,T>,pool:&mut P,root:&mut A,key:&DataKey,
+        retention:&mut auxiliary::Auxiliary<'_,R,U>,
+        evidence:&Evidence<'_>,read_installed:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        read_retained:impl FnMut(u64,&mut [u8])->Result<(),Error>,
+        plan:TransitionPlan,authorized:[u8;32])->Result<History,Error>{
+        let transition=self.verified_confirmation_multiplexed(reloc,pool,root,key,retention,
+            evidence,read_installed,read_retained)?;
         self.publish_inner(reloc,pool,root,key,transition,plan,authorized)
     }
 }
