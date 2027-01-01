@@ -116,6 +116,8 @@ impl soso_secrets::tpm_authority::Transport for StorageTransport{
     fn exchange(&mut self,command:&[u8],response:&mut [u8])->Result<usize,soso_secrets::Error>{
         use soso_secrets::Error;
         if *self.lease{return Err(Error::Authentication);}
+        #[cfg(feature="v12-test-encrypted-root")]
+        let _time=super::encrypted_root::cost::TPM.start();
         let result=if self.crb{
             tpm::crb::transmit(&mut self.io,command,response,2_000_000,50_000)
         }else{

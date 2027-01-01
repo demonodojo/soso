@@ -90,6 +90,8 @@ extern "C" fn serve(link:*mut Cruce,exchange:*mut Exchange)->!{
 /// an interrupt. `None`: there is no mounted root.
 pub(crate) fn with<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
     let mut session=SESSION.get()?.lock();
+    #[cfg(feature="v12-test-encrypted-root")]
+    let _time=cost::ALL.start();
     let (mut f,mut out)=(Some(f),None);
     let mut job=|root:&mut dyn Root|if let Some(f)=f.take(){out=Some(f(root));};
     let job:&mut (dyn FnMut(&mut dyn Root)+'_)=&mut job;
@@ -121,7 +123,12 @@ fn mount()->Result<(),(Step,Error)>{
 pub(crate) fn boot(){
     #[cfg(feature="v12-test-encrypted-root")]
     show_inputs();
-    match mount(){
+    #[cfg(feature="v12-test-encrypted-root")]
+    let time=cost::ALL.start();
+    let mounted=mount();
+    #[cfg(feature="v12-test-encrypted-root")]
+    {drop(time);cost::show("mount");}
+    match mounted{
         Ok(())=>{
             crate::task::v12_io::admit_encrypted_root();
             println!("V12_ENCRYPTED_ROOT_MOUNTED");
@@ -162,8 +169,38 @@ pub(crate) fn init_finished(code:u8)->!{
     if let Some(session)=SESSION.get(){
         println!("V12_ENCRYPTED_ROOT_STACK {}",session.lock().coroutine.usada());
     }
+    cost::show("run");
     println!("V12_ENCRYPTED_INIT_EXIT {code}");
     qemu::exit(if code==0{ExitCode::Success}else{ExitCode::Failed})
+}
+
+/// Where the time of the encrypted root goes, for the test report. What is
+/// neither TPM nor disk is decryption and the work on the catalog.
+#[cfg(feature="v12-test-encrypted-root")]
+pub(crate) mod cost{
+    use core::sync::atomic::{AtomicU64,Ordering::Relaxed};
+    use crate::arch::tsc::now_ns;
+    pub(crate) struct Meter{times:AtomicU64,ns:AtomicU64}
+    pub(crate) struct Running{meter:&'static Meter,since:u64}
+    pub(crate) static ALL:Meter=Meter::new();
+    pub(crate) static TPM:Meter=Meter::new();
+    pub(crate) static DISK:Meter=Meter::new();
+    impl Meter{
+        const fn new()->Self{Self{times:AtomicU64::new(0),ns:AtomicU64::new(0)}}
+        pub(crate) fn start(&'static self)->Running{Running{meter:self,since:now_ns()}}
+        fn take(&self)->(u64,u64){(self.times.swap(0,Relaxed),self.ns.swap(0,Relaxed)/1000)}
+    }
+    impl Drop for Running{
+        fn drop(&mut self){
+            self.meter.times.fetch_add(1,Relaxed);
+            self.meter.ns.fetch_add(now_ns().saturating_sub(self.since),Relaxed);
+        }
+    }
+    pub(super) fn show(stage:&str){
+        let ((n,all),(tn,tpm),(dn,disk))=(ALL.take(),TPM.take(),DISK.take());
+        crate::println!("V12_ENCRYPTED_COST {stage} calls={n} us={all} tpm={tn} tpm_us={tpm} \
+            disk={dn} disk_us={disk}");
+    }
 }
 
 /// What the host needs to provision the disks.

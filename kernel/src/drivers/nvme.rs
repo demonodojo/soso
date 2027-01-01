@@ -1174,6 +1174,8 @@ impl OfflinePrimaryDisk<'_>{
 impl block_dev::BlockDevice for OfflinePrimaryDisk<'_>{
     fn block_count(&self)->u64{self.profile.geometry.device_blocks()}
     fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        #[cfg(feature="v12-test-encrypted-root")]
+        let _time=super::encrypted_root::cost::DISK.start();
         out.fill(0);
         self.lease.read(self.lba(n)?,out).map_err(|_|block_dev::BlockError::Io)
     }

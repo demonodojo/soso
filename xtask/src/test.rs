@@ -7568,7 +7568,7 @@ pub fn run_encrypted_root() {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
         for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
-            || l.contains("V12_ENCRYPTED_RING3_MS")) {
+            || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_COST")) {
             println!("{name}: {line}");
         }
     }
