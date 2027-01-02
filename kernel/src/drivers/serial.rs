@@ -99,7 +99,8 @@ impl RxQueue {
         if self.head == self.tail {
             return None;
         }
-        let byte = self.buf[self.tail];
+        // It may have been part of a secret.
+        let byte = core::mem::take(&mut self.buf[self.tail]);
         self.tail = (self.tail + 1) % self.buf.len();
         Some(byte)
     }

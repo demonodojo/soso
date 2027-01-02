@@ -113,7 +113,8 @@ if [[ -n "${SOSO_BOOT_ROOT_DIR:-}" ]]; then
     tpm2_shutdown -T "$tcti" -c
     stop
     cp -r -- "$dir/state" "$SOSO_BOOT_ROOT_DIR/state"
-    for name in boot-custody.img media-primary.img media-primary-before-write.img; do
+    for name in boot-custody.img media-primary.img media-primary-before-write.img \
+        boot-root-recovery; do
         cp -- "$dir/$name" "$SOSO_BOOT_ROOT_DIR/$name"
     done
     exit 0

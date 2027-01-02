@@ -11,7 +11,7 @@
 use alloc::boxed::Box;
 use block_dev::BlockDevice;
 use soso_secrets::{Error,block::{DataKey,journal::RootAuthority},
-    boot_keyring::tpm::measure,boot_root::Area,
+    boot_keyring::{BootSecrets,TypedKey,tpm::measure},boot_root::{Area,Descriptor},
     encrypted_storage::{Storage,read_view::root::{Root,RootView},pooled::primary_mount::Consumer}};
 use soso_update_core::boot_measure::PCR;
 use crate::{println,task::pila::{Corrutina,Cruce}};
@@ -37,6 +37,57 @@ fn find_area()->Result<Area,Error>{
     found.ok_or(Error::InvalidContext)
 }
 
+/// The TPM does not recognize this boot: another kernel or another
+/// firmware. Only the owner can tell whether that was expected. Asked
+/// once the kernel register is closed and before any user code; what is typed
+/// is never shown nor logged. The TPM is not sealed again to this boot, so
+/// the next one asks as well.
+fn ask_recovery(area:&Area)->Result<(Descriptor,BootSecrets),(Step,Error)>{
+    #[cfg(feature="drv-usb")]
+    super::usb_storage::init();
+    super::kbd::init();
+    println!("This machine cannot open its disk by itself: its software or its firmware");
+    println!("changed. If you did not expect it, turn it off and do not type the key.");
+    for left in (0..RECOVERY_TRIES).rev(){
+        println!("V12_ENCRYPTED_ROOT_RECOVERY recovery key ({} groups of 5), then Enter:",TypedKey::GROUPS);
+        let typed=read_hidden();
+        super::kbd::forget();
+        let Some(typed)=typed.map_err(|e|(Step::Keyring,e))? else{break;};
+        match typed.finish().and_then(|key|area.unlock_with_recovery(&key)){
+            Ok((descriptor,_,secrets))=>{
+                println!("V12_ENCRYPTED_ROOT_RECOVERED");
+                return Ok((descriptor,secrets));
+            }
+            Err(Error::InvalidKey)=>println!("That is not a complete key: check what you typed. Tries left: {left}"),
+            Err(_)=>println!("That key does not open this disk. Tries left: {left}"),
+        }
+    }
+    Err((Step::Keyring,Error::Authentication))
+}
+const RECOVERY_TRIES:usize=5;
+/// Nobody in front of the machine: stop, as without a recovery key.
+const TYPING_NS:u64=600_000_000_000;
+/// One line from the keyboard or the serial console, with an asterisk per
+/// symbol. `None`: it took too long.
+fn read_hidden()->Result<Option<TypedKey>,Error>{
+    use crate::{arch::tsc::now_ns,print};
+    let mut typed=TypedKey::new()?;
+    let since=now_ns();
+    while now_ns().saturating_sub(since)<TYPING_NS{
+        let Some(byte)=super::serial::read_byte() else{
+            core::hint::spin_loop();
+            continue;
+        };
+        match byte{
+            b'\r'|b'\n'=>{println!();return Ok(Some(typed));}
+            8|0x7f=>if typed.erase(){print!("\x08 \x08");},
+            _=>if typed.push(byte){print!("*");},
+        }
+    }
+    println!();
+    Ok(None)
+}
+
 /// After `Step::Tpm` or `Step::Close` the secrets may still be within reach:
 /// do not run user code then.
 fn open<C:Consumer>(consumer:&mut C)->Result<C::Output,(Step,Error)>{
@@ -52,7 +103,11 @@ fn open<C:Consumer>(consumer:&mut C)->Result<C::Output,(Step,Error)>{
         if area.unlock_with_tpm(&mut tpm).is_ok(){return Err((Step::Close,Error::Authentication));}
     }
     drop(tpm);
-    let (descriptor,_,secrets)=opened?;
+    let (descriptor,secrets)=match (opened,&area){
+        (Ok((descriptor,_,secrets)),_)=>(descriptor,secrets),
+        (Err((Step::Keyring,_)),Ok(area))=>ask_recovery(area)?,
+        (Err(e),_)=>return Err(e),
+    };
     nvme::with_boot_root(&descriptor,secrets,consumer).map_err(|e|(Step::Mount,e))
 }
 

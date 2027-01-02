@@ -57,7 +57,8 @@ impl RxQueue {
         if self.head == self.tail {
             return None;
         }
-        let byte = self.buf[self.tail];
+        // It may have been part of a secret.
+        let byte = core::mem::take(&mut self.buf[self.tail]);
         self.tail = (self.tail + 1) % self.buf.len();
         Some(byte)
     }
@@ -249,6 +250,17 @@ pub fn scancodes_iniciales(out: &mut [u8]) -> usize {
         *o = SC_HIST[i].load(Ordering::Relaxed);
     }
     n
+}
+
+/// After typing a secret: nothing of it stays in what the diagnosis shows.
+#[cfg(feature = "v12-encrypted-root")]
+pub fn forget() {
+    #[cfg(feature = "drv-usb")]
+    repeticion::parar();
+    SC_ULTIMO.store(0, Ordering::Relaxed);
+    for sc in &SC_HIST {
+        sc.store(0, Ordering::Relaxed);
+    }
 }
 
 pub fn layout_name() -> &'static str {
@@ -940,7 +952,12 @@ fn route_irq1() {
     }
 }
 
+/// Once: the recovery key of the encrypted root needs it earlier than the rest.
 pub fn init() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let st = status();
     println!("kbd: i8042 status={st:#04x}");
     println!("kbd: layout {}", keymap::layout().name());

@@ -7654,15 +7654,25 @@ pub fn run_encrypted_root() {
         assert!(!run.contains("rechecks=0"), "{name}: the root was never confirmed again: {run}");
         fixture.show_costs(name, &output);
     }
-    // Another kernel on the same machine and disks, and two older root disks:
+    // Another kernel on the same machine and disks: without the recovery key
+    // it stops before running anything. And two older root disks:
     // one from provisioning and the one from before init wrote.
     let old = out.join("media-primary-before-write.img");
     let stale = fixture.private.join("payload-before-init.img");
     std::fs::write(&stale, &before.0).unwrap();
+    let recovery = std::fs::read_to_string(out.join("boot-root-recovery")).unwrap();
+    // Another symbol in the middle, and things which are not a key.
+    let mut mistaken = recovery.clone().into_bytes();
+    mistaken[32] = if mistaken[32] == b'7' { b'8' } else { b'7' };
+    let wrong = [String::from_utf8(mistaken).unwrap(), String::new(), "hola".into(), "7".repeat(150), "-".into()];
     for (name, image, payload, step) in [("altered", &altered, &payload, "Keyring"),
         ("rollback", boot, &old, "Mount"), ("stale", boot, &stale, "Mount")] {
         let state = fixture.copy_state(&state, &format!("state-{name}"));
-        let output = fixture.launch(name, image, &state, payload, &custody, 35, None);
+        let asked = |keyboard: &mut std::process::ChildStdin, serial: &Path| type_keys(keyboard, serial, &wrong);
+        let output = fixture.launch(name, image, &state, payload, &custody, 35,
+            if step == "Keyring" { Some(&asked) } else { None });
+        assert!(!output.contains("V12_ENCRYPTED_ROOT_RECOVERED"), "{name}: opened with a wrong key");
+        assert_eq!(output.contains("V12_ENCRYPTED_ROOT_RECOVERY"), step == "Keyring", "{name}: asked for the key");
         assert!(output.contains(&format!("V12_ENCRYPTED_ROOT_FAILED {step}")),
             "{name} did not stop at {step}; logs: {}", dir.display());
         assert!(!output.contains("V12_ENCRYPTED_ROOT_MOUNTED") && !output.contains("V12_ENCRYPTED_INIT_STARTED"),
@@ -7671,8 +7681,33 @@ pub fn run_encrypted_root() {
     // A boot that did not open the root changed nothing, and none the custody.
     assert!(std::fs::read(&payload).unwrap() == written && std::fs::read(&custody).unwrap() == before.1
         && std::fs::read(&stale).unwrap() == before.0, "a boot changed a disk it must not write");
+    // The same other kernel, when its owner types the key: as people do, with
+    // a mistake corrected on the way and after a failed try.
+    let typed = format!("{}x\x7f{}", &recovery[..20], recovery[20..].to_lowercase().replace('-', " "));
+    let output = fixture.launch("recovered", &altered, &state, &payload, &custody, 33,
+        Some(&|keyboard, serial| type_keys(keyboard, serial, &["nothing".into(), typed.clone()])));
+    for marker in ["V12_ENCRYPTED_ROOT_RECOVERED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_RING3_OK",
+        "V12_ENCRYPTED_INIT_EXIT 0"] {
+        assert!(output.contains(marker), "recovered: missing {marker}; logs: {}", dir.display());
+    }
+    let shown = output.to_uppercase();
+    assert!(!recovery.trim().split('-').any(|group| shown.contains(group)), "the console shows the recovery key");
+    assert!(std::fs::read(&custody).unwrap() == before.1, "the recovery changed the custody disk");
     let _ = std::fs::remove_dir_all(&fixture.private);
     println!("Encrypted root OK; logs: {}", dir.display());
+}
+
+/// Answer each request for the recovery key with the next of these lines.
+fn type_keys(keyboard: &mut std::process::ChildStdin, serial: &Path, lines: &[String]) {
+    let limit = Instant::now() + Duration::from_secs(300);
+    for (n, line) in lines.iter().enumerate() {
+        while String::from_utf8_lossy(&std::fs::read(serial).unwrap_or_default())
+            .matches("V12_ENCRYPTED_ROOT_RECOVERY").count() <= n {
+            assert!(Instant::now() < limit, "the recovery key was not asked for; log: {}", serial.display());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        keyboard.write_all(format!("{line}\n").as_bytes()).expect("type a recovery key");
+    }
 }
 
 /// Type each command at the prompt of the shell and check its answer: what it

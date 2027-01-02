@@ -2598,15 +2598,17 @@ mod tests {
             let file=root.create(id,"/f",0o600,false,1).unwrap();
             root.sync().unwrap();
             let (total,before)=root.space().unwrap();
-            assert!(before>20 && before<total && total<blocks,"{layout:?} {before} {total}");
+            assert!(before>40 && before<total && total<blocks,"{layout:?} {before} {total}");
             let changes=root.changes();
             assert_eq!(changes,1);
             // Counted from the call, also before it is durable.
-            root.write(id,file,None,&[7;20*BLOCK_SIZE],2).unwrap();
-            assert_eq!(root.space().unwrap(),(total,before-20));
+            root.write(id,file,None,&[7;40*BLOCK_SIZE],2).unwrap();
+            assert_eq!(root.space().unwrap(),(total,before-40));
             root.sync().unwrap();
             let after=root.space().unwrap().1;
-            assert!(after<=before-20,"{layout:?} {before} {after}");
+            // Whole groups are taken and given back.
+            let group=match layout{Layout::Pairs=>1,Layout::Packed=>RECORDS_PER_GROUP};
+            assert!(after+40<before+group,"{layout:?} {before} {after}");
             assert!(root.create(id,"/f",0o600,false,3).is_err());
             root.lookup(id,"/f").unwrap();
             assert_eq!(root.changes(),changes+1);

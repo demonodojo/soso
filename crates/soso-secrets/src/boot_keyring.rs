@@ -116,6 +116,29 @@ impl RecoveryKey{
     }
 }
 
+/// A recovery key while somebody types it. Its memory is reserved once, so no
+/// copy is left behind by growing.
+pub struct TypedKey(Zeroizing<String>);
+impl TypedKey{
+    pub const GROUPS:usize=TEXT_SYMBOLS/5;
+    /// Room for any separators.
+    const MAX:usize=2*TEXT_SYMBOLS;
+    pub fn new()->Result<Self,Error>{
+        let mut text=String::new();
+        text.try_reserve_exact(Self::MAX).map_err(|_|Error::InvalidContext)?;
+        Ok(Self(Zeroizing::new(text)))
+    }
+    /// `false`: not taken, because it is not printable or there is no room.
+    pub fn push(&mut self,byte:u8)->bool{
+        let ok=matches!(byte,b' '..=b'~') && self.0.len()<Self::MAX;
+        if ok{self.0.push(char::from(byte));}
+        ok
+    }
+    /// `false`: there was nothing to erase.
+    pub fn erase(&mut self)->bool{self.0.pop().is_some()}
+    pub fn finish(self)->Result<RecoveryKey,Error>{RecoveryKey::parse(&self.0)}
+}
+
 fn buffer(n:usize)->Result<Zeroizing<Vec<u8>>,Error>{
     let mut v=Vec::new();v.try_reserve_exact(n).map_err(|_|Error::InvalidContext)?;
     Ok(Zeroizing::new(v))
@@ -315,6 +338,24 @@ pub(crate) mod tests{
         for t in ["",&text[..64],"U0000"]{assert!(RecoveryKey::parse(t).is_err());}
         let mut long=String::from(text.as_str());long.push('0');
         assert!(RecoveryKey::parse(&long).is_err());
+    }
+    #[test]
+    fn typed_key_is_corrected_and_bounded(){
+        let key=RecoveryKey(Zeroizing::new(digest(b"typed")));
+        let mut typed=TypedKey::new().unwrap();
+        assert!(!typed.erase() && !typed.push(0x1b) && !typed.push(0xc3));
+        for b in key.to_text().bytes(){
+            assert!(typed.push(b'x') && typed.erase() && typed.push(b));
+        }
+        assert!(typed.finish().unwrap().0==key.0);
+        let mut long=TypedKey::new().unwrap();
+        assert_eq!((0..500).filter(|_|long.push(b'7')).count(),TypedKey::MAX);
+        assert!(long.finish().is_err());
+        let mut other=TypedKey::new().unwrap();
+        let start=other.0.as_ptr();
+        while other.push(b'7'){}
+        assert!(other.0.as_ptr()==start);
+        assert!(matches!(TypedKey::new().unwrap().finish(),Err(Error::InvalidKey)));
     }
     #[test]
     fn recovery_key_opens_only_its_own_keyring(){

@@ -161,7 +161,12 @@ fn try_probe_ctrl(
     Some((ctrl, None))
 }
 
+/// Once: a keyboard may be needed before the disks.
 pub fn init() {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     init_log();
     set_allocator(soso_dma_alloc);
     set_delay_us(soso_delay_us);
