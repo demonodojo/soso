@@ -12,7 +12,8 @@ pub mod namespace;
 pub mod root;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ViewError{Denied,InvalidPath,NotFound,Whiteout,NotDirectory,NotFile,Symlink,Limit,Storage(Error)}
+pub enum ViewError{Denied,InvalidPath,NotFound,Whiteout,NotDirectory,NotFile,Symlink,Limit,
+    Exists,NotEmpty,NoSpace,Storage(Error)}
 impl From<Error> for ViewError{
     fn from(e:Error)->Self{Self::Storage(e)}
 }

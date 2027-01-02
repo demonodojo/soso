@@ -445,7 +445,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             }
             let upper_pin=self.active_pin;
             lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
-            let pin=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
+            let (pin,_)=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
                 max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
                     lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
                     let Some((id,offset))=request else{return Ok(());};
@@ -550,32 +550,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             };
             *size=(*size).max(end);
             *time=mtime;
-            let mut updates=Vec::new();
-            updates.try_reserve_exact(content.len().div_ceil(BLOCK_SIZE)+1)
-                .map_err(|_|Error::InvalidContext)?;
-            let mut done=0usize;
-            while done<content.len(){
-                let pos=offset.checked_add(done as u64).ok_or(Error::InvalidContext)?;
-                let start=pos/BLOCK_SIZE as u64*BLOCK_SIZE as u64;
-                // The extent codec requires the complete block range
-                // to be representable, even for a short EOF tail.
-                start.checked_add(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
-                let within=(pos-start) as usize;
-                let n=(content.len()-done).min(BLOCK_SIZE-within);
-                let k=Key{inode:child,kind:layout::KIND_EXTENT,offset:start};
-                let old=if let Ok(i)=items.binary_search_by_key(&k,|i|i.key){
-                    let Value::Extent(extent)=items.remove(i).value else{return Err(Error::InvalidEnvelope);};
-                    let record=RecordRef{physical:extent.slot,logical:start/BLOCK_SIZE as u64,
-                        generation:extent.generation,digest:extent.digest};
-                    let reference=Child{kind:block::Kind::Data,owner:child,record};
-                    if graph.references().get(&extent.slot)!=Some(&reference){
-                        return Err(Error::Authentication);
-                    }
-                    Some(reference)
-                }else{None};
-                updates.push(DataUpdate{key:k,input:DataInput::Patch{old,within,bytes:&content[done..done+n]}});
-                done+=n;
-            }
+            let updates=patch_extents(&mut items,&graph,child,offset,content)?;
             let next=graph.next_inode().ok_or(Error::Authentication)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
@@ -619,28 +594,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             }
             *size=new_size;
             *time=mtime;
-            let zeros=[0u8;BLOCK_SIZE];
-            let mut updates=Vec::new();
-            if new_size<old_size{
-                items.retain(|i|i.key.inode!=child ||
-                    !matches!(&i.value,Value::Extent(_)) || i.key.offset<new_size);
-                let within=(new_size%BLOCK_SIZE as u64) as usize;
-                if within!=0{
-                    let start=new_size-within as u64;
-                    let k=Key{inode:child,kind:layout::KIND_EXTENT,offset:start};
-                    if let Ok(i)=items.binary_search_by_key(&k,|i|i.key){
-                        let Value::Extent(extent)=items.remove(i).value else{return Err(Error::InvalidEnvelope);};
-                        let reference=Child{kind:block::Kind::Data,owner:child,
-                            record:RecordRef{physical:extent.slot,logical:start/BLOCK_SIZE as u64,
-                                generation:extent.generation,digest:extent.digest}};
-                        if graph.references().get(&extent.slot)!=Some(&reference){
-                            return Err(Error::Authentication);
-                        }
-                        updates.push(DataUpdate{key:k,input:DataInput::Patch{
-                            old:Some(reference),within,bytes:&zeros[..BLOCK_SIZE-within]}});
-                    }
-                }
-            }
+            let updates=if new_size<old_size{cut_extents(&mut items,&graph,child,new_size)?}else{Vec::new()};
             let next=graph.next_inode().ok_or(Error::Authentication)?;
             lower.check_overlay_source(identity,self.active_pin).map_err(map_view)?;
             let pin=self.commit_changes(authority,&graph,key,items,&updates,next,
@@ -821,7 +775,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             touch_dir(&mut items,dst,mtime)?;
             let upper_pin=self.active_pin;
             lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
-            let pin=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
+            let (pin,_)=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
                 max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
                     lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
                     let Some((id,offset))=request else{return Ok(());};

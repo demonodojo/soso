@@ -1,15 +1,17 @@
-//! The same descriptors and paths, over the encrypted root. Read only and
-//! without namespaces: every mutation is refused before reaching this file.
-//! Nothing changes under the mount, so a directory keeps its path and its
-//! inode for as long as the system runs.
+//! The same descriptors and paths, over the encrypted root, without
+//! namespaces or symbolic links. A path is resolved and used in one turn on
+//! the mount, so nothing can be renamed in between. Every change is already
+//! durable when the call returns.
 use alloc::{string::String,sync::Arc,vec::Vec};
 use sosofs::{layout::{FT_DIR,FT_FILE,InodeItem,InodePermissions},
     permissions::{permits,Access,DescriptorOwner,FileAccess,Identity}};
 use soso_secrets::encrypted_storage::read_view::{Stat,ViewError,root::{Found,Root}};
-use super::{abi,external_path,AtPath,Credentials,PathRequest,ReadLease,Scope,DIRECTORY_OPEN,NO_FLOCK};
+use super::{abi,external_path,AtPath,Credentials,PathMutation,PathRequest,ReadLease,Scope,
+    DIRECTORY_OPEN,NO_FLOCK};
 
 const ELOOP:i64=40;
 const MAX_PROGRAM:u64=16*1024*1024;
+const UMASK:u16=0o077;
 type Metadata=(u64,InodeItem,InodePermissions);
 
 fn errno(e:ViewError)->i64{
@@ -21,11 +23,25 @@ fn errno(e:ViewError)->i64{
         ViewError::NotFile=>abi::EISDIR,
         ViewError::Symlink=>ELOOP,
         ViewError::Limit=>abi::ENOMEM,
+        ViewError::Exists=>abi::EEXIST,
+        ViewError::NotEmpty=>abi::ENOTEMPTY,
+        ViewError::NoSpace=>abi::ENOSPC,
         ViewError::Storage(_)=>abi::EIO,
     }
 }
+/// One turn on the mount.
+fn turn<R>(f:impl FnOnce(&mut dyn Root)->Result<R,i64>)->Result<R,i64>{
+    crate::drivers::encrypted_root::with(f).ok_or(-abi::EIO)?
+}
 fn root<R>(f:impl FnOnce(&mut dyn Root)->Result<R,ViewError>)->Result<R,i64>{
-    crate::drivers::encrypted_root::with(f).ok_or(-abi::EIO)?.map_err(errno)
+    turn(|r|f(r).map_err(errno))
+}
+/// A turn that may change the root.
+fn change<R>(f:impl FnOnce(&mut dyn Root)->Result<R,i64>)->Result<R,i64>{
+    #[cfg(feature="v12-test-encrypted-root")]
+    {crate::drivers::encrypted_root::cost::change(||turn(f))}
+    #[cfg(not(feature="v12-test-encrypted-root"))]
+    {turn(f)}
 }
 fn metadata(ino:u64,stat:Stat)->Metadata{
     (ino,InodeItem{file_type:stat.file_type,_pad:[0;7],size:stat.size.into(),mtime:stat.mtime.into()},
@@ -43,23 +59,34 @@ fn join(base:&str,tail:&str)->Result<String,i64>{
     if path.len()>4096{return Err(-abi::ENAMETOOLONG);}
     Ok(path)
 }
-fn absolute(request:PathRequest<'_>)->Result<String,i64>{
+/// A relative path starts at a directory, wherever that one is by now.
+fn absolute(r:&mut dyn Root,credentials:&Credentials,request:PathRequest<'_>)->Result<String,i64>{
     match request{
         PathRequest::Absolute(path)=>Ok(String::from(path)),
-        PathRequest::Relative{hint,tail,..}=>join(hint,tail),
+        PathRequest::Relative{ino,hint,tail}=>
+            join(&r.locate(credentials.filesystem_identity(),ino,hint).map_err(errno)?,tail),
     }
 }
-fn at(owner:DescriptorOwner,credentials:Credentials,path:AtPath<'_>)->Result<String,i64>{
+fn at(r:&mut dyn Root,owner:DescriptorOwner,credentials:&Credentials,path:AtPath<'_>)->Result<String,i64>{
     match path{
-        AtPath::Request(path)=>absolute(path),
-        AtPath::DirFd(lease,tail)=>lease.encrypted_base(owner,credentials).and_then(|base|join(base,tail)),
+        AtPath::Request(path)=>absolute(r,credentials,path),
+        AtPath::DirFd(lease,tail)=>{
+            let hint=lease.encrypted_base(owner,*credentials)?;
+            absolute(r,credentials,PathRequest::Relative{ino:lease.id,hint,tail})
+        },
     }
 }
-fn find(credentials:&Credentials,path:&str)->Result<Found,i64>{
-    root(|r|r.lookup(credentials.filesystem_identity(),path))
+fn find(owner:DescriptorOwner,credentials:&Credentials,path:AtPath<'_>)->Result<Found,i64>{
+    turn(|r|{
+        let path=at(r,owner,credentials,path)?;
+        r.lookup(credentials.filesystem_identity(),&path).map_err(errno)
+    })
 }
-fn directory(credentials:&Credentials,path:&str)->Result<Found,i64>{
-    let found=find(credentials,path)?;
+fn directory(credentials:&Credentials,path:PathRequest<'_>)->Result<Found,i64>{
+    let found=turn(|r|{
+        let path=absolute(r,credentials,path)?;
+        r.lookup(credentials.filesystem_identity(),&path).map_err(errno)
+    })?;
     if found.stat.file_type!=FT_DIR{return Err(-abi::ENOTDIR);}
     require(credentials,found.stat,Access::SEARCH)?;
     Ok(found)
@@ -68,7 +95,7 @@ fn directory(credentials:&Credentials,path:&str)->Result<Found,i64>{
 pub(super) fn open(path:AtPath<'_>,flags:u64,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<Arc<ReadLease>,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(&credentials,&at(owner,credentials,path)?)?;
+    let found=find(owner,&credentials,path)?;
     let (mode,access)=match found.stat.file_type{
         FT_DIR=>(FileAccess::Directory,Access::LIST_DIRECTORY),
         FT_FILE if flags==DIRECTORY_OPEN=>return Err(-abi::ENOTDIR),
@@ -80,20 +107,96 @@ pub(super) fn open(path:AtPath<'_>,flags:u64,owner:DescriptorOwner,credentials:C
         directory_path:(mode==FileAccess::Directory).then_some(found.path),
         scope:None,overlay_directory:false,model:false,encrypted:true,flock_ino:NO_FLOCK}))
 }
+/// What a descriptor of this kind needs on its file.
+fn rights(mode:FileAccess)->Access{
+    match mode{
+        FileAccess::Directory=>Access::LIST_DIRECTORY,
+        FileAccess::Read=>Access::READ,
+        FileAccess::Execute=>Access::EXECUTE,
+        FileAccess::Write|FileAccess::WritePositioned=>Access::WRITE,
+        FileAccess::ReadWrite|FileAccess::ReadWriteAppend=>Access::READ.union(Access::WRITE),
+    }
+}
+/// Open for writing, perhaps creating or emptying the file.
+pub(super) fn open_writable(path:AtPath<'_>,mode:FileAccess,flags:u64,requested:u16,
+    owner:DescriptorOwner,credentials:Credentials,scope:Scope)->Result<Arc<ReadLease>,i64>{
+    host_only(scope,owner.namespace)?;
+    let id=credentials.filesystem_identity();
+    let now=crate::time::wall_secs();
+    let ino=change(|r|{
+        let path=at(r,owner,&credentials,path)?;
+        let found=match r.lookup(id,&path){
+            Err(ViewError::NotFound) if flags&abi::O_CREAT!=0=>
+                return r.create(id,&path,requested & !UMASK,false,now).map_err(errno),
+            found=>found.map_err(errno)?,
+        };
+        if flags&abi::O_EXCL!=0{return Err(-abi::EEXIST);}
+        if found.stat.file_type!=FT_FILE{return Err(-abi::EISDIR);}
+        require(&credentials,found.stat,rights(mode))?;
+        if flags&abi::O_TRUNC!=0{r.resize(id,found.ino,0,now).map_err(errno)?;}
+        Ok(found.ino)
+    })?;
+    Ok(Arc::new(ReadLease{owner,credentials,id:ino,mode,directory_path:None,
+        scope:None,overlay_directory:false,model:false,encrypted:true,flock_ino:NO_FLOCK}))
+}
+pub(super) fn mutate(path:AtPath<'_>,op:impl for<'a> FnOnce(&'a str)->PathMutation<'a>,
+    owner:DescriptorOwner,credentials:Credentials,scope:Scope)->Result<u64,i64>{
+    host_only(scope,owner.namespace)?;
+    change(|r|{
+        let path=at(r,owner,&credentials,path)?;
+        apply(r,&credentials,op(&path))
+    })
+}
+pub(super) fn mutate_pair(old:AtPath<'_>,new:AtPath<'_>,link:bool,
+    owner:DescriptorOwner,credentials:Credentials,scope:Scope)->Result<u64,i64>{
+    host_only(scope,owner.namespace)?;
+    change(|r|{
+        let old=at(r,owner,&credentials,old)?;
+        let new=at(r,owner,&credentials,new)?;
+        apply(r,&credentials,if link{PathMutation::Link(&old,&new)}else{PathMutation::Rename(&old,&new)})
+    })
+}
+fn apply(r:&mut dyn Root,credentials:&Credentials,op:PathMutation<'_>)->Result<u64,i64>{
+    let id=credentials.filesystem_identity();
+    let now=crate::time::wall_secs();
+    match op{
+        PathMutation::Mkdir(path,mode)=>r.create(id,path,mode & !UMASK,true,now).map(|_|()),
+        PathMutation::RemoveEntry(path)=>r.remove(id,path,None,now),
+        PathMutation::Unlink(path)=>r.remove(id,path,Some(FT_FILE),now),
+        PathMutation::Rmdir(path)=>r.remove(id,path,Some(FT_DIR),now),
+        PathMutation::Chmod(path,mode)=>r.chmod(id,path,mode),
+        PathMutation::Utime(path,mtime)=>r.utime(id,path,mtime),
+        PathMutation::Chown(path,uid,gid)=>r.chown(id,path,uid,gid,false),
+        PathMutation::ChownAdmin(path,uid,gid)=>{
+            if !credentials.allows(0,super::super::credentials::Capability::UserAdmin){return Err(-abi::EPERM);}
+            r.chown(id,path,uid,gid,true)
+        },
+        PathMutation::Rename(old,new)=>r.rename(id,old,new,now),
+        PathMutation::Link(old,new)=>r.link(id,old,new,now),
+        PathMutation::Symlink(..)=>return Err(-abi::EROFS),
+        PathMutation::Truncate(path,len)=>r.lookup(id,path).and_then(|f|r.resize(id,f.ino,len,now)),
+    }.map_err(errno)?;
+    Ok(0)
+}
 pub(super) fn load(path:PathRequest<'_>,credentials:Credentials,scope:Scope)->Result<Vec<u8>,i64>{
     host_only(scope,0)?;
-    let path=absolute(path)?;
-    root(|r|r.load(credentials.filesystem_identity(),&path,MAX_PROGRAM))
+    turn(|r|{
+        let path=absolute(r,&credentials,path)?;
+        r.load(credentials.filesystem_identity(),&path,MAX_PROGRAM).map_err(errno)
+    })
 }
 pub(super) fn load_on_path(name:&str,search:&str,credentials:Credentials,scope:Scope,
     cwd:Option<(u64,&str)>)->Result<Vec<u8>,i64>{
     host_only(scope,0)?;
-    let base=cwd.map_or("/",|(_,hint)|hint);
+    let base=match cwd{
+        Some((ino,hint))=>root(|r|r.locate(credentials.filesystem_identity(),ino,hint))?,
+        None=>String::from("/"),
+    };
     let mut denied=false;
     for (index,dir) in search.split(':').enumerate(){
         if index>=64{return Err(-abi::EINVAL);}
         let dir=if dir.starts_with('/'){String::from(dir)}
-            else if dir.is_empty(){String::from(base)}else{join(base,dir)?};
+            else if dir.is_empty(){base.clone()}else{join(&base,dir)?};
         let path=join(&dir,name)?;
         match load(PathRequest::Absolute(&path),credentials,None){
             Err(e) if e==-abi::ENOENT || e==-abi::ENOTDIR=>{},
@@ -106,20 +209,19 @@ pub(super) fn load_on_path(name:&str,search:&str,credentials:Credentials,scope:S
 pub(super) fn directory_path(path:PathRequest<'_>,credentials:Credentials,scope:Scope)
     ->Result<(u64,String),i64>{
     host_only(scope,0)?;
-    let found=directory(&credentials,&absolute(path)?)?;
+    let found=directory(&credentials,path)?;
     Ok((found.ino,external_path(found.path)))
 }
 pub(super) fn cwd_path(ino:u64,hint:&str,credentials:Credentials,scope:Scope)->Result<String,i64>{
     host_only(scope,0)?;
-    let found=directory(&credentials,hint)?;
-    if found.ino!=ino{return Err(-abi::EACCES);}
+    let found=directory(&credentials,PathRequest::Relative{ino,hint,tail:"."})?;
     Ok(external_path(found.path))
 }
 pub(super) fn access(path:AtPath<'_>,mode:u64,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<u64,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(&credentials,&at(owner,credentials,path)?)?;
-    if mode&2!=0{return Err(-abi::EROFS);}
+    let found=find(owner,&credentials,path)?;
+    if mode&2!=0{require(&credentials,found.stat,Access::WRITE)?;}
     if mode&4!=0{require(&credentials,found.stat,Access::READ)?;}
     if mode&1!=0{require(&credentials,found.stat,Access::EXECUTE)?;}
     Ok(0)
@@ -127,7 +229,7 @@ pub(super) fn access(path:AtPath<'_>,mode:u64,owner:DescriptorOwner,credentials:
 pub(super) fn path_metadata(path:AtPath<'_>,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<Metadata,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(&credentials,&at(owner,credentials,path)?)?;
+    let found=find(owner,&credentials,path)?;
     require(&credentials,found.stat,Access::READ)?;
     Ok(metadata(found.ino,found.stat))
 }
@@ -135,7 +237,7 @@ pub(super) fn path_metadata(path:AtPath<'_>,owner:DescriptorOwner,credentials:Cr
 pub(super) fn readlink(path:AtPath<'_>,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<String,i64>{
     host_only(scope,owner.namespace)?;
-    find(&credentials,&at(owner,credentials,path)?)?;
+    find(owner,&credentials,path)?;
     Err(-abi::EINVAL)
 }
 
@@ -153,7 +255,21 @@ impl ReadLease{
     pub(super) fn encrypted_read(&self,owner:DescriptorOwner,credentials:Credentials,offset:usize,
         out:&mut [u8])->Result<usize,i64>{
         self.check_encrypted(owner,credentials)?;
+        if !self.readable() && !self.directory(){return Err(-abi::EACCES);}
         root(|r|r.read(credentials.filesystem_identity(),self.id,offset as u64,out))
+    }
+    /// At `offset`, or at the end. Returns where the written range ends.
+    pub(super) fn encrypted_write(&self,owner:DescriptorOwner,credentials:Credentials,
+        offset:Option<usize>,data:&[u8],mtime:u64)->Result<usize,i64>{
+        self.check_encrypted(owner,credentials)?;
+        let id=credentials.filesystem_identity();
+        let end=change(|r|r.write(id,self.id,offset.map(|n|n as u64),data,mtime).map_err(errno))?;
+        usize::try_from(end).map_err(|_|-abi::EINVAL)
+    }
+    pub(super) fn encrypted_truncate(&self,owner:DescriptorOwner,credentials:Credentials,len:u64,
+        mtime:u64)->Result<(),i64>{
+        self.check_encrypted(owner,credentials)?;
+        change(|r|r.resize(credentials.filesystem_identity(),self.id,len,mtime).map_err(errno))
     }
     pub(super) fn encrypted_metadata(&self,owner:DescriptorOwner,credentials:Credentials)
         ->Result<Metadata,i64>{
@@ -162,7 +278,7 @@ impl ReadLease{
     }
     pub(super) fn encrypted_page(&self,owner:DescriptorOwner,credentials:Credentials,skip:usize,
         max:usize,posix:bool)->Result<Vec<(String,u64,u8)>,i64>{
-        let path=self.encrypted_base(owner,credentials)?;
+        let hint=self.encrypted_base(owner,credentials)?;
         if max==0 || max>64{return Err(-abi::EINVAL);}
         let id:Identity<'_>=credentials.filesystem_identity();
         root(|r|{
@@ -171,6 +287,7 @@ impl ReadLease{
             let dots=if posix{2}else{0};
             if posix && skip==0{page.push((String::from("."),self.id,FT_DIR));}
             if posix && skip<2 && page.len()<max{
+                let path=r.locate(id,self.id,hint)?;
                 let parent=r.lookup(id,&alloc::format!("{path}/.."))?;
                 page.push((String::from(".."),parent.ino,FT_DIR));
             }
@@ -187,15 +304,15 @@ impl ReadLease{
         self.check_encrypted(owner,credentials)?;
         host_only(None,target.namespace)?;
         // The new owner needs the same right on its own account.
-        require(&target_credentials,root(|r|r.stat(self.id))?,
-            if self.directory(){Access::LIST_DIRECTORY}else{Access::READ})?;
+        require(&target_credentials,root(|r|r.stat(self.id))?,rights(self.mode))?;
         Ok(Arc::new(Self{owner:target,credentials:target_credentials,id:self.id,mode:self.mode,
             directory_path:self.directory_path.clone(),scope:None,overlay_directory:false,model:false,
             encrypted:true,flock_ino:NO_FLOCK}))
     }
     pub(super) fn encrypted_chdir(&self,owner:DescriptorOwner,credentials:Credentials)
         ->Result<(u64,String),i64>{
-        let found=directory(&credentials,self.encrypted_base(owner,credentials)?)?;
+        let hint=self.encrypted_base(owner,credentials)?;
+        let found=directory(&credentials,PathRequest::Relative{ino:self.id,hint,tail:"."})?;
         Ok((found.ino,external_path(found.path)))
     }
 }

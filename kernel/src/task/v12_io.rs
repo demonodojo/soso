@@ -142,7 +142,8 @@ pub(crate) fn live_root() -> bool {
 #[cfg(feature="v12-encrypted-root")]
 mod encrypted;
 static ENCRYPTED_ROOT: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
-/// The root is the encrypted one. It is read only and `VOLUME` stays empty.
+/// The root is the encrypted one and `VOLUME` stays empty. What does not ask
+/// for it by name finds no writable root: see `writes_allowed`.
 pub(crate) fn encrypted_root() -> bool {
     ENCRYPTED_ROOT.load(core::sync::atomic::Ordering::Acquire)
 }
@@ -1586,9 +1587,13 @@ impl ReadLease {
 impl ReadLease {
     pub(crate) fn append(&self, owner: DescriptorOwner, credentials: Credentials,
         data: &[u8], mtime: u64) -> Result<(usize, usize), i64> {
-        if !writes_allowed() { return Err(-abi::EROFS); }
+        if !writes_allowed() && !self.encrypted { return Err(-abi::EROFS); }
         if owner != self.owner || !matches!(self.mode, FileAccess::Write | FileAccess::ReadWriteAppend) {
             return Err(-abi::EACCES);
+        }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {
+            return Ok((data.len(),self.encrypted_write(owner,credentials,None,data,mtime)?));
         }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -1737,9 +1742,13 @@ impl ReadLease {
 
     pub(crate) fn write_at(&self, owner: DescriptorOwner, credentials: Credentials,
         offset: usize, data: &[u8], mtime: u64) -> Result<usize, i64> {
-        if !writes_allowed() { return Err(-abi::EROFS); }
+        if !writes_allowed() && !self.encrypted { return Err(-abi::EROFS); }
         if owner != self.owner || !self.positioned() {
             return Err(-abi::EACCES);
+        }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {
+            return self.encrypted_write(owner,credentials,Some(offset),data,mtime).map(|_|data.len());
         }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -1754,10 +1763,12 @@ impl ReadLease {
 
     pub(crate) fn truncate(&self, owner: DescriptorOwner, credentials: Credentials,
         len: u64, mtime: u64) -> Result<(), i64> {
-        if !writes_allowed() { return Err(-abi::EROFS); }
+        if !writes_allowed() && !self.encrypted { return Err(-abi::EROFS); }
         if owner != self.owner || !self.writable() {
             return Err(-abi::EACCES);
         }
+        #[cfg(feature="v12-encrypted-root")]
+        if self.encrypted {return self.encrypted_truncate(owner,credentials,len,mtime);}
         #[cfg(feature = "drv-virtio-blk")]
         {
             let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -1901,6 +1912,10 @@ pub(crate) const EXCLUSIVE_CREATE: u64 =
 pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credentials: Credentials,
     flags: u64, requested: u16, scope: Scope, nofollow: bool) -> Result<Arc<ReadLease>, i64> {
     let mode = write_mode(flags)?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() {
+        return encrypted::open_writable(path,mode,flags,requested,owner,credentials,scope);
+    }
     if !writes_allowed() || scope.is_some_and(|s| s.read_only()) { return Err(-abi::EROFS); }
     if scope.is_some() != (owner.namespace != 0) { return Err(-abi::EACCES); }
     #[cfg(feature = "drv-virtio-blk")]
@@ -1960,6 +1975,10 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
     } else {
         if flags & (abi::O_CREAT | abi::O_EXCL | abi::O_TRUNC) != 0 { return Err(-abi::EINVAL); }
         let mode = write_mode(flags)?;
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() {
+            return encrypted::open_writable(path,mode,flags,0,owner,credentials,scope);
+        }
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         mode
     };
@@ -2676,6 +2695,8 @@ pub(crate) enum PathMutation<'a> {
 pub(crate) fn mutate_path(path: PathRequest<'_>,
     op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
     super::with_current_v12_roots(|owner, credentials, scope, roots| {
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() { return encrypted::mutate(AtPath::Request(path),op,owner,credentials,scope); }
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -2728,6 +2749,8 @@ pub(crate) fn open(path: PathRequest<'_>, flags: u64) -> Result<Arc<ReadLease>, 
 }
 pub(crate) fn mutate_pair(old: AtPath<'_>, new: AtPath<'_>, link: bool) -> Result<u64, i64> {
     super::with_current_v12_roots(|owner, credentials, scope, roots| {
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() { return encrypted::mutate_pair(old,new,link,owner,credentials,scope); }
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         #[cfg(feature = "drv-virtio-blk")]
         {
@@ -2820,6 +2843,10 @@ pub(crate) fn mutate_relative(lease: &ReadLease, relative: &str,
     op: impl for<'a> FnOnce(&'a str) -> PathMutation<'a>) -> Result<u64, i64> {
     super::with_current_v12_roots(|owner, credentials, scope, roots| {
         if owner != lease.owner || scope!=lease.scope { return Err(-abi::EACCES); }
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() {
+            return encrypted::mutate(AtPath::DirFd(lease,relative),op,owner,credentials,scope);
+        }
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         #[cfg(feature = "drv-virtio-blk")]
         {

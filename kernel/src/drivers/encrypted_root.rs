@@ -1,5 +1,5 @@
 //! Open the encrypted root with the boot secrets sealed in the TPM and keep it
-//! mounted, read only, as the only root. Experimental, out of every release.
+//! mounted as the only root. Experimental, out of every release.
 //!
 //! The secrets are available from power-on until the kernel register is
 //! closed. That must happen before any user code runs, whatever root is
@@ -7,7 +7,7 @@
 //!
 //! The mount borrows both disks, the TPM and the eleven credentials in nested
 //! frames that cannot be stored anywhere. They stay on the stack of a
-//! coroutine, which runs only while a file is being looked up or read.
+//! coroutine, which runs only while a call is being served.
 use alloc::boxed::Box;
 use block_dev::BlockDevice;
 use soso_secrets::{Error,block::{DataKey,journal::RootAuthority},
@@ -202,6 +202,20 @@ pub(crate) mod cost{
     pub(crate) static TPM:Meter=Meter::new();
     pub(crate) static DISK:Meter=Meter::new();
     pub(crate) static CHECKS:AtomicU64=AtomicU64::new(0);
+    pub(crate) static DISK_WRITES:AtomicU64=AtomicU64::new(0);
+    static CHANGES:Meter=Meter::new();
+    static CHANGE_TPM:AtomicU64=AtomicU64::new(0);
+    static LONGEST:AtomicU64=AtomicU64::new(0);
+    /// One call that may change the root, and its part of the TPM commands.
+    pub(crate) fn change<R>(f:impl FnOnce()->R)->R{
+        let (tpm,since)=(TPM.times.load(Relaxed),now_ns());
+        let time=CHANGES.start();
+        let out=f();
+        drop(time);
+        CHANGE_TPM.fetch_add(TPM.times.load(Relaxed)-tpm,Relaxed);
+        LONGEST.fetch_max(now_ns().saturating_sub(since)/1000,Relaxed);
+        out
+    }
     impl Meter{
         const fn new()->Self{Self{times:AtomicU64::new(0),ns:AtomicU64::new(0)}}
         pub(crate) fn start(&'static self)->Running{Running{meter:self,since:now_ns()}}
@@ -217,6 +231,9 @@ pub(crate) mod cost{
         let ((n,all),(tn,tpm),(dn,disk))=(ALL.take(),TPM.take(),DISK.take());
         crate::println!("V12_ENCRYPTED_COST {stage} calls={n} us={all} tpm={tn} tpm_us={tpm} \
             disk={dn} disk_us={disk} rechecks={}",CHECKS.swap(0,Relaxed));
+        let (changes,us)=CHANGES.take();
+        crate::println!("V12_ENCRYPTED_CHANGES {stage} calls={changes} us={us} longest_us={} tpm={} \
+            disk_writes={}",LONGEST.swap(0,Relaxed),CHANGE_TPM.swap(0,Relaxed),DISK_WRITES.swap(0,Relaxed));
     }
 }
 

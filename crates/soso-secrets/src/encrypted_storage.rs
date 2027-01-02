@@ -1017,6 +1017,15 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
         ->Result<RootPin,Error>
     {
+        self.publish_graph(authority,key,previous,expected,next,max_slots).map(|(pin,_)|pin)
+    }
+
+    /// Also returns the graph that was verified right before selecting the
+    /// new root, so that a mounted root does not have to verify it again.
+    fn publish_graph(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
+        ->Result<(RootPin,VerifiedGraph),Error>
+    {
         let result=(|| {
             self.check()?;
             if expected!=self.active_pin || authority.current()?!=self.active_pin
@@ -1029,7 +1038,8 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
             let floor=self.enforce_floor(authority,&fresh,None)?;
             let mut io=JournalStorage(&mut *self);
             let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
-            journal.publish(expected,next,|io,root|{
+            let mut selected=None;
+            let pin=journal.publish(expected,next,|io,root|{
                 let storage=&mut *io.0;
                 let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
                 if storage.geometry.capacity(&candidate)?.allocatable_physical_blocks<floor{
@@ -1059,8 +1069,10 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                     }
                 }
                 if new_count!=storage.staged.len(){return Err(Error::Authentication);}
+                selected=Some(candidate);
                 Ok(())
-            })
+            })?;
+            Ok((pin,selected.ok_or(Error::Authentication)?))
         })();
         if result.is_err(){self.fenced=true;}
         result
@@ -2422,6 +2434,193 @@ mod tests {
         assert_eq!(root.recheck(),Err(ViewError::Storage(Error::Authentication)));
         newer.set(false);
         assert!(root.recheck().is_err() && root.lookup(admin,"/").is_err());
+    }
+
+    #[test]
+    fn mounted_root_changes_follow_permissions_and_survive_reopening(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>200,Layout::Packed=>242};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut device,&mut authority,&key,request,300,root_permissions()).unwrap();
+            let admin=Identity{uid:0,gid:0,groups:&[]};
+            let user=Identity{uid:1000,gid:100,groups:&[7]};
+            let long:Vec<u8>=(0..5000u32).map(|n|(n%251) as u8).collect();
+            let (note,moved);
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                root.create(admin,"/tmp",0o777,true,1).unwrap();
+                root.chmod(admin,"/tmp",0o1777).unwrap();
+                assert_eq!(root.create(user,"/mine",0o600,false,2),Err(ViewError::Denied));
+                assert_eq!(root.create(admin,"/tmp",0o700,true,2),Err(ViewError::Exists));
+                assert_eq!(root.create(admin,"/none/x",0o600,false,2),Err(ViewError::NotFound));
+                note=root.create(user,"/tmp/note",0o600,false,3).unwrap();
+                assert_eq!(root.write(user,note,None,b"hello",4).unwrap(),5);
+                assert_eq!(root.write(user,note,None,b" world",5).unwrap(),11);
+                assert_eq!(root.write(user,note,Some(1),b"E",6).unwrap(),2);
+                assert_eq!(root.write(admin,note,None,b"x",6),Err(ViewError::Denied));
+                let mut out=[0;16];
+                assert_eq!(root.read(user,note,0,&mut out).unwrap(),11);
+                assert_eq!(&out[..11],b"hEllo world");
+                // Shrinking and growing never brings the old bytes back.
+                root.resize(user,note,3,7).unwrap();root.resize(user,note,8,8).unwrap();
+                assert_eq!(root.read(user,note,0,&mut out).unwrap(),8);
+                assert_eq!(&out[..8],b"hEl\0\0\0\0\0");
+                assert_eq!(root.write(user,note,Some(u64::MAX),b"x",8),Err(ViewError::NoSpace));
+                // Across blocks, leaving a hole.
+                assert_eq!(root.write(user,note,Some(4090),&long,9).unwrap(),9090);
+                let mut big=alloc::vec![9;9090];
+                assert_eq!(root.read(user,note,0,&mut big).unwrap(),9090);
+                assert!(&big[..3]==b"hEl" && big[3..4090].iter().all(|&b|b==0) && big[4090..]==long[..]);
+                // The sticky directory and the owner protect it from others.
+                for result in [root.remove(admin,"/tmp/missing",None,10).err(),
+                    root.chmod(admin,"/tmp/note",0o666).err(),root.utime(admin,"/tmp/note",1).err(),
+                    root.link(admin,"/tmp/note","/alias",1).err(),
+                    root.chown(admin,"/tmp/note",Some(0),None,false).err(),
+                    root.chown(user,"/tmp/note",None,Some(8),false).err()]{
+                    assert!(matches!(result,Some(ViewError::Denied|ViewError::NotFound)));
+                }
+                let other=Identity{uid:2,gid:2,groups:&[]};
+                assert_eq!(root.remove(other,"/tmp/note",None,10),Err(ViewError::Denied));
+                assert_eq!(root.rename(other,"/tmp/note","/tmp/o",10),Err(ViewError::Denied));
+                root.chown(user,"/tmp/note",None,Some(7),false).unwrap();
+                root.utime(user,"/tmp/note",77).unwrap();
+                let stat=root.stat(note).unwrap();
+                assert_eq!((stat.permissions.gid,stat.mtime),(7,77));
+                // Names: link, replace, types and a directory below itself.
+                root.link(user,"/tmp/note","/tmp/also",11).unwrap();
+                moved=root.create(user,"/tmp/dir",0o700,true,12).unwrap();
+                let inside=root.create(user,"/tmp/dir/in",0o700,true,12).unwrap();
+                assert_eq!(root.rename(user,"/tmp/dir","/tmp/dir/in/x",13),Err(ViewError::InvalidPath));
+                assert_eq!(root.rename(user,"/tmp/dir","/tmp/note",13),Err(ViewError::NotDirectory));
+                assert_eq!(root.rename(user,"/tmp/note","/tmp/dir",13),Err(ViewError::NotFile));
+                assert_eq!(root.remove(user,"/tmp/dir",None,13),Err(ViewError::NotEmpty));
+                assert_eq!(root.remove(user,"/tmp/dir",Some(layout::FT_FILE),13),Err(ViewError::NotFile));
+                root.rename(user,"/tmp/dir","/tmp/moved",14).unwrap();
+                assert_eq!(root.locate(user,inside,"/tmp/dir/in").unwrap(),"/tmp/moved/in");
+                root.remove(user,"/tmp/moved/in",Some(layout::FT_DIR),15).unwrap();
+                assert_eq!(root.locate(user,inside,"/tmp/dir/in"),Err(ViewError::NotFound));
+                let new=root.create(user,"/tmp/new",0o600,false,16).unwrap();
+                root.write(user,new,None,b"second",16).unwrap();
+                root.rename(user,"/tmp/new","/tmp/note",17).unwrap();
+                assert_eq!(root.load(user,"/tmp/note",64),Err(ViewError::Denied));
+                // The replaced file lives on under its other name, and
+                // disappears for whoever holds it once that one is gone.
+                assert_eq!(root.stat(note).unwrap().size,9090);
+                root.remove(user,"/tmp/also",None,18).unwrap();
+                assert_eq!(root.stat(note),Err(ViewError::NotFound));
+                assert_eq!(root.write(user,note,None,b"x",18),Err(ViewError::NotFound));
+                root.recheck().unwrap();
+            }
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+            let tmp=root.lookup(user,"/tmp").unwrap().ino;
+            let names=root.list(user,tmp).unwrap();
+            assert_eq!(names.iter().map(|n|n.0.as_str()).collect::<Vec<_>>(),["moved","note"]);
+            assert_eq!(names[0].1,moved);
+            let found=root.lookup(user,"/tmp/note").unwrap();
+            let mut out=[0;8];
+            assert_eq!(root.read(user,found.ino,0,&mut out).unwrap(),6);
+            assert_eq!(&out[..6],b"second");
+        }
+    }
+
+    #[test]
+    fn mounted_root_when_full_still_serves_and_lets_files_go(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>64,Layout::Packed=>182};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut device,&mut authority,&key,request,300,root_permissions()).unwrap();
+            let id=Identity{uid:0,gid:0,groups:&[]};
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+            let ino=root.create(id,"/big",0o600,false,1).unwrap();
+            let mut size=0;
+            let full=loop{
+                match root.write(id,ino,None,&[7;BLOCK_SIZE],2){Ok(end)=>size=end,Err(e)=>break e}
+                assert!(size<blocks*BLOCK_SIZE as u64);
+            };
+            assert_eq!(full,ViewError::NoSpace);
+            assert!(size>=2*BLOCK_SIZE as u64);
+            let before=root.stat(ino).unwrap();
+            assert_eq!(root.write(id,ino,None,&[7;8*BLOCK_SIZE],3),Err(ViewError::NoSpace));
+            assert_eq!(root.stat(ino).unwrap(),before);
+            let mut out=[0;16];
+            assert_eq!(root.read(id,ino,size-16,&mut out).unwrap(),16);
+            assert_eq!(out,[7;16]);
+            root.recheck().unwrap();
+            // What frees space has room of its own.
+            root.resize(id,ino,BLOCK_SIZE as u64+5,4).unwrap();
+            root.write(id,ino,None,&[8;100],5).unwrap();
+            root.remove(id,"/big",None,6).unwrap();
+            assert!(root.list(id,layout::ROOT_INODE).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn mounted_root_closes_on_a_cut_and_reopens_before_or_after_the_change(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>40,Layout::Packed=>152};
+            let mut base=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut genesis=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut base,&mut genesis,&key,request,300,root_permissions()).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut base,&mut genesis).unwrap();
+                s.create_catalog_file(&mut genesis,&key,1,"file",root_permissions(),1,b"old data",300,0).unwrap();
+            }
+            let pin=genesis.current().unwrap();
+            // Returns whether the call succeeded, the writes and what is there.
+            let run=|fail_at:usize,fail:u8|->(bool,usize,Vec<u8>){
+                let mut cut=CutDevice{device:base.clone(),fail_at,writes:0};
+                let mut authority=Authority{pin,fail};
+                let ok={
+                    let mut s=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                    let ino=root.lookup(id,"/file").unwrap().ino;
+                    let result=root.write(id,ino,Some(0),b"new",2);
+                    if result.is_err(){
+                        assert!(matches!(result,Err(ViewError::Storage(_))));
+                        // Nobody is served from a root in doubt.
+                        assert!(root.lookup(id,"/").is_err() && root.stat(ino).is_err());
+                        assert!(root.write(id,ino,Some(0),b"new",3).is_err() && root.recheck().is_err());
+                    }
+                    result.is_ok()
+                };
+                let writes=cut.writes;
+                authority.fail=0;
+                let mut s=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                let data=root.load(id,"/file",64).unwrap();
+                // A change that was cut short does not get in the way.
+                root.create(id,"/after",0o600,false,4).unwrap();
+                (ok,writes,data)
+            };
+            let (ok,writes,data)=run(0,0);
+            assert!(ok && writes>0 && data==b"new data");
+            for at in 1..=writes{
+                let (ok,_,data)=run(at,0);
+                assert!(!ok && data==b"old data","{layout:?} {at}");
+            }
+            assert_eq!(run(0,1).2,b"old data");
+            // Selected, but the answer was lost.
+            let (ok,_,data)=run(0,2);
+            assert!(!ok && data==b"new data");
+        }
     }
 
     #[test]

@@ -1862,9 +1862,33 @@ pub(super) fn read_boot_area(slot:usize)->Result<Option<soso_secrets::boot_root:
     Area::parse(bytes).map(Some)
 }
 
+/// The disk of a running root: it can write the pool and the checkpoints of
+/// its map and its root. Those of the update history are read-only.
+#[cfg(feature = "v12-encrypted-root")]
+struct BootRootDisk<'a>(OfflinePrimaryDisk<'a>);
+#[cfg(feature = "v12-encrypted-root")]
+impl block_dev::BlockDevice for BootRootDisk<'_>{
+    fn block_count(&self)->u64{block_dev::BlockDevice::block_count(&self.0)}
+    fn read_block(&mut self,n:u64,out:&mut block_dev::Block)->Result<(),block_dev::BlockError>{
+        block_dev::BlockDevice::read_block(&mut self.0,n,out)
+    }
+    fn write_block(&mut self,n:u64,bytes:&block_dev::Block)->Result<(),block_dev::BlockError>{
+        let [pool,map]=self.0.profile.geometry.ranges();
+        // In the order of `primary_mount::DOMAINS`: the map, then the root.
+        let root=(self.0.profile.authorities[1].slot_start,2);
+        if ![pool,map,root].iter().any(|&(start,len)|n>=start && n-start<len){
+            return Err(block_dev::BlockError::OutOfRange);
+        }
+        #[cfg(feature="v12-test-encrypted-root")]
+        super::encrypted_root::cost::DISK_WRITES.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+        block_dev::BlockDevice::write_block(&mut self.0,n,bytes)
+    }
+    fn flush(&mut self)->Result<(),block_dev::BlockError>{block_dev::BlockDevice::flush(&mut self.0)}
+}
+
 /// Open the encrypted root described by an already unlocked boot area. The
-/// two namespaces are chosen by their fingerprints, never by position, and
-/// neither can be written through this path.
+/// two namespaces are chosen by their fingerprints, never by position. Only
+/// what a change of the root needs can be written, and never the custody.
 #[cfg(feature = "v12-encrypted-root")]
 pub(super) fn with_boot_root<C:soso_secrets::encrypted_storage::pooled::primary_mount::Consumer>(
     descriptor:&soso_secrets::boot_root::Descriptor,secrets:soso_secrets::boot_keyring::BootSecrets,
@@ -1881,7 +1905,7 @@ pub(super) fn with_boot_root<C:soso_secrets::encrypted_storage::pooled::primary_
     let (custody,custody_per_page)=acquire_custody_media_extra(custody_slot,media,&extra)?;
     let transport=super::tpm::StorageTransport::acquire()?;
     let mut custody=OfflineCustodyDisk{lease:&custody,media,per_page:custody_per_page,extra:&extra};
-    let mut payload=OfflinePrimaryInspectDisk(OfflinePrimaryDisk{
+    let mut payload=BootRootDisk(OfflinePrimaryDisk{
         lease:&payload,profile,per_page,extra:Some(inventory)});
     descriptor.mount(&mut custody,&mut payload,transport,secrets,consumer)
 }

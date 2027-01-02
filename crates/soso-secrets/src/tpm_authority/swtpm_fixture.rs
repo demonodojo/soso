@@ -419,11 +419,13 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let phase=env::var("SOSO_SWTPM_FIXTURE_PHASE").unwrap();
     let create=match phase.as_str(){"write"=>true,"recover"=>false,_=>panic!("invalid fixture phase")};
     let identity=bytes32(&dir,"identity");
+    // The QEMU test also stores its init there, and then fills the volume.
+    let blocks=if dir.join("boot-init").exists(){128}else{64};
     let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
-        layout:Layout::Pairs,physical_blocks:64};
+        layout:Layout::Pairs,physical_blocks:blocks};
     let profile=Profile{device:bytes32(&dir,"pool-device"),
         geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
-        config:Config{source:[0;32],pool:[5;32],request,guarantee:64,floor:0},
+        config:Config{source:[0;32],pool:[5;32],request,guarantee:blocks,floor:0},
         transaction:[6;32],authorities:core::array::from_fn(|i|AuthorityPlacement{
             definition:definition(0x01501260+i as u32,DOMAINS[i],identity),
             slot_start:2*i as u64,initial:initial(&dir,&std::format!("init-m{i}"))})};

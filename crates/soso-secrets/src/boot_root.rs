@@ -216,7 +216,8 @@ impl Descriptor{
 
     /// Recover the eleven credentials and open the catalog. The caller holds
     /// both namespaces exclusively and has compared their real fingerprints
-    /// with `profile.device` and `media.device`. Neither disk is written.
+    /// with `profile.device` and `media.device`. The custody medium is never
+    /// written, and the payload only when the consumer changes the root.
     pub fn mount<D:BlockDevice,P:BlockDevice,T:Transport,C:Consumer>(&self,custody:&mut D,
         payload:&mut P,transport:T,secrets:BootSecrets,consumer:&mut C)->Result<C::Output,Error>{
         let trusted=keyring_commitment(&self.keys)?;

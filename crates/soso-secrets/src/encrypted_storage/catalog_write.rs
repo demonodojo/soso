@@ -3,6 +3,7 @@
 //! remains linear; this is not a kernel filesystem writer or a DAC API.
 use super::*;
 mod overlay_write;
+pub(super) mod root_write;
 #[cfg(feature="a2-rollback")]
 pub(super) mod ota_write;
 
@@ -146,6 +147,62 @@ struct DataUpdate<'a>{
     input:DataInput<'a>,
 }
 
+static ZEROS:[u8;BLOCK_SIZE]=[0;BLOCK_SIZE];
+
+/// Take one extent out of the items, checked against the verified graph.
+fn take_extent(items:&mut Vec<Item>,graph:&VerifiedGraph,ino:u64,start:u64)->Result<Option<Child>,Error>{
+    let k=Key{inode:ino,kind:layout::KIND_EXTENT,offset:start};
+    let Ok(i)=items.binary_search_by_key(&k,|i|i.key) else{return Ok(None);};
+    let Value::Extent(extent)=items.remove(i).value else{return Err(Error::InvalidEnvelope);};
+    let child=Child{kind:block::Kind::Data,owner:ino,
+        record:RecordRef{physical:extent.slot,logical:start/BLOCK_SIZE as u64,
+            generation:extent.generation,digest:extent.digest}};
+    if graph.references().get(&extent.slot)!=Some(&child){return Err(Error::Authentication);}
+    Ok(Some(child))
+}
+
+/// Replace only the extents a byte range touches. The caller updates the
+/// inode. A gap beyond the old end stays sparse.
+fn patch_extents<'a>(items:&mut Vec<Item>,graph:&VerifiedGraph,ino:u64,offset:u64,content:&'a [u8])
+    ->Result<Vec<DataUpdate<'a>>,Error>{
+    let mut updates=Vec::new();
+    updates.try_reserve_exact(content.len().div_ceil(BLOCK_SIZE)+1)
+        .map_err(|_|Error::InvalidContext)?;
+    let mut done=0usize;
+    while done<content.len(){
+        let pos=offset.checked_add(done as u64).ok_or(Error::InvalidContext)?;
+        let start=pos/BLOCK_SIZE as u64*BLOCK_SIZE as u64;
+        // The extent codec requires the complete block range
+        // to be representable, even for a short EOF tail.
+        start.checked_add(BLOCK_SIZE as u64).ok_or(Error::InvalidContext)?;
+        let within=(pos-start) as usize;
+        let n=(content.len()-done).min(BLOCK_SIZE-within);
+        let old=take_extent(items,graph,ino,start)?;
+        updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset:start},
+            input:DataInput::Patch{old,within,bytes:&content[done..done+n]}});
+        done+=n;
+    }
+    Ok(updates)
+}
+
+/// Drop what lies beyond a smaller size and clear the tail of the last
+/// block, so that growing again never shows the old bytes.
+fn cut_extents(items:&mut Vec<Item>,graph:&VerifiedGraph,ino:u64,new_size:u64)
+    ->Result<Vec<DataUpdate<'static>>,Error>{
+    items.retain(|i|i.key.inode!=ino ||
+        !matches!(&i.value,Value::Extent(_)) || i.key.offset<new_size);
+    let mut updates=Vec::new();
+    let within=(new_size%BLOCK_SIZE as u64) as usize;
+    if within!=0{
+        let start=new_size-within as u64;
+        if let Some(old)=take_extent(items,graph,ino,start)?{
+            updates.push(DataUpdate{key:Key{inode:ino,kind:layout::KIND_EXTENT,offset:start},
+                input:DataInput::Patch{old:Some(old),within,bytes:&ZEROS[..BLOCK_SIZE-within]}});
+        }
+    }
+    Ok(updates)
+}
+
 // Catalog mutations start with no staged records. Extend the exact
 // initial data prefix in address order instead of rebuilding a full
 // allocation plan for every changed tree node. No writes or reserve
@@ -196,7 +253,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         Ok(graph)
     }
 
-    fn collect_catalog_items(&mut self,graph:&VerifiedGraph,key:&DataKey)->Result<Vec<Item>,Error>{
+    pub(super) fn collect_catalog_items(&mut self,graph:&VerifiedGraph,key:&DataKey)->Result<Vec<Item>,Error>{
         let root=graph.root();
         let mut pending=Vec::new();
         pending.push((root.tree,true));
@@ -387,7 +444,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         self.commit_changes_stream(authority,graph,key,items,updates,next_inode,max_slots,
             min_remaining_physical,forbidden_groups,|request,_|{
                 if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
-            })
+            }).map(|(pin,_)|pin)
     }
 
     /// Same exact preflight and publication protocol for external
@@ -398,7 +455,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
         max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,
         mut source:impl FnMut(Option<(usize,u64)>,&mut [u8;BLOCK_SIZE])->Result<(),Error>)
-        ->Result<RootPin,Error>
+        ->Result<(RootPin,VerifiedGraph),Error>
     {
         let old=graph.root();
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
@@ -528,9 +585,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         }
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
-        let pin=self.publish(authority,key,graph,pin,next,max_slots)?;
+        let (pin,graph)=self.publish_graph(authority,key,graph,pin,next,max_slots)?;
         self.rebind(authority,pin)?;
-        Ok(pin)
+        Ok((pin,graph))
     }
 
     /// Offline recovery of authenticated historical contents, never of the
@@ -605,7 +662,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                         if source_authority.current()?!=historical{return Err(Error::Authentication);}
                     }
                     Ok(())
-                })
+                }).map(|(pin,_)|pin)
         })();if result.is_err(){self.fenced=true;}result
     }
 

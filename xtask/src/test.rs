@@ -7561,33 +7561,44 @@ pub fn run_encrypted_root() {
     let (payload, custody) = (out.join("media-primary.img"), out.join("boot-custody.img"));
     let before = (std::fs::read(&payload).unwrap(), std::fs::read(&custody).unwrap());
     let state = copy_state(&out.join("state"), "state");
+    let mut written = before.0.clone();
+    // The second one also finds what the first one left.
     for name in ["open", "again"] {
         let output = launch(name, &boot, &state, &payload, &custody, 33);
         for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
             "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_INIT_EXIT 0"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
+        // What init wrote went to the root disk only.
+        let now = std::fs::read(&payload).unwrap();
+        assert!(now != written, "{name}: init wrote nothing on the root disk");
+        written = now;
         // Init sleeps past the time a confirmation lasts and reads again.
         let run = output.lines().find(|l| l.contains("V12_ENCRYPTED_COST run")).expect("cost report");
         assert!(!run.contains("rechecks=0"), "{name}: the root was never confirmed again: {run}");
         for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
-            || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_COST")) {
+            || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_RING3_WRITE_MS")
+            || l.contains("V12_ENCRYPTED_RING3_FULL") || l.contains("V12_ENCRYPTED_C")) {
             println!("{name}: {line}");
         }
     }
-    // Another kernel on the same machine and disks, and an older root disk.
+    // Another kernel on the same machine and disks, and two older root disks:
+    // one from provisioning and the one from before init wrote.
     let old = out.join("media-primary-before-write.img");
-    for (name, image, payload, step) in [("altered", &altered, &payload, "Keyring"), ("rollback", &boot, &old, "Mount")] {
-        let state = copy_state(&out.join("state"), &format!("state-{name}"));
+    let stale = private.join("payload-before-init.img");
+    std::fs::write(&stale, &before.0).unwrap();
+    for (name, image, payload, step) in [("altered", &altered, &payload, "Keyring"),
+        ("rollback", &boot, &old, "Mount"), ("stale", &boot, &stale, "Mount")] {
+        let state = copy_state(&state, &format!("state-{name}"));
         let output = launch(name, image, &state, payload, &custody, 35);
         assert!(output.contains(&format!("V12_ENCRYPTED_ROOT_FAILED {step}")),
             "{name} did not stop at {step}; logs: {}", dir.display());
         assert!(!output.contains("V12_ENCRYPTED_ROOT_MOUNTED") && !output.contains("V12_ENCRYPTED_INIT_STARTED"),
             "{name} ran something from the root");
     }
-    // Neither opening nor running from the root wrote on a disk.
-    assert!(std::fs::read(&payload).unwrap() == before.0 && std::fs::read(&custody).unwrap() == before.1,
-        "a boot changed a disk");
+    // A boot that did not open the root changed nothing, and none the custody.
+    assert!(std::fs::read(&payload).unwrap() == written && std::fs::read(&custody).unwrap() == before.1
+        && std::fs::read(&stale).unwrap() == before.0, "a boot changed a disk it must not write");
     let _ = std::fs::remove_dir_all(&private);
     println!("Encrypted root OK; logs: {}", dir.display());
 }
