@@ -80,7 +80,8 @@ pub(super) fn run(b:&Base<'_>,disk:&mut Image,path:&Path,create:bool){
     let payload=dir.join("media-primary.img");
     let request=b.profile.config.request;
     let authority=AuthorityPlacement{definition:definition(0x01501273,Domain::OtaAuxiliary,b.identity),
-        slot_start:528,initial:initial(dir,"init-m19")};
+        // Just after the pool, whatever its size.
+        slot_start:b.profile.geometry.data_start()+b.profile.geometry.data_blocks(),initial:initial(dir,"init-m19")};
     let binding=authority.definition.binding().unwrap();
     let seed:Zeroizing<[u8;crate::SEED_BYTES]>=Zeroizing::new(
         fs::read(dir.join("media-seed-10")).unwrap().try_into().unwrap());
