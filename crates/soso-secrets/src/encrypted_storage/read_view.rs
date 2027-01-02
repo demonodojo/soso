@@ -24,6 +24,8 @@ pub struct Stat{
     pub file_type:u8,
     pub size:u64,
     pub mtime:u64,
+    /// Names of a file.
+    pub nlink:u32,
     pub permissions:layout::InodePermissions,
 }
 
@@ -178,10 +180,10 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     fn inode(&mut self,ino:u64)->Result<Stat>{
         let item=self.storage.find_item(&self.graph,self.key,Key::inode(ino))?
             .ok_or(ViewError::NotFound)?;
-        let Value::Inode{file_type,size,mtime,permissions,..}=item.value else{
+        let Value::Inode{file_type,size,mtime,nlink,permissions}=item.value else{
             return Err(Error::InvalidEnvelope.into());
         };
-        Ok(Stat{file_type,size,mtime,permissions})
+        Ok(Stat{file_type,size,mtime,nlink,permissions})
     }
     fn resolve(&mut self,path:&str)->Result<(u64,Stat)>{
         self.check()?;

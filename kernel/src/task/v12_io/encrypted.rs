@@ -192,16 +192,88 @@ fn apply(r:&mut dyn Root,credentials:&Credentials,op:PathMutation<'_>)->Result<u
     }.map_err(errno)?;
     Ok(0)
 }
+pub(super) fn space()->Option<(u64,u64)>{root(|r|r.space()).ok()}
+const KERNEL:Identity<'static>=Identity{uid:0,gid:0,groups:&[]};
+/// Nobody else could have put it there or changed it.
+fn trusted(stat:&Stat)->bool{stat.permissions.uid==0 && stat.permissions.mode&0o022==0}
+/// A whole firmware file. No symbolic links and no other name for it.
+#[cfg_attr(not(feature="lxdde"),allow(dead_code))]
+pub(super) fn read_service_firmware(path:&str)->Result<Vec<u8>,i64>{
+    const MAX:u64=64*1024*1024;
+    let name=path.strip_prefix("/lib/firmware/").ok_or(-abi::EINVAL)?;
+    if path.len()>4096 || name.split('/').any(|p|matches!(p,""|"."|"..")){return Err(-abi::EINVAL);}
+    root(|r|{
+        for (end,_) in path.match_indices('/').skip(1){
+            let above=r.entry(KERNEL,&path[..end])?.stat;
+            if above.file_type!=FT_DIR || !trusted(&above){return Err(ViewError::Denied);}
+        }
+        let Found{ino,stat,..}=r.entry(KERNEL,path)?;
+        if stat.file_type!=FT_FILE || stat.nlink!=1 || !trusted(&stat) || stat.permissions.mode&0o004==0
+            || stat.size>MAX{return Err(ViewError::Denied);}
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(stat.size as usize).map_err(|_|ViewError::Limit)?;
+        bytes.resize(stat.size as usize,0);
+        let n=r.read(KERNEL,ino,0,&mut bytes)?;
+        bytes.truncate(n);
+        Ok(bytes)
+    })
+}
+/// One of the logs of the kernel, as `append_private_log` keeps them in the
+/// other v12 root. Returns its size, and whether it had to start a new one.
+pub(super) fn append_service_log(name:&str,data:&[u8])->Result<(u64,bool),i64>{
+    const MAX:u64=1024*1024;
+    if data.len()>4096 || !matches!(name,"kernel.log"|"aplicaciones.log"|"actualizaciones.log"){
+        return Err(-abi::EACCES);
+    }
+    let now=crate::time::wall_secs();
+    crate::drivers::encrypted_root::try_with_log(|r|{
+        for dir in ["/var","/var/log"]{
+            match r.entry(KERNEL,dir){
+                Ok(f) if f.stat.file_type==FT_DIR && trusted(&f.stat)=>{},
+                Err(ViewError::NotFound)=>{r.create(KERNEL,dir,0o700,true,now)?;},
+                Ok(_)=>return Err(ViewError::Denied),
+                Err(e)=>return Err(e),
+            }
+        }
+        let path=|n:usize|if n==0{alloc::format!("/var/log/{name}")}else{alloc::format!("/var/log/{name}.{n}")};
+        // All of them before changing any.
+        let mut found=[None;4];
+        for (n,found) in found.iter_mut().enumerate(){
+            match r.entry(KERNEL,&path(n)){
+                Ok(f) if f.stat.file_type==FT_FILE && f.stat.nlink==1 && trusted(&f.stat)=>
+                    *found=Some((f.ino,f.stat)),
+                Err(ViewError::NotFound)=>{},
+                Ok(_)=>return Err(ViewError::Denied),
+                Err(e)=>return Err(e),
+            }
+        }
+        for (n,found) in found.iter().enumerate(){
+            if found.is_some_and(|(_,stat)|stat.permissions.mode!=0o600){r.chmod(KERNEL,&path(n),0o600)?;}
+        }
+        let old=found[0].map_or(0,|(_,stat)|stat.size);
+        let rotate=!data.is_empty() && old.saturating_add(data.len() as u64)>MAX;
+        if rotate{
+            for n in (0..3).rev(){
+                if found[n].is_some(){r.rename(KERNEL,&path(n),&path(n+1),now)?;}
+            }
+        }
+        let ino=match found[0]{
+            Some((ino,_)) if !rotate=>ino,
+            _=>r.create(KERNEL,&path(0),0o600,false,now)?,
+        };
+        let size=if data.is_empty(){old}else{r.write(KERNEL,ino,None,data,now)?};
+        Ok((size,rotate))
+    }).ok_or(-abi::EAGAIN)?.map_err(errno)
+}
 /// The first bytes of a file, for the kernel itself before any task runs. Its
 /// permissions count as for any other caller with this identity.
 pub(super) fn boot_read_prefix(path:&str,max:usize)->Result<Vec<u8>,i64>{
     if max>16*1024{return Err(-abi::EINVAL);}
-    let id=Identity{uid:0,gid:0,groups:&[]};
     root(|r|{
-        let found=r.lookup(id,path)?;
+        let found=r.lookup(KERNEL,path)?;
         if found.stat.file_type!=FT_FILE{return Err(ViewError::Denied);}
         let mut bytes=alloc::vec![0;found.stat.size.min(max as u64) as usize];
-        let n=r.read(id,found.ino,0,&mut bytes)?;
+        let n=r.read(KERNEL,found.ino,0,&mut bytes)?;
         bytes.truncate(n);
         Ok(bytes)
     })

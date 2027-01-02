@@ -60,11 +60,15 @@ type Job=dyn FnMut(&mut dyn Root);
 /// Shared by both sides. Only one of them runs at a time.
 struct Exchange{job:Option<*mut Job>,mounted:bool,stopped:Option<(Step,Error)>}
 struct Session{coroutine:Corrutina,exchange:*mut Exchange,checked_ns:u64,
-    /// Since when a change has been waiting to be published.
-    pending_ns:Option<u64>}
+    /// When the changes that wait have to be published.
+    due_ns:Option<u64>}
 /// A change is on the disk this long after the call that made it, or before
 /// if somebody asks with `fsync`. Changes made meanwhile go with it.
 const GATHER_NS:u64=5_000_000_000;
+/// The kernel logs something every few seconds. Every publication advances
+/// indexes of the TPM, which bear a limited number of writes, so the logs wait
+/// for another change or for this. A power cut loses them until then.
+const LOG_NS:u64=600_000_000_000;
 /// No call is answered when the TPM confirmed the root longer ago than this.
 /// Each confirmation takes three TPM commands, a few milliseconds each on real
 /// hardware, and the caller may be holding the process table.
@@ -99,13 +103,18 @@ extern "C" fn serve(link:*mut Cruce,exchange:*mut Exchange)->!{
 /// Run `f` on the mounted root. Like any lock of the filesystem, never from
 /// an interrupt. `None`: there is no mounted root.
 pub(crate) fn with<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
-    run(&mut SESSION.get()?.lock(),f)
+    run(&mut SESSION.get()?.lock(),GATHER_NS,f)
+}
+/// For the logs of the kernel: it does not wait for another call, and what it
+/// changes is in no hurry. `None`: also when the root is busy.
+pub(crate) fn try_with_log<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
+    run(&mut *SESSION.get()?.try_lock()?,LOG_NS,f)
 }
 /// Called by the scheduler, which holds no lock. Publish what has waited long
 /// enough when no call does it on its way.
 pub(crate) fn poll(){
     let Some(mut session)=SESSION.get().and_then(|s|s.try_lock()) else{return;};
-    if overdue(&session,crate::arch::tsc::now_ns()){run(&mut session,|_|());}
+    if overdue(&session,crate::arch::tsc::now_ns()){run(&mut session,GATHER_NS,|_|());}
 }
 /// Before the machine goes off. A root that was closed has nothing to save.
 pub(crate) fn sync_now(){
@@ -116,15 +125,18 @@ pub(crate) fn sync_now(){
     report();
 }
 fn overdue(session:&Session,now:u64)->bool{
-    session.pending_ns.is_some_and(|since|now.saturating_sub(since)>=GATHER_NS)
+    session.due_ns.is_some_and(|due|now>=due)
 }
-fn run<R>(session:&mut Session,f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
+/// What `f` changes is published in `delay` at the latest.
+fn run<R>(session:&mut Session,delay:u64,f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
     #[cfg(feature="v12-test-encrypted-root")]
     let _time=cost::ALL.start();
     let now=crate::arch::tsc::now_ns();
     let stale=now.saturating_sub(session.checked_ns)>=CONFIRMED_NS;
     let overdue=overdue(session,now);
     let (mut f,mut out,mut confirmed,mut pending)=(Some(f),None,false,false);
+    // The changes of before that still wait, and whether `f` made any.
+    let (mut left,mut changed)=(!overdue,false);
     let mut job=|root:&mut dyn Root|{
         // A refusal closes the mount, and the call then fails by itself.
         if stale{confirmed=root.recheck().is_ok();}
@@ -133,8 +145,11 @@ fn run<R>(session:&mut Session,f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
             #[cfg(feature="v12-test-encrypted-root")]
             let _time=cost::FLUSHES.start();
             let _=root.sync();
+            left=root.pending();
         }
+        let before=root.changes();
         if let Some(f)=f.take(){out=Some(f(root));}
+        changed=root.changes()!=before;
         pending=root.pending();
     };
     let job:&mut (dyn FnMut(&mut dyn Root)+'_)=&mut job;
@@ -147,11 +162,9 @@ fn run<R>(session:&mut Session,f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
         #[cfg(feature="v12-test-encrypted-root")]
         cost::CHECKS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
     }
-    session.pending_ns=match session.pending_ns{
-        _ if !pending=>None,
-        Some(since) if !overdue=>Some(since),
-        _=>Some(now),
-    };
+    let old=if overdue{Some(now+GATHER_NS)}else{session.due_ns}.filter(|_|left);
+    let new=Some(now+delay).filter(|_|changed);
+    session.due_ns=if pending{old.into_iter().chain(new).min()}else{None};
     out
 }
 
@@ -163,7 +176,7 @@ fn mount()->Result<(),(Step,Error)>{
     let (mounted,stopped)=unsafe{((*exchange).mounted,(*exchange).stopped)};
     // A coroutine that stopped is kept as well: it may hold secrets, and
     // freeing its stack would hand them to the next allocation.
-    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange,checked_ns,pending_ns:None}));
+    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange,checked_ns,due_ns:None}));
     match stopped{
         Some(e)=>Err(e),
         None if mounted=>Ok(()),
@@ -222,7 +235,7 @@ fn report(){
     if let Some(session)=SESSION.get(){
         let session=session.lock();
         println!("V12_ENCRYPTED_ROOT_STACK {}",session.coroutine.usada());
-        println!("V12_ENCRYPTED_ROOT_PENDING {}",session.pending_ns.is_some());
+        println!("V12_ENCRYPTED_ROOT_PENDING {}",session.due_ns.is_some());
     }
     cost::show("run");
 }

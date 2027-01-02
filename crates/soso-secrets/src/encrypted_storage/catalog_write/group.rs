@@ -116,6 +116,20 @@ impl<D:BlockDevice> Storage<'_,D>{
             bitmap:bitmap_tree::node_count(self.geometry.slots())?})
     }
 
+    /// Records in all, and those that new content could still take, without
+    /// what is kept for the volume and for removals.
+    pub(in crate::encrypted_storage) fn content_space(&self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,group:&Group)->Result<(u64,u64),Error>{
+        let kept=authority.physical_floor(self.active,self.geometry.physical_blocks())?
+            .checked_add(self.removal_reserve(graph)?).ok_or(Error::InvalidContext)?;
+        let blocks=self.geometry.capacity(graph)?.allocatable_physical_blocks.saturating_sub(kept);
+        let records=match self.geometry.layout(){
+            Layout::Pairs=>blocks/2,
+            Layout::Packed=>blocks/GROUP_BLOCKS*RECORDS_PER_GROUP,
+        };
+        Ok((self.geometry.record_capacity(),records.saturating_sub(group.blocks.len() as u64)))
+    }
+
     /// Take one change into the group. `false`: it was left out, because the
     /// group is full or might not fit in the volume with it.
     pub(in crate::encrypted_storage) fn gather(&mut self,authority:&mut impl RootAuthority,

@@ -2582,6 +2582,41 @@ mod tests {
     }
 
     #[test]
+    fn mounted_root_tells_its_space_and_its_changes(){
+        use super::read_view::root::{Root,RootView};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>300,Layout::Packed=>602};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut device,&mut authority,&key,request,700,root_permissions()).unwrap();
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let mut root=RootView::open(&mut s,&mut authority,&key,700).unwrap().gather_changes();
+            let file=root.create(id,"/f",0o600,false,1).unwrap();
+            root.sync().unwrap();
+            let (total,before)=root.space().unwrap();
+            assert!(before>20 && before<total && total<blocks,"{layout:?} {before} {total}");
+            let changes=root.changes();
+            assert_eq!(changes,1);
+            // Counted from the call, also before it is durable.
+            root.write(id,file,None,&[7;20*BLOCK_SIZE],2).unwrap();
+            assert_eq!(root.space().unwrap(),(total,before-20));
+            root.sync().unwrap();
+            let after=root.space().unwrap().1;
+            assert!(after<=before-20,"{layout:?} {before} {after}");
+            assert!(root.create(id,"/f",0o600,false,3).is_err());
+            root.lookup(id,"/f").unwrap();
+            assert_eq!(root.changes(),changes+1);
+            root.resize(id,file,0,3).unwrap();root.sync().unwrap();
+            assert!(root.space().unwrap().1>after);
+            assert_eq!(root.stat(file).unwrap().nlink,1);
+        }
+    }
+
+    #[test]
     fn mounted_root_follows_symbolic_links(){
         use super::read_view::{ViewError,root::{Root,RootView}};
         use sosofs::permissions::Identity;

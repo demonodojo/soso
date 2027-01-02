@@ -157,6 +157,8 @@ pub(crate) fn admit_encrypted_root() {
 }
 /// Total and free blocks of the mounted v12 root.
 pub(crate) fn root_space() -> Option<(u64, u64)> {
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::space(); }
     #[cfg(feature = "drv-virtio-blk")]
     { VOLUME.get().map(|volume| volume.lock().space()) }
     #[cfg(not(feature = "drv-virtio-blk"))]
@@ -170,7 +172,9 @@ pub(crate) fn containers_enabled() -> bool {
     (cfg!(feature="v12-test-overlay") && root_write_test() && !root_candidate())
         || (cfg!(feature="v12-containers") && root_candidate())
 }
-pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() }
+/// The root of a whole system, not a fixture: its kernel reads its own files
+/// there and starts sessions on it. The encrypted one always is.
+pub(crate) fn root_candidate() -> bool { cfg!(feature = "v12-root") && root_test() || encrypted_root() }
 fn primary_writable() -> bool { root_write_test() || root_candidate() }
 static OTA_QUARANTINED: core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 
@@ -366,6 +370,8 @@ pub(crate) fn read_service_firmware(path:&str)->Result<alloc::vec::Vec<u8>,i64> 
             || !FIRMWARE_ADMITTED.load(core::sync::atomic::Ordering::Acquire) {
             return Err(-abi::EACCES);
         }
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() { return encrypted::read_service_firmware(path); }
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.try_lock().ok_or(-abi::EAGAIN)?;
         fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
             .read_service_firmware(path).map_err(errno)
@@ -379,6 +385,8 @@ pub(crate) fn read_service_firmware(path:&str)->Result<alloc::vec::Vec<u8>,i64> 
 pub(crate) fn append_service_log(name:&str,data:&[u8])->Result<(u64,bool),i64> {
     #[cfg(feature="drv-virtio-blk")]
     {
+        #[cfg(feature="v12-encrypted-root")]
+        if encrypted_root() { return encrypted::append_service_log(name,data); }
         if !root_candidate() || !writes_allowed() || failed() {return Err(-abi::EROFS);}
         let mut fs=VOLUME.get().ok_or(-abi::EIO)?.try_lock().ok_or(-abi::EAGAIN)?;
         fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)

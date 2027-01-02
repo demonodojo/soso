@@ -66,6 +66,11 @@ pub trait Root{
     fn sync(&mut self)->Result<()>;
     /// Whether some change is not durable yet.
     fn pending(&self)->bool;
+    /// Changes accepted since the mount, to tell whether a call made any.
+    fn changes(&self)->u64;
+    /// Blocks of content that the volume can hold, and how many more now.
+    /// The second is an estimate: the tree also grows with them.
+    fn space(&mut self)->Result<(u64,u64)>;
 
     // Changes. The parent of every name needs WRITE and SEARCH, and the
     // sticky bit protects the names of others. `now` dates what changes.
@@ -112,13 +117,14 @@ pub struct RootView<'s,'d,D,A>{
     gathers:bool,
     /// Accepted and not published.
     group:Group,
+    changes:u64,
 }
 impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
     pub fn open(storage:&'s mut Storage<'d,D>,authority:&'s mut A,key:&'s DataKey,max_slots:u64)
         ->Result<Self>{
         let ReadView{storage,authority,key,graph,..}=ReadView::open(storage,authority,key,
             Identity{uid:0,gid:0,groups:&[]},layout::ROOT_INODE,max_slots)?;
-        Ok(Self{storage,authority,key,graph:Some(graph),max_slots,gathers:false,group:Group::default()})
+        Ok(Self{storage,authority,key,graph:Some(graph),max_slots,gathers:false,group:Group::default(),changes:0})
     }
     /// From now on a change is durable only after `sync`. The caller decides
     /// how long it may take.
@@ -156,6 +162,11 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
         })
     }
     fn commit(&mut self,edit:Edit<'_>,now:u64)->Result<()>{
+        self.apply(edit,now)?;
+        self.changes+=1;
+        Ok(())
+    }
+    fn apply(&mut self,edit:Edit<'_>,now:u64)->Result<()>{
         // The second time the group is new. What does not fit in a new one
         // goes alone.
         while self.gathers{
@@ -311,6 +322,11 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
     }
     fn pending(&self)->bool{
         self.graph.as_ref().is_some_and(|graph|!self.group.is_empty(graph))
+    }
+    fn changes(&self)->u64{self.changes}
+    fn space(&mut self)->Result<(u64,u64)>{
+        let graph=self.graph.as_ref().ok_or(ViewError::Storage(Error::Authentication))?;
+        Ok(self.storage.content_space(self.authority,graph,&self.group)?)
     }
     fn stat(&mut self,ino:u64)->Result<Stat>{
         self.with(Identity{uid:0,gid:0,groups:&[]},|view|view.direct_stat(ino))

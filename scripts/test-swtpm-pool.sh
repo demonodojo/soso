@@ -67,7 +67,8 @@ if [[ -n "${SOSO_BOOT_ROOT_DIR:-}" ]]; then
     done
     [[ -s "$SOSO_BOOT_ROOT_DIR/boot-tree/bin/init" ]] || { echo "bad boot-tree" >&2; exit 1; }
     cp -- "$SOSO_BOOT_ROOT_DIR/boot-blocks" "$dir/boot-blocks"
-    cp -r -- "$SOSO_BOOT_ROOT_DIR/boot-tree" "$dir/boot-tree"
+    # The modes say which files are programs and which are secrets.
+    cp -r --preserve=mode -- "$SOSO_BOOT_ROOT_DIR/boot-tree" "$dir/boot-tree"
 fi
 start
 # Every command explicitly addresses the private emulator; never default

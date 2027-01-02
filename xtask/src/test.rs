@@ -7624,7 +7624,7 @@ impl EncryptedRoot {
 pub fn run_encrypted_root() {
     let root = super::project_root();
     // Small: its init fills it.
-    let fixture = EncryptedRoot::new("root", 128);
+    let fixture = EncryptedRoot::new("root", 192);
     let (dir, boot) = (&fixture.dir, &fixture.boot);
     let altered = dir.join("altered-uefi.img");
     alter_kernel_in_image(boot, &fixture.kernel, &altered);
@@ -7769,6 +7769,10 @@ impl SshAccess {
         }
         let (code, out) = self.run(&self.key, false, "cat /var/por-ssh", b"");
         assert!(code == 0 && out == sent, "{code}, {} bytes", out.len());
+        // The log of the kernel goes on from one boot to the next.
+        let (code, out) = self.run(&self.key, false, "cat /var/log/kernel.log", b"");
+        let boots = String::from_utf8_lossy(&out).matches("V12_ENCRYPTED_ROOT_MOUNTED").count();
+        assert!(code == 0 && boots == if first { 1 } else { 2 }, "{code}, {boots} boots in the log");
         // A file of another user, and a stranger.
         let (code, out) = self.run(&self.key, false, "cat /private", b"");
         assert!(code != 0 && code != 255 && !String::from_utf8_lossy(&out).contains("another"), "{code} {out:?}");
@@ -7811,7 +7815,6 @@ pub fn run_encrypted_init() {
         ("cat /etc/soso-release", "version="),
         ("ls /", "private"),
         ("cat /private", "permiso denegado"),
-        ("mkdir /var", "!mkdir:"),
         ("mkdir /var/notas", "!mkdir:"),
         ("echo de la raiz cifrada > /var/nota", "!sosh:"),
         ("mv /var/nota /var/notas/una", "!mv:"),
