@@ -145,7 +145,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         };
         let pin=self.active_pin;
         match self.commit_changes_stream(&mut Pinned{pin,authority},graph,key,items,&updates,next,
-            max_slots,floor,&BTreeSet::new(),|request,_|{
+            max_slots,floor,&BTreeSet::new(),Check::Changes,|request,_|{
                 if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
             }){
             Ok((_,new)) if new.root()==self.active=>Ok(new),

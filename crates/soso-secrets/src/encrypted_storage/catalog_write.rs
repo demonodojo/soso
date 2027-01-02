@@ -442,7 +442,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         ->Result<RootPin,Error>
     {
         self.commit_changes_stream(authority,graph,key,items,updates,next_inode,max_slots,
-            min_remaining_physical,forbidden_groups,|request,_|{
+            min_remaining_physical,forbidden_groups,Check::Whole,|request,_|{
                 if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
             }).map(|(pin,_)|pin)
     }
@@ -453,7 +453,7 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// before publication. No callback may alter the upper device.
     fn commit_changes_stream(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
         key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
-        max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,
+        max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,check:Check,
         mut source:impl FnMut(Option<(usize,u64)>,&mut [u8;BLOCK_SIZE])->Result<(),Error>)
         ->Result<(RootPin,VerifiedGraph),Error>
     {
@@ -585,7 +585,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         }
         let pin=self.active_pin;
         let next=RootCommitment{generation,previous:pin.digest,tree,bitmap,..old};
-        let (pin,graph)=self.publish_graph(authority,key,graph,pin,next,max_slots)?;
+        let (pin,graph)=self.publish_graph(authority,key,graph,pin,next,max_slots,check)?;
         self.rebind(authority,pin)?;
         Ok((pin,graph))
     }
@@ -650,7 +650,7 @@ impl<D:BlockDevice> Storage<'_,D>{
                 items.push(item);
             }
             self.commit_changes_stream(authority,&live,key,items,&updates,next,max_slots,
-                min_remaining_physical,&BTreeSet::new(),|request,out|{
+                min_remaining_physical,&BTreeSet::new(),Check::Whole,|request,out|{
                     if source_authority.current()?!=historical{return Err(Error::Authentication);}
                     if let Some((id,offset))=request{
                         if offset!=0{return Err(Error::InvalidContext);}
@@ -706,6 +706,24 @@ impl<D:BlockDevice> Storage<'_,D>{
         })();
         if result.is_err(){self.fenced=true;}
         result
+    }
+
+    /// A change that keeps a block but not the bytes of it in use, which no
+    /// caller makes. Not exposed in production builds.
+    #[cfg(test)]
+    pub(super) fn set_size_only_for_test(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
+        ino:u64,new:u64,max_slots:u64)->Result<(),Error>
+    {
+        let graph=self.write_base(authority,key,max_slots)?;
+        let next=graph.next_inode().ok_or(Error::Authentication)?;
+        let mut items=self.collect_catalog_items(&graph,key)?;
+        let index=inode_index(&items,ino)?;
+        let Value::Inode{size,..}=&mut items[index].value else{return Err(Error::InvalidEnvelope);};
+        *size=new;
+        let (_,graph)=self.commit_changes_stream(authority,&graph,key,items,&[],next,max_slots,0,
+            &BTreeSet::new(),Check::Changes,|_,_|Ok(()))?;
+        if graph!=self.verify_current(key,max_slots)?{return Err(Error::Authentication);}
+        Ok(())
     }
 
     /// Construct a broad authenticated directory in a single fixture

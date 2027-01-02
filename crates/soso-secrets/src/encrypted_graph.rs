@@ -133,12 +133,16 @@ fn decode_bitmap_leaf(bytes:&[u8;block::PLAINTEXT_BYTES],geometry:u64)
 
 /// Verified ownership for one exact generation. Does not expose plaintext
 /// metadata. Until the allocator is connected, this is a read-only audit.
+#[derive(PartialEq,Eq)]
 pub struct VerifiedGraph {
     root:RootCommitment,
     occupied:BTreeSet<u64>,
     references:BTreeMap<u64,Child>,
     next_inode:Option<u64>,
     inodes:BTreeSet<u64>,
+    /// Data records whose contents depend on their inode: file type and
+    /// bytes in use for which the rest of the block was checked.
+    tails:BTreeMap<u64,(u8,usize)>,
 }
 
 impl VerifiedGraph {
@@ -170,6 +174,25 @@ fn catalog_error(_:encrypted_catalog::Error)->Error{Error::InvalidEnvelope}
 pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
     root:RootCommitment,max_slots:u64)->Result<VerifiedGraph,Error>
 {
+    verify_graph(storage,key,root,max_slots,None)
+}
+
+/// Verify the direct successor of an already verified graph. It makes the
+/// same checks on the whole catalog as `verify`, but does not read again the
+/// data records that both share: the reference is identical, digest
+/// included, and every later read authenticates the record against it.
+/// Damage to such a record shows up when it is read, or at the next mount.
+pub(crate) fn verify_successor<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
+    root:RootCommitment,max_slots:u64,previous:&VerifiedGraph)->Result<VerifiedGraph,Error>
+{
+    previous.root.successor(root)?;
+    verify_graph(storage,key,root,max_slots,Some(previous))
+}
+
+fn verify_graph<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
+    root:RootCommitment,max_slots:u64,previous:Option<&VerifiedGraph>)->Result<VerifiedGraph,Error>
+{
+    let known=|c:&Child|previous.is_some_and(|p|p.references.get(&c.record.physical)==Some(c));
     root.encode()?;
     if !key.matches_root(root) || root.geometry!=storage.geometry().slots() || root.layout!=storage.geometry().layout()
         || root.geometry>max_slots {
@@ -196,6 +219,10 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
             || !occupied.insert(r.physical) || !identity.insert(c.identity())
         {return Err(Error::Authentication);}
         references.insert(r.physical,c);
+        if c.kind==Kind::Data && known(&c) {
+            if expected_level.is_some(){return Err(Error::InvalidEnvelope);}
+            continue;
+        }
         let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
             generation:r.generation,physical:r.physical,owner:c.owner,logical:r.logical,kind:c.kind};
         let bytes=storage.read_record(r.physical)?;
@@ -280,6 +307,7 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
         || bitmap!=occupied
     {return Err(Error::Authentication);}
     let mut inodes=BTreeSet::new();
+    let mut tails=BTreeMap::new();
     if root.profile==Profile::Catalog {
         encrypted_catalog::validate_namespace(&catalog_items,root.geometry,root.generation,
             next_inode.ok_or(Error::Authentication)?).map_err(catalog_error)?;
@@ -298,6 +326,11 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
                 let &(kind,size)=metadata.get(&item.key.inode).ok_or(Error::Authentication)?;
                 let used=(size-item.key.offset).min(block::PLAINTEXT_BYTES as u64) as usize;
                 if kind==FT_SYMLINK || used<block::PLAINTEXT_BYTES{
+                    tails.insert(extent.slot,(kind,used));
+                    // The same record may belong to a file of another size.
+                    let child=references.get(&extent.slot).ok_or(Error::Authentication)?;
+                    if known(child) && previous.is_some_and(|p|
+                        p.tails.get(&extent.slot)==Some(&(kind,used))){continue;}
                     let bytes=storage.read_record(extent.slot)?;
                     let context=BlockContext{device:root.device,key_epoch:root.key_epoch,
                         generation:extent.generation,physical:extent.slot,owner:item.key.inode,
@@ -311,5 +344,5 @@ pub fn verify<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
             }
         }
     }
-    Ok(VerifiedGraph{root,occupied,references,next_inode,inodes})
+    Ok(VerifiedGraph{root,occupied,references,next_inode,inodes,tails})
 }

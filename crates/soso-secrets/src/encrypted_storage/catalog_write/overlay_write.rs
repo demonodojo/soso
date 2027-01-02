@@ -446,7 +446,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let upper_pin=self.active_pin;
             lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
             let (pin,_)=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
-                max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
+                max_slots,min_remaining_physical,&BTreeSet::new(),Check::Whole,|request,plain|{
                     lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
                     let Some((id,offset))=request else{return Ok(());};
                     if id!=0{return Err(Error::InvalidContext);}
@@ -776,7 +776,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             let upper_pin=self.active_pin;
             lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
             let (pin,_)=self.commit_changes_stream(authority,&graph,key,items,&updates,next,
-                max_slots,min_remaining_physical,&BTreeSet::new(),|request,plain|{
+                max_slots,min_remaining_physical,&BTreeSet::new(),Check::Whole,|request,plain|{
                     lower.check_overlay_source(identity,upper_pin).map_err(map_view)?;
                     let Some((id,offset))=request else{return Ok(());};
                     let (path,size)=sources.get(id).ok_or(Error::InvalidContext)?;

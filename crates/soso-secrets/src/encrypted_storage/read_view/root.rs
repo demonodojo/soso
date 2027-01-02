@@ -106,6 +106,13 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
         // There is no lower layer that a whiteout could hide here.
         result.map_err(|e|if e==ViewError::Whiteout{ViewError::NotFound}else{e})
     }
+    /// The graph kept since the last change is the one that reading the
+    /// whole volume gives.
+    #[cfg(test)]
+    pub(in crate::encrypted_storage) fn graph_is_exact(&mut self)->bool{
+        let whole=self.storage.verify_current(self.key,self.max_slots).unwrap();
+        self.graph.as_ref()==Some(&whole)
+    }
     /// Look at the catalog as the caller, before deciding on a change.
     fn plan<T>(&mut self,identity:Identity<'_>,
         f:impl FnOnce(&mut ReadView<'_,'d,'_,D,Confirmed>)->Result<T>)->Result<T>{

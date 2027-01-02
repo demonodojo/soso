@@ -541,6 +541,17 @@ impl CatalogGenesisPlan{
     }
 }
 
+/// How much of the volume a publication reads back before selecting it.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Check{
+    /// Every record of the old and of the new generation. For offline
+    /// work, where nothing else has looked at the volume.
+    Whole,
+    /// All the metadata and every new record, but no data record that the
+    /// previous graph, verified at mount or by this same path, still holds.
+    Changes,
+}
+
 /// Storage adapter. A bare `publish` ends its use: it cannot overwrite
 /// either root again. Catalog writes call `rebind` after publication, which
 /// authenticates the new root before another transaction. Requires exclusive ownership of an isolated
@@ -1017,13 +1028,13 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
         ->Result<RootPin,Error>
     {
-        self.publish_graph(authority,key,previous,expected,next,max_slots).map(|(pin,_)|pin)
+        self.publish_graph(authority,key,previous,expected,next,max_slots,Check::Whole).map(|(pin,_)|pin)
     }
 
     /// Also returns the graph that was verified right before selecting the
     /// new root, so that a mounted root does not have to verify it again.
     fn publish_graph(&mut self,authority:&mut impl RootAuthority,key:&DataKey,
-        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64)
+        previous:&VerifiedGraph,expected:RootPin,next:RootCommitment,max_slots:u64,check:Check)
         ->Result<(RootPin,VerifiedGraph),Error>
     {
         let result=(|| {
@@ -1032,16 +1043,27 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                 || previous.root()!=self.active || self.root_staged {
                 return Err(Error::Authentication);
             }
-            // Reverify current ownership at the publication boundary.
-            let fresh=self.verify_current(key,max_slots)?;
-            if fresh.references()!=previous.references(){return Err(Error::Authentication);}
-            let floor=self.enforce_floor(authority,&fresh,None)?;
+            // Reverify current ownership at the publication boundary. A
+            // mount that verified this very root keeps its own graph.
+            let again=match check{
+                Check::Whole=>{
+                    let graph=self.verify_current(key,max_slots)?;
+                    if graph.references()!=previous.references(){return Err(Error::Authentication);}
+                    Some(graph)
+                },
+                Check::Changes=>None,
+            };
+            let fresh=again.as_ref().unwrap_or(previous);
+            let floor=self.enforce_floor(authority,fresh,None)?;
             let mut io=JournalStorage(&mut *self);
             let mut journal=Journal::new(authority,&mut io,expected.device,expected.binding)?;
             let mut selected=None;
             let pin=journal.publish(expected,next,|io,root|{
                 let storage=&mut *io.0;
-                let candidate=encrypted_graph::verify(storage,key,*root,max_slots)?;
+                let candidate=match check{
+                    Check::Whole=>encrypted_graph::verify(storage,key,*root,max_slots)?,
+                    Check::Changes=>encrypted_graph::verify_successor(storage,key,*root,max_slots,fresh)?,
+                };
                 if storage.geometry.capacity(&candidate)?.allocatable_physical_blocks<floor{
                     return Err(Error::InvalidContext);
                 }
@@ -2469,11 +2491,13 @@ mod tests {
                 assert_eq!(&out[..11],b"hEllo world");
                 // Shrinking and growing never brings the old bytes back.
                 root.resize(user,note,3,7).unwrap();root.resize(user,note,8,8).unwrap();
+                assert!(root.graph_is_exact());
                 assert_eq!(root.read(user,note,0,&mut out).unwrap(),8);
                 assert_eq!(&out[..8],b"hEl\0\0\0\0\0");
                 assert_eq!(root.write(user,note,Some(u64::MAX),b"x",8),Err(ViewError::NoSpace));
                 // Across blocks, leaving a hole.
                 assert_eq!(root.write(user,note,Some(4090),&long,9).unwrap(),9090);
+                assert!(root.graph_is_exact());
                 let mut big=alloc::vec![9;9090];
                 assert_eq!(root.read(user,note,0,&mut big).unwrap(),9090);
                 assert!(&big[..3]==b"hEl" && big[3..4090].iter().all(|&b|b==0) && big[4090..]==long[..]);
@@ -2494,6 +2518,7 @@ mod tests {
                 assert_eq!((stat.permissions.gid,stat.mtime),(7,77));
                 // Names: link, replace, types and a directory below itself.
                 root.link(user,"/tmp/note","/tmp/also",11).unwrap();
+                assert!(root.graph_is_exact());
                 moved=root.create(user,"/tmp/dir",0o700,true,12).unwrap();
                 let inside=root.create(user,"/tmp/dir/in",0o700,true,12).unwrap();
                 assert_eq!(root.rename(user,"/tmp/dir","/tmp/dir/in/x",13),Err(ViewError::InvalidPath));
@@ -2508,11 +2533,13 @@ mod tests {
                 let new=root.create(user,"/tmp/new",0o600,false,16).unwrap();
                 root.write(user,new,None,b"second",16).unwrap();
                 root.rename(user,"/tmp/new","/tmp/note",17).unwrap();
+                assert!(root.graph_is_exact());
                 assert_eq!(root.load(user,"/tmp/note",64),Err(ViewError::Denied));
                 // The replaced file lives on under its other name, and
                 // disappears for whoever holds it once that one is gone.
                 assert_eq!(root.stat(note).unwrap().size,9090);
                 root.remove(user,"/tmp/also",None,18).unwrap();
+                assert!(root.graph_is_exact());
                 assert_eq!(root.stat(note),Err(ViewError::NotFound));
                 assert_eq!(root.write(user,note,None,b"x",18),Err(ViewError::NotFound));
                 root.recheck().unwrap();
@@ -2527,6 +2554,138 @@ mod tests {
             let mut out=[0;8];
             assert_eq!(root.read(user,found.ino,0,&mut out).unwrap(),6);
             assert_eq!(&out[..6],b"second");
+        }
+    }
+
+    /// Shared with the test while a storage holds it. Counts the reads of
+    /// each block and can spoil one write without reporting an error.
+    struct Probe<'a>{disk:&'a core::cell::RefCell<MemBlockDevice>,
+        reads:&'a core::cell::RefCell<BTreeMap<u64,usize>>,spoil:usize,writes:usize}
+    impl BlockDevice for Probe<'_>{
+        fn block_count(&self)->u64{self.disk.borrow().block_count()}
+        fn read_block(&mut self,b:u64,buf:&mut Block)->Result<(),BlockError>{
+            *self.reads.borrow_mut().entry(b).or_default()+=1;
+            self.disk.borrow_mut().read_block(b,buf)
+        }
+        fn write_block(&mut self,b:u64,buf:&Block)->Result<(),BlockError>{
+            self.writes+=1;
+            let mut data=*buf;
+            if self.writes==self.spoil{data[0]^=1;}
+            self.disk.borrow_mut().write_block(b,&data)
+        }
+        fn flush(&mut self)->Result<(),BlockError>{Ok(())}
+    }
+
+    #[test]
+    fn mounted_root_change_reads_back_only_new_data(){
+        use core::cell::RefCell;
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>200,Layout::Packed=>242};
+            let mut base=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut genesis=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut base,&mut genesis,&key,request,300,root_permissions()).unwrap();
+            let content:Vec<u8>=(0..6*BLOCK_SIZE).map(|n|(n%251) as u8).collect();
+            let (big,small);
+            {
+                let mut s=Storage::attach_current(&mut base,&mut genesis).unwrap();
+                let mut root=RootView::open(&mut s,&mut genesis,&key,300).unwrap();
+                big=root.create(id,"/big",0o600,false,1).unwrap();
+                root.write(id,big,None,&content,1).unwrap();
+                small=root.create(id,"/small",0o600,false,1).unwrap();
+                root.write(id,small,None,b"old data",1).unwrap();
+            }
+            let pin=genesis.current().unwrap();
+            // Every write spoiled in silence, one at a time, is noticed
+            // before the new root is selected.
+            let reads=RefCell::new(BTreeMap::new());
+            let run=|spoil:usize|->(bool,usize){
+                let disk=RefCell::new(base.clone());
+                let mut probe=Probe{disk:&disk,reads:&reads,spoil,writes:0};
+                let mut authority=Authority{pin,fail:0};
+                let ok={
+                    let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
+                    let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                    root.write(id,small,Some(0),b"new",2).is_ok()
+                };
+                let writes=probe.writes;
+                assert_eq!(authority.pin!=pin,ok,"{layout:?} {spoil}");
+                let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                assert_eq!(root.load(id,"/small",64).unwrap(),if ok{b"new data"}else{b"old data"});
+                (ok,writes)
+            };
+            let (ok,writes)=run(0);
+            assert!(ok && writes>2);
+            for spoil in 1..=writes{assert!(!run(spoil).0,"{layout:?} {spoil}");}
+
+            let disk=RefCell::new(base.clone());
+            let mut probe=Probe{disk:&disk,reads:&reads,spoil:0,writes:0};
+            let mut authority=Authority{pin,fail:0};
+            {
+                let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                // Its data blocks are the ones that reading it takes once.
+                let mut out=alloc::vec![0;content.len()];
+                reads.borrow_mut().clear();
+                assert_eq!(root.read(id,big,0,&mut out).unwrap(),content.len());
+                assert!(out==content);
+                let data:Vec<u64>=reads.borrow().iter().filter(|(_,n)|**n==1).map(|(b,_)|*b).collect();
+                assert_eq!(data.len(),match layout{Layout::Pairs=>12,Layout::Packed=>6});
+                reads.borrow_mut().clear();
+                root.write(id,small,Some(0),b"new",2).unwrap();
+                root.create(id,"/other",0o600,false,3).unwrap();
+                root.resize(id,small,2,4).unwrap();
+                assert!(data.iter().all(|b|!reads.borrow().contains_key(b)),"{layout:?}");
+                assert!(root.graph_is_exact());
+                // Damage to what a change does not touch does not stop it.
+                // Whoever reads that file finds out, and so does a mount.
+                let mut block=[0;BLOCK_SIZE];
+                disk.borrow_mut().read_block(data[0],&mut block).unwrap();
+                block[100]^=1;
+                disk.borrow_mut().write_block(data[0],&block).unwrap();
+                root.write(id,small,None,b"x",5).unwrap();
+                assert!(matches!(root.read(id,big,0,&mut out),Err(ViewError::Storage(_))));
+                assert!(out.iter().all(|&b|b==0) && root.stat(small).is_err());
+            }
+            let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
+            assert!(RootView::open(&mut s,&mut authority,&key,300).is_err());
+        }
+    }
+
+    #[test]
+    fn kept_block_is_checked_again_when_its_file_changes_size(){
+        use super::read_view::root::{Root,RootView};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let mut base=MemBlockDevice::new(200);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:200};
+        let mut genesis=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut base,&mut genesis,&key,request,300,root_permissions()).unwrap();
+        let (short,full);
+        {
+            let mut s=Storage::attach_current(&mut base,&mut genesis).unwrap();
+            let mut root=RootView::open(&mut s,&mut genesis,&key,300).unwrap();
+            short=root.create(id,"/short",0o600,false,1).unwrap();
+            root.write(id,short,None,b"hello world",1).unwrap();
+            full=root.create(id,"/full",0o600,false,1).unwrap();
+            root.write(id,full,None,&[7;BLOCK_SIZE],1).unwrap();
+        }
+        let pin=genesis.current().unwrap();
+        // Leaving bytes in use beyond the end is refused; zeros are not.
+        for (ino,size,accepted) in [(short,11,true),(short,20,true),(short,5000,true),(short,10,false),
+            (full,BLOCK_SIZE as u64-1,false),(full,2*BLOCK_SIZE as u64,true)]{
+            let mut device=base.clone();let mut authority=Authority{pin,fail:0};
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let result=s.set_size_only_for_test(&mut authority,&key,ino,size,300);
+            assert_eq!(result.is_ok(),accepted,"{ino} {size}");
+            assert_eq!(authority.pin!=pin,accepted);
         }
     }
 
