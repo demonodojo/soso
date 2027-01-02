@@ -2067,3 +2067,29 @@ Los tiempos dependen del servidor del CI y sólo orientan. La prueba llama a `fs
 **Validación:** en el CI sobre `f524ffb9c`, fase B 53277972435: `host` (151 pruebas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
 
 **Pendiente:** el `init` normal desde la raíz cifrada; lo demás, como en la iteración anterior.
+
+
+## Checkpoint 2027-01-02 — septuagésima segunda iteración, el init normal desde la raíz cifrada
+
+- Arrancan desde la raíz cifrada los mismos `/bin/init`, `sosh` y órdenes que en cualquier otra raíz v12, sin privilegios. Hasta ahora sólo lo hacía un `init` de prueba.
+- Al apagar se publica lo que estuviera pendiente, así que lo escrito justo antes de `halt` se conserva.
+- El volumen de prueba se dimensiona según lo que contiene y se llena con un árbol de ficheros cualquiera. El diario del selector va detrás de los datos del almacenamiento: su posición fija caía dentro de un volumen mayor.
+- Prueba nueva, `cargo xtask test-v12-encrypted-init`: dos arranques de la misma máquina con órdenes escritas en la consola serie. Comprueba directorios, redirección, tuberías, mover y borrar, que un fichero ajeno se rechaza y que el segundo arranque encuentra lo del primero, incluido el historial con el `halt`.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 640 bloques, primer arranque / segundo):**
+
+| | Montaje | Uso |
+|---|---|---|
+| Lecturas de disco | 3772 / 3900 | 2642 / 2074 |
+| Órdenes al TPM | 486 / 486 | 63 / 63 |
+| Escrituras | 0 / 0 | 25 / 18 |
+| Avances NV | 0 / 0 | 2 / 2 |
+| Tiempo | 3,0 / 3,1 s | 3,3 / 2,7 s |
+
+Los tiempos dependen del servidor del CI y sólo orientan. Las escrituras y los avances del uso son los de las llamadas que escriben, sin lo que se publica por plazo o al apagar.
+
+**Límites:** el árbol de prueba no lleva `soso-tls`, e `init` lo avisa y sigue. SSH arranca sin claves y rechaza a todos. No hay enlaces simbólicos ni medida del espacio libre. Nada de esto se ha probado en una máquina real.
+
+**Validación:** en el CI sobre `ca4035cbd`, fase B 53279597778: `host`, `encrypted-init-qemu`, `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
+
+**Pendiente:** enlaces simbólicos, SSH y los ficheros propios del núcleo (logs, firmware, espacio libre) sobre la raíz cifrada; lo demás, como en la iteración anterior.
