@@ -2596,7 +2596,7 @@ mod tests {
                 let mut root=RootView::open(&mut s,&mut genesis,&key,300).unwrap();
                 big=root.create(id,"/big",0o600,false,1).unwrap();
                 root.write(id,big,None,&content,1).unwrap();
-                small=root.create(id,"/small",0o700,false,1).unwrap();
+                small=root.create(id,"/small",0o600,false,1).unwrap();
                 root.write(id,small,None,b"old data",1).unwrap();
             }
             let pin=genesis.current().unwrap();
@@ -2616,7 +2616,9 @@ mod tests {
                 assert_eq!(authority.pin!=pin,ok,"{layout:?} {spoil}");
                 let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
                 let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
-                assert_eq!(root.load(id,"/small",64).unwrap(),if ok{b"new data"}else{b"old data"});
+                let mut out=[0;64];
+                let n=root.read(id,small,0,&mut out).unwrap();
+                assert_eq!(&out[..n],if ok{b"new data"}else{b"old data"});
                 (ok,writes)
             };
             let (ok,writes)=run(0);
