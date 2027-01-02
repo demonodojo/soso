@@ -2106,3 +2106,34 @@ Los tiempos dependen del servidor del CI y sólo orientan. Las escrituras y los 
 **Validación:** en el CI sobre `af29a200d`, fase B 53280043953: `host` (152 pruebas), `encrypted-root-qemu`, `encrypted-init-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
 
 **Pendiente:** SSH y los ficheros propios del núcleo (logs, firmware, espacio libre) sobre la raíz cifrada; lo demás, como en la iteración anterior.
+
+
+## Checkpoint 2027-01-02 — septuagésima cuarta iteración, SSH y los ficheros propios del núcleo
+
+- **Causa:** SSH no encontraba sus claves ni podía lanzar su `sosh`, porque el núcleo sólo reconocía como raíz v12 la que va sin cifrar. Ahora reconoce las dos.
+- Se entra por SSH con la clave autorizada y la identidad del servidor es la misma en cada arranque. Las claves se leen de la raíz cifrada.
+- El núcleo guarda sus logs en `/var/log`: directorios 0700, ficheros 0600 y rotación al llegar a 1 MiB.
+- Los logs no fuerzan una publicación: esperan a otro cambio o a 10 minutos, para no gastar la memoria NV del TPM.
+- El núcleo lee el firmware de la raíz sin seguir enlaces y con un tope de 64 MiB. El espacio libre se puede consultar.
+- Prueba: `test-v12-encrypted-init` entra por SSH en los dos arranques, sube un fichero binario y lo lee idéntico, comprueba que el log continúa, que `/private` se niega y que una clave desconocida no entra.
+
+**Medidas (QEMU sin KVM, TPM emulado, primer arranque / segundo, sobre `c23d58a89`):** avances NV durante el uso, 4 / 4. En el run anterior, con las mismas órdenes, fueron 4 / 2: dependen de cuánto tarde la sesión. Son sesiones cortas y no dicen nada del desgaste en uso prolongado.
+
+**Límites:** la lectura de firmware no se ejercita, porque el núcleo de prueba no lleva drivers que la pidan. El espacio libre es una estimación. El árbol de prueba sigue sin `soso-tls`. Un programa que escriba sin parar publica cada 5 segundos y gasta la NV: hay que medirlo en un TPM real antes de un uso diario.
+
+**Validación:** en el CI sobre `c23d58a89`, fase B 53281855188: los ocho trabajos verdes, `host` con 154 pruebas en `soso-secrets`. El run anterior, 53281456528 sobre `83652c24f`, falló en `host` y `ota-confirmation-host` por la prueba nueva del espacio libre, que escribía menos de un grupo del formato `Packed`.
+
+
+## Checkpoint 2027-01-02 — septuagésima quinta iteración, la clave de recuperación al arrancar
+
+- Si el TPM no abre el llavero, el núcleo pide la clave de recuperación en lugar de pararse. Antes, con otro kernel u otro firmware, la máquina no tenía salida aunque su dueño guardara la clave.
+- La pide por teclado (PS/2 o USB) o consola serie, con cinco intentos y 10 minutos por intento. Distingue una clave mal escrita de una que no abre este disco, y avisa de que no se teclee si el cambio no se esperaba.
+- Se pide con el PCR 11 ya cerrado y antes de ejecutar ningún programa. Lo tecleado sale como asteriscos, no va al log y se borra de las colas de entrada y del diagnóstico del teclado.
+- Sin clave válida se para, como antes. Un disco antiguo no se ofrece a recuperar: sigue rechazándose al montar.
+- Prueba en `test-v12-encrypted-root` con un kernel alterado: cinco respuestas malas no ejecutan nada de la raíz; la clave correcta, en minúsculas y con una errata corregida, arranca entero; ningún grupo de la clave aparece en la consola y el disco de custodia no cambia.
+
+**Límites:** el TPM no se vuelve a sellar, así que ese kernel pide la clave en cada arranque. Sólo cubre que el TPM no reconozca el arranque: si no hay TPM, o es otro, los custodios tampoco se recuperan. La prueba teclea por la consola serie; el teclado PS/2 o USB no está probado en este punto del arranque. Nada de esto se ha probado en una máquina real.
+
+**Validación:** la misma que la iteración anterior, sobre `c23d58a89`.
+
+**Pendiente:** volver a sellar el TPM tras recuperar y sellar el kernel siguiente desde la actualización; verificar el árbol sólo donde cambia; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada y sin preparar; las fases de armado, prueba, salud y reversión; rotación de credenciales; compactación en línea; `soso-tls` sobre la raíz cifrada; medir en un TPM real, incluido el desgaste de la NV.
