@@ -3,6 +3,7 @@
 //! No generic encrypted deletion is introduced here.
 use super::*;
 use super::super::super::encrypted::{self,EncryptedAllocation};
+use super::update::Joint;
 use block_dev::BlockError;
 
 impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
@@ -283,7 +284,15 @@ impl<D:BlockDevice> BlockDevice for DryDisk<'_,D>{
     fn last_read_cached(&self)->bool{self.cached}
 }
 struct Batch{addresses:Vec<u64>,prior:PrimaryPin,next:PrimaryPin}
-struct Sequence{pending:Vec<Batch>,final_pin:PrimaryPin}
+enum Sequence{
+    /// The normal case: one map transition, and so one advance of the
+    /// authority, selects every batch when the sequence is finished.
+    Joint(Joint),
+    /// One transition per batch. For a pool so full that the batches only
+    /// fit one after another, each reusing what the previous one retired,
+    /// and for sequences that write the same address more than once.
+    Batched{pending:Vec<Batch>,final_pin:PrimaryPin},
+}
 /// Opaque exact admission across short classified loans. It cannot be
 /// cloned or replayed after a failed batch; no physical write occurs
 /// during planning.
@@ -309,6 +318,16 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
         dev.write_batch(writes)?;
         token.state=dev.sequence.take();Ok(())
     }
+    pub(crate) fn read_encrypted_sequence(&mut self,loc:EncryptedAllocation,token:&mut PrimarySequence,
+        n:u64,out:&mut Block)->Result<(),CommitError>{
+        out.fill(0);
+        let state=token.state.take().ok_or(CommitError::Conflict)?;
+        if loc!=token.allocation{return Err(CommitError::Conflict);}
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.sequence=Some(state);
+        dev.read(n,out)?;
+        token.state=dev.sequence.take();Ok(())
+    }
     pub(crate) fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,mut token:PrimarySequence)
         ->Result<(),CommitError>{
         let state=token.state.take().ok_or(CommitError::Conflict)?;
@@ -330,6 +349,47 @@ impl<D:BlockDevice,A:PrimaryAuthority> PrimaryEncryptedDevice<'_,D,A>{
         if self.sequence.is_some(){return Err(CommitError::Conflict);}
         self.pool.audit()?;
         let initial=self.pool.pin()?;
+        if batches.iter().flat_map(|b|b.iter()).any(|&n|n>=self.loc.blocks){
+            return Err(CommitError::InvalidDataWrite);
+        }
+        let sequence=match self.plan_joint(initial,batches)?{
+            Some(joint)=>Sequence::Joint(joint),
+            None=>self.plan_batches(initial,batches)?,
+        };
+        if self.pool.authority.current_primary()?!=initial{
+            self.pool.fenced=true;return Err(CommitError::Conflict);
+        }
+        self.sequence=Some(sequence);Ok(())
+    }
+    // None when the batches need one transition each, or nothing at all.
+    fn plan_joint(&mut self,initial:PrimaryPin,batches:&[&[u64]])->Result<Option<Joint>,CommitError>{
+        let full=|e:&CommitError|matches!(e,
+            CommitError::Allocation(crate::Error::NoSpace|crate::Error::ReservedSpace));
+        let mut pending=Vec::new();pending.try_reserve_exact(batches.len()).map_err(|_|ImageError::TooLarge)?;
+        let mut logical=Vec::new();
+        for batch in batches.iter().rev().filter(|b|!b.is_empty()){
+            let mut addresses=Vec::new();addresses.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
+            addresses.extend_from_slice(batch);pending.push(addresses);
+            logical.try_reserve(batch.len()).map_err(|_|ImageError::TooLarge)?;
+            logical.extend_from_slice(batch);
+        }
+        logical.sort_unstable();
+        if logical.is_empty() || logical.windows(2).any(|p|p[0]==p[1]){return Ok(None);}
+        let mut a=clone_map(&self.pool.active)?;
+        match encrypted::prepare_addresses(&mut a,self.loc.volume,logical){
+            Err(e) if full(&e)=>return Ok(None),
+            other=>other?,
+        }
+        validate_transition(&self.pool.active,&a)?;
+        let pool=&mut *self.pool;
+        let plan=match super::update::successor_plan(&mut pool.dev,&pool.authority,initial,&pool.active,a,
+            Some(self.loc.volume)){
+            Err(e) if full(&e)=>return Ok(None),
+            other=>other?,
+        };
+        Ok(Some(Joint{pending,prior:initial,plan,staged:Vec::new()}))
+    }
+    fn plan_batches(&mut self,initial:PrimaryPin,batches:&[&[u64]])->Result<Sequence,CommitError>{
         let mut prior=initial;
         let mut active=clone_map(&self.pool.active)?;
         let mut pending=Vec::new();pending.try_reserve_exact(batches.len()).map_err(|_|ImageError::TooLarge)?;
@@ -337,7 +397,6 @@ impl<D:BlockDevice,A:PrimaryAuthority> PrimaryEncryptedDevice<'_,D,A>{
             let mut dry=DryDisk{dev:&mut self.pool.dev,pages:Vec::new(),cached:false};
             for &batch in batches{
                 if batch.is_empty(){continue;}
-                if batch.iter().any(|&n|n>=self.loc.blocks){return Err(CommitError::InvalidDataWrite);}
                 let mut addresses=Vec::new();addresses.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
                 addresses.extend_from_slice(batch);
                 let mut logical=Vec::new();logical.try_reserve_exact(batch.len()).map_err(|_|ImageError::TooLarge)?;
@@ -351,17 +410,24 @@ impl<D:BlockDevice,A:PrimaryAuthority> PrimaryEncryptedDevice<'_,D,A>{
                 prior=plan.pin;active=plan.candidate;
             }
         }
-        if self.pool.authority.current_primary()?!=initial{
-            self.pool.fenced=true;return Err(CommitError::Conflict);
+        pending.reverse();Ok(Sequence::Batched{pending,final_pin:prior})
+    }
+    fn read(&mut self,n:u64,out:&mut Block)->Result<(),CommitError>{
+        self.ready()?;
+        match &self.sequence{
+            Some(Sequence::Joint(joint))=>self.pool.read_staged(joint,self.loc.volume,n,out),
+            _=>self.pool.read_inner(self.loc.volume,n,out),
         }
-        pending.reverse();self.sequence=Some(Sequence{pending,final_pin:prior});Ok(())
     }
     fn write_batch(&mut self,writes:&[(u64,&Block)])->Result<(),CommitError>{
         self.ready()?;
         if writes.is_empty(){return Ok(());}
+        if let Some(Sequence::Joint(joint))=&mut self.sequence{
+            return self.pool.stage_batch(joint,self.loc.volume,writes);
+        }
         let prior=self.pool.pin()?;
-        let admitted=if let Some(seq)=&self.sequence{
-            let batch=seq.pending.last().ok_or(CommitError::Conflict)?;
+        let admitted=if let Some(Sequence::Batched{pending,..})=&self.sequence{
+            let batch=pending.last().ok_or(CommitError::Conflict)?;
             if batch.prior!=prior || !batch.addresses.iter().copied().eq(writes.iter().map(|(n,_)|*n)){
                 return Err(CommitError::Conflict);
             }
@@ -372,23 +438,27 @@ impl<D:BlockDevice,A:PrimaryAuthority> PrimaryEncryptedDevice<'_,D,A>{
         let mut blocks=Vec::new();blocks.try_reserve_exact(writes.len()).map_err(|_|ImageError::TooLarge)?;
         for &(logical,data) in writes{blocks.push(NewBlock{volume:self.loc.volume,logical,data});}
         self.pool.publish_inner(prior,a,&blocks,Some(self.loc.volume),admitted)?;
-        if let Some(seq)=&mut self.sequence{seq.pending.pop();}
+        if let Some(Sequence::Batched{pending,..})=&mut self.sequence{pending.pop();}
         Ok(())
     }
     fn finish(&mut self)->Result<(),CommitError>{
         self.ready()?;
-        if let Some(seq)=&self.sequence{
-            if !seq.pending.is_empty() || self.pool.pin()?!=seq.final_pin ||
-                self.pool.authority.current_primary()?!=seq.final_pin{return Err(CommitError::Conflict);}
+        match self.sequence.take(){
+            None=>{},
+            Some(Sequence::Joint(joint))=>{self.pool.publish_joint(joint)?;},
+            Some(Sequence::Batched{pending,final_pin})=>{
+                if !pending.is_empty() || self.pool.pin()?!=final_pin ||
+                    self.pool.authority.current_primary()?!=final_pin{return Err(CommitError::Conflict);}
+            },
         }
-        self.sequence=None;Ok(())
+        Ok(())
     }
 }
 impl<D:BlockDevice,A:PrimaryAuthority> BlockDevice for PrimaryEncryptedDevice<'_,D,A>{
     fn block_count(&self)->u64{self.loc.blocks}
     fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),BlockError>{
         out.fill(0);if n>=self.loc.blocks{return Err(BlockError::OutOfRange);}
-        let r=self.ready().and_then(|_|self.pool.read_inner(self.loc.volume,n,out));
+        let r=self.read(n,out);
         if r.is_err(){self.failed=true;out.fill(0);}r.map_err(|_|BlockError::Io)
     }
     fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),BlockError>{self.write_block_batch(&[(n,bytes)])}
@@ -396,6 +466,9 @@ impl<D:BlockDevice,A:PrimaryAuthority> BlockDevice for PrimaryEncryptedDevice<'_
         if writes.iter().any(|(n,_)|*n>=self.loc.blocks){return Err(BlockError::OutOfRange);}
         let r=self.write_batch(writes);if r.is_err(){self.failed=true;}r.map_err(|_|BlockError::Io)
     }
+    // A write outside a sequence is durable when it returns. Within a
+    // joint one nothing is selected, and so nothing can be lost, before
+    // finish_write_sequence flushes and reads back all of it.
     fn flush(&mut self)->Result<(),BlockError>{self.ready().map_err(|_|BlockError::Io)}
     fn begin_write_sequence(&mut self,batches:&[&[u64]])->Result<bool,BlockError>{
         let r=self.admit(batches);

@@ -120,11 +120,18 @@ impl<P:EncryptedPool> BlockDevice for RestoreDevice<'_,'_,P>{
     fn read_block(&mut self,n:u64,out:&mut Block)->Result<(),block_dev::BlockError>{
         out.fill(0);
         if n>=self.block_count(){return Err(block_dev::BlockError::OutOfRange);}
-        self.io(|pool|{
+        let mut sequence=self.sequence.take();
+        let result=self.io(|pool|{
+            if let Some(reserved)=&mut sequence{
+                return pool.read_encrypted_sequence(self.allocation,reserved,n,out)
+                    .map_err(|_|block_dev::BlockError::Io);
+            }
             let mut dev=pool.borrow_encrypted(self.allocation).map_err(|_|block_dev::BlockError::Io)?;
             *out=read_fresh(&mut dev,n).map_err(|_|block_dev::BlockError::Io)?;
             Ok(())
-        })
+        });
+        if result.is_ok(){self.sequence=sequence;}
+        result
     }
     fn write_block(&mut self,n:u64,bytes:&Block)->Result<(),block_dev::BlockError>{
         self.write_block_batch(&[(n,bytes)])

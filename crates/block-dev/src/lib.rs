@@ -40,6 +40,9 @@ pub trait BlockDevice {
     /// False means unsupported (raw and legacy devices retain their
     /// ordinary write/flush semantics). Never infer a reservation from false.
     /// No payload bytes need to be retained or read by the caller.
+    /// The device may select the whole sequence only when it is finished:
+    /// until then its writes are seen through this handle alone, and an
+    /// unfinished sequence may leave no trace.
     fn begin_write_sequence(&mut self, batches:&[&[u64]]) -> Result<bool,BlockError>{
         if batches.iter().flat_map(|batch|batch.iter()).any(|&n|n>=self.block_count()){
             return Err(BlockError::OutOfRange);

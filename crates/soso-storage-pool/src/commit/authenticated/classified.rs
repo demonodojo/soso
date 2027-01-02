@@ -119,6 +119,17 @@ pub trait EncryptedPool:RegistryPool{
         ->Result<Option<ClassifiedSequence>,CommitError>{Ok(None)}
     fn write_encrypted_sequence(&mut self,_:EncryptedAllocation,_:&mut ClassifiedSequence,
         _:&[(u64,&block_dev::Block)])->Result<(),CommitError>{Err(CommitError::Conflict)}
+    /// Read through the sequence: its writes may not be selected, and
+    /// therefore not visible to an ordinary loan, until it is finished.
+    fn read_encrypted_sequence(&mut self,loc:EncryptedAllocation,_:&mut ClassifiedSequence,
+        n:u64,out:&mut block_dev::Block)->Result<(),CommitError>{
+        let mut dev=self.borrow_encrypted(loc)?;
+        dev.invalidate_block(n);
+        if dev.read_block(n,out).is_err() || dev.last_read_cached(){
+            out.fill(0);return Err(CommitError::Io);
+        }
+        Ok(())
+    }
     fn finish_encrypted_sequence(&mut self,_:EncryptedAllocation,_:ClassifiedSequence)
         ->Result<(),CommitError>{Err(CommitError::Conflict)}
 }
@@ -240,6 +251,14 @@ impl<D:BlockDevice,A:PrimaryAuthority> EncryptedPool for Primary<D,A>{
             return Err(CommitError::Conflict);
         };
         Primary::write_encrypted_sequence(self,loc,&mut token,writes)?;
+        sequence.0=Some(SequenceKind::Primary(token));Ok(())
+    }
+    fn read_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:&mut ClassifiedSequence,
+        n:u64,out:&mut block_dev::Block)->Result<(),CommitError>{
+        let Some(SequenceKind::Primary(mut token))=sequence.0.take() else{
+            return Err(CommitError::Conflict);
+        };
+        Primary::read_encrypted_sequence(self,loc,&mut token,n,out)?;
         sequence.0=Some(SequenceKind::Primary(token));Ok(())
     }
     fn finish_encrypted_sequence(&mut self,loc:EncryptedAllocation,sequence:ClassifiedSequence)

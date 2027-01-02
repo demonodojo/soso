@@ -203,6 +203,7 @@ pub(crate) mod cost{
     pub(crate) static DISK:Meter=Meter::new();
     pub(crate) static CHECKS:AtomicU64=AtomicU64::new(0);
     pub(crate) static DISK_WRITES:AtomicU64=AtomicU64::new(0);
+    pub(crate) static EXTENDS:AtomicU64=AtomicU64::new(0);
     static CHANGES:Meter=Meter::new();
     static CHANGE_TPM:AtomicU64=AtomicU64::new(0);
     static LONGEST:AtomicU64=AtomicU64::new(0);
@@ -233,7 +234,8 @@ pub(crate) mod cost{
             disk={dn} disk_us={disk} rechecks={}",CHECKS.swap(0,Relaxed));
         let (changes,us)=CHANGES.take();
         crate::println!("V12_ENCRYPTED_CHANGES {stage} calls={changes} us={us} longest_us={} tpm={} \
-            disk_writes={}",LONGEST.swap(0,Relaxed),CHANGE_TPM.swap(0,Relaxed),DISK_WRITES.swap(0,Relaxed));
+            disk_writes={} extends={}",LONGEST.swap(0,Relaxed),CHANGE_TPM.swap(0,Relaxed),
+            DISK_WRITES.swap(0,Relaxed),EXTENDS.swap(0,Relaxed));
     }
 }
 

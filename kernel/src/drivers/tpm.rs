@@ -118,6 +118,11 @@ impl soso_secrets::tpm_authority::Transport for StorageTransport{
         if *self.lease{return Err(Error::Authentication);}
         #[cfg(feature="v12-test-encrypted-root")]
         let _time=super::encrypted_root::cost::TPM.start();
+        // TPM2_NV_Extend: the only command that wears the TPM's memory.
+        #[cfg(feature="v12-test-encrypted-root")]
+        if command.get(6..10)==Some(&0x136u32.to_be_bytes()[..]){
+            super::encrypted_root::cost::EXTENDS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+        }
         let result=if self.crb{
             tpm::crb::transmit(&mut self.io,command,response,2_000_000,50_000)
         }else{

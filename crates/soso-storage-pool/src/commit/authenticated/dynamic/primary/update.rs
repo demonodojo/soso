@@ -189,7 +189,93 @@ pub(super) fn successor_plan<D:BlockDevice,A:PrimaryAuthority>(dev:&mut D,author
     Ok(Plan{pin:next,pages:store.staged,candidate:actual})
 }
 
+/// One successor map for a whole admitted sequence. Its payload goes
+/// straight to blocks that the selected map considers free, each written
+/// once, so an unfinished sequence changes nothing that is selected.
+pub(super) struct Joint{
+    /// Batches still to be written, the next one last.
+    pub(super) pending:Vec<Vec<u64>>,
+    pub(super) prior:PrimaryPin,pub(super) plan:Plan,
+    /// Physical block and digest of what has been written, by address.
+    pub(super) staged:Vec<(u64,[u8;32])>,
+}
+
 impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
+    /// Write the next batch of a joint sequence. Nothing is selected.
+    pub(super) fn stage_batch(&mut self,joint:&mut Joint,id:VolumeId,writes:&[(u64,&Block)])
+        ->Result<(),CommitError>{
+        let pin=self.pin()?;
+        let batch=joint.pending.last().ok_or(CommitError::Conflict)?;
+        if pin!=joint.prior || !batch.iter().copied().eq(writes.iter().map(|(n,_)|*n)){
+            return Err(CommitError::Conflict);
+        }
+        joint.staged.try_reserve(writes.len()).map_err(|_|ImageError::TooLarge)?;
+        self.fenced=true;
+        for &(logical,data) in writes{
+            let p=is_new_block(&self.active,&joint.plan.candidate,id,logical)?;
+            let at=joint.staged.binary_search_by_key(&p,|s|s.0).err().ok_or(CommitError::Conflict)?;
+            self.dev.write_block(p-pin.start,data).map_err(|_|CommitError::Io)?;
+            self.dev.invalidate_block(p-pin.start);
+            joint.staged.insert(at,(p,self.authority.sha256(data)));
+        }
+        joint.pending.pop();self.fenced=false;Ok(())
+    }
+    /// Read as the sequence will leave the volume: what it has already
+    /// written, and the selected contents for everything else.
+    pub(super) fn read_staged(&mut self,joint:&Joint,id:VolumeId,logical:u64,out:&mut Block)
+        ->Result<(),CommitError>{
+        out.fill(0);let pin=self.pin()?;
+        if pin!=joint.prior{return Err(CommitError::Conflict);}
+        let next=joint.plan.candidate.translate(id,logical).map_err(CommitError::Allocation)?;
+        if let Some(p)=next.filter(|p|joint.staged.binary_search_by_key(p,|s|s.0).is_ok()){
+            if let Err(e)=fresh(&mut self.dev,p-pin.start,out){self.fenced=true;return Err(e);}
+            return Ok(());
+        }
+        self.read_inner(id,logical,out)
+    }
+    /// Select the whole sequence with a single advance of the authority.
+    pub(super) fn publish_joint(&mut self,joint:Joint)->Result<PrimaryPin,CommitError>{
+        let Joint{pending,prior,plan:Plan{pin,pages,candidate},staged}=joint;
+        if !pending.is_empty() || self.pin()?!=prior{return Err(CommitError::Conflict);}
+        self.fenced=true;
+        // Exactly the new payload blocks of the candidate were written.
+        let mut count=0usize;
+        for (&id,v) in &candidate.volumes{
+            if id==pin.metadata_volume{continue;}
+            for &e in v.extents.values(){
+                if unchanged(&self.active,id,e){continue;}
+                for p in e.physical..e.physical+e.blocks{
+                    if staged.binary_search_by_key(&p,|s|s.0).is_err(){return Err(CommitError::Corrupt);}
+                    count+=1;
+                }
+            }
+        }
+        if count!=staged.len(){return Err(CommitError::Corrupt);}
+        if self.authority.current_primary()?!=prior{return Err(CommitError::Conflict);}
+        for (address,page) in pages{
+            self.dev.write_block(address,&page).map_err(|_|CommitError::Io)?;
+            self.dev.invalidate_block(address);
+        }
+        self.dev.flush().map_err(|_|CommitError::Io)?;
+        let mut actual=[0;BLOCK_SIZE];
+        for &(p,digest) in &staged{
+            fresh(&mut self.dev,p-pin.start,&mut actual)?;
+            if self.authority.sha256(&actual)!=digest{return Err(CommitError::Corrupt);}
+        }
+        self.select(prior,pin,candidate)
+    }
+    // Everything the candidate needs is durable and has been read back.
+    // The session stays fenced unless the authority confirms it.
+    fn select(&mut self,expected:PrimaryPin,pin:PrimaryPin,candidate:Allocator)->Result<PrimaryPin,CommitError>{
+        self.fenced=true;
+        let rebuilt=reconstruct(&mut DiskPages{dev:&mut self.dev,authority:&self.authority},pin)?;
+        if !same_map(&rebuilt,&candidate) || self.authority.current_primary()?!=expected{
+            return Err(CommitError::Corrupt);
+        }
+        self.authority.advance_primary(expected,pin)?;
+        if self.authority.current_primary()?!=pin{return Err(CommitError::Conflict);}
+        self.active=candidate;self.pin=pin;self.fenced=false;Ok(pin)
+    }
     /// Read only ordinary volume data. Classified and metadata access
     /// stays unavailable through the ordinary interface.
     pub fn read(&mut self,id:VolumeId,logical:u64,out:&mut Block)->Result<(),CommitError>{
@@ -276,12 +362,6 @@ impl<D:BlockDevice,A:PrimaryAuthority> Primary<D,A>{
                 }
             }
         }
-        let rebuilt=reconstruct(&mut DiskPages{dev:&mut self.dev,authority:&self.authority},pin)?;
-        if !same_map(&rebuilt,&candidate) || self.authority.current_primary()?!=expected{
-            return Err(CommitError::Corrupt);
-        }
-        self.authority.advance_primary(expected,pin)?;
-        if self.authority.current_primary()?!=pin{return Err(CommitError::Conflict);}
-        self.active=candidate;self.pin=pin;self.fenced=false;Ok(pin)
+        self.select(expected,pin,candidate)
     }
 }

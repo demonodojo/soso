@@ -279,7 +279,8 @@ fn probe_dynamic(lease:&super::nvme::PoolNamespaceLease,bytes:usize)->Result<(),
         let registry=pool.stage_registry([0x97;32],b"primary NVMe registry").map_err(|_|"primary registry")?;
         pool.audit().map_err(|_|"primary post-write audit")?;
         let written=pool.pin().map_err(|_|"primary written pin")?;
-        if written.generation!=primary_pin.generation+3{return Err("primary write generations");}
+        // One advance for the two batches and one for the registry.
+        if written.generation!=primary_pin.generation+2{return Err("primary write generations");}
         (written,registry)
     };
     {

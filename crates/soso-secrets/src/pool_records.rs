@@ -258,9 +258,9 @@ mod tests{
     const QUOTA:[u8;32]=[4;32];
     const INITIAL:[u8;32]=[5;32];
     const ID:[u8;16]=[6;16];
-    struct Nv{domain:Domain,binding:[u8;32],value:[u8;32],fail:u8}
+    struct Nv{domain:Domain,binding:[u8;32],value:[u8;32],fail:u8,extends:usize}
     impl Nv{
-        fn new(domain:Domain,binding:[u8;32])->Self{Self{domain,binding,value:INITIAL,fail:0}}
+        fn new(domain:Domain,binding:[u8;32])->Self{Self{domain,binding,value:INITIAL,fail:0,extends:0}}
     }
     impl WireNv for Nv{
         fn read_authenticated(&mut self)->Result<[u8;32],FsError>{Ok(self.value)}
@@ -269,7 +269,7 @@ mod tests{
             let mut input=[0;64];
             input[..32].copy_from_slice(&old);
             input[32..].copy_from_slice(&commitment);
-            self.value=digest(&input);
+            self.value=digest(&input);self.extends+=1;
             if self.fail==2{return Err(FsError::Io);}
             Ok(self.value)
         }
@@ -1692,6 +1692,237 @@ mod tests{
             assert_eq!(pool.read_registry(foreign,7).unwrap().as_slice(),b"foreign");
             assert_eq!(pool.encrypted_allocation(owner).unwrap(),loc);
             pool.audit().unwrap();
+        }
+    }
+
+    // A primary pool on blocks 2.. of the disk, with its two NV
+    // checkpoint slots in front and an ordinary empty volume 1.
+    const PRIMARY_START:u64=2;
+    const PRIMARY_DEVICE:[u8;32]=[61;32];
+    const PRIMARY_BINDING:[u8;32]=[62;32];
+    macro_rules! with_primary{
+        ($disk:expr,$nv:expr,|$pool:ident|$body:block)=>{{
+            use soso_storage_pool::{device::lease::DeviceLease,commit::authenticated::dynamic::primary::Primary};
+            let disk=$disk;let pages=disk.block_count();let blocks=pages-PRIMARY_START;
+            let mut lease=DeviceLease::new(disk,pages).unwrap();
+            let (region,extra)=lease.split_dynamic(PRIMARY_START,blocks,&[(0,2)]).unwrap();
+            let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new($nv,&mut s,Domain::DynamicPool,PRIMARY_BINDING).unwrap();
+            let auth=crate::nv_dynamic::Authority::new(j,PRIMARY_DEVICE,POOL,PRIMARY_START,blocks).unwrap();
+            let mut $pool=Primary::open_leased(region,auth,PRIMARY_DEVICE,POOL,pages,PRIMARY_START,blocks).unwrap();
+            $body
+        }}
+    }
+    fn seed_primary(blocks:u64)->(MemBlockDevice,Nv){
+        use soso_storage_pool::{device::lease::DeviceLease,commit::authenticated::dynamic::{self,Dynamic}};
+        let pages=PRIMARY_START+blocks;
+        let mut disk=MemBlockDevice::new(pages);let mut nv=Nv::new(Domain::DynamicPool,PRIMARY_BINDING);
+        let mut base=Allocator::new(PRIMARY_START,blocks).unwrap();base.create_volume(1,blocks).unwrap();
+        {
+            let mut lease=DeviceLease::new(&mut disk,pages).unwrap();
+            let (mut region,extra)=lease.split_dynamic(PRIMARY_START,blocks,&[(0,2)]).unwrap();
+            let mut slots=extra.into_iter().next().unwrap();let mut s=BlockSlots::new(&mut slots).unwrap();
+            let j=nv_checkpoint::Journal::new(&mut nv,&mut s,Domain::DynamicPool,PRIMARY_BINDING).unwrap();
+            let mut auth=crate::nv_dynamic::Authority::new(j,PRIMARY_DEVICE,POOL,PRIMARY_START,blocks).unwrap();
+            let first=dynamic::initial_pin(&auth,PRIMARY_DEVICE,POOL,&base).unwrap();
+            auth.initialize_on_device(&mut region,INITIAL,digest(&first.encode().unwrap()),first,&base).unwrap();
+            let mut pool=Dynamic::open_leased(region,auth,PRIMARY_DEVICE,POOL,pages,PRIMARY_START,blocks).unwrap();
+            let preview=pool.preview_primary_migration().unwrap();
+            pool.migrate_primary(digest(&preview.encode().unwrap())).unwrap();
+        }
+        (disk,nv)
+    }
+
+    #[test]
+    fn primary_sequence_advances_the_authority_once(){
+        let (mut disk,mut nv)=seed_primary(96);
+        let old=|n:u64|[0x10+n as u8;BLOCK_SIZE];let new=|n:u64|[0x40+n as u8;BLOCK_SIZE];
+        let loc=with_primary!(&mut disk,&mut nv,|pool|{
+            let loc=pool.create_encrypted([63;32],64,0,0).unwrap();
+            let data:Vec<_>=(0..6).map(old).collect();
+            let writes:Vec<_>=data.iter().enumerate().map(|(n,b)|(n as u64,b)).collect();
+            pool.borrow_encrypted(loc).unwrap().write_block_batch(&writes).unwrap();
+            loc
+        });
+        let sequence:[&[u64];5]=[&[0,1],&[],&[7,6],&[2,3],&[5]];
+        // Abandoned half way: neither the map nor the authority moves and
+        // a later loan does not see what had been written.
+        let selected=nv.extends;
+        with_primary!(&mut disk,&mut nv,|pool|{
+            let pin=pool.pin().unwrap();let mut out=[0;BLOCK_SIZE];
+            {
+                let mut loan=pool.borrow_encrypted(loc).unwrap();
+                assert!(loan.begin_write_sequence(&sequence).unwrap());
+                loan.write_block_batch(&[(0,&new(0)),(1,&new(1))]).unwrap();
+                loan.flush().unwrap();
+                // The writer reads its own writes, and the rest as it was.
+                for (n,expected) in [(0,new(0)),(1,new(1)),(2,old(2)),(6,[0;BLOCK_SIZE])]{
+                    loan.read_block(n,&mut out).unwrap();assert!(out==expected,"{n}");
+                }
+            }
+            assert_eq!(pool.pin().unwrap(),pin);
+            {
+                let mut loan=pool.borrow_encrypted(loc).unwrap();
+                loan.read_block(0,&mut out).unwrap();assert!(out==old(0));
+                // Out of order, and closed before its last batch.
+                assert!(loan.begin_write_sequence(&sequence).unwrap());
+                assert!(loan.write_block_batch(&[(7,&new(7)),(6,&new(6))]).is_err());
+                assert!(loan.finish_write_sequence().is_err());
+            }
+            {
+                let mut loan=pool.borrow_encrypted(loc).unwrap();
+                assert!(loan.begin_write_sequence(&sequence).unwrap());
+                loan.write_block_batch(&[(0,&new(0)),(1,&new(1))]).unwrap();
+                assert!(loan.finish_write_sequence().is_err());
+            }
+            assert_eq!(pool.pin().unwrap(),pin);pool.audit().unwrap();
+        });
+        assert_eq!(nv.extends,selected);
+        with_primary!(&mut disk,&mut nv,|pool|{
+            let pin=pool.pin().unwrap();
+            {
+                let mut loan=pool.borrow_encrypted(loc).unwrap();
+                assert!(loan.begin_write_sequence(&sequence).unwrap());
+                for batch in sequence.iter().filter(|b|!b.is_empty()){
+                    let data:Vec<_>=batch.iter().map(|&n|new(n)).collect();
+                    let writes:Vec<_>=batch.iter().copied().zip(data.iter()).collect();
+                    loan.write_block_batch(&writes).unwrap();
+                }
+                loan.finish_write_sequence().unwrap();
+            }
+            assert_eq!(pool.pin().unwrap().generation,pin.generation+1);
+            pool.audit().unwrap();
+        });
+        assert_eq!(nv.extends,selected+1);
+        with_primary!(&mut disk,&mut nv,|pool|{
+            let mut loan=pool.borrow_encrypted(loc).unwrap();let mut out=[0;BLOCK_SIZE];
+            for (n,expected) in [(0,new(0)),(1,new(1)),(2,new(2)),(3,new(3)),(4,old(4)),(5,new(5)),
+                (6,new(6)),(7,new(7)),(8,[0;BLOCK_SIZE])]{
+                loan.read_block(n,&mut out).unwrap();assert!(out==expected,"{n}");
+            }
+        });
+    }
+
+    #[test]
+    fn primary_sequence_in_a_tight_pool_goes_batch_by_batch(){
+        let (mut base,mut base_nv)=seed_primary(96);
+        let loc=with_primary!(&mut base,&mut base_nv,|pool|{
+            let loc=pool.create_encrypted([63;32],64,0,0).unwrap();
+            let block=[1;BLOCK_SIZE];
+            let writes:Vec<_>=(0..12).map(|n|(n,&block)).collect();
+            pool.borrow_encrypted(loc).unwrap().write_block_batch(&writes).unwrap();
+            loc
+        });
+        let batches:Vec<Vec<u64>>=(0..6).map(|n|alloc::vec![2*n,2*n+1]).collect();
+        let refs:Vec<&[u64]>=batches.iter().map(|b|b.as_slice()).collect();
+        // How many advances the sequence needs for each amount of room:
+        // rejected (0), then one per batch, then one for everything.
+        let mut seen=Vec::new();
+        for room in 1..=30{
+            let mut disk=base.clone();let mut nv=Nv::new(Domain::DynamicPool,PRIMARY_BINDING);nv.value=base_nv.value;
+            with_primary!(&mut disk,&mut nv,|pool|{
+                let mut a=Allocator::restore(PRIMARY_START,96,&pool.snapshot().unwrap()).unwrap();
+                let guarantee=a.shared_free_blocks()-room;
+                a.set_policy(1,Policy{limit:96,guarantee}).unwrap();
+                let pin=pool.pin().unwrap();
+                let Ok(pin)=pool.publish(pin,a,&[]) else{seen.push(0);continue;};
+                let mut loan=pool.borrow_encrypted(loc).unwrap();
+                let admitted=loan.begin_write_sequence(&refs).is_ok();
+                if admitted{
+                    for batch in &batches{
+                        let data=[2;BLOCK_SIZE];
+                        let writes:Vec<_>=batch.iter().map(|&n|(n,&data)).collect();
+                        loan.write_block_batch(&writes).unwrap();
+                    }
+                    loan.finish_write_sequence().unwrap();
+                }
+                let mut out=[0;BLOCK_SIZE];
+                for n in 0..12{loan.read_block(n,&mut out).unwrap();assert_eq!(out,[1+u8::from(admitted);BLOCK_SIZE]);}
+                drop(loan);
+                seen.push(pool.pin().unwrap().generation-pin.generation);pool.audit().unwrap();
+            });
+        }
+        seen.dedup();assert_eq!(seen,[0,6,1]);
+    }
+
+    #[test]
+    fn primary_catalog_write_selects_map_and_root_once_each_across_cuts(){
+        use crate::{encrypted_storage::{self,GenesisRequest,Storage},nv_root,
+            block::{DataKey,journal::RootAuthority}};
+        use sosofs::layout::InodePermissions;
+        const ROOT:[u8;32]=[64;32];
+        let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+        for (layout,physical_blocks) in [(Layout::Pairs,80),(Layout::Packed,152)]{
+            let request=GenesisRequest{device:[65;16],binding:[66;32],key_epoch:1,layout,physical_blocks};
+            let slots=encrypted_storage::Geometry::with_layout(physical_blocks,layout).unwrap().slots();
+            let key=DataKey::generate(request.device,request.binding,1).unwrap();
+            let config=nv_root::Config{request,initial:INITIAL};
+            let (mut base,mut base_nv)=seed_primary(256);
+            let mut base_root=Nv::new(Domain::Root,ROOT);let mut base_slots=MemBlockDevice::new(2);
+            with_primary!(&mut base,&mut base_nv,|pool|{
+                let mut rs=BlockSlots::new(&mut base_slots).unwrap();
+                let j=nv_checkpoint::Journal::new(&mut base_root,&mut rs,Domain::Root,ROOT).unwrap();
+                let mut root=nv_root::Authority::new(j,config).unwrap();
+                encrypted_storage::pooled::provision(&mut pool,&mut root,&key,request,0,0,permissions).unwrap();
+            });
+            // (succeeded, steps on the pool disk, map advances, root
+            // advances, the file is there after reopening)
+            let run=|cut:usize,map_fail:u8,root_fail:u8|->(bool,usize,usize,usize,bool){
+                let mut disk=base.clone();let mut root_slots=base_slots.clone();
+                let mut nv=Nv::new(Domain::DynamicPool,PRIMARY_BINDING);nv.value=base_nv.value;nv.fail=map_fail;
+                let mut root_nv=Nv::new(Domain::Root,ROOT);root_nv.value=base_root.value;root_nv.fail=root_fail;
+                let content=[0x5a;3*BLOCK_SIZE];
+                macro_rules! with_catalog{
+                    ($disk:expr,|$storage:ident,$authority:ident|$body:block)=>{
+                        with_primary!($disk,&mut nv,|pool|{
+                            let mut rs=BlockSlots::new(&mut root_slots).unwrap();
+                            let j=nv_checkpoint::Journal::new(&mut root_nv,&mut rs,Domain::Root,ROOT).unwrap();
+                            let mut root=nv_root::Authority::new(j,config).unwrap();
+                            let (mut dev,mut $authority)=encrypted_storage::pooled::attach(&mut pool,&mut root,request).unwrap();
+                            let mut $storage=Storage::attach_current(&mut dev,&mut $authority).unwrap();
+                            $body
+                        })
+                    }
+                }
+                let mut physical=DynamicCut{disk:&mut disk,step:0,cut};
+                let ok=with_catalog!(&mut physical,|storage,authority|{
+                    storage.create_catalog_file(&mut authority,&key,1,"file",permissions,1,&content,slots,0).is_ok()
+                });
+                let steps=physical.step;
+                nv.fail=0;root_nv.fail=0;
+                let (maps,roots)=(nv.extends,root_nv.extends);
+                let present=with_catalog!(&mut disk,|storage,authority|{
+                    storage.verify_current(&key,slots).unwrap();
+                    let id=sosofs::permissions::Identity{uid:0,gid:0,groups:&[]};
+                    let mut view=encrypted_storage::read_view::ReadView::open(&mut storage,&mut authority,
+                        &key,id,1,slots).unwrap();
+                    let mut out=alloc::vec![0u8;content.len()];
+                    match view.read("/file",0,&mut out){
+                        Ok(n)=>{assert!(n==content.len() && out==content);true},
+                        Err(_)=>false,
+                    }
+                });
+                // What a cut left behind does not get in the way.
+                with_catalog!(&mut disk,|storage,authority|{
+                    storage.create_catalog_file(&mut authority,&key,1,"after",permissions,2,b"x",slots,0).unwrap();
+                    let _=authority.current().unwrap();
+                });
+                (ok,steps,maps,roots,present)
+            };
+            let (ok,steps,maps,roots,present)=run(0,0,0);
+            assert!(ok && present && steps>6,"{layout:?}");
+            assert_eq!((maps,roots),(1,1),"{layout:?}");
+            for cut in 1..=steps{
+                let (ok,_,maps,roots,present)=run(cut,0,0);
+                assert!(!ok && !present,"{layout:?} {cut}");
+                assert_eq!((maps,roots),(0,0),"{layout:?} {cut}");
+            }
+            // Refused, or done with the answer lost, for map and root.
+            for (map_fail,root_fail,expected) in [(1,0,(0,0)),(2,0,(1,0)),(0,1,(1,0)),(0,2,(1,1))]{
+                let (ok,_,maps,roots,present)=run(0,map_fail,root_fail);
+                assert!(!ok);assert_eq!((maps,roots),expected,"{layout:?} {map_fail} {root_fail}");
+                assert_eq!(present,roots==1);
+            }
         }
     }
 
