@@ -1992,3 +1992,29 @@ Caben los mismos datos antes de `ENOSPC`, y la pila sigue en 192 KiB.
 **Validación:** en el CI sobre `3ec0abf6d`, fase B 53273955043: `host` (144 pruebas, con las tres nuevas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes. Flujo del pool 53273957514: `pool-host` y `pool-qemu` verdes.
 
 **Pendiente:** verificar sólo lo que cambia; agrupar escrituras; después, el `init` normal. Además: caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-02 — sexagésima novena iteración, verificar sólo lo que cambia
+
+- Antes de seleccionar la raíz nueva, una escritura releía y descifraba el volumen entero, también los bloques de los ficheros que no había tocado. Ahora un bloque de datos con la misma referencia (sitio, generación y resumen) que en el grafo ya verificado no se vuelve a leer.
+- Se siguen releyendo enteros el árbol del catálogo y el mapa de ocupación, y se valida todo el espacio de nombres. También se releen los bloques nuevos.
+- Si cambia el tamaño del fichero, el relleno de su último bloque se comprueba otra vez aunque el bloque sea el mismo.
+- Montar y las operaciones sin conexión (actualizaciones, compactación, capas) siguen verificándolo todo.
+- **Qué cambia en la garantía:** el daño en el disco de un fichero que nadie toca ya no se nota en la siguiente escritura de otro, sino al leer ese fichero o al montar. Nunca se entregan datos alterados.
+- Pruebas de host nuevas: una escritura no relee los bloques ajenos y rechaza uno nuevo estropeado; el relleno se comprueba de nuevo al cambiar el tamaño; y el grafo que conserva el montaje es idéntico al de una verificación completa después de varios cambios.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 512 KiB):**
+
+| Versión | Lecturas de disco, primer arranque | Segundo | Tiempo de las 32 llamadas del primero |
+|---|---|---|---|
+| `3ec0abf6d` | 7308 | 7206 | 5,0 s |
+| `bb5e0dc8a` | 4812 | 4756 | 5,2 s |
+| `ae3937020` | 4812 | 4756 | 3,4 s |
+
+Un tercio menos de lecturas. Los tiempos no son comparables: las dos últimas filas ejecutan el mismo código en servidores distintos. Las órdenes al TPM, los avances NV y las escrituras no cambian.
+
+**Límites:** el coste sigue creciendo con el número de ficheros, por la lectura de los metadatos.
+
+**Validación:** en el CI sobre `ae3937020`, fase B 53276100506: `host`, `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host` y `experimental-kernel` verdes.
+
+**Pendiente:** planificar sólo lo que cambia; lo demás, como en la iteración anterior.
