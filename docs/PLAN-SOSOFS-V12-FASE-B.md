@@ -1937,3 +1937,30 @@ La segunda fila corrió en un servidor más lento: su montaje, con el mismo cód
 **Límites:** en la prueba cada orden al TPM tarda 0,2 ms; no se ha medido ningún TPM real. Cada bloque de 4 KiB cuesta dos lecturas de disco, y buscarlo relee los nodos del árbol: 688 lecturas para 29 llamadas. Guardar en memoria los nodos ya verificados lo reduciría.
 
 **Pendiente:** escritura en la raíz cifrada y el `init` normal; caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-02 — sexagésima séptima iteración, escritura en la raíz cifrada
+
+- `RootView` crea, escribe, trunca, renombra (sustituyendo de una vez el fichero o el directorio vacío de destino), enlaza, borra y cambia permisos, dueño y fecha. Cada operación es una transacción que queda seleccionada en el TPM antes de que la llamada vuelva, así que `fsync` no tiene nada más que hacer.
+- Los permisos se comprueban como en la v12 normal: escritura y búsqueda en el directorio, bit pegajoso, y sólo el dueño cambia modo o fecha. El UID 0 no los salta.
+- **Errores:** un permiso denegado, un nombre ocupado o un disco lleno no cierran la raíz. Se reserva sitio para que borrar y truncar quepan con el volumen lleno. Un fallo del disco, del TPM o del catálogo la cierra hasta el arranque siguiente, que encuentra el estado anterior o el nuevo, nunca uno intermedio.
+- Una ruta relativa parte del directorio donde está el proceso aunque le hayan cambiado el nombre. Un descriptor de un fichero ya borrado da `ENOENT`: a diferencia de Linux, el contenido no sobrevive al último nombre.
+- El kernel sólo puede escribir en la zona de datos del disco raíz y en los registros de su mapa y de su raíz. Los del historial de actualizaciones y todo el disco de custodia siguen siendo de sólo lectura.
+- Cada escritura verifica el volumen entero dos veces en lugar de cuatro: reutiliza el grafo del montaje y se queda con el que se verificó al publicar.
+- Pruebas de host, en Pairs y Packed: permisos y reapertura, volumen lleno, corte en cada una de las escrituras a disco, y respuesta del TPM rechazada o perdida.
+- `test-v12-encrypted-root`: `init` escribe, llena el volumen y borra, y el segundo arranque encuentra lo guardado. La copia del disco de antes de esas escrituras no se monta, y la custodia no cambia. El volumen de esta prueba pasa de 64 a 128 bloques.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 512 KiB, `c11585905`):**
+
+| Arranque | Llamadas que pueden escribir | Tiempo medio | La más lenta | Órdenes al TPM | Escrituras de disco |
+|---|---|---|---|---|---|
+| Primero | 32 | 0,37 s | 0,81 s | 5301 | 500 |
+| Segundo | 31 | 0,44 s | 0,86 s | 5049 | 476 |
+
+Son unas 165 órdenes al TPM por llamada, contando las que se rechazan sin escribir. La pila usada sigue en 192 KiB.
+
+**Límites:** no sirve todavía para el `init` normal. El coste crece con el tamaño del volumen, porque se verifica entero en cada escritura. Cada lote de registros avanza además un índice NV del TPM: en un TPM real serán órdenes de milisegundos y desgaste de su memoria, que no se ha medido. Durante una escritura que crea, abre o renombra, la tabla de procesos queda bloqueada. Siguen sin servirse enlaces simbólicos, espacios de nombres ni contenedores.
+
+**Validación:** en el CI sobre `c11585905`, fase B 53271558577: `encrypted-root-qemu`, `host`, `swtpm-restart`, `measured-boot-qemu` y `experimental-kernel` verdes. `encrypted-ram-qemu` no compilaba por tres errores nuevos sin traducir en `encrypted_io.rs`; corregido después.
+
+**Pendiente:** avanzar el TPM una vez por transacción y no por lote; verificar sólo lo que cambia; agrupar escrituras; después, el `init` normal. Además: caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.

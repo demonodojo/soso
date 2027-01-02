@@ -23,6 +23,9 @@ fn errno(e:HandleError)->i64{
             ViewError::NotDirectory=>abi::ENOTDIR,
             ViewError::NotFile=>abi::EISDIR,
             ViewError::Limit=>abi::ENOSPC,
+            ViewError::Exists=>abi::EEXIST,
+            ViewError::NotEmpty=>abi::ENOTEMPTY,
+            ViewError::NoSpace=>abi::ENOSPC,
             ViewError::Storage(_)=>abi::EIO,
         },
     }
