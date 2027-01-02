@@ -1964,3 +1964,31 @@ Son unas 165 órdenes al TPM por llamada, contando las que se rechazan sin escri
 **Validación:** en el CI sobre `c11585905`, fase B 53271558577: `encrypted-root-qemu`, `host`, `swtpm-restart`, `measured-boot-qemu` y `experimental-kernel` verdes. `encrypted-ram-qemu` no compilaba por tres errores nuevos sin traducir en `encrypted_io.rs`; corregido después.
 
 **Pendiente:** avanzar el TPM una vez por transacción y no por lote; verificar sólo lo que cambia; agrupar escrituras; después, el `init` normal. Además: caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
+
+
+## Checkpoint 2027-01-02 — sexagésima octava iteración, el TPM avanza dos veces por escritura
+
+- Una escritura del catálogo llega al pool como una secuencia de lotes. Antes cada lote publicaba un mapa del pool y avanzaba su índice NV. Ahora se calcula un solo mapa sucesor al admitir la secuencia, cada lote va directo a sus bloques definitivos, libres en el mapa vigente, y el mapa se selecciona una vez al cerrarla. Quedan dos avances por escritura: el del mapa y el de la raíz.
+- Mientras la secuencia está abierta, sólo quien la escribe ve sus bloques; cualquier otro préstamo del volumen sigue leyendo lo seleccionado. `RestoreDevice`, que pide un préstamo por operación, lee a través de la secuencia.
+- Antes de avanzar el mapa se comprueba que se han escrito exactamente los bloques nuevos, se vacía la caché del disco, se releen todos contra su resumen y se reconstruye el mapa entero.
+- **Cortes:** hasta que se selecciona el mapa, el volumen queda como estaba, también el mapa. Entre el mapa y la raíz, sigue vigente la raíz anterior.
+- **Pool casi lleno:** escribir todo a la vez necesita más sitio libre que hacerlo por lotes. Si no cabe, se usa el plan anterior, con un avance por lote. También lo usan las secuencias que repiten una dirección.
+- El formato en disco no cambia. El pool `Dynamic`, anterior, conserva un avance por lote.
+- Pruebas de host nuevas: secuencia abandonada, desordenada o cerrada antes de tiempo; pool con 1 a 30 bloques libres, que pasa de rechazar a escribir por lotes y a escribir de una vez; y creación de un fichero sobre el pool, en Pairs y Packed, cortada en cada paso del disco y con la respuesta del TPM rechazada o perdida en el mapa y en la raíz.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 512 KiB):**
+
+| Versión y arranque | Llamadas que pueden escribir | Tiempo medio | La más lenta | Órdenes al TPM | Avances NV | Escrituras de disco |
+|---|---|---|---|---|---|---|
+| `c11585905`, primero | 32 | 0,37 s | 0,81 s | 5301 | sin contar | 500 |
+| `3ec0abf6d`, primero | 32 | 0,16 s | 0,27 s | 1392 | 44 | 294 |
+| `c11585905`, segundo | 31 | 0,44 s | 0,86 s | 5049 | sin contar | 476 |
+| `3ec0abf6d`, segundo | 31 | 0,16 s | 0,27 s | 1329 | 42 | 280 |
+
+Caben los mismos datos antes de `ENOSPC`, y la pila sigue en 192 KiB.
+
+**Límites:** cada escritura sigue gastando dos avances de una memoria NV que se desgasta, y unas 63 órdenes al TPM, casi todas relecturas. No se ha medido ningún TPM real. De los 5,0 s del primer arranque, el TPM y el disco suman menos de 0,6 s; el resto es descifrado y trabajo sobre el catálogo, que se verifica entero en cada escritura y crece con el volumen.
+
+**Validación:** en el CI sobre `3ec0abf6d`, fase B 53273955043: `host` (144 pruebas, con las tres nuevas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes. Flujo del pool 53273957514: `pool-host` y `pool-qemu` verdes.
+
+**Pendiente:** verificar sólo lo que cambia; agrupar escrituras; después, el `init` normal. Además: caché de nodos del árbol; enlaces simbólicos; pedir la clave de recuperación en el arranque; sellar el kernel siguiente desde la actualización; reconciliar en el arranque una actualización a medias; abandonar una transacción registrada sin preparar; conectar el armado, la prueba, la confirmación y la reversión; adopción de la localidad en CRB. Mantener primary-offline y producción cerrados.
