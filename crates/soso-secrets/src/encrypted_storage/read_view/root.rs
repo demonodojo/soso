@@ -8,7 +8,11 @@
 //! another object later, and `locate` follows a directory that was renamed.
 //!
 //! Every change is one transaction, selected in the root authority before the
-//! call returns. A refusal or a full volume leaves the mount as it was. Any
+//! call returns. With `gather_changes` several go in the same one: each call
+//! returns when the change is visible, and it is durable after `sync`. A cut
+//! in between loses the last changes, all of the group or none of it.
+//!
+//! A refusal or a full volume leaves the mount as it was. Any
 //! failure of the disk, the authority or the catalog closes it for good,
 //! because whether the change was selected is only known by opening again.
 //!
@@ -18,7 +22,7 @@
 //! TPM commands, so it is asked at the mount and on every `recheck`, and the
 //! caller decides how old that answer may be.
 use super::*;
-use crate::encrypted_storage::catalog_write::root_write::Edit;
+use crate::encrypted_storage::catalog_write::{group::Group,root_write::Edit};
 
 /// Largest offset a caller can name.
 const MAX_SIZE:u64=i64::MAX as u64;
@@ -46,6 +50,12 @@ pub trait Root{
     fn load(&mut self,id:Identity<'_>,path:&str,max:u64)->Result<Vec<u8>>;
     /// Current path of a directory, tried first where it was last seen.
     fn locate(&mut self,id:Identity<'_>,ino:u64,hint:&str)->Result<String>;
+
+    /// Make every change so far durable, in one transaction. `NoSpace`: the
+    /// device has no room now; the changes stay visible but not durable.
+    fn sync(&mut self)->Result<()>;
+    /// Whether some change is not durable yet.
+    fn pending(&self)->bool;
 
     // Changes. The parent of every name needs WRITE and SEARCH, and the
     // sticky bit protects the names of others. `now` dates what changes.
@@ -86,23 +96,31 @@ pub struct RootView<'s,'d,D,A>{
     /// Absent only while a call is using it.
     graph:Option<VerifiedGraph>,
     max_slots:u64,
+    gathers:bool,
+    /// Accepted and not published.
+    group:Group,
 }
 impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
     pub fn open(storage:&'s mut Storage<'d,D>,authority:&'s mut A,key:&'s DataKey,max_slots:u64)
         ->Result<Self>{
         let ReadView{storage,authority,key,graph,..}=ReadView::open(storage,authority,key,
             Identity{uid:0,gid:0,groups:&[]},layout::ROOT_INODE,max_slots)?;
-        Ok(Self{storage,authority,key,graph:Some(graph),max_slots})
+        Ok(Self{storage,authority,key,graph:Some(graph),max_slots,gathers:false,group:Group::default()})
     }
+    /// From now on a change is durable only after `sync`. The caller decides
+    /// how long it may take.
+    pub fn gather_changes(mut self)->Self{self.gathers=true;self}
     fn with<T>(&mut self,identity:Identity<'_>,
         f:impl FnOnce(&mut ReadView<'_,'d,'_,D,Confirmed>)->Result<T>)->Result<T>{
         let graph=self.graph.take().ok_or(ViewError::Storage(Error::Authentication))?;
         // The pin that the mount and every recheck compared with the authority.
         let mut confirmed=Confirmed(self.storage.active_pin);
+        core::mem::swap(&mut self.storage.group,&mut self.group);
         let mut view=ReadView{storage:&mut *self.storage,authority:&mut confirmed,key:self.key,
             graph,identity,root:layout::ROOT_INODE,mounts:Vec::new()};
         let result=f(&mut view);
         self.graph=Some(view.graph);
+        core::mem::swap(&mut self.storage.group,&mut self.group);
         // There is no lower layer that a whiteout could hide here.
         result.map_err(|e|if e==ViewError::Whiteout{ViewError::NotFound}else{e})
     }
@@ -125,6 +143,16 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
         })
     }
     fn commit(&mut self,edit:Edit<'_>,now:u64)->Result<()>{
+        // The second time the group is new. What does not fit in a new one
+        // goes alone.
+        while self.gathers{
+            let graph=self.graph.as_ref().ok_or(ViewError::Storage(Error::Authentication))?;
+            if self.storage.gather(self.authority,graph,self.key,&mut self.group,edit,now)?{return Ok(());}
+            if self.group.is_empty(graph){break;}
+            self.sync()?;
+        }
+        // What it kept in memory belongs to the graph that now changes.
+        self.group=Group::default();
         let graph=self.graph.take().ok_or(ViewError::Storage(Error::Authentication))?;
         match self.storage.edit_catalog(self.authority,&graph,self.key,edit,now,self.max_slots){
             Ok(new)=>{self.graph=Some(new);Ok(())},
@@ -218,6 +246,16 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
         if result.is_err(){self.storage.fenced=true;}
         Ok(result?)
     }
+    fn sync(&mut self)->Result<()>{
+        let graph=self.graph.as_ref().ok_or(ViewError::Storage(Error::Authentication))?;
+        if let Some(new)=self.storage.publish_group(self.authority,graph,self.key,&mut self.group,self.max_slots)?{
+            self.graph=Some(new);
+        }
+        Ok(())
+    }
+    fn pending(&self)->bool{
+        self.graph.as_ref().is_some_and(|graph|!self.group.is_empty(graph))
+    }
     fn stat(&mut self,ino:u64)->Result<Stat>{
         self.with(Identity{uid:0,gid:0,groups:&[]},|view|view.direct_stat(ino))
     }
@@ -276,6 +314,7 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
         // Renamed, or no longer there. Follow the names upwards once.
         let path=self.plan(id,|view|{
             let items=view.storage.collect_catalog_items(&view.graph,view.key)?;
+            let items=view.storage.group.over(items)?;
             let mut names:Vec<&str>=Vec::new();
             let mut at=ino;
             while at!=layout::ROOT_INODE{
@@ -301,7 +340,8 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
             if occupant(view,&at)?.is_some(){return Err(ViewError::Exists);}
             let permissions=permissions::creation_permissions(id,at.stat.permissions,mode,0,directory)
                 .ok_or(ViewError::Denied)?;
-            Ok((at.dir,at.name,permissions,view.graph.next_inode().ok_or(Error::Authentication)?))
+            let next=view.storage.group.next_inode().or(view.graph.next_inode());
+            Ok((at.dir,at.name,permissions,next.ok_or(Error::Authentication)?))
         })?;
         let file_type=if directory{layout::FT_DIR}else{layout::FT_FILE};
         self.commit(Edit::Create{parent,name,file_type,permissions},now)?;

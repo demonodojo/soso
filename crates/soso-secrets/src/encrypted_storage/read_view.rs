@@ -58,7 +58,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             match node{
                 Node::Leaf(items)=>{
                     for item in items{
-                        if item.key<lower || item.key>upper{continue;}
+                        if item.key<lower || item.key>upper || self.group.value(&item.key).is_some(){continue;}
                         let (child,name)=match item.value{
                             Value::Dirent{child,name}=>(child,name),
                             Value::Whiteout{name}=>(0,name),
@@ -78,6 +78,15 @@ impl<D:BlockDevice> Storage<'_,D>{
                     }
                 },
             }
+        }
+        for value in self.group.values(lower,upper){
+            let (child,name)=match value{
+                Value::Dirent{child,name}=>(*child,name),
+                Value::Whiteout{name}=>(0,name),
+                Value::OpaqueDirectory=>continue,
+                _=>return Err(Error::InvalidEnvelope.into()),
+            };
+            if !visit(child,name)?{return Ok(());}
         }
         Ok(())
     }

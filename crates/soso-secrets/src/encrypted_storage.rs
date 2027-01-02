@@ -278,7 +278,7 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     // A provisional adapter never escapes this function. Stage only the
     // planned records in the verified blank geometry.
     let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
-        root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
+        root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),group:Default::default(),
         #[cfg(test)]
         compare_plans:true};
     storage.stage_record(2,&tree_bytes)?;
@@ -340,9 +340,9 @@ impl CatalogGenesisPlan{
         image.write_block(1,&fence).map_err(|_|Error::InvalidContext)?;
         {
             let mut storage=Storage{device:&mut image,geometry,fenced:false,active:root,active_pin:pin,
-                root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
-        #[cfg(test)]
-        compare_plans:true};
+                root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),group:Default::default(),
+                #[cfg(test)]
+                compare_plans:true};
             storage.stage_record(2,&tree)?;
             for (slot,bytes) in &bitmap{storage.stage_record(*slot,bytes)?;}
             storage.flush_records()?;
@@ -571,6 +571,8 @@ pub struct Storage<'a,D> {
     sequence_admitted:bool,
     staged:BTreeMap<u64,Child>,
     sidecars:BTreeMap<u64,Block>,
+    /// Lent by the mounted root while it serves a read, which sees it.
+    group:catalog_write::group::Group,
     /// Check every partial plan against the plan for the whole catalog.
     #[cfg(test)]
     compare_plans:bool,
@@ -607,7 +609,7 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),group:Default::default(),
             #[cfg(test)]
             compare_plans:true})
     }
@@ -821,6 +823,9 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
     fn find_item(&mut self,graph:&VerifiedGraph,key:&DataKey,needle:Key)
         ->Result<Option<Item>,Error>
     {
+        if let Some(value)=self.group.value(&needle){
+            return Ok(value.map(|value|Item{key:needle,value:value.clone()}));
+        }
         let root=graph.root();
         let mut record=root.tree;
         let mut level=None;
@@ -892,7 +897,9 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
                 let within=(pos-start) as usize;
                 let n=(count-copied).min(block::PLAINTEXT_BYTES-within);
                 let k=Key{inode:ino,kind:layout::KIND_EXTENT,offset:start};
-                if let Some(item)=self.find_item(graph,key,k)?{
+                if let Some(block)=self.group.block(&k){
+                    out[copied..copied+n].copy_from_slice(&block[within..within+n]);
+                }else if let Some(item)=self.find_item(graph,key,k)?{
                     let Value::Extent(extent)=item.value else{return Err(Error::InvalidEnvelope);};
                     let child=Child{kind:block::Kind::Data,owner:ino,
                         record:RecordRef{physical:extent.slot,logical:index,
@@ -2864,6 +2871,211 @@ mod tests {
             // Selected, but the answer was lost.
             let (ok,_,data)=run(0,2);
             assert!(!ok && data==b"new data");
+        }
+    }
+
+    /// The same calls on two volumes: one publishes each of them and the
+    /// other groups them. Nobody can tell them apart, also after reopening.
+    #[test]
+    fn grouped_root_answers_like_one_that_publishes_every_change(){
+        use super::read_view::{Stat,ViewError,root::{Root,RootView}};
+        use alloc::string::String;
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        fn act(root:&mut dyn Root,id:Identity<'_>,dice:[u64;4],now:u64)->Result<u64,ViewError>{
+            let path=|n:u64|if n%3==0{alloc::format!("/d/{}",n%4)}else{alloc::format!("/{}",n%7)};
+            let (one,two)=(path(dice[1]),path(dice[2]));
+            let fill=alloc::vec![(now%250) as u8+1;(dice[3]%6000) as usize+1];
+            match dice[0]%12{
+                0|1=>root.create(id,&one,0o600,false,now),
+                2=>root.create(id,&one,0o700,true,now),
+                3=>root.remove(id,&one,None,now).map(|()|0),
+                4=>root.rename(id,&one,&two,now).map(|()|0),
+                5=>root.link(id,&one,&two,now).map(|()|0),
+                6=>root.chmod(id,&one,0o600|(dice[2]%8) as u16).map(|()|0),
+                7=>root.utime(id,&one,dice[3]).map(|()|0),
+                8=>{let ino=root.lookup(id,&one)?.ino;root.resize(id,ino,dice[3]%15000,now).map(|()|0)},
+                9=>{let ino=root.lookup(id,&one)?.ino;root.write(id,ino,None,&fill,now)},
+                _=>{let ino=root.lookup(id,&one)?.ino;root.write(id,ino,Some(dice[2]%12000),&fill,now)},
+            }
+        }
+        fn everything(root:&mut dyn Root,id:Identity<'_>)->Vec<(String,u64,Stat,Vec<u8>)>{
+            let mut all=Vec::new();
+            let mut left=alloc::vec![String::from("/")];
+            while let Some(dir)=left.pop(){
+                let ino=root.lookup(id,&dir).unwrap().ino;
+                assert!(root.locate(id,ino,"/nowhere").unwrap().len()<=dir.len());
+                for (name,ino) in root.list(id,ino).unwrap(){
+                    let path=alloc::format!("{dir}{name}");
+                    let stat=root.stat(ino).unwrap();
+                    let mut bytes=Vec::new();
+                    if stat.file_type==layout::FT_DIR{left.push(alloc::format!("{path}/"));}
+                    else{
+                        bytes.resize(stat.size as usize,9);
+                        assert_eq!(root.read(id,ino,0,&mut bytes).unwrap(),bytes.len());
+                    }
+                    all.push((path,ino,stat,bytes));
+                }
+            }
+            all
+        }
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>700,Layout::Packed=>1802};
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let fresh=||{
+                let mut device=MemBlockDevice::new(blocks);
+                let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+                provision_empty_catalog(&mut device,&mut authority,&key,request,2000,root_permissions()).unwrap();
+                (device,authority)
+            };
+            let ((mut single,mut first),(mut several,mut second))=(fresh(),fresh());
+            let (last,syncs)={
+                let mut s=Storage::attach_current(&mut single,&mut first).unwrap();
+                let mut plain=RootView::open(&mut s,&mut first,&key,2000).unwrap();
+                let mut s=Storage::attach_current(&mut several,&mut second).unwrap();
+                let mut grouped=RootView::open(&mut s,&mut second,&key,2000).unwrap().gather_changes();
+                plain.create(id,"/d",0o700,true,1).unwrap();grouped.create(id,"/d",0o700,true,1).unwrap();
+                let mut seed=0x9e37_79b9_7f4a_7c15u64;
+                let mut roll=||{seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;seed>>8};
+                let (mut syncs,mut done)=(0,0);
+                for now in 2..200{
+                    let dice=[roll(),roll(),roll(),roll()];
+                    let result=act(&mut plain,id,dice,now);
+                    assert_eq!(act(&mut grouped,id,dice,now),result,"{layout:?} {now} {dice:?}");
+                    assert!(!matches!(result,Err(ViewError::Storage(_)|ViewError::NoSpace)),"{result:?}");
+                    done+=usize::from(result.is_ok());
+                    if now%9==0{assert_eq!(everything(&mut plain,id),everything(&mut grouped,id),"{now}");}
+                    if roll()%16==0{
+                        grouped.sync().unwrap();syncs+=1;
+                        assert!(!grouped.pending() && grouped.graph_is_exact());
+                    }
+                }
+                assert!(done>60,"{done}");
+                grouped.sync().unwrap();
+                (everything(&mut plain,id),syncs)
+            };
+            let (one,two)=(first.current().unwrap().generation,second.current().unwrap().generation);
+            assert!(two*2<one && two>1,"{layout:?} {one} {two} {syncs}");
+            let mut s=Storage::attach_current(&mut several,&mut second).unwrap();
+            let mut root=RootView::open(&mut s,&mut second,&key,2000).unwrap();
+            assert_eq!(everything(&mut root,id),last);
+        }
+    }
+
+    #[test]
+    fn group_cut_short_leaves_all_of_it_or_nothing(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>120,Layout::Packed=>182};
+            let mut base=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut genesis=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut base,&mut genesis,&key,request,300,root_permissions()).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut base,&mut genesis).unwrap();
+                s.create_catalog_file(&mut genesis,&key,1,"file",root_permissions(),1,b"old data",300,0).unwrap();
+            }
+            let pin=genesis.current().unwrap();
+            let run=|sync:bool,fail_at:usize,fail:u8|->(bool,usize,Vec<u8>){
+                let mut cut=CutDevice{device:base.clone(),fail_at,writes:0};
+                let mut authority=Authority{pin,fail};
+                let ok={
+                    let mut s=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                    let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap().gather_changes();
+                    // The usual way to replace a file, and one that is gone
+                    // before anybody publishes it.
+                    let new=root.create(id,"/new",0o600,false,2).unwrap();
+                    root.write(id,new,None,b"new ",2).unwrap();root.write(id,new,None,b"data",2).unwrap();
+                    root.rename(id,"/new","/file",3).unwrap();
+                    let gone=root.create(id,"/gone",0o600,false,3).unwrap();
+                    root.write(id,gone,None,&[5;5000],3).unwrap();
+                    root.remove(id,"/gone",None,3).unwrap();
+                    assert!(root.pending() && root.stat(gone)==Err(ViewError::NotFound));
+                    let mut out=[0;16];
+                    assert_eq!(root.read(id,new,0,&mut out).unwrap(),8);
+                    assert_eq!(&out[..8],b"new data");
+                    let result=if sync{root.sync()}else{Ok(())};
+                    if result.is_err(){
+                        assert!(matches!(result,Err(ViewError::Storage(_))));
+                        assert!(root.stat(new).is_err() && root.sync().is_err());
+                    }else if sync{
+                        // A number that was seen is not given again.
+                        assert!(!root.pending() && root.create(id,"/next",0o600,false,4).unwrap()>gone);
+                    }
+                    result.is_ok()
+                };
+                let (writes,selected)=(cut.writes,authority.pin.generation-pin.generation);
+                assert!(selected<=1);
+                authority.fail=0;
+                let mut s=Storage::attach_current(&mut cut,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,300).unwrap();
+                let mut data=alloc::vec![0;8];
+                let ino=root.lookup(id,"/file").unwrap().ino;
+                assert_eq!(root.read(id,ino,0,&mut data).unwrap(),8);
+                assert_eq!(root.list(id,layout::ROOT_INODE).unwrap().len(),1);
+                (ok,writes,data)
+            };
+            // Without `sync` nothing reaches the disk.
+            assert_eq!(run(false,0,0),(true,0,b"old data".to_vec()));
+            let (ok,writes,data)=run(true,0,0);
+            assert!(ok && writes>0 && data==b"new data");
+            for at in 1..=writes{
+                let (ok,_,data)=run(true,at,0);
+                assert!(!ok && data==b"old data","{layout:?} {at}");
+            }
+            assert_eq!(run(true,0,1).2,b"old data");
+            let (ok,_,data)=run(true,0,2);
+            assert!(!ok && data==b"new data");
+        }
+    }
+
+    /// Whoever writes is told that the volume is full, never `sync`.
+    #[test]
+    fn group_accepted_always_fits_in_the_volume(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{
+            let blocks=match layout{Layout::Pairs=>200,Layout::Packed=>602};
+            for every in [1,5,1000]{
+                let mut device=MemBlockDevice::new(blocks);
+                let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+                let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+                let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+                provision_empty_catalog(&mut device,&mut authority,&key,request,700,root_permissions()).unwrap();
+                let files;
+                {
+                    let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                    let mut root=RootView::open(&mut s,&mut authority,&key,700).unwrap().gather_changes();
+                    let mut n=0;
+                    let full=loop{
+                        let made=root.create(id,&alloc::format!("/{n}"),0o600,false,1)
+                            .and_then(|ino|root.write(id,ino,None,&[n as u8;BLOCK_SIZE/2],1));
+                        if let Err(e)=made{break e;}
+                        n+=1;
+                        if n%every==0{root.sync().unwrap();}
+                        assert!(n<blocks);
+                    };
+                    assert_eq!(full,ViewError::NoSpace);
+                    root.sync().unwrap();
+                    assert!(n>10 && root.graph_is_exact(),"{layout:?} {every} {n}");
+                    // Everything can go, in one group or in several.
+                    for n in 5..n{root.remove(id,&alloc::format!("/{n}"),None,2).unwrap();}
+                    root.sync().unwrap();
+                    files=root.list(id,layout::ROOT_INODE).unwrap();
+                }
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,700).unwrap();
+                assert_eq!(root.list(id,layout::ROOT_INODE).unwrap(),files);
+                let mut out=[0;BLOCK_SIZE];
+                let ino=root.lookup(id,"/4").unwrap().ino;
+                assert_eq!(root.read(id,ino,0,&mut out).unwrap(),BLOCK_SIZE/2);
+                assert_eq!(out[..BLOCK_SIZE/2],[4;BLOCK_SIZE/2]);
+            }
         }
     }
 

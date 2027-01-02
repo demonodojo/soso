@@ -1,7 +1,7 @@
 //! The same descriptors and paths, over the encrypted root, without
 //! namespaces or symbolic links. A path is resolved and used in one turn on
-//! the mount, so nothing can be renamed in between. Every change is already
-//! durable when the call returns.
+//! the mount, so nothing can be renamed in between. Every change is visible
+//! when the call returns and durable after `fsync` or a few seconds later.
 use alloc::{string::String,sync::Arc,vec::Vec};
 use sosofs::{layout::{FT_DIR,FT_FILE,InodeItem,InodePermissions},
     permissions::{permits,Access,DescriptorOwner,FileAccess,Identity}};
@@ -247,6 +247,11 @@ impl ReadLease{
             return Err(-abi::EACCES);
         }
         Ok(())
+    }
+    /// Publishes the changes of everybody, not only those of this file.
+    pub(super) fn encrypted_sync(&self,owner:DescriptorOwner,credentials:Credentials)->Result<(),i64>{
+        self.check_encrypted(owner,credentials)?;
+        change(|r|r.sync().map_err(errno))
     }
     fn encrypted_base(&self,owner:DescriptorOwner,credentials:Credentials)->Result<&str,i64>{
         self.check_encrypted(owner,credentials)?;

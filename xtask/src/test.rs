@@ -7566,7 +7566,7 @@ pub fn run_encrypted_root() {
     for name in ["open", "again"] {
         let output = launch(name, &boot, &state, &payload, &custody, 33);
         for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
-            "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_INIT_EXIT 0"] {
+            "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_ROOT_PENDING false", "V12_ENCRYPTED_INIT_EXIT 0"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
         // What init wrote went to the root disk only.

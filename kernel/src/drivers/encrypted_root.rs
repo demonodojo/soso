@@ -59,7 +59,12 @@ fn open<C:Consumer>(consumer:&mut C)->Result<C::Output,(Step,Error)>{
 type Job=dyn FnMut(&mut dyn Root);
 /// Shared by both sides. Only one of them runs at a time.
 struct Exchange{job:Option<*mut Job>,mounted:bool,stopped:Option<(Step,Error)>}
-struct Session{coroutine:Corrutina,exchange:*mut Exchange,checked_ns:u64}
+struct Session{coroutine:Corrutina,exchange:*mut Exchange,checked_ns:u64,
+    /// Since when a change has been waiting to be published.
+    pending_ns:Option<u64>}
+/// A change is on the disk this long after the call that made it, or before
+/// if somebody asks with `fsync`. Changes made meanwhile go with it.
+const GATHER_NS:u64=5_000_000_000;
 /// No call is answered when the TPM confirmed the root longer ago than this.
 /// Each confirmation takes three TPM commands, a few milliseconds each on real
 /// hardware, and the caller may be holding the process table.
@@ -74,7 +79,8 @@ impl Consumer for Serve{
     type Output=core::convert::Infallible;
     fn consume<D:BlockDevice,A:RootAuthority>(&mut self,storage:&mut Storage<'_,D>,root:&mut A,
         key:&DataKey,slots:u64)->Result<Self::Output,Error>{
-        let mut view=RootView::open(storage,root,key,slots).map_err(|_|Error::Authentication)?;
+        let mut view=RootView::open(storage,root,key,slots).map_err(|_|Error::Authentication)?
+            .gather_changes();
         unsafe{(*self.exchange).mounted=true;}
         loop{
             unsafe{Cruce::ceder(self.link);}
@@ -93,16 +99,41 @@ extern "C" fn serve(link:*mut Cruce,exchange:*mut Exchange)->!{
 /// Run `f` on the mounted root. Like any lock of the filesystem, never from
 /// an interrupt. `None`: there is no mounted root.
 pub(crate) fn with<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
-    let mut session=SESSION.get()?.lock();
+    run(&mut SESSION.get()?.lock(),f)
+}
+/// Called by the scheduler, which holds no lock. Publish what has waited long
+/// enough when no call does it on its way.
+pub(crate) fn poll(){
+    let Some(mut session)=SESSION.get().and_then(|s|s.try_lock()) else{return;};
+    if overdue(&session,crate::arch::tsc::now_ns()){run(&mut session,|_|());}
+}
+/// Before the machine goes off. A root that was closed has nothing to save.
+pub(crate) fn sync_now(){
+    if let Some(Err(e))=with(|root|if root.pending(){root.sync()}else{Ok(())}){
+        println!("encrypted root: the last changes were lost: {:?}",e);
+    }
+}
+fn overdue(session:&Session,now:u64)->bool{
+    session.pending_ns.is_some_and(|since|now.saturating_sub(since)>=GATHER_NS)
+}
+fn run<R>(session:&mut Session,f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
     #[cfg(feature="v12-test-encrypted-root")]
     let _time=cost::ALL.start();
     let now=crate::arch::tsc::now_ns();
     let stale=now.saturating_sub(session.checked_ns)>=CONFIRMED_NS;
-    let (mut f,mut out,mut confirmed)=(Some(f),None,false);
+    let overdue=overdue(session,now);
+    let (mut f,mut out,mut confirmed,mut pending)=(Some(f),None,false,false);
     let mut job=|root:&mut dyn Root|{
         // A refusal closes the mount, and the call then fails by itself.
         if stale{confirmed=root.recheck().is_ok();}
+        // If the device has no room now, it is tried again later.
+        if overdue{
+            #[cfg(feature="v12-test-encrypted-root")]
+            let _time=cost::FLUSHES.start();
+            let _=root.sync();
+        }
         if let Some(f)=f.take(){out=Some(f(root));}
+        pending=root.pending();
     };
     let job:&mut (dyn FnMut(&mut dyn Root)+'_)=&mut job;
     // The coroutine takes it and gives it up before this frame goes on.
@@ -114,7 +145,11 @@ pub(crate) fn with<R>(f:impl FnOnce(&mut dyn Root)->R)->Option<R>{
         #[cfg(feature="v12-test-encrypted-root")]
         cost::CHECKS.fetch_add(1,core::sync::atomic::Ordering::Relaxed);
     }
-    drop(session);
+    session.pending_ns=match session.pending_ns{
+        _ if !pending=>None,
+        Some(since) if !overdue=>Some(since),
+        _=>Some(now),
+    };
     out
 }
 
@@ -126,7 +161,7 @@ fn mount()->Result<(),(Step,Error)>{
     let (mounted,stopped)=unsafe{((*exchange).mounted,(*exchange).stopped)};
     // A coroutine that stopped is kept as well: it may hold secrets, and
     // freeing its stack would hand them to the next allocation.
-    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange,checked_ns}));
+    SESSION.call_once(||spin::Mutex::new(Session{coroutine,exchange,checked_ns,pending_ns:None}));
     match stopped{
         Some(e)=>Err(e),
         None if mounted=>Ok(()),
@@ -183,7 +218,10 @@ fn stop()->!{
 pub(crate) fn init_finished(code:u8)->!{
     use crate::qemu::{self,ExitCode};
     if let Some(session)=SESSION.get(){
-        println!("V12_ENCRYPTED_ROOT_STACK {}",session.lock().coroutine.usada());
+        let session=session.lock();
+        println!("V12_ENCRYPTED_ROOT_STACK {}",session.coroutine.usada());
+        // Nothing is saved here: init has slept long enough for the timer.
+        println!("V12_ENCRYPTED_ROOT_PENDING {}",session.pending_ns.is_some());
     }
     cost::show("run");
     println!("V12_ENCRYPTED_INIT_EXIT {code}");
@@ -204,6 +242,8 @@ pub(crate) mod cost{
     pub(crate) static CHECKS:AtomicU64=AtomicU64::new(0);
     pub(crate) static DISK_WRITES:AtomicU64=AtomicU64::new(0);
     pub(crate) static EXTENDS:AtomicU64=AtomicU64::new(0);
+    /// Groups published because of their age.
+    pub(crate) static FLUSHES:Meter=Meter::new();
     static CHANGES:Meter=Meter::new();
     static CHANGE_TPM:AtomicU64=AtomicU64::new(0);
     static LONGEST:AtomicU64=AtomicU64::new(0);
@@ -236,6 +276,8 @@ pub(crate) mod cost{
         crate::println!("V12_ENCRYPTED_CHANGES {stage} calls={changes} us={us} longest_us={} tpm={} \
             disk_writes={} extends={}",LONGEST.swap(0,Relaxed),CHANGE_TPM.swap(0,Relaxed),
             DISK_WRITES.swap(0,Relaxed),EXTENDS.swap(0,Relaxed));
+        let (flushes,us)=FLUSHES.take();
+        crate::println!("V12_ENCRYPTED_CHANGES {stage} by_age={flushes} us={us}");
     }
 }
 

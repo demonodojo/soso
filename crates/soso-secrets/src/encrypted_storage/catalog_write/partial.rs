@@ -9,11 +9,16 @@ use super::*;
 use alloc::boxed::Box;
 
 /// One item before and after. `old` is what the tree must hold now.
+#[derive(Clone)]
 pub(super) struct Change{pub(super) key:Key,pub(super) old:Option<Value>,pub(super) new:Option<Value>}
 
 /// Tree nodes already authenticated by this change, each opened once.
 #[derive(Default)]
 pub(super) struct Opened(BTreeMap<u64,Box<zeroize::Zeroizing<[u8;BLOCK_SIZE]>>>);
+
+impl Opened{
+    pub(super) fn len(&self)->usize{self.0.len()}
+}
 
 /// The catalog that a transaction publishes.
 pub(super) enum Contents{
@@ -183,7 +188,7 @@ impl<D:BlockDevice> Storage<'_,D>{
         }
         nodes.0.get(&record.physical).map(|plain|&***plain).ok_or(Error::Authentication)
     }
-    fn read_node(&mut self,graph:&VerifiedGraph,key:&DataKey,nodes:&mut Opened,record:RecordRef,is_root:bool)
+    pub(super) fn read_node(&mut self,graph:&VerifiedGraph,key:&DataKey,nodes:&mut Opened,record:RecordRef,is_root:bool)
         ->Result<(Node,Option<u64>),Error>
     {
         encrypted_catalog::decode_node(self.open_node(graph,key,nodes,record)?,graph.root().geometry,

@@ -16,6 +16,8 @@ pub fn solicitar(reiniciar: bool) -> ! {
     #[cfg(feature = "drv-live-disk")]
     let _ = crate::drivers::fatlog::flush();
     crate::drivers::logfs::drenar_todo();
+    #[cfg(feature = "v12-encrypted-root")]
+    crate::drivers::encrypted_root::sync_now();
     #[cfg(feature = "drv-gpu-nvidia")]
     crate::drivers::gpu::shutdown();
     if reiniciar {

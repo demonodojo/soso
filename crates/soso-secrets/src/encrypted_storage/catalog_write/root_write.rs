@@ -5,9 +5,11 @@
 //! catalog itself does. Names and permissions are resolved by the caller,
 //! `read_view::root`, under the same exclusive borrow.
 use super::*;
-use super::partial::{self,Opened};
+use super::partial::{self,Change,Opened};
+use super::group::Group;
 use crate::encrypted_storage::read_view::ViewError;
 
+#[derive(Clone,Copy)]
 pub(in crate::encrypted_storage) enum Edit<'a>{
     Create{parent:u64,name:&'a str,file_type:u8,permissions:layout::InodePermissions},
     Remove{parent:u64,name:&'a str},
@@ -47,6 +49,15 @@ impl Edit<'_>{
     }
 }
 
+/// An edit worked out against the catalog, without writing anything.
+pub(super) struct Prepared<'a>{
+    pub(super) changes:Vec<Change>,
+    pub(super) updates:Vec<DataUpdate<'a>>,
+    pub(super) next:u64,
+    /// It gives back space and may use the reserve kept for that.
+    frees:bool,
+}
+
 /// The mount asked the authority at the start of the change, and holds the
 /// volume for itself. The exchange is what decides, and it compares again.
 struct Pinned<'a,A>{pin:RootPin,authority:&'a mut A}
@@ -80,21 +91,30 @@ fn drop_entry(items:&mut Vec<Item>,parent:u64,name:&str)->Result<(),ViewError>{
 impl<D:BlockDevice> Storage<'_,D>{
     /// Blocks that only a change which frees space may use. Such a change
     /// rewrites at most every metadata record and one cut block.
-    fn removal_reserve(&self,graph:&VerifiedGraph)->Result<u64,Error>{
+    pub(super) fn removal_reserve(&self,graph:&VerifiedGraph)->Result<u64,Error>{
         let metadata=graph.references().values().filter(|c|c.kind!=block::Kind::Data).count() as u64;
         self.geometry.physical_cost((metadata+1).min(self.geometry.record_capacity()))
     }
 
+    /// What the mount shows between two keys: the disk and the group on top.
+    fn load_current(&mut self,graph:&VerifiedGraph,key:&DataKey,group:&mut Group,
+        lower:Key,upper:Key,found:&mut BTreeMap<Key,Value>)->Result<(),Error>
+    {
+        self.load_items(graph,key,&mut group.nodes,lower,upper,found)?;
+        group.cover(lower,upper,found);
+        Ok(())
+    }
+
     /// Every item that the edit looks at or changes, and no other. A name is
     /// looked up in its whole directory: collision chains may have gaps.
-    fn load_edited(&mut self,graph:&VerifiedGraph,key:&DataKey,nodes:&mut Opened,edit:&Edit<'_>)
+    fn load_edited(&mut self,graph:&VerifiedGraph,key:&DataKey,group:&mut Group,edit:&Edit<'_>)
         ->Result<BTreeMap<Key,Value>,Error>
     {
         let mut found=BTreeMap::new();
         let whole=|ino:u64|(Key{inode:ino,kind:0,offset:0},Key{inode:ino,kind:u8::MAX,offset:u64::MAX});
         for ino in edit.directories().into_iter().flatten(){
             let (lower,upper)=whole(ino);
-            self.load_items(graph,key,nodes,lower,upper,&mut found)?;
+            self.load_current(graph,key,group,lower,upper,&mut found)?;
         }
         if let Some((parent,name))=edit.victim(){
             let child=found.iter().find_map(|(k,value)|match value{
@@ -103,14 +123,14 @@ impl<D:BlockDevice> Storage<'_,D>{
             });
             if let Some(child)=child{
                 let (lower,upper)=whole(child);
-                self.load_items(graph,key,nodes,lower,upper,&mut found)?;
+                self.load_current(graph,key,group,lower,upper,&mut found)?;
             }
         }
         if let Some((ino,bytes))=edit.contents(){
-            self.load_items(graph,key,nodes,Key::inode(ino),Key::inode(ino),&mut found)?;
+            self.load_current(graph,key,group,Key::inode(ino),Key::inode(ino),&mut found)?;
             if let Some((start,end))=bytes{
                 let at=|offset|Key{inode:ino,kind:layout::KIND_EXTENT,offset};
-                self.load_items(graph,key,nodes,at(start/BLOCK_SIZE as u64*BLOCK_SIZE as u64),at(end),&mut found)?;
+                self.load_current(graph,key,group,at(start/BLOCK_SIZE as u64*BLOCK_SIZE as u64),at(end),&mut found)?;
             }
         }
         Ok(found)
@@ -133,10 +153,18 @@ impl<D:BlockDevice> Storage<'_,D>{
     {
         self.check_catalog(authority,graph,key)?;
         if !self.staged.is_empty() || !self.sidecars.is_empty(){return Err(Error::Authentication.into());}
-        let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-        // From here on `items` is only the part of the catalog involved.
-        let mut nodes=Opened::default();
-        let before=self.load_edited(graph,key,&mut nodes,&edit)?;
+        let mut alone=Group::default();
+        let Prepared{changes,updates,next,frees}=self.prepare_edit(graph,key,&mut alone,edit,now)?;
+        self.publish_changes(authority,graph,key,alone.nodes,changes,&updates,next,frees,max_slots)
+    }
+
+    /// Work out what an edit changes, over the disk and the group.
+    pub(super) fn prepare_edit<'a>(&mut self,graph:&VerifiedGraph,key:&DataKey,group:&mut Group,
+        edit:Edit<'a>,now:u64)->Result<Prepared<'a>,ViewError>
+    {
+        let mut next=group.next_inode().or(graph.next_inode()).ok_or(Error::Authentication)?;
+        // `items` is only the part of the catalog involved.
+        let before=self.load_edited(graph,key,group,&edit)?;
         let mut items=Vec::new();
         items.try_reserve(before.len()+2).map_err(|_|ViewError::Limit)?;
         items.extend(before.iter().map(|(k,value)|Item{key:*k,value:value.clone()}));
@@ -202,13 +230,20 @@ impl<D:BlockDevice> Storage<'_,D>{
                 if frees{updates=cut_extents(&mut items,graph,ino,new)?;}
             },
         }
+        Ok(Prepared{changes:partial::differences(before,items)?,updates,next,frees})
+    }
+
+    /// One transaction with these changes. `nodes` were read from `graph`.
+    pub(super) fn publish_changes(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,nodes:Opened,changes:Vec<Change>,updates:&[DataUpdate<'_>],next:u64,frees:bool,
+        max_slots:u64)->Result<VerifiedGraph,ViewError>
+    {
         // The floor of the volume always applies; this goes on top of it.
         let floor=if frees{0}else{
             authority.physical_floor(self.active,self.geometry.physical_blocks())?
                 .checked_add(self.removal_reserve(graph)?).ok_or(Error::InvalidContext)?
         };
-        let changes=partial::differences(before,items)?;
-        let count=|f:fn(&partial::Change)->bool|changes.iter().filter(|c|f(c)).count();
+        let count=|f:fn(&Change)->bool|changes.iter().filter(|c|f(c)).count();
         let total=(graph.items()+count(|c|c.new.is_some())+updates.len())
             .checked_sub(count(|c|c.old.is_some())).ok_or(Error::Authentication)?;
         // A catalog of a single leaf has no subtrees to leave alone.
@@ -216,7 +251,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             Contents::Whole(partial::merge(self.collect_catalog_items(graph,key)?,&changes)?)
         }else{Contents::Part{changes,nodes}};
         let pin=self.active_pin;
-        match self.commit_contents(&mut Pinned{pin,authority},graph,key,contents,&updates,next,
+        match self.commit_contents(&mut Pinned{pin,authority},graph,key,contents,updates,next,
             max_slots,floor,&BTreeSet::new(),Check::Changes,|request,_|{
                 if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
             }){

@@ -1837,7 +1837,7 @@ impl ReadLease {
     pub(crate) fn sync(&self, owner: DescriptorOwner, credentials: Credentials) -> Result<(), i64> {
         if owner != self.owner { return Err(-abi::EACCES); }
         #[cfg(feature="v12-encrypted-root")]
-        if self.encrypted {return self.check_encrypted(owner,credentials);}
+        if self.encrypted {return self.encrypted_sync(owner,credentials);}
         #[cfg(feature="v12-installed-root")]
         if self.model {return self.check_model(owner,credentials);}
         #[cfg(feature = "drv-virtio-blk")]

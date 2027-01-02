@@ -3840,6 +3840,8 @@ extern "C" fn schedule_inner() -> ! {
             #[cfg(feature = "drv-live-disk")]
             crate::drivers::fatlog::poll();
             crate::drivers::logfs::poll();
+            #[cfg(feature = "v12-encrypted-root")]
+            crate::drivers::encrypted_root::poll();
             #[cfg(feature = "lxdde")]
             crate::lxdde::poll();
             #[cfg(feature = "lxdde")]

@@ -4,6 +4,7 @@
 use super::*;
 mod overlay_write;
 mod partial;
+pub(super) mod group;
 use partial::Contents;
 pub(super) mod root_write;
 #[cfg(feature="a2-rollback")]
