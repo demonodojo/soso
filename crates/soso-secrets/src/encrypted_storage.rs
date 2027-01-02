@@ -2892,7 +2892,7 @@ mod tests {
                 3=>root.remove(id,&one,None,now).map(|()|0),
                 4=>root.rename(id,&one,&two,now).map(|()|0),
                 5=>root.link(id,&one,&two,now).map(|()|0),
-                6=>root.chmod(id,&one,0o600|(dice[2]%8) as u16).map(|()|0),
+                6=>root.chmod(id,&one,0o700|(dice[2]%8) as u16).map(|()|0),
                 7=>root.utime(id,&one,dice[3]).map(|()|0),
                 8=>{let ino=root.lookup(id,&one)?.ino;root.resize(id,ino,dice[3]%15000,now).map(|()|0)},
                 9=>{let ino=root.lookup(id,&one)?.ino;root.write(id,ino,None,&fill,now)},
@@ -3064,7 +3064,10 @@ mod tests {
                     root.sync().unwrap();
                     assert!(n>10 && root.graph_is_exact(),"{layout:?} {every} {n}");
                     // Everything can go, in one group or in several.
-                    for n in 5..n{root.remove(id,&alloc::format!("/{n}"),None,2).unwrap();}
+                    for left in 5..n{
+                        let gone=root.remove(id,&alloc::format!("/{left}"),None,2);
+                        assert_eq!(gone,Ok(()),"{layout:?} {every} {left} of {n}");
+                    }
                     root.sync().unwrap();
                     files=root.list(id,layout::ROOT_INODE).unwrap();
                 }

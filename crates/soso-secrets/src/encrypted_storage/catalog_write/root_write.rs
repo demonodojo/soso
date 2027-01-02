@@ -55,7 +55,7 @@ pub(super) struct Prepared<'a>{
     pub(super) updates:Vec<DataUpdate<'a>>,
     pub(super) next:u64,
     /// It gives back space and may use the reserve kept for that.
-    frees:bool,
+    pub(super) frees:bool,
 }
 
 /// The mount asked the authority at the start of the change, and holds the

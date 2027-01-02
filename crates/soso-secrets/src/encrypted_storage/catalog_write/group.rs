@@ -27,13 +27,16 @@ pub(in crate::encrypted_storage) struct Group{
     /// Whole new contents of the data blocks.
     blocks:BTreeMap<Key,Box<zeroize::Zeroizing<[u8;BLOCK_SIZE]>>>,
     next_inode:Option<u64>,
+    /// Some change may need space. Without one the group may use the reserve
+    /// that lets files go when the volume is full.
+    grows:bool,
     pub(super) nodes:Opened,
     room:Option<Room>,
 }
 
 /// What a group may use. The graph does not change while it grows.
 #[derive(Clone,Copy)]
-struct Room{blocks:u64,tree:usize,levels:usize,bitmap:usize}
+struct Room{blocks:u64,reserve:u64,tree:usize,levels:usize,bitmap:usize}
 impl Room{
     /// The records needed in the worst case to change `keys` items, of which
     /// `new` did not exist, `data` of them with a block of their own.
@@ -102,13 +105,13 @@ impl<D:BlockDevice> Storage<'_,D>{
     fn room(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,key:&DataKey,nodes:&mut Opened)
         ->Result<Room,Error>
     {
-        let floor=authority.physical_floor(self.active,self.geometry.physical_blocks())?
-            .checked_add(self.removal_reserve(graph)?).ok_or(Error::InvalidContext)?;
+        let floor=authority.physical_floor(self.active,self.geometry.physical_blocks())?;
         let levels=match self.read_node(graph,key,nodes,graph.root().tree,true)?.0{
             Node::Leaf(_)=>0,
             Node::Branch{level,..}=>usize::from(level),
         };
         Ok(Room{blocks:self.geometry.capacity(graph)?.allocatable_physical_blocks.saturating_sub(floor),
+            reserve:self.removal_reserve(graph)?,
             tree:graph.references().values().filter(|c|c.kind==block::Kind::Tree).count(),levels,
             bitmap:bitmap_tree::node_count(self.geometry.slots())?})
     }
@@ -147,7 +150,9 @@ impl<D:BlockDevice> Storage<'_,D>{
         if data>MAX_BLOCKS || changes>MAX_CHANGES{return Ok(false);}
         let new=data+group.changes.values().chain(&step.changes).filter(|c|c.old.is_none()).count();
         let records=room.records(changes+data,new,data) as u64;
-        if !self.geometry.physical_cost(records).is_ok_and(|cost|cost<=room.blocks){return Ok(false);}
+        let grows=group.grows || !step.frees;
+        let blocks=if grows{room.blocks.saturating_sub(room.reserve)}else{room.blocks};
+        if !self.geometry.physical_cost(records).is_ok_and(|cost|cost<=blocks){return Ok(false);}
 
         for change in step.changes{group.record(change)?;}
         if let Edit::Resize{ino,size}=edit{
@@ -170,6 +175,7 @@ impl<D:BlockDevice> Storage<'_,D>{
             block[within..end].copy_from_slice(bytes);
         }
         group.next_inode=Some(step.next);
+        group.grows=grows;
         Ok(true)
     }
 
@@ -198,6 +204,6 @@ impl<D:BlockDevice> Storage<'_,D>{
         let next=group.next_inode.or(graph.next_inode()).ok_or(Error::Authentication)?;
         let updates:Vec<DataUpdate<'_>>=group.blocks.iter()
             .map(|(key,block)|DataUpdate{key:*key,input:DataInput::Bytes(&block[..])}).collect();
-        self.publish_changes(authority,graph,key,nodes,group.sorted(),&updates,next,false,max_slots)
+        self.publish_changes(authority,graph,key,nodes,group.sorted(),&updates,next,!group.grows,max_slots)
     }
 }
