@@ -2041,3 +2041,29 @@ Una cuarta parte menos de lecturas. El tiempo depende del servidor del CI y sól
 **Validación:** en el CI sobre `7dfcfb5d9`, fase B 53276918608: `host` (148 pruebas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
 
 **Pendiente:** agrupar escrituras; lo demás, como en la iteración anterior.
+
+
+## Checkpoint 2027-01-02 — septuagésima primera iteración, agrupar escrituras
+
+- Cada llamada que cambiaba algo publicaba una raíz y avanzaba el TPM. Ahora los cambios seguidos se reúnen en memoria y se publican juntos.
+- **Cuándo se ve:** al volver la llamada, desde cualquier proceso. **Cuándo es duradero:** con `fsync`, a los 5 segundos, al apagar o reiniciar, o cuando el grupo se llena (256 KiB de datos o 256 cambios del catálogo).
+- **Un corte** deja el grupo entero o nada, nunca una parte. `fsync` publica los cambios de todos, no sólo los de ese fichero.
+- **Diferencia con la raíz v12 sin cifrar:** aquella confirma cada llamada en el disco; aquí se pueden perder los últimos 5 segundos si se corta la corriente.
+- La falta de sitio en el volumen se sigue devolviendo a quien escribe. Si lo que falta es sitio en el almacenamiento de debajo, falla el `fsync` y los cambios siguen en memoria para reintentarlos. Si el montaje se cierra por un fallo, el grupo pendiente se pierde.
+- Un grupo que sólo borra o recorta puede usar la reserva guardada para borrar.
+- Pruebas de host: una raíz que agrupa responde igual que otra que publica cada cambio, con operaciones al azar; un corte en cada escritura deja todo o nada; y un grupo admitido siempre cabe.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 512 KiB, primer arranque / segundo):**
+
+| Versión | Lecturas de disco | Escrituras | Avances NV | Órdenes al TPM | Tiempo de las llamadas que escriben |
+|---|---|---|---|---|---|
+| `7dfcfb5d9` | 3552 / 3530 | 294 / 280 | 44 / 42 | 1392 / 1329 | 3,0 / 3,0 s |
+| `f524ffb9c` | 2190 / 2266 | 146 / 142 | 16 / 16 | 444 / 444 | 1,4 / 1,6 s |
+
+Los tiempos dependen del servidor del CI y sólo orientan. La prueba llama a `fsync` y llena el volumen a propósito, lo que obliga a publicar; un uso normal agrupa más.
+
+**Límites:** publicar un grupo lleva más que una escritura suelta (la llamada más larga pasa de 0,17 a 0,31 s) y mientras tanto puede estar retenida la tabla de procesos. En un volumen `Packed` lleno, borrar de uno en uno con `fsync` detrás de cada borrado todavía puede agotar la reserva; arreglarlo pide compactar en línea.
+
+**Validación:** en el CI sobre `f524ffb9c`, fase B 53277972435: `host` (151 pruebas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
+
+**Pendiente:** el `init` normal desde la raíz cifrada; lo demás, como en la iteración anterior.
