@@ -7455,42 +7455,49 @@ fn launch_swtpm(state: &Path, socket: &Path, log: &Path) -> QemuVivo {
     guard
 }
 
-/// The whole boot path of the encrypted root: measured kernel, keyring sealed
-/// in the TPM, eleven custodians on one NVMe and the catalog on another. The
-/// disks are provisioned on the host for this kernel and this emulated TPM.
-pub fn run_encrypted_root() {
-    use soso_update_core::boot_measure::{describe, measurement, pcr_value};
-    const PAYLOAD_PAGES: u64 = 544;
-    const CUSTODY_PAGES: u64 = 96;
-    let root = super::project_root();
-    let boot = super::build_image_with_extra_features(
-        &super::drivers::preset_qemu(), false, &["v12-test-encrypted-root"]);
-    assert!(boot.to_string_lossy().ends_with("uefi.img"), "measured boot needs OVMF");
-    let dir = root.join(format!("target/test-v12-encrypted-root-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("fixture directory");
-    let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
-    let altered = dir.join("altered-uefi.img");
-    alter_kernel_in_image(&boot, &kernel, &altered);
-    // The only program of the encrypted root. It is not part of any rootfs.
-    let status = Command::new("cargo").current_dir(root.join("user"))
-        .args(["build", "--locked", "--release", "-p", "raiz-cifrada-prueba", "--target-dir"])
-        .arg(root.join("target/user")).status().expect("build the test init");
-    assert!(status.success(), "the test init does not build");
+/// What the tests that boot from an encrypted root share: one kernel, one
+/// emulated TPM and two NVMe, all disposable.
+struct EncryptedRoot {
+    boot: PathBuf,
+    kernel: Vec<u8>,
+    /// Logs, which the CI keeps.
+    dir: PathBuf,
+    /// Short, because of the sockets, and outside the uploaded logs: it holds
+    /// the disposable secrets of this run.
+    private: PathBuf,
+    /// Size of the encrypted volume, in blocks.
+    volume: u64,
+}
+/// The disks and the TPM state left by the provisioning script.
+struct Provisioned { out: PathBuf, payload: PathBuf, custody: PathBuf, state: PathBuf }
 
-    // Short, because of the sockets, and outside the uploaded logs: it holds
-    // the disposable secrets of this run.
-    let private = std::env::temp_dir().join(format!("soso-raiz-{}", std::process::id()));
-    std::fs::create_dir(&private).expect("private directory");
-    let socket = private.join("ctrl");
-    let blank = |name: &str, pages: u64| {
-        let path = private.join(name);
-        std::fs::File::create(&path).unwrap().set_len(pages * 4096).unwrap();
-        path
-    };
-    let launch = |name: &str, image: &Path, state: &Path, payload: &Path, custody: &Path, expected: i32| -> String {
-        let emulator = launch_swtpm(state, &socket, &dir.join(format!("{name}-swtpm.log")));
-        let serial = dir.join(format!("{name}.log"));
-        let stderr = std::fs::File::create(dir.join(format!("{name}.err"))).unwrap();
+impl EncryptedRoot {
+    const CUSTODY_PAGES: u64 = 96;
+
+    fn new(name: &str, volume: u64) -> Self {
+        let root = super::project_root();
+        let boot = super::build_image_with_extra_features(
+            &super::drivers::preset_qemu(), false, &["v12-test-encrypted-root"]);
+        assert!(boot.to_string_lossy().ends_with("uefi.img"), "measured boot needs OVMF");
+        let dir = root.join(format!("target/test-v12-encrypted-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
+        let private = std::env::temp_dir().join(format!("soso-raiz-{}", std::process::id()));
+        std::fs::create_dir(&private).expect("private directory");
+        Self { boot, kernel, dir, private, volume }
+    }
+
+    /// As the provisioning test computes it.
+    fn payload_pages(&self) -> u64 { (4 * self.volume).max(512) + 32 }
+
+    /// Boot, and wait for the end. With `session`, what it writes goes to the
+    /// serial console of the guest; it also gets the path of the log.
+    fn launch(&self, name: &str, image: &Path, state: &Path, payload: &Path, custody: &Path,
+        expected: i32, session: Option<&dyn Fn(&mut std::process::ChildStdin, &Path)>) -> String {
+        let socket = self.private.join("ctrl");
+        let emulator = launch_swtpm(state, &socket, &self.dir.join(format!("{name}-swtpm.log")));
+        let serial = self.dir.join(format!("{name}.log"));
+        let stderr = std::fs::File::create(self.dir.join(format!("{name}.err"))).unwrap();
         let mut qemu = Command::new("qemu-system-x86_64");
         qemu.args(["-machine", "q35", "-cpu", "max", "-m", "1024", "-smp", "2"]);
         super::apply_qemu_accel(&mut qemu);
@@ -7508,24 +7515,29 @@ pub fn run_encrypted_root() {
                     uuid=5050a0a0-0000-4000-8000-5254{},eui64={eui},\
                     logical_block_size={sector},physical_block_size={sector}", &eui[10..])]);
         }
-        qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-            .args(["-serial", &format!("file:{}", serial.display()), "-display", "none"])
-            .stdout(Stdio::null()).stderr(Stdio::from(stderr));
+        qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-display", "none"]);
+        if session.is_some() {
+            qemu.args(["-chardev", &format!("stdio,id=console,signal=off,logfile={}", serial.display())])
+                .args(["-serial", "chardev:console", "-monitor", "none"]).stdin(Stdio::piped());
+        } else {
+            qemu.args(["-serial", &format!("file:{}", serial.display())]);
+        }
+        qemu.stdout(Stdio::null()).stderr(Stdio::from(stderr));
         let mut guest = QemuVivo(qemu.spawn().expect("launch encrypted root QEMU"));
+        let mut keyboard = guest.0.stdin.take();
+        if let Some(session) = session {
+            session(keyboard.as_mut().expect("serial input"), &serial);
+        }
         let result = espera_salida(&mut guest.0, Duration::from_secs(600));
         drop(guest);
         drop(emulator);
         let output = String::from_utf8_lossy(&std::fs::read(&serial).expect("serial log")).into_owned();
-        assert_eq!(result, Some(expected), "encrypted root {name}; logs: {}", dir.display());
+        assert_eq!(result, Some(expected), "encrypted root {name}; logs: {}", self.dir.display());
         output
-    };
-    let printed = |output: &str, tag: &str| -> [u8; 32] {
-        let at = output.find(&format!("{tag} "))
-            .unwrap_or_else(|| panic!("missing {tag}; logs: {}", dir.display())) + tag.len() + 1;
-        core::array::from_fn(|i| u8::from_str_radix(&output[at + 2 * i..at + 2 * i + 2], 16).expect("hex"))
-    };
-    let copy_state = |from: &Path, name: &str| {
-        let to = private.join(name);
+    }
+
+    fn copy_state(&self, from: &Path, name: &str) -> PathBuf {
+        let to = self.private.join(name);
         std::fs::create_dir(&to).unwrap();
         for entry in std::fs::read_dir(from).expect("TPM state") {
             let entry = entry.unwrap();
@@ -7534,37 +7546,82 @@ pub fn run_encrypted_root() {
             }
         }
         to
-    };
-
-    // Empty disks: nothing to open, but it names them and what was measured.
-    let state = private.join("learn");
-    std::fs::create_dir(&state).unwrap();
-    let output = launch("learn", &boot, &state, &blank("payload.img", PAYLOAD_PAGES),
-        &blank("custody.img", CUSTODY_PAGES), 35);
-    assert!(output.contains("V12_ENCRYPTED_ROOT_FAILED Area"), "empty disks; logs: {}", dir.display());
-    let out = private.join("provisioned");
-    std::fs::create_dir(&out).unwrap();
-    // The kernel numbers the controllers by PCI position, as QEMU adds them.
-    for (name, bytes) in [("pool-device", printed(&output, "V12_NVME0")),
-        ("custody-device", printed(&output, "V12_NVME1")),
-        ("boot-pcr4", printed(&output, "V12_PCR4")),
-        // Predicted from the file, never copied from what ran.
-        ("boot-pcr11", pcr_value(&measurement(&describe(&kernel, None))))] {
-        std::fs::write(out.join(name), bytes).unwrap();
     }
-    std::fs::copy(root.join("target/user/x86_64-soso-user/release/raiz-cifrada-prueba"),
-        out.join("boot-init")).expect("test init");
-    let status = Command::new(root.join("scripts/test-swtpm-pool.sh"))
-        .env("SOSO_BOOT_ROOT_DIR", &out).status().expect("provisioning script");
-    assert!(status.success(), "provisioning failed");
 
-    let (payload, custody) = (out.join("media-primary.img"), out.join("boot-custody.img"));
+    /// A first boot with empty disks tells what the disks and the boot are
+    /// called; then the host provisions them with these programs and files.
+    fn provision(&self, files: &[(&str, PathBuf)]) -> Provisioned {
+        use soso_update_core::boot_measure::{describe, measurement, pcr_value};
+        let blank = |name: &str, pages: u64| {
+            let path = self.private.join(name);
+            std::fs::File::create(&path).unwrap().set_len(pages * 4096).unwrap();
+            path
+        };
+        let state = self.private.join("learn");
+        std::fs::create_dir(&state).unwrap();
+        let output = self.launch("learn", &self.boot, &state, &blank("payload.img", self.payload_pages()),
+            &blank("custody.img", Self::CUSTODY_PAGES), 35, None);
+        assert!(output.contains("V12_ENCRYPTED_ROOT_FAILED Area"), "empty disks; logs: {}", self.dir.display());
+        let printed = |tag: &str| -> [u8; 32] {
+            let at = output.find(&format!("{tag} "))
+                .unwrap_or_else(|| panic!("missing {tag}; logs: {}", self.dir.display())) + tag.len() + 1;
+            core::array::from_fn(|i| u8::from_str_radix(&output[at + 2 * i..at + 2 * i + 2], 16).expect("hex"))
+        };
+        let out = self.private.join("provisioned");
+        std::fs::create_dir(&out).unwrap();
+        // The kernel numbers the controllers by PCI position, as QEMU adds them.
+        for (name, bytes) in [("pool-device", printed("V12_NVME0")),
+            ("custody-device", printed("V12_NVME1")),
+            ("boot-pcr4", printed("V12_PCR4")),
+            // Predicted from the file, never copied from what ran.
+            ("boot-pcr11", pcr_value(&measurement(&describe(&self.kernel, None))))] {
+            std::fs::write(out.join(name), bytes).unwrap();
+        }
+        std::fs::write(out.join("boot-blocks"), self.volume.to_string()).unwrap();
+        for (path, from) in files {
+            let to = out.join("boot-tree").join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(from, &to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+        }
+        let status = Command::new(super::project_root().join("scripts/test-swtpm-pool.sh"))
+            .env("SOSO_BOOT_ROOT_DIR", &out).status().expect("provisioning script");
+        assert!(status.success(), "provisioning failed");
+        let state = self.copy_state(&out.join("state"), "state");
+        Provisioned { payload: out.join("media-primary.img"), custody: out.join("boot-custody.img"), state, out }
+    }
+
+    fn show_costs(&self, name: &str, output: &str) {
+        for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
+            || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_RING3_WRITE_MS")
+            || l.contains("V12_ENCRYPTED_RING3_FULL") || l.contains("V12_ENCRYPTED_C")) {
+            println!("{name}: {line}");
+        }
+    }
+}
+
+/// The whole boot path of the encrypted root: measured kernel, keyring sealed
+/// in the TPM, eleven custodians on one NVMe and the catalog on another. The
+/// disks are provisioned on the host for this kernel and this emulated TPM.
+pub fn run_encrypted_root() {
+    let root = super::project_root();
+    // Small: its init fills it.
+    let fixture = EncryptedRoot::new("root", 128);
+    let (dir, boot) = (&fixture.dir, &fixture.boot);
+    let altered = dir.join("altered-uefi.img");
+    alter_kernel_in_image(boot, &fixture.kernel, &altered);
+    // The only program of the encrypted root. It is not part of any rootfs.
+    let status = Command::new("cargo").current_dir(root.join("user"))
+        .args(["build", "--locked", "--release", "-p", "raiz-cifrada-prueba", "--target-dir"])
+        .arg(root.join("target/user")).status().expect("build the test init");
+    assert!(status.success(), "the test init does not build");
+    let Provisioned { out, payload, custody, state } = fixture.provision(&[("bin/init",
+        root.join("target/user/x86_64-soso-user/release/raiz-cifrada-prueba"))]);
+
     let before = (std::fs::read(&payload).unwrap(), std::fs::read(&custody).unwrap());
-    let state = copy_state(&out.join("state"), "state");
     let mut written = before.0.clone();
     // The second one also finds what the first one left.
     for name in ["open", "again"] {
-        let output = launch(name, &boot, &state, &payload, &custody, 33);
+        let output = fixture.launch(name, boot, &state, &payload, &custody, 33, None);
         for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
             "V12_ENCRYPTED_RING3_OK", "V12_ENCRYPTED_ROOT_PENDING false", "V12_ENCRYPTED_INIT_EXIT 0"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
@@ -7576,21 +7633,17 @@ pub fn run_encrypted_root() {
         // Init sleeps past the time a confirmation lasts and reads again.
         let run = output.lines().find(|l| l.contains("V12_ENCRYPTED_COST run")).expect("cost report");
         assert!(!run.contains("rechecks=0"), "{name}: the root was never confirmed again: {run}");
-        for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
-            || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_RING3_WRITE_MS")
-            || l.contains("V12_ENCRYPTED_RING3_FULL") || l.contains("V12_ENCRYPTED_C")) {
-            println!("{name}: {line}");
-        }
+        fixture.show_costs(name, &output);
     }
     // Another kernel on the same machine and disks, and two older root disks:
     // one from provisioning and the one from before init wrote.
     let old = out.join("media-primary-before-write.img");
-    let stale = private.join("payload-before-init.img");
+    let stale = fixture.private.join("payload-before-init.img");
     std::fs::write(&stale, &before.0).unwrap();
     for (name, image, payload, step) in [("altered", &altered, &payload, "Keyring"),
-        ("rollback", &boot, &old, "Mount"), ("stale", &boot, &stale, "Mount")] {
-        let state = copy_state(&state, &format!("state-{name}"));
-        let output = launch(name, image, &state, payload, &custody, 35);
+        ("rollback", boot, &old, "Mount"), ("stale", boot, &stale, "Mount")] {
+        let state = fixture.copy_state(&state, &format!("state-{name}"));
+        let output = fixture.launch(name, image, &state, payload, &custody, 35, None);
         assert!(output.contains(&format!("V12_ENCRYPTED_ROOT_FAILED {step}")),
             "{name} did not stop at {step}; logs: {}", dir.display());
         assert!(!output.contains("V12_ENCRYPTED_ROOT_MOUNTED") && !output.contains("V12_ENCRYPTED_INIT_STARTED"),
@@ -7599,8 +7652,102 @@ pub fn run_encrypted_root() {
     // A boot that did not open the root changed nothing, and none the custody.
     assert!(std::fs::read(&payload).unwrap() == written && std::fs::read(&custody).unwrap() == before.1
         && std::fs::read(&stale).unwrap() == before.0, "a boot changed a disk it must not write");
-    let _ = std::fs::remove_dir_all(&private);
+    let _ = std::fs::remove_dir_all(&fixture.private);
     println!("Encrypted root OK; logs: {}", dir.display());
+}
+
+/// Type each command at the prompt of the shell and check its answer: what it
+/// must contain, or with a leading `!`, must not.
+fn serial_session(keyboard: &mut std::process::ChildStdin, serial: &Path, commands: &[(&str, &str)]) {
+    const PROMPT: &str = "\n$ ";
+    let log = || String::from_utf8_lossy(&std::fs::read(serial).unwrap_or_default()).replace('\r', "");
+    let wait = |from: usize, what: &str, seconds: u64| -> String {
+        let limit = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            let text = log();
+            if let Some(new) = text.get(from..).filter(|t| t.contains(what)) { return new.to_string(); }
+            assert!(Instant::now() < limit, "the console never showed {what:?}; log: {}", serial.display());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait(0, "V12_CANDIDATE_SHELL_READY", 300);
+    wait(0, PROMPT, 120);
+    for (command, expected) in commands {
+        let from = log().len();
+        keyboard.write_all(format!("{command}\n").as_bytes()).expect("type a command");
+        let text = wait(from, PROMPT, 120);
+        // Without the echo of the command itself.
+        let end = text.find(PROMPT).unwrap();
+        let answer = text[..end].split_once('\n').map_or("", |(_, answer)| answer);
+        let ok = match expected.strip_prefix('!') {
+            Some(absent) => !answer.contains(absent),
+            None => answer.contains(expected),
+        };
+        assert!(ok, "{command:?} should give {expected:?} and gave {answer:?}; log: {}", serial.display());
+    }
+    // The machine goes off at once: what is pending must be saved on the way.
+    keyboard.write_all(b"halt\n").expect("type halt");
+}
+
+/// The ordinary init, shell and tools of soso, from an encrypted root.
+pub fn run_encrypted_init() {
+    const PROGRAMS: [&str; 9] = ["init", "sosh", "ls", "cat", "echo", "mkdir", "mv", "rm", "halt"];
+    let root = super::project_root();
+    super::version::write_soso_release(&root);
+    let status = Command::new("cargo").current_dir(root.join("user"))
+        .args(["build", "--locked", "--release", "-p", "init", "-p", "sosh", "-p", "coreutils", "--target-dir"])
+        .arg(root.join("target/user")).status().expect("build the user programs");
+    assert!(status.success(), "the user programs do not build");
+    // Before the kernel, which admits only these exact programs to switch the
+    // machine off.
+    let bin = root.join("rootfs/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let paths: Vec<String> = PROGRAMS.iter().map(|name| format!("bin/{name}")).collect();
+    let mut files = vec![("etc/soso-release", root.join("rootfs/etc/soso-release")),
+        ("etc/motd", root.join("rootfs/etc/motd"))];
+    for (name, path) in PROGRAMS.iter().zip(&paths) {
+        let program = root.join("target/user/x86_64-soso-user/release").join(name);
+        std::fs::copy(&program, bin.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        files.push((path.as_str(), program));
+    }
+    // Every block takes two; the third part is for the tree and for changes.
+    let blocks: u64 = files.iter().map(|(_, p)| std::fs::metadata(p).unwrap().len().div_ceil(4000)).sum();
+    let fixture = EncryptedRoot::new("init", (3 * blocks + 64).next_multiple_of(64));
+    let dir = &fixture.dir;
+    println!("encrypted volume: {} blocks, {blocks} of content", fixture.volume);
+    let Provisioned { payload, custody, state, .. } = fixture.provision(&files);
+    let before = std::fs::read(&custody).unwrap();
+    let sessions: [(&str, &[(&str, &str)]); 2] = [("first", &[
+        ("cat /etc/soso-release", "version="),
+        ("ls /", "private"),
+        ("cat /private", "permiso denegado"),
+        ("mkdir /var", "!mkdir:"),
+        ("mkdir /var/notas", "!mkdir:"),
+        ("echo de la raiz cifrada > /var/nota", "!sosh:"),
+        ("mv /var/nota /var/notas/una", "!mv:"),
+        ("cat /var/notas/una", "de la raiz cifrada"),
+        ("cat /var/notas/una | cat", "de la raiz cifrada"),
+        ("ls /var", "!nota\n"),
+    ]), ("second", &[
+        ("cat /var/notas/una", "de la raiz cifrada"),
+        // Written an instant before the machine went off.
+        ("history", "halt"),
+        ("rm -r /var/notas", "!rm:"),
+        ("ls /var", "!notas"),
+    ])];
+    for (name, commands) in sessions {
+        let output = fixture.launch(name, &fixture.boot, &state, &payload, &custody, 33,
+            Some(&|keyboard, serial| serial_session(keyboard, serial, commands)));
+        for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
+            "V12_CANDIDATE_SHELL_READY", "halt: apagando soso", "V12_ENCRYPTED_ROOT_PENDING false"] {
+            assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
+        }
+        assert!(!output.contains("the last changes were lost"), "{name}: changes lost; logs: {}", dir.display());
+        fixture.show_costs(name, &output);
+    }
+    assert!(std::fs::read(&custody).unwrap() == before, "a boot changed the custody disk");
+    let _ = std::fs::remove_dir_all(&fixture.private);
+    println!("Ordinary init on the encrypted root OK; logs: {}", dir.display());
 }
 
 /// The shim that measures the kernel, with the firmware's own TPM support and

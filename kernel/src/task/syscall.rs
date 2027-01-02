@@ -457,9 +457,10 @@ fn sys_security_audit_read(index: u64, out: u64) -> Result<u64, i64> {
 /// granting init SystemUpdate, which would also let it write the ESP and arm.
 /// The handler still requires an admitted trial: a converted root, or an
 /// update on the disposable fixture. It may also ask, and only ask, whether
-/// there is a trial: it decides whether to accredit it.
+/// there is a trial: it decides whether to accredit it. The encrypted root has
+/// no trials yet, and there the answer is that there is none.
 fn pid1_trial_confirmation(contenedor: u64, nr: u64, a1: u64) -> bool {
-    cfg!(feature = "v12-installed-root")
+    cfg!(any(feature = "v12-installed-root", feature = "v12-encrypted-root"))
         && contenedor == 0 && super::current_pid() == 1
         && (nr == abi::SYS_TXN_CONFIRM || nr == abi::SYS_TXN_LOCK && a1 == abi::TXN_LOCK_ESTADO)
 }

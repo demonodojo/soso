@@ -419,12 +419,14 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
     let phase=env::var("SOSO_SWTPM_FIXTURE_PHASE").unwrap();
     let create=match phase.as_str(){"write"=>true,"recover"=>false,_=>panic!("invalid fixture phase")};
     let identity=bytes32(&dir,"identity");
-    // The QEMU test also stores its init there, and then fills the volume.
-    let blocks=if dir.join("boot-init").exists(){128}else{64};
+    // The QEMU tests also store their programs there, and say how much room.
+    let blocks=match fs::read_to_string(dir.join("boot-blocks")){
+        Ok(text)=>text.trim().parse::<u64>().unwrap(),Err(_)=>64};
+    let pool=(4*blocks).max(512);
     let request=GenesisRequest{device:[2;16],binding:[3;32],key_epoch:1,
         layout:Layout::Pairs,physical_blocks:blocks};
     let profile=Profile{device:bytes32(&dir,"pool-device"),
-        geometry:DynamicGeometry::new(544,(16,512),(0,2)).unwrap(),
+        geometry:DynamicGeometry::new(pool+32,(16,pool),(0,2)).unwrap(),
         config:Config{source:[0;32],pool:[5;32],request,guarantee:blocks,floor:0},
         transaction:[6;32],authorities:core::array::from_fn(|i|AuthorityPlacement{
             definition:definition(0x01501260+i as u32,DOMAINS[i],identity),
@@ -591,7 +593,25 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                 encrypted_storage::{self,Storage,pooled::primary_mount::Consumer}};
             use sosofs::{layout::InodePermissions,permissions::Identity};
             p.check(p.device,pin,clients)?;
-            struct Mounted{create:bool,init:Option<Vec<u8>>}
+            struct Mounted{create:bool,tree:Option<PathBuf>}
+            /// Everything below `from`, owned by root and in order of name.
+            fn store<D:BlockDevice,A:RootAuthority>(s:&mut Storage<'_,D>,root:&mut A,key:&DataKey,
+                slots:u64,parent:u64,from:&Path)->Result<(),Error>{
+                let mut entries:Vec<_>=fs::read_dir(from).unwrap().map(|e|e.unwrap()).collect();
+                entries.sort_by_key(|e|e.file_name());
+                for entry in entries{
+                    let name=entry.file_name().into_string().unwrap();
+                    let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
+                    if entry.file_type().unwrap().is_dir(){
+                        let ino=s.create_catalog_directory(root,key,parent,&name,permissions,3,slots,0)?.0;
+                        store(s,root,key,slots,ino,&entry.path())?;
+                    }else{
+                        let content=fs::read(entry.path()).unwrap();
+                        s.create_catalog_file(root,key,parent,&name,permissions,4,&content,slots,0)?;
+                    }
+                }
+                Ok(())
+            }
             impl Consumer for Mounted{
                 type Output=RootPin;
                 fn consume<D:BlockDevice,A:RootAuthority>(&mut self,s:&mut Storage<'_,D>,root:&mut A,
@@ -602,12 +622,10 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
                         s.create_catalog_file(root,key,1,"persistent",permissions,1,b"before restart",slots,0)?;
                         s.create_catalog_file(root,key,1,"second",permissions,2,b"durable COW",slots,0)?;
                     }
-                    // Only for the QEMU test that boots from this catalog.
-                    if let Some(init)=self.init.as_deref().filter(|_|self.create){
-                        let program=InodePermissions{uid:0,gid:0,mode:0o755};
+                    // Only for the QEMU tests that boot from this catalog.
+                    if let Some(tree)=self.tree.as_deref().filter(|_|self.create){
                         let other=InodePermissions{uid:1000,gid:1000,mode:0o600};
-                        let bin=s.create_catalog_directory(root,key,1,"bin",program,3,slots,0)?.0;
-                        s.create_catalog_file(root,key,bin,"init",program,4,init,slots,0)?;
+                        store(s,root,key,slots,1,tree)?;
                         s.create_catalog_file(root,key,1,"private",other,5,b"of another user",slots,0)?;
                     }
                     {
@@ -627,7 +645,7 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             let path=self.dir.join("media-primary.img");
             let mut disk=Image::open(&path,pages,false);
             let root=p.with_mount(&mut disk,p.device,pin,clients,key,&mut Mounted{create:self.create,
-                init:fs::read(self.dir.join("boot-init")).ok()})?;
+                tree:Some(self.dir.join("boot-tree")).filter(|p|p.exists())})?;
             let mut bytes=[0;40];bytes[..8].copy_from_slice(&root.generation.to_le_bytes());
             bytes[8..].copy_from_slice(&root.digest);
             let root_path=self.dir.join("media-primary-root-pin");

@@ -3,8 +3,8 @@
 #
 # With SOSO_BOOT_ROOT_DIR it only provisions the disks and the TPM of the QEMU
 # test of the encrypted root. That directory gives pool-device, custody-device,
-# boot-pcr4 and boot-pcr11 (32 bytes each) and boot-init (the program stored as
-# /bin/init), and receives the result.
+# boot-pcr4 and boot-pcr11 (32 bytes each), boot-blocks (size of the volume, in
+# decimal) and boot-tree (what the root holds), and receives the result.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
@@ -65,8 +65,9 @@ if [[ -n "${SOSO_BOOT_ROOT_DIR:-}" ]]; then
         [[ "$(stat -c %s "$SOSO_BOOT_ROOT_DIR/$name")" == 32 ]] || { echo "bad $name" >&2; exit 1; }
         cp -- "$SOSO_BOOT_ROOT_DIR/$name" "$dir/$name"
     done
-    [[ -s "$SOSO_BOOT_ROOT_DIR/boot-init" ]] || { echo "bad boot-init" >&2; exit 1; }
-    cp -- "$SOSO_BOOT_ROOT_DIR/boot-init" "$dir/boot-init"
+    [[ -s "$SOSO_BOOT_ROOT_DIR/boot-tree/bin/init" ]] || { echo "bad boot-tree" >&2; exit 1; }
+    cp -- "$SOSO_BOOT_ROOT_DIR/boot-blocks" "$dir/boot-blocks"
+    cp -r -- "$SOSO_BOOT_ROOT_DIR/boot-tree" "$dir/boot-tree"
 fi
 start
 # Every command explicitly addresses the private emulator; never default

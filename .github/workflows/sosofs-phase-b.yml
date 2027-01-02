@@ -16,6 +16,10 @@ on:
       - 'kernel/**'
       - 'boot-shim/**'
       - 'crates/soso-update-core/**'
+      - 'user/init/**'
+      - 'user/sosh/**'
+      - 'user/libsoso/**'
+      - 'user/raiz-cifrada-prueba/**'
       - 'xtask/src/test.rs'
       - 'xtask/src/main.rs'
       - '.github/workflows/sosofs-phase-b.yml'
@@ -148,6 +152,34 @@ jobs:
           path: |
             target/test-v12-encrypted-root-*/*.log
             target/test-v12-encrypted-root-*/*.err
+          if-no-files-found: warn
+
+  # The ordinary init, shell and tools instead of a test program.
+  encrypted-init-qemu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+      - name: QEMU and TPM emulator
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf swtpm tpm2-tools
+      - name: Ordinary init on the encrypted root
+        env:
+          SOSO_QEMU_ACCEL: tcg
+        run: cargo xtask test-v12-encrypted-init
+      - name: Preserve guest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-init-qemu-logs
+          path: |
+            target/test-v12-encrypted-init-*/*.log
+            target/test-v12-encrypted-init-*/*.err
           if-no-files-found: warn
 
   encrypted-ram-qemu:

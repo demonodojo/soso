@@ -102,6 +102,7 @@ fn main() {
         "test-v12-encrypted-ram" => test::run_encrypted_catalog_ram(),
         "test-v12-measured-boot" => test::run_measured_boot(),
         "test-v12-encrypted-root" => test::run_encrypted_root(),
+        "test-v12-encrypted-init" => test::run_encrypted_init(),
         "test" => {
             test::run();
             if matches!(

@@ -112,6 +112,8 @@ pub(crate) fn sync_now(){
     if let Some(Err(e))=with(|root|if root.pending(){root.sync()}else{Ok(())}){
         println!("encrypted root: the last changes were lost: {:?}",e);
     }
+    #[cfg(feature="v12-test-encrypted-root")]
+    report();
 }
 fn overdue(session:&Session,now:u64)->bool{
     session.pending_ns.is_some_and(|since|now.saturating_sub(since)>=GATHER_NS)
@@ -191,10 +193,11 @@ pub(crate) fn boot(){
     }
 }
 
-/// Launch `/bin/init` from the encrypted root. There is no kernel shell to
-/// fall back to: it would sit next to an open root.
+/// Launch `/bin/init` from the encrypted root, without privileges, as on any
+/// other v12 root. There is no kernel shell to fall back to: it would sit next
+/// to an open root.
 pub(crate) fn launch_init()->!{
-    match crate::task::spawn("/bin/init","",0){
+    match crate::task::spawn("/bin/init","v12-candidate",0){
         Ok(pid)=>{
             println!("V12_ENCRYPTED_INIT_STARTED {pid}");
             crate::task::schedule()
@@ -213,17 +216,22 @@ fn stop()->!{
     }
 }
 
-/// The disposable guest ends with its init.
+/// What the test reads, when the guest ends.
 #[cfg(feature="v12-test-encrypted-root")]
-pub(crate) fn init_finished(code:u8)->!{
-    use crate::qemu::{self,ExitCode};
+fn report(){
     if let Some(session)=SESSION.get(){
         let session=session.lock();
         println!("V12_ENCRYPTED_ROOT_STACK {}",session.coroutine.usada());
-        // Nothing is saved here: init has slept long enough for the timer.
         println!("V12_ENCRYPTED_ROOT_PENDING {}",session.pending_ns.is_some());
     }
     cost::show("run");
+}
+/// The disposable guest ends with its init. Nothing is saved here: the test
+/// init sleeps long enough for the timer.
+#[cfg(feature="v12-test-encrypted-root")]
+pub(crate) fn init_finished(code:u8)->!{
+    use crate::qemu::{self,ExitCode};
+    report();
     println!("V12_ENCRYPTED_INIT_EXIT {code}");
     qemu::exit(if code==0{ExitCode::Success}else{ExitCode::Failed})
 }
