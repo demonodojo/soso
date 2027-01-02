@@ -1,9 +1,9 @@
 //! The same descriptors and paths, over the encrypted root, without
-//! namespaces or symbolic links. A path is resolved and used in one turn on
+//! namespaces. A path is resolved and used in one turn on
 //! the mount, so nothing can be renamed in between. Every change is visible
 //! when the call returns and durable after `fsync` or a few seconds later.
 use alloc::{string::String,sync::Arc,vec::Vec};
-use sosofs::{layout::{FT_DIR,FT_FILE,InodeItem,InodePermissions},
+use sosofs::{layout::{FT_DIR,FT_FILE,FT_SYMLINK,InodeItem,InodePermissions},
     permissions::{permits,Access,DescriptorOwner,FileAccess,Identity}};
 use soso_secrets::encrypted_storage::read_view::{Stat,ViewError,root::{Found,Root}};
 use super::{abi,external_path,AtPath,Credentials,PathMutation,PathRequest,ReadLease,Scope,
@@ -76,11 +76,15 @@ fn at(r:&mut dyn Root,owner:DescriptorOwner,credentials:&Credentials,path:AtPath
         },
     }
 }
-fn find(owner:DescriptorOwner,credentials:&Credentials,path:AtPath<'_>)->Result<Found,i64>{
+/// `follow`: also a symbolic link in the last place.
+fn find(owner:DescriptorOwner,credentials:&Credentials,path:AtPath<'_>,follow:bool)->Result<Found,i64>{
     turn(|r|{
         let path=at(r,owner,credentials,path)?;
-        r.lookup(credentials.filesystem_identity(),&path).map_err(errno)
+        seek(r,credentials.filesystem_identity(),&path,follow).map_err(errno)
     })
+}
+fn seek(r:&mut dyn Root,id:Identity<'_>,path:&str,follow:bool)->Result<Found,ViewError>{
+    if follow{r.lookup(id,path)}else{r.entry(id,path)}
 }
 fn directory(credentials:&Credentials,path:PathRequest<'_>)->Result<Found,i64>{
     let found=turn(|r|{
@@ -92,10 +96,10 @@ fn directory(credentials:&Credentials,path:PathRequest<'_>)->Result<Found,i64>{
     Ok(found)
 }
 
-pub(super) fn open(path:AtPath<'_>,flags:u64,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
-    ->Result<Arc<ReadLease>,i64>{
+pub(super) fn open(path:AtPath<'_>,flags:u64,nofollow:bool,owner:DescriptorOwner,
+    credentials:Credentials,scope:Scope)->Result<Arc<ReadLease>,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(owner,&credentials,path)?;
+    let found=find(owner,&credentials,path,!nofollow)?;
     let (mode,access)=match found.stat.file_type{
         FT_DIR=>(FileAccess::Directory,Access::LIST_DIRECTORY),
         FT_FILE if flags==DIRECTORY_OPEN=>return Err(-abi::ENOTDIR),
@@ -118,19 +122,21 @@ fn rights(mode:FileAccess)->Access{
     }
 }
 /// Open for writing, perhaps creating or emptying the file.
-pub(super) fn open_writable(path:AtPath<'_>,mode:FileAccess,flags:u64,requested:u16,
+pub(super) fn open_writable(path:AtPath<'_>,mode:FileAccess,flags:u64,requested:u16,nofollow:bool,
     owner:DescriptorOwner,credentials:Credentials,scope:Scope)->Result<Arc<ReadLease>,i64>{
     host_only(scope,owner.namespace)?;
     let id=credentials.filesystem_identity();
     let now=crate::time::wall_secs();
     let ino=change(|r|{
         let path=at(r,owner,&credentials,path)?;
-        let found=match r.lookup(id,&path){
+        // Exclusive creation does not look behind a link, only at its name.
+        let found=match seek(r,id,&path,!nofollow && flags&abi::O_EXCL==0){
             Err(ViewError::NotFound) if flags&abi::O_CREAT!=0=>
                 return r.create(id,&path,requested & !UMASK,false,now).map_err(errno),
             found=>found.map_err(errno)?,
         };
         if flags&abi::O_EXCL!=0{return Err(-abi::EEXIST);}
+        if found.stat.file_type==FT_SYMLINK{return Err(-ELOOP);}
         if found.stat.file_type!=FT_FILE{return Err(-abi::EISDIR);}
         require(&credentials,found.stat,rights(mode))?;
         if flags&abi::O_TRUNC!=0{r.resize(id,found.ino,0,now).map_err(errno)?;}
@@ -145,6 +151,14 @@ pub(super) fn mutate(path:AtPath<'_>,op:impl for<'a> FnOnce(&'a str)->PathMutati
     change(|r|{
         let path=at(r,owner,&credentials,path)?;
         apply(r,&credentials,op(&path))
+    })
+}
+pub(super) fn symlink(path:AtPath<'_>,target:&str,owner:DescriptorOwner,credentials:Credentials,
+    scope:Scope)->Result<u64,i64>{
+    host_only(scope,owner.namespace)?;
+    change(|r|{
+        let path=at(r,owner,&credentials,path)?;
+        apply(r,&credentials,PathMutation::Symlink(&path,target))
     })
 }
 pub(super) fn mutate_pair(old:AtPath<'_>,new:AtPath<'_>,link:bool,
@@ -173,7 +187,7 @@ fn apply(r:&mut dyn Root,credentials:&Credentials,op:PathMutation<'_>)->Result<u
         },
         PathMutation::Rename(old,new)=>r.rename(id,old,new,now),
         PathMutation::Link(old,new)=>r.link(id,old,new,now),
-        PathMutation::Symlink(..)=>return Err(-abi::EROFS),
+        PathMutation::Symlink(path,target)=>r.symlink(id,target,path,now),
         PathMutation::Truncate(path,len)=>r.lookup(id,path).and_then(|f|r.resize(id,f.ino,len,now)),
     }.map_err(errno)?;
     Ok(0)
@@ -220,25 +234,26 @@ pub(super) fn cwd_path(ino:u64,hint:&str,credentials:Credentials,scope:Scope)->R
 pub(super) fn access(path:AtPath<'_>,mode:u64,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<u64,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(owner,&credentials,path)?;
+    let found=find(owner,&credentials,path,true)?;
     if mode&2!=0{require(&credentials,found.stat,Access::WRITE)?;}
     if mode&4!=0{require(&credentials,found.stat,Access::READ)?;}
     if mode&1!=0{require(&credentials,found.stat,Access::EXECUTE)?;}
     Ok(0)
 }
-pub(super) fn path_metadata(path:AtPath<'_>,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
+pub(super) fn path_metadata(path:AtPath<'_>,follow:bool,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<Metadata,i64>{
     host_only(scope,owner.namespace)?;
-    let found=find(owner,&credentials,path)?;
+    let found=find(owner,&credentials,path,follow)?;
     require(&credentials,found.stat,Access::READ)?;
     Ok(metadata(found.ino,found.stat))
 }
-/// Symbolic links are not served yet: `lookup` has already refused one.
 pub(super) fn readlink(path:AtPath<'_>,owner:DescriptorOwner,credentials:Credentials,scope:Scope)
     ->Result<String,i64>{
     host_only(scope,owner.namespace)?;
-    find(owner,&credentials,path)?;
-    Err(-abi::EINVAL)
+    turn(|r|{
+        let path=at(r,owner,&credentials,path)?;
+        r.read_link(credentials.filesystem_identity(),&path).map_err(errno)
+    })
 }
 
 impl ReadLease{

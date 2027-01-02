@@ -286,6 +286,11 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
     }
     /// The caller checks the pin before and after.
     fn child(&mut self,parent:u64,part:&str)->Result<(u64,Stat)>{
+        let (ino,stat)=self.child_or_link(parent,part)?;
+        if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
+        Ok((ino,stat))
+    }
+    fn child_or_link(&mut self,parent:u64,part:&str)->Result<(u64,Stat)>{
         if !self.mounts.is_empty() || part.is_empty() || part=="." || part==".." ||
             part==".socker-ocultos" || part.len()>layout::NAME_MAX ||
             part.contains('/') || part.as_bytes().contains(&0){
@@ -308,7 +313,6 @@ impl<'s,'d,'id,D:BlockDevice,A:RootAuthority> ReadView<'s,'d,'id,D,A>{
         let stat=self.inode(ino).map_err(|e|if e==ViewError::NotFound{
             ViewError::Storage(Error::Authentication)
         }else{e})?;
-        if stat.file_type==layout::FT_SYMLINK{return Err(ViewError::Symlink);}
         Ok((ino,stat))
     }
     fn direct_opaque(&mut self,ino:u64)->Result<bool>{

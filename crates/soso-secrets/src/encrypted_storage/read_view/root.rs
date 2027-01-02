@@ -7,6 +7,9 @@
 //! never used again, so one that was deleted is not found; a path may name
 //! another object later, and `locate` follows a directory that was renamed.
 //!
+//! A symbolic link is followed with the permissions of the caller and never
+//! leaves this root. Removing or renaming a name acts on the link itself.
+//!
 //! Every change is one transaction, selected in the root authority before the
 //! call returns. With `gather_changes` several go in the same one: each call
 //! returns when the change is visible, and it is durable after `sync`. A cut
@@ -24,6 +27,8 @@
 use super::*;
 use crate::encrypted_storage::catalog_write::{group::Group,root_write::Edit};
 
+/// Symbolic links followed in one path, as in the other v12 root.
+const MAX_LINKS:usize=40;
 /// Largest offset a caller can name.
 const MAX_SIZE:u64=i64::MAX as u64;
 
@@ -37,8 +42,13 @@ pub struct Found{
 /// Object safe: the kernel does not know the device nor the root authority.
 pub trait Root{
     /// Requires SEARCH on every directory crossed and nothing on the result.
-    /// `..` stops at the root. Symbolic links are refused, not followed.
+    /// `..` stops at the root. Symbolic links are followed; `Symlink`: too
+    /// many of them.
     fn lookup(&mut self,id:Identity<'_>,path:&str)->Result<Found>;
+    /// The same, but a link in the last place is the result.
+    fn entry(&mut self,id:Identity<'_>,path:&str)->Result<Found>;
+    /// Where a link leads. `InvalidPath`: it is not a link.
+    fn read_link(&mut self,id:Identity<'_>,path:&str)->Result<String>;
     fn stat(&mut self,ino:u64)->Result<Stat>;
     /// Requires READ. The output is cleared on failure.
     fn read(&mut self,id:Identity<'_>,ino:u64,offset:u64,out:&mut [u8])->Result<usize>;
@@ -62,7 +72,10 @@ pub trait Root{
 
     /// A new empty file or directory of the caller. Never replaces a name.
     fn create(&mut self,id:Identity<'_>,path:&str,mode:u16,directory:bool,now:u64)->Result<u64>;
-    /// One name. `kind` refuses the other type; a directory must be empty.
+    /// A link of the caller. What it leads to need not exist.
+    fn symlink(&mut self,id:Identity<'_>,target:&str,path:&str,now:u64)->Result<()>;
+    /// One name. `kind` refuses the other type, and a link counts as a file;
+    /// a directory must be empty.
     fn remove(&mut self,id:Identity<'_>,path:&str,kind:Option<u8>,now:u64)->Result<()>;
     /// Replaces a file with a file or an empty directory with a directory.
     fn rename(&mut self,id:Identity<'_>,from:&str,to:&str,now:u64)->Result<()>;
@@ -166,7 +179,7 @@ struct Place<'p>{dir:u64,stat:Stat,name:&'p str,above:Vec<u64>}
 fn place<'p,D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,path:&'p str)->Result<Place<'p>>{
     let (prefix,name)=path.rsplit_once('/').ok_or(ViewError::InvalidPath)?;
     if matches!(name,""|"."|".."){return Err(ViewError::InvalidPath);}
-    let (found,above)=walk_through(view,if prefix.is_empty(){"/"}else{prefix})?;
+    let (found,above)=walk_through(view,if prefix.is_empty(){"/"}else{prefix},true)?;
     if found.stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
     if !permissions::permits(view.identity,found.stat.permissions,Access::CHANGE_DIRECTORY){
         return Err(ViewError::Denied);
@@ -176,7 +189,7 @@ fn place<'p,D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,path
 /// Also refuses a name that could not be stored.
 fn occupant<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,place:&Place<'_>)
     ->Result<Option<(u64,Stat)>>{
-    match view.child(place.dir,place.name){
+    match view.child_or_link(place.dir,place.name){
         Ok(found)=>Ok(Some(found)),
         Err(ViewError::NotFound|ViewError::Whiteout)=>Ok(None),
         Err(e)=>Err(e),
@@ -196,21 +209,37 @@ fn writable_file(id:Identity<'_>,stat:Stat)->Result<()>{
 }
 
 fn walk<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,path:&str)->Result<Found>{
-    walk_through(view,path).map(|(found,_)|found)
+    walk_through(view,path,true).map(|(found,_)|found)
+}
+fn link_target<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,ino:u64,stat:Stat)
+    ->Result<String>{
+    let size=usize::try_from(stat.size).ok().filter(|&n|n>0 && n<=layout::SYMLINK_MAX)
+        .ok_or(Error::InvalidEnvelope)?;
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_|ViewError::Limit)?;
+    bytes.resize(size,0);
+    let n=view.storage.read_contents(&mut *view.authority,&view.graph,view.key,ino,
+        layout::FT_SYMLINK,0,&mut bytes)?;
+    if n!=size{return Err(Error::Authentication.into());}
+    Ok(String::from_utf8(bytes).map_err(|_|Error::InvalidEnvelope)?)
 }
 /// Also the directories from the root down to the result, itself included.
-fn walk_through<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,path:&str)
+/// `follow`: also a link in the last place.
+fn walk_through<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,path:&str,follow:bool)
     ->Result<(Found,Vec<u64>)>{
     if !path.starts_with('/') || path.len()>MAX_PATH_BYTES || path.as_bytes().contains(&0){
         return Err(ViewError::InvalidPath);
     }
-    let mut crossed:Vec<(u64,&str)>=Vec::new();
+    // What is left, from the end.
+    let mut pending:Vec<String>=path.rsplit('/').map(String::from).collect();
+    let mut links=0;
+    let mut crossed:Vec<(u64,String)>=Vec::new();
     let mut ino=layout::ROOT_INODE;
     let mut stat=view.inode(ino)?;
-    for part in path.split('/'){
+    while let Some(part)=pending.pop(){
         // Also for `.` and for what follows a final separator.
         if stat.file_type!=layout::FT_DIR{return Err(ViewError::NotDirectory);}
-        match part{
+        match part.as_str(){
             ""|"."=>{},
             ".."=>{
                 if !permissions::permits(view.identity,stat.permissions,Access::SEARCH){
@@ -221,15 +250,32 @@ fn walk_through<D:BlockDevice,A:RootAuthority>(view:&mut ReadView<'_,'_,'_,D,A>,
                 stat=view.inode(ino)?;
             },
             name=>{
-                (ino,stat)=view.child(ino,name)?;
+                let (child,found)=view.child_or_link(ino,name)?;
+                if found.file_type==layout::FT_SYMLINK && (follow || !pending.is_empty()){
+                    links+=1;
+                    if links>MAX_LINKS{return Err(ViewError::Symlink);}
+                    let target=link_target(view,child,found)?;
+                    if target.starts_with('/'){
+                        crossed.clear();
+                        ino=layout::ROOT_INODE;
+                        stat=view.inode(ino)?;
+                    }
+                    pending.extend(target.rsplit('/').map(String::from));
+                    if pending.iter().map(|p|p.len()+1).sum::<usize>()>MAX_PATH_BYTES+1{
+                        return Err(ViewError::InvalidPath);
+                    }
+                    continue;
+                }
+                (ino,stat)=(child,found);
                 crossed.try_reserve(1).map_err(|_|ViewError::Limit)?;
-                crossed.push((ino,name));
+                crossed.push((ino,part));
             },
         }
     }
     let mut canonical=String::new();
     for (_,name) in &crossed{canonical.push('/');canonical.push_str(name);}
     if canonical.is_empty(){canonical.push('/');}
+    if canonical.len()>MAX_PATH_BYTES{return Err(ViewError::InvalidPath);}
     Ok((Found{ino,stat,path:canonical},crossed.iter().map(|c|c.0).collect()))
 }
 
@@ -238,6 +284,16 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
         self.with(id,|view|{
             let result=(||{view.check()?;walk(view,path)})();
             view.finish(result)
+        })
+    }
+    fn entry(&mut self,id:Identity<'_>,path:&str)->Result<Found>{
+        self.plan(id,|view|walk_through(view,path,false).map(|(found,_)|found))
+    }
+    fn read_link(&mut self,id:Identity<'_>,path:&str)->Result<String>{
+        self.plan(id,|view|{
+            let (found,_)=walk_through(view,path,false)?;
+            if found.stat.file_type!=layout::FT_SYMLINK{return Err(ViewError::InvalidPath);}
+            link_target(view,found.ino,found.stat)
         })
     }
     fn recheck(&mut self)->Result<()>{
@@ -344,14 +400,28 @@ impl<D:BlockDevice,A:RootAuthority> Root for RootView<'_,'_,D,A>{
             Ok((at.dir,at.name,permissions,next.ok_or(Error::Authentication)?))
         })?;
         let file_type=if directory{layout::FT_DIR}else{layout::FT_FILE};
-        self.commit(Edit::Create{parent,name,file_type,permissions},now)?;
+        self.commit(Edit::Create{parent,name,file_type,permissions,target:""},now)?;
         Ok(ino)
+    }
+    fn symlink(&mut self,id:Identity<'_>,target:&str,path:&str,now:u64)->Result<()>{
+        if target.is_empty() || target.len()>layout::SYMLINK_MAX || target.as_bytes().contains(&0){
+            return Err(ViewError::InvalidPath);
+        }
+        let (parent,name,permissions)=self.plan(id,|view|{
+            let at=place(view,path)?;
+            if occupant(view,&at)?.is_some(){return Err(ViewError::Exists);}
+            let permissions=permissions::creation_permissions(id,at.stat.permissions,0o666,0,false)
+                .ok_or(ViewError::Denied)?;
+            Ok((at.dir,at.name,layout::InodePermissions{mode:0o777,..permissions}))
+        })?;
+        self.commit(Edit::Create{parent,name,file_type:layout::FT_SYMLINK,permissions,target},now)
     }
     fn remove(&mut self,id:Identity<'_>,path:&str,kind:Option<u8>,now:u64)->Result<()>{
         let (parent,name)=self.plan(id,|view|{
             let at=place(view,path)?;
             let (_,victim)=occupant(view,&at)?.ok_or(ViewError::NotFound)?;
-            if kind.is_some_and(|k|k!=victim.file_type){
+            let as_kind=if victim.file_type==layout::FT_SYMLINK{layout::FT_FILE}else{victim.file_type};
+            if kind.is_some_and(|k|k!=as_kind){
                 return Err(if victim.file_type==layout::FT_DIR{ViewError::NotFile}else{ViewError::NotDirectory});
             }
             removable(view,&at,victim)?;

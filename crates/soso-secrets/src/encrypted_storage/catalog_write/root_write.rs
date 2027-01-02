@@ -11,7 +11,8 @@ use crate::encrypted_storage::read_view::ViewError;
 
 #[derive(Clone,Copy)]
 pub(in crate::encrypted_storage) enum Edit<'a>{
-    Create{parent:u64,name:&'a str,file_type:u8,permissions:layout::InodePermissions},
+    /// `target`: where a symbolic link leads, and empty for anything else.
+    Create{parent:u64,name:&'a str,file_type:u8,permissions:layout::InodePermissions,target:&'a str},
     Remove{parent:u64,name:&'a str},
     /// `replace`: the new name exists and goes away in the same transaction.
     Rename{from:(u64,&'a str),to:(u64,&'a str),replace:bool},
@@ -171,14 +172,15 @@ impl<D:BlockDevice> Storage<'_,D>{
         let mut updates=Vec::new();
         let mut frees=false;
         match edit{
-            Edit::Create{parent,name,file_type,permissions}=>{
+            Edit::Create{parent,name,file_type,permissions,target}=>{
                 let ino=next;
                 next=next.checked_add(1).ok_or(ViewError::NoSpace)?;
                 let entry=create_dirent_key(&mut items,parent,name)?;
                 touch_dir(&mut items,parent,now)?;
                 items.push(Item{key:entry,value:Value::Dirent{child:ino,name:name.as_bytes().to_vec()}});
-                items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type,size:0,mtime:now,
-                    nlink:1,permissions}});
+                items.push(Item{key:Key::inode(ino),value:Value::Inode{file_type,
+                    size:target.len() as u64,mtime:now,nlink:1,permissions}});
+                updates=patch_extents(&mut items,graph,ino,0,target.as_bytes())?;
             },
             Edit::Remove{parent,name}=>{
                 frees=true;

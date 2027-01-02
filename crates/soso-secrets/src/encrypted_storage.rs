@@ -882,12 +882,20 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         graph:&VerifiedGraph,key:&DataKey,ino:u64,offset:u64,out:&mut [u8])
         ->Result<usize,Error>
     {
+        self.read_contents(authority,graph,key,ino,layout::FT_FILE,offset,out)
+    }
+    /// What a file holds, or where a symbolic link leads. The caller knows
+    /// that the inode is of this kind; anything else is a failure.
+    fn read_contents(&mut self,authority:&mut impl RootAuthority,
+        graph:&VerifiedGraph,key:&DataKey,ino:u64,kind:u8,offset:u64,out:&mut [u8])
+        ->Result<usize,Error>
+    {
         out.fill(0);
         let result=(||{
             self.check_catalog(authority,graph,key)?;
             let item=self.find_item(graph,key,Key::inode(ino))?.ok_or(Error::InvalidContext)?;
             let Value::Inode{file_type,size,..}=item.value else{return Err(Error::InvalidEnvelope);};
-            if file_type!=layout::FT_FILE{return Err(Error::InvalidContext);}
+            if file_type!=kind{return Err(Error::InvalidContext);}
             let count=(out.len() as u64).min(size.saturating_sub(offset)) as usize;
             let mut copied=0usize;
             while copied<count{
@@ -2573,6 +2581,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mounted_root_follows_symbolic_links(){
+        use super::read_view::{ViewError,root::{Root,RootView}};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let other=Identity{uid:5,gid:5,groups:&[]};
+        for layout in [Layout::Pairs,Layout::Packed]{for gathers in [false,true]{
+            let blocks=match layout{Layout::Pairs=>300,Layout::Packed=>602};
+            let mut device=MemBlockDevice::new(blocks);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,layout,physical_blocks:blocks};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut device,&mut authority,&key,request,700,root_permissions()).unwrap();
+            let longest="x".repeat(layout::SYMLINK_MAX);
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                let mut root=RootView::open(&mut s,&mut authority,&key,700).unwrap();
+                if gathers{root=root.gather_changes();}
+                root.create(id,"/d",0o755,true,1).unwrap();
+                let file=root.create(id,"/d/file",0o600,false,1).unwrap();
+                root.write(id,file,None,b"data",1).unwrap();
+                root.create(id,"/closed",0o700,true,1).unwrap();
+                for (target,path) in [("file","/d/rel"),("/d","/abs"),("d/../abs/rel","/far"),("two","/one"),
+                    ("one","/two"),("nothing","/lost"),("/closed/x","/shut"),("/d/","/slash"),("file/","/d/bad")]{
+                    root.symlink(id,target,path,2).unwrap();
+                    assert_eq!(root.read_link(id,path).unwrap(),target);
+                }
+                // Followed wherever it is, and the path says where it ended.
+                for (path,canonical) in [("/abs","/d"),("/abs/","/d"),("/abs/..","/"),("/abs/rel","/d/file"),
+                    ("/far","/d/file"),("/slash/file","/d/file")]{
+                    assert_eq!(root.lookup(id,path).unwrap().path,canonical,"{path}");
+                }
+                for (who,path,error) in [(id,"/one",ViewError::Symlink),(id,"/one/x",ViewError::Symlink),
+                    (id,"/lost",ViewError::NotFound),(id,"/d/bad",ViewError::NotDirectory),
+                    (id,"/far/",ViewError::NotDirectory),(other,"/shut",ViewError::Denied)]{
+                    assert_eq!(root.lookup(who,path).err(),Some(error),"{path}");
+                }
+                // The link itself, also when it leads nowhere.
+                let link=root.entry(id,"/abs").unwrap();
+                assert_eq!((link.path.as_str(),link.stat.file_type,link.stat.size),("/abs",layout::FT_SYMLINK,2));
+                assert_eq!(link.stat.permissions.mode,0o777);
+                assert_eq!(root.entry(id,"/abs/").unwrap().path,"/d");
+                assert_eq!(root.entry(id,"/abs/rel").unwrap().path,"/d/rel");
+                assert_eq!(root.entry(id,"/lost").unwrap().stat.file_type,layout::FT_SYMLINK);
+                assert_eq!(root.read_link(id,"/d"),Err(ViewError::InvalidPath));
+                assert_eq!(root.write(id,link.ino,None,b"x",3),Err(ViewError::NotFile));
+                assert_eq!(root.resize(id,link.ino,0,3),Err(ViewError::NotFile));
+                let mut out=[0;4];
+                assert!(root.read(id,link.ino,0,&mut out).is_err());
+                // Refused without closing the mount.
+                assert_eq!(root.symlink(id,"",  "/e",3),Err(ViewError::InvalidPath));
+                assert_eq!(root.symlink(id,"a\0b","/e",3),Err(ViewError::InvalidPath));
+                assert_eq!(root.symlink(id,&alloc::format!("{longest}x"),"/e",3),Err(ViewError::InvalidPath));
+                assert_eq!(root.symlink(id,"d","/abs",3),Err(ViewError::Exists));
+                assert_eq!(root.symlink(other,"d","/e",3),Err(ViewError::Denied));
+                assert_eq!(root.create(id,"/lost",0o600,false,3),Err(ViewError::Exists));
+                root.symlink(id,&longest,"/longest",3).unwrap();
+                assert_eq!(root.read_link(id,"/longest").unwrap(),longest);
+                // Changes through a link reach what it leads to; the names of
+                // links come and go by themselves.
+                root.chmod(id,"/far",0o640).unwrap();
+                assert_eq!(root.stat(file).unwrap().permissions.mode,0o640);
+                assert_eq!(root.rename(id,"/d","/abs/inside",4),Err(ViewError::InvalidPath));
+                root.rename(id,"/abs/file","/abs/moved",4).unwrap();
+                assert_eq!(root.lookup(id,"/abs/rel").err(),Some(ViewError::NotFound));
+                root.rename(id,"/abs/moved","/abs/file",4).unwrap();
+                assert_eq!(root.remove(id,"/abs",Some(layout::FT_DIR),5),Err(ViewError::NotDirectory));
+                root.remove(id,"/abs",Some(layout::FT_FILE),5).unwrap();
+                root.remove(id,"/one",None,5).unwrap();
+                root.rename(id,"/slash","/two",5).unwrap();
+                assert_eq!(root.lookup(id,"/two/rel").unwrap().ino,file);
+                assert_eq!(root.lookup(id,"/abs").err(),Some(ViewError::NotFound));
+                root.sync().unwrap();
+                assert!(root.graph_is_exact());
+            }
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let mut root=RootView::open(&mut s,&mut authority,&key,700).unwrap();
+            assert_eq!(root.read_link(id,"/two").unwrap(),"/d/");
+            assert_eq!(root.read_link(id,"/longest").unwrap(),longest);
+            let found=root.lookup(id,"/two/rel").unwrap();
+            let mut out=[0;4];
+            assert_eq!(root.read(id,found.ino,0,&mut out).unwrap(),4);
+            assert_eq!(&out,b"data");
+        }}
+    }
+
     /// Shared with the test while a storage holds it. Counts the reads of
     /// each block and can spoil one write without reporting an error.
     struct Probe<'a>{disk:&'a core::cell::RefCell<MemBlockDevice>,
@@ -2887,6 +2981,7 @@ mod tests {
             let (one,two)=(path(dice[1]),path(dice[2]));
             let fill=alloc::vec![(now%250) as u8+1;(dice[3]%6000) as usize+1];
             match dice[0]%12{
+                1 if dice[0]%24==13=>root.symlink(id,&two,&one,now).map(|()|0),
                 0|1=>root.create(id,&one,0o600,false,now),
                 2=>root.create(id,&one,0o700,true,now),
                 3=>root.remove(id,&one,None,now).map(|()|0),
@@ -2910,6 +3005,7 @@ mod tests {
                     let stat=root.stat(ino).unwrap();
                     let mut bytes=Vec::new();
                     if stat.file_type==layout::FT_DIR{left.push(alloc::format!("{path}/"));}
+                    else if stat.file_type==layout::FT_SYMLINK{bytes=root.read_link(id,&path).unwrap().into_bytes();}
                     else{
                         bytes.resize(stat.size as usize,9);
                         assert_eq!(root.read(id,ino,0,&mut bytes).unwrap(),bytes.len());

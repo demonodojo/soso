@@ -1914,7 +1914,7 @@ pub(crate) fn open_mutating(path: AtPath<'_>, owner: DescriptorOwner, credential
     let mode = write_mode(flags)?;
     #[cfg(feature="v12-encrypted-root")]
     if encrypted_root() {
-        return encrypted::open_writable(path,mode,flags,requested,owner,credentials,scope);
+        return encrypted::open_writable(path,mode,flags,requested,nofollow,owner,credentials,scope);
     }
     if !writes_allowed() || scope.is_some_and(|s| s.read_only()) { return Err(-abi::EROFS); }
     if scope.is_some() != (owner.namespace != 0) { return Err(-abi::EACCES); }
@@ -1977,14 +1977,13 @@ pub(crate) fn open_at_options(path: AtPath<'_>, flags: u64, nofollow: bool) -> R
         let mode = write_mode(flags)?;
         #[cfg(feature="v12-encrypted-root")]
         if encrypted_root() {
-            return encrypted::open_writable(path,mode,flags,0,owner,credentials,scope);
+            return encrypted::open_writable(path,mode,flags,0,nofollow,owner,credentials,scope);
         }
         if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
         mode
     };
-    // A final symbolic link is refused there with or without `nofollow`.
     #[cfg(feature="v12-encrypted-root")]
-    if encrypted_root() { return encrypted::open(path,flags,owner,credentials,scope); }
+    if encrypted_root() { return encrypted::open(path,flags,nofollow,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2092,7 +2091,7 @@ impl ReadLease {
         #[cfg(feature="v12-encrypted-root")]
         if self.encrypted {
             return encrypted::open(AtPath::DirFd(self,relative),
-                if directory_only{DIRECTORY_OPEN}else{abi::O_RDONLY},owner,credentials,self.scope);
+                if directory_only{DIRECTORY_OPEN}else{abi::O_RDONLY},false,owner,credentials,self.scope);
         }
         let base = self.directory_path.as_deref().ok_or(-abi::ENOTDIR)?;
         #[cfg(feature = "drv-virtio-blk")]
@@ -2630,7 +2629,7 @@ pub(crate) fn path_metadata_at(path: AtPath<'_>, follow: bool)
     -> Result<(u64, sosofs::layout::InodeItem, sosofs::layout::InodePermissions), i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
     #[cfg(feature="v12-encrypted-root")]
-    if encrypted_root() { return encrypted::path_metadata(path,owner,credentials,scope); }
+    if encrypted_root() { return encrypted::path_metadata(path,follow,owner,credentials,scope); }
     #[cfg(feature = "drv-virtio-blk")]
     {
         let mut fs = VOLUME.get().ok_or(-abi::EIO)?.lock();
@@ -2715,6 +2714,8 @@ pub(crate) fn symlink_request(path: PathRequest<'_>, target: &str) -> Result<u64
 }
 pub(crate) fn symlink_request_at(path: AtPath<'_>, target: &str) -> Result<u64,i64> {
     let (owner, credentials,scope) = super::current_v12_authority()?;
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::symlink(path,target,owner,credentials,scope); }
     if !writes_allowed() || scope.is_some_and(|s|s.read_only()) { return Err(-abi::EROFS); }
     #[cfg(feature = "drv-virtio-blk")]
     {
