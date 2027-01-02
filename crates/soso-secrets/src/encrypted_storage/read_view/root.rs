@@ -113,6 +113,9 @@ impl<'s,'d,D:BlockDevice,A:RootAuthority> RootView<'s,'d,D,A>{
         let whole=self.storage.verify_current(self.key,self.max_slots).unwrap();
         self.graph.as_ref()==Some(&whole)
     }
+    /// Stop comparing plans, which reads the whole tree, to count reads.
+    #[cfg(test)]
+    pub(in crate::encrypted_storage) fn plan_once(&mut self){self.storage.compare_plans=false;}
     /// Look at the catalog as the caller, before deciding on a change.
     fn plan<T>(&mut self,identity:Identity<'_>,
         f:impl FnOnce(&mut ReadView<'_,'d,'_,D,Confirmed>)->Result<T>)->Result<T>{

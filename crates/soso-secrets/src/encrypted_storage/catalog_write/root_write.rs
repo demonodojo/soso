@@ -5,6 +5,7 @@
 //! catalog itself does. Names and permissions are resolved by the caller,
 //! `read_view::root`, under the same exclusive borrow.
 use super::*;
+use super::partial::{self,Opened};
 use crate::encrypted_storage::read_view::ViewError;
 
 pub(in crate::encrypted_storage) enum Edit<'a>{
@@ -16,6 +17,34 @@ pub(in crate::encrypted_storage) enum Edit<'a>{
     Attributes{ino:u64,permissions:Option<layout::InodePermissions>,mtime:Option<u64>},
     Write{ino:u64,offset:u64,data:&'a [u8]},
     Resize{ino:u64,size:u64},
+}
+
+impl Edit<'_>{
+    /// The directories whose names it reads or changes.
+    fn directories(&self)->[Option<u64>;2]{
+        match self{
+            Self::Create{parent,..}|Self::Remove{parent,..}|Self::Link{parent,..}=>[Some(*parent),None],
+            Self::Rename{from,to,..}=>[Some(from.0),Some(to.0)],
+            _=>[None,None],
+        }
+    }
+    /// The name that goes away together with what it leads to.
+    fn victim(&self)->Option<(u64,&str)>{
+        match self{
+            Self::Remove{parent,name}=>Some((*parent,*name)),
+            Self::Rename{to,replace:true,..}=>Some((to.0,to.1)),
+            _=>None,
+        }
+    }
+    /// The inode it changes, and which of its bytes.
+    fn contents(&self)->Option<(u64,Option<(u64,u64)>)>{
+        match self{
+            Self::Link{ino,..}|Self::Attributes{ino,..}=>Some((*ino,None)),
+            Self::Write{ino,offset,data}=>Some((*ino,Some((*offset,offset.saturating_add(data.len() as u64))))),
+            Self::Resize{ino,size}=>Some((*ino,Some((*size,u64::MAX)))),
+            _=>None,
+        }
+    }
 }
 
 /// The mount asked the authority at the start of the change, and holds the
@@ -56,6 +85,37 @@ impl<D:BlockDevice> Storage<'_,D>{
         self.geometry.physical_cost((metadata+1).min(self.geometry.record_capacity()))
     }
 
+    /// Every item that the edit looks at or changes, and no other. A name is
+    /// looked up in its whole directory: collision chains may have gaps.
+    fn load_edited(&mut self,graph:&VerifiedGraph,key:&DataKey,nodes:&mut Opened,edit:&Edit<'_>)
+        ->Result<BTreeMap<Key,Value>,Error>
+    {
+        let mut found=BTreeMap::new();
+        let whole=|ino:u64|(Key{inode:ino,kind:0,offset:0},Key{inode:ino,kind:u8::MAX,offset:u64::MAX});
+        for ino in edit.directories().into_iter().flatten(){
+            let (lower,upper)=whole(ino);
+            self.load_items(graph,key,nodes,lower,upper,&mut found)?;
+        }
+        if let Some((parent,name))=edit.victim(){
+            let child=found.iter().find_map(|(k,value)|match value{
+                Value::Dirent{child,name:n} if k.inode==parent && n.as_slice()==name.as_bytes()=>Some(*child),
+                _=>None,
+            });
+            if let Some(child)=child{
+                let (lower,upper)=whole(child);
+                self.load_items(graph,key,nodes,lower,upper,&mut found)?;
+            }
+        }
+        if let Some((ino,bytes))=edit.contents(){
+            self.load_items(graph,key,nodes,Key::inode(ino),Key::inode(ino),&mut found)?;
+            if let Some((start,end))=bytes{
+                let at=|offset|Key{inode:ino,kind:layout::KIND_EXTENT,offset};
+                self.load_items(graph,key,nodes,at(start/BLOCK_SIZE as u64*BLOCK_SIZE as u64),at(end),&mut found)?;
+            }
+        }
+        Ok(found)
+    }
+
     /// Returns the verified graph of the new root. After an error the old
     /// graph is still the current one, unless the storage was fenced.
     pub(in crate::encrypted_storage) fn edit_catalog(&mut self,authority:&mut impl RootAuthority,
@@ -74,8 +134,12 @@ impl<D:BlockDevice> Storage<'_,D>{
         self.check_catalog(authority,graph,key)?;
         if !self.staged.is_empty() || !self.sidecars.is_empty(){return Err(Error::Authentication.into());}
         let mut next=graph.next_inode().ok_or(Error::Authentication)?;
-        let mut items=self.collect_catalog_items(graph,key)?;
-        items.try_reserve(2).map_err(|_|ViewError::Limit)?;
+        // From here on `items` is only the part of the catalog involved.
+        let mut nodes=Opened::default();
+        let before=self.load_edited(graph,key,&mut nodes,&edit)?;
+        let mut items=Vec::new();
+        items.try_reserve(before.len()+2).map_err(|_|ViewError::Limit)?;
+        items.extend(before.iter().map(|(k,value)|Item{key:*k,value:value.clone()}));
         let mut updates=Vec::new();
         let mut frees=false;
         match edit{
@@ -143,8 +207,16 @@ impl<D:BlockDevice> Storage<'_,D>{
             authority.physical_floor(self.active,self.geometry.physical_blocks())?
                 .checked_add(self.removal_reserve(graph)?).ok_or(Error::InvalidContext)?
         };
+        let changes=partial::differences(before,items)?;
+        let count=|f:fn(&partial::Change)->bool|changes.iter().filter(|c|f(c)).count();
+        let total=(graph.items()+count(|c|c.new.is_some())+updates.len())
+            .checked_sub(count(|c|c.old.is_some())).ok_or(Error::Authentication)?;
+        // A catalog of a single leaf has no subtrees to leave alone.
+        let contents=if total<=encrypted_catalog::CAPACITY{
+            Contents::Whole(partial::merge(self.collect_catalog_items(graph,key)?,&changes)?)
+        }else{Contents::Part{changes,nodes}};
         let pin=self.active_pin;
-        match self.commit_changes_stream(&mut Pinned{pin,authority},graph,key,items,&updates,next,
+        match self.commit_contents(&mut Pinned{pin,authority},graph,key,contents,&updates,next,
             max_slots,floor,&BTreeSet::new(),Check::Changes,|request,_|{
                 if request.is_none(){Ok(())}else{Err(Error::InvalidContext)}
             }){

@@ -3,6 +3,8 @@
 //! remains linear; this is not a kernel filesystem writer or a DAC API.
 use super::*;
 mod overlay_write;
+mod partial;
+use partial::Contents;
 pub(super) mod root_write;
 #[cfg(feature="a2-rollback")]
 pub(super) mod ota_write;
@@ -452,7 +454,18 @@ impl<D:BlockDevice> Storage<'_,D>{
     /// a time, or None to revalidate the external pin immediately
     /// before publication. No callback may alter the upper device.
     fn commit_changes_stream(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
-        key:&DataKey,mut items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
+        key:&DataKey,items:Vec<Item>,updates:&[DataUpdate<'_>],next_inode:u64,
+        max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,check:Check,
+        source:impl FnMut(Option<(usize,u64)>,&mut [u8;BLOCK_SIZE])->Result<(),Error>)
+        ->Result<(RootPin,VerifiedGraph),Error>
+    {
+        if items.is_empty() && updates.is_empty(){return Err(Error::InvalidContext);}
+        self.commit_contents(authority,graph,key,Contents::Whole(items),updates,next_inode,max_slots,
+            min_remaining_physical,forbidden_groups,check,source)
+    }
+
+    fn commit_contents(&mut self,authority:&mut impl RootAuthority,graph:&VerifiedGraph,
+        key:&DataKey,mut contents:Contents,updates:&[DataUpdate<'_>],next_inode:u64,
         max_slots:u64,min_remaining_physical:u64,forbidden_groups:&BTreeSet<u64>,check:Check,
         mut source:impl FnMut(Option<(usize,u64)>,&mut [u8;BLOCK_SIZE])->Result<(),Error>)
         ->Result<(RootPin,VerifiedGraph),Error>
@@ -460,28 +473,31 @@ impl<D:BlockDevice> Storage<'_,D>{
         let old=graph.root();
         let generation=old.generation.checked_add(1).ok_or(Error::InvalidContext)?;
         let data_count=updates.len();
-        let item_count=items.len().checked_add(data_count).ok_or(Error::InvalidContext)?;
-        if item_count==0 || !self.staged.is_empty(){return Err(Error::InvalidContext);}
+        if !self.staged.is_empty(){return Err(Error::InvalidContext);}
         let data_plan=self.plan_free_records(authority,graph,data_count,min_remaining_physical)?;
         let floor=min_remaining_physical.max(authority.physical_floor(old,self.geometry.physical_blocks())?);
         let mut cursor=CatalogSlotCursor::new(self.geometry,&data_plan,floor)?;
-        items.try_reserve_exact(data_count).map_err(|_|Error::InvalidContext)?;
         // Use temporary nonzero digests solely to validate the namespace
         // and exact planned addresses before any writes. Each is replaced
         // with the actual authenticated digest before encoding the tree.
         for (update,&slot) in updates.iter().zip(&data_plan.slots){
-            items.push(Item{key:update.key,
-                value:Value::Extent(encrypted_catalog::DataRef{slot,generation,digest:[1;32]})});
+            contents.add_extent(update.key,encrypted_catalog::DataRef{slot,generation,digest:[1;32]})?;
         }
-        items.sort_by_key(|i|i.key);
-        encrypted_catalog::validate_namespace(&items,old.geometry,generation,next_inode)
-            .map_err(|_|Error::InvalidEnvelope)?;
+        // A partial change has no full namespace to look at here. It is
+        // validated from what was written, before selecting the new root.
+        if let Contents::Whole(items)=&mut contents{
+            items.sort_by_key(|i|i.key);
+            encrypted_catalog::validate_namespace(items,old.geometry,generation,next_inode)
+                .map_err(|_|Error::InvalidEnvelope)?;
+        }
+        #[cfg(test)]
+        if self.compare_plans{self.assert_same_plan(graph,key,&mut contents,next_inode);}
         // Plan only changed tree records. Synthetic references use the
         // new generation and exact free slots, so a dirty child cannot
         // compare equal to a committed reference. Allocation prefixes
         // are deterministic under the exclusive lease.
         let mut tree_slots=Vec::new();
-        let (_,retained)=self.build_catalog_tree(graph,key,&items,next_inode,
+        let (_,planned)=self.build_contents(graph,key,&mut contents,next_inode,
             |_storage,logical,_plain|{
                 let physical=cursor.take(graph)?;
                 tree_slots.try_reserve(1).map_err(|_|Error::InvalidContext)?;
@@ -490,14 +506,29 @@ impl<D:BlockDevice> Storage<'_,D>{
             },forbidden_groups)?;
         let mut prefix=data_plan.slots.clone();
         prefix.extend(tree_slots.iter().copied());
+        // Everything the new generation references, except its bitmap.
         let mut occupied=BTreeSet::new();
-        occupied.insert(0);
-        occupied.insert(1);
-        for item in &items{
-            if let Value::Extent(r)=&item.value{occupied.insert(r.slot);}
+        match &contents{
+            Contents::Whole(items)=>{
+                occupied.insert(0);
+                occupied.insert(1);
+                for item in items{
+                    if let Value::Extent(r)=&item.value{occupied.insert(r.slot);}
+                }
+                occupied.extend(planned.iter().copied());
+            },
+            Contents::Part{changes,..}=>{
+                occupied.extend(graph.occupied().iter().copied());
+                let extents=changes.iter().filter_map(|c|match &c.old{
+                    Some(Value::Extent(r))=>Some(r.slot),_=>None});
+                let bitmap=graph.references().values().filter(|c|c.kind==block::Kind::Bitmap)
+                    .map(|c|c.record.physical);
+                for slot in extents.chain(bitmap).chain(planned.iter().copied()){
+                    if !occupied.remove(&slot){return Err(Error::Authentication);}
+                }
+            },
         }
         occupied.extend(prefix.iter().copied());
-        occupied.extend(retained.iter().copied());
         let bitmap_plan=self.plan_bitmap(authority,graph,key,&prefix,&occupied,
             min_remaining_physical,forbidden_groups)?;
         let plan=&bitmap_plan.allocation;
@@ -566,17 +597,16 @@ impl<D:BlockDevice> Storage<'_,D>{
                 generation,physical:slot,owner:update.key.inode,logical,kind:block::Kind::Data};
             let record=self.stage_streamed(authority,graph,key,context,&plain,
                 &mut pending,&mut pending_group)?;
-            let index=items.binary_search_by_key(&update.key,|i|i.key).map_err(|_|Error::InvalidEnvelope)?;
-            items[index].value=Value::Extent(encrypted_catalog::DataRef{
-                slot:record.physical,generation:record.generation,digest:record.digest});
+            contents.set_extent(update.key,encrypted_catalog::DataRef{
+                slot:record.physical,generation:record.generation,digest:record.digest})?;
         }
         let mut slots=tree_slots.iter().copied();
-        let (tree,actual_retained)=self.build_catalog_tree(graph,key,&items,next_inode,
+        let (tree,actual)=self.build_contents(graph,key,&mut contents,next_inode,
             |storage,logical,plain|storage.stage_streamed(authority,graph,key,BlockContext{
                 device:old.device,key_epoch:old.key_epoch,generation,
                 physical:slots.next().ok_or(Error::InvalidContext)?,owner:0,logical,
-                kind:block::Kind::Tree},plain,&mut pending,&mut pending_group),&forbidden_groups)?;
-        if slots.next().is_some() || actual_retained!=retained{return Err(Error::Authentication);}
+                kind:block::Kind::Tree},plain,&mut pending,&mut pending_group),forbidden_groups)?;
+        if slots.next().is_some() || actual!=planned{return Err(Error::Authentication);}
         let bitmap=self.execute_bitmap(authority,graph,key,&bitmap_plan,&mut pending,&mut pending_group)?;
         if packed{self.flush_packed_group(&mut pending,pending_group)?;}
         {

@@ -143,6 +143,8 @@ pub struct VerifiedGraph {
     /// Data records whose contents depend on their inode: file type and
     /// bytes in use for which the rest of the block was checked.
     tails:BTreeMap<u64,(u8,usize)>,
+    /// Number of catalog items.
+    items:usize,
 }
 
 impl VerifiedGraph {
@@ -151,6 +153,8 @@ impl VerifiedGraph {
     pub fn occupied_slots(&self)->u64{self.occupied.len() as u64}
     pub fn free_records(&self)->u64{self.root.geometry-self.occupied_slots()}
     pub(crate) fn references(&self)->&BTreeMap<u64,Child>{&self.references}
+    pub(crate) fn occupied(&self)->&BTreeSet<u64>{&self.occupied}
+    pub(crate) fn items(&self)->usize{self.items}
     pub fn next_inode(&self)->Option<u64>{self.next_inode}
     pub(crate) fn inodes(&self)->&BTreeSet<u64>{&self.inodes}
 }
@@ -344,5 +348,5 @@ fn verify_graph<D:BlockDevice>(storage:&mut Storage<'_,D>,key:&DataKey,
             }
         }
     }
-    Ok(VerifiedGraph{root,occupied,references,next_inode,inodes,tails})
+    Ok(VerifiedGraph{root,occupied,references,next_inode,inodes,tails,items:catalog_items.len()})
 }

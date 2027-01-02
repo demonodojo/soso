@@ -567,6 +567,9 @@ pub struct Storage<'a,D> {
     sequence_admitted:bool,
     staged:BTreeMap<u64,Child>,
     sidecars:BTreeMap<u64,Block>,
+    /// Check every partial plan against the plan for the whole catalog.
+    #[cfg(test)]
+    compare_plans:bool,
 }
 
 impl<'a,D:BlockDevice> Storage<'a,D> {
@@ -600,7 +603,9 @@ impl<'a,D:BlockDevice> Storage<'a,D> {
         if selected.commitment().geometry!=geometry.slots() {
             return Err(Error::InvalidContext);
         }
-        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()})
+        Ok(Self{device,geometry,fenced:false,active:selected.commitment(),active_pin:pin,root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
+            #[cfg(test)]
+            compare_plans:true})
     }
 
     pub fn geometry(&self)->Geometry {self.geometry}
@@ -2657,6 +2662,80 @@ mod tests {
             let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
             assert!(RootView::open(&mut s,&mut authority,&key,300).is_err());
         }
+    }
+
+    /// A root with many files, so that the catalog has several levels. Each
+    /// change also compares its plan with the one for the whole catalog.
+    #[test]
+    fn mounted_root_partial_plans_match_the_whole_catalog(){
+        use super::read_view::root::{Root,RootView};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        for (files,removed) in [(120,26),(400,3)]{
+            let mut device=MemBlockDevice::new(600);
+            let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+            let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+                layout:Layout::Pairs,physical_blocks:600};
+            let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+            provision_empty_catalog(&mut device,&mut authority,&key,request,400,root_permissions()).unwrap();
+            {
+                let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+                s.seed_empty_files_for_test(&mut authority,&key,1,files,root_permissions(),400).unwrap();
+            }
+            let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
+            let mut root=RootView::open(&mut s,&mut authority,&key,400).unwrap();
+            // Whole leaves of inodes disappear, and names all over the tree.
+            for n in 40..40+removed{root.remove(id,&alloc::format!("/file-{n:05}"),None,2).unwrap();}
+            let dir=root.create(id,"/dir",0o700,true,3).unwrap();
+            for n in 0..3{root.rename(id,&alloc::format!("/file-{n:05}"),&alloc::format!("/dir/{n}"),4).unwrap();}
+            root.rename(id,"/dir/1","/dir/2",5).unwrap();
+            root.link(id,"/dir/0","/also",6).unwrap();
+            // In the middle of the tree: extents split the leaf in two.
+            let ino=root.lookup(id,"/file-00010").unwrap().ino;
+            let content:Vec<u8>=(0..15*BLOCK_SIZE).map(|n|(n%249) as u8).collect();
+            root.write(id,ino,Some(0),&content,7).unwrap();
+            root.write(id,ino,Some(5000),b"patched",8).unwrap();
+            root.chmod(id,"/file-00010",0o700).unwrap();
+            assert!(root.graph_is_exact());
+            root.resize(id,ino,4100,9).unwrap();
+            root.remove(id,"/file-00010",None,10).unwrap();
+            assert!(root.graph_is_exact());
+            let mut names:Vec<_>=root.list(id,dir).unwrap().into_iter().map(|n|n.0).collect();
+            names.sort();
+            assert_eq!(names,["0","2"]);
+            assert_eq!(root.list(id,1).unwrap().len(),files-removed-3-1+2);
+        }
+    }
+
+    #[test]
+    fn mounted_root_change_opens_only_its_part_of_the_tree(){
+        use core::cell::RefCell;
+        use super::read_view::root::{Root,RootView};
+        use sosofs::permissions::Identity;
+        let id=Identity{uid:0,gid:0,groups:&[]};
+        let mut base=MemBlockDevice::new(600);
+        let key=DataKey::generate(DEVICE,BINDING,1).unwrap();
+        let request=GenesisRequest{device:DEVICE,binding:BINDING,key_epoch:1,
+            layout:Layout::Pairs,physical_blocks:600};
+        let mut authority=FreshAuthority{request,current:None,authorized:true,fail:0};
+        provision_empty_catalog(&mut base,&mut authority,&key,request,400,root_permissions()).unwrap();
+        {
+            let mut s=Storage::attach_current(&mut base,&mut authority).unwrap();
+            s.seed_empty_files_for_test(&mut authority,&key,1,400,root_permissions(),400).unwrap();
+        }
+        let disk=RefCell::new(base);let reads=RefCell::new(BTreeMap::new());
+        let mut probe=Probe{disk:&disk,reads:&reads,spoil:0,writes:0};
+        let mut s=Storage::attach_current(&mut probe,&mut authority).unwrap();
+        let mut root=RootView::open(&mut s,&mut authority,&key,400).unwrap();
+        root.plan_once();
+        let ino=root.lookup(id,"/file-00200").unwrap().ino;
+        reads.borrow_mut().clear();
+        root.write(id,ino,Some(0),b"content",2).unwrap();
+        // The check before publishing reads each node once. Only the path to
+        // the file, the bitmap and what was written are read more often.
+        let reads=reads.borrow();
+        let again=reads.values().filter(|n|**n>1).count();
+        assert!(reads.len()>100 && again<40,"{} {again}",reads.len());
     }
 
     #[test]
