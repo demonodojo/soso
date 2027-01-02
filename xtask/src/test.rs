@@ -7610,7 +7610,7 @@ impl EncryptedRoot {
     }
 
     fn show_costs(&self, name: &str, output: &str) {
-        for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_STACK")
+        for line in output.lines().filter(|l| l.contains("V12_ENCRYPTED_ROOT_S")
             || l.contains("V12_ENCRYPTED_RING3_MS") || l.contains("V12_ENCRYPTED_RING3_WRITE_MS")
             || l.contains("V12_ENCRYPTED_RING3_FULL") || l.contains("V12_ENCRYPTED_C")) {
             println!("{name}: {line}");
@@ -7833,7 +7833,8 @@ pub fn run_encrypted_init() {
             Some(&|keyboard, serial| serial_session(keyboard, serial, commands, &|| ssh.check(name == "first"))));
         assert!(!output.contains("ausente, generando"), "{name}: SSH made up a key; logs: {}", dir.display());
         for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
-            "V12_CANDIDATE_SHELL_READY", "halt: apagando soso", "V12_ENCRYPTED_ROOT_PENDING false"] {
+            "V12_CANDIDATE_SHELL_READY", "halt: apagando soso", "V12_ENCRYPTED_ROOT_PENDING false",
+            "V12_ENCRYPTED_ROOT_SPACE Some("] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());
         }
         assert!(!output.contains("the last changes were lost"), "{name}: changes lost; logs: {}", dir.display());

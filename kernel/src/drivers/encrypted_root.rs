@@ -232,6 +232,7 @@ fn stop()->!{
 /// What the test reads, when the guest ends.
 #[cfg(feature="v12-test-encrypted-root")]
 fn report(){
+    println!("V12_ENCRYPTED_ROOT_SPACE {:?}",crate::task::v12_io::root_space());
     if let Some(session)=SESSION.get(){
         let session=session.lock();
         println!("V12_ENCRYPTED_ROOT_STACK {}",session.coroutine.usada());

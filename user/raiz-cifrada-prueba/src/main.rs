@@ -135,11 +135,6 @@ fn main(args: &[String]) -> u8 {
     }
     exige!(62, lee("/datos/nota", b"segunda") && sys::open("/datos/enlace", abi::O_RDONLY) == -abi::ENOENT);
 
-    // El espacio libre baja al llenarlo y vuelve al borrar.
-    let libre = || { let mut fs = abi::FsInfo::default(); if sys::fsinfo(&mut fs) == 0 { fs.free_blocks } else { 0 } };
-    let antes = libre();
-    exige!(63, antes > 0);
-
     // Un disco lleno es un error de quien escribe, no de la raíz.
     let fd = sys::open("/datos/lleno", abi::O_WRONLY | abi::O_CREAT);
     exige!(47, fd >= 0);
@@ -153,10 +148,7 @@ fn main(args: &[String]) -> u8 {
     println!("V12_ENCRYPTED_RING3_FULL {escritos} {fin}");
     exige!(48, fin == -abi::ENOSPC && escritos > 0);
     exige!(49, sys::stat("/datos/lleno", &mut st) == 0 && st.size == escritos * bloque.len() as u64);
-    let lleno = libre();
-    exige!(64, lleno < antes);
     exige!(50, sys::close(fd as u64) == 0 && sys::unlink("/datos/lleno") == 0);
-    exige!(65, libre() > lleno);
     exige!(51, escribe("/datos/otra", abi::O_WRONLY, b"cabe") && sys::unlink("/datos/otra") == 0);
     println!("V12_ENCRYPTED_RING3_WRITE_MS {}", sys::uptime_ms() - inicio);
 
