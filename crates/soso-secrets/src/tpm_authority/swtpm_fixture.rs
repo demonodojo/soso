@@ -595,14 +595,19 @@ fn swtpm_custody_media_genesis_resumes_and_recovers(){
             p.check(p.device,pin,clients)?;
             struct Mounted{create:bool,tree:Option<PathBuf>}
             /// Everything below `from`, owned by root and in order of name.
+            /// What only its owner can read on the host stays so.
             fn store<D:BlockDevice,A:RootAuthority>(s:&mut Storage<'_,D>,root:&mut A,key:&DataKey,
                 slots:u64,parent:u64,from:&Path)->Result<(),Error>{
                 let mut entries:Vec<_>=fs::read_dir(from).unwrap().map(|e|e.unwrap()).collect();
                 entries.sort_by_key(|e|e.file_name());
                 for entry in entries{
                     let name=entry.file_name().into_string().unwrap();
-                    let permissions=InodePermissions{uid:0,gid:0,mode:0o755};
-                    if entry.file_type().unwrap().is_dir(){
+                    let private=std::os::unix::fs::PermissionsExt::mode(
+                        &entry.metadata().unwrap().permissions())&0o077==0;
+                    let directory=entry.file_type().unwrap().is_dir();
+                    let permissions=InodePermissions{uid:0,gid:0,
+                        mode:if private && !directory{0o600}else{0o755}};
+                    if directory{
                         let ino=s.create_catalog_directory(root,key,parent,&name,permissions,3,slots,0)?.0;
                         store(s,root,key,slots,ino,&entry.path())?;
                     }else{

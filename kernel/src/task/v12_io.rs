@@ -395,6 +395,8 @@ pub(crate) fn boot_read_prefix(path:&str,max:usize)->Result<alloc::vec::Vec<u8>,
     if !root_candidate() || super::current_pid()!=0 || failed() {
         return Err(-abi::EACCES);
     }
+    #[cfg(feature="v12-encrypted-root")]
+    if encrypted_root() { return encrypted::boot_read_prefix(path,max); }
     let mut fs=VOLUME.get().ok_or(-abi::EIO)?.lock();
     fs.authorized(sosofs::permissions::Identity{uid:0,gid:0,groups:&[]},0o077)
         .read_prefix(path,max).map_err(errno)

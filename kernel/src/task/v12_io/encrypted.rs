@@ -192,6 +192,20 @@ fn apply(r:&mut dyn Root,credentials:&Credentials,op:PathMutation<'_>)->Result<u
     }.map_err(errno)?;
     Ok(0)
 }
+/// The first bytes of a file, for the kernel itself before any task runs. Its
+/// permissions count as for any other caller with this identity.
+pub(super) fn boot_read_prefix(path:&str,max:usize)->Result<Vec<u8>,i64>{
+    if max>16*1024{return Err(-abi::EINVAL);}
+    let id=Identity{uid:0,gid:0,groups:&[]};
+    root(|r|{
+        let found=r.lookup(id,path)?;
+        if found.stat.file_type!=FT_FILE{return Err(ViewError::Denied);}
+        let mut bytes=alloc::vec![0;found.stat.size.min(max as u64) as usize];
+        let n=r.read(id,found.ino,0,&mut bytes)?;
+        bytes.truncate(n);
+        Ok(bytes)
+    })
+}
 pub(super) fn load(path:PathRequest<'_>,credentials:Credentials,scope:Scope)->Result<Vec<u8>,i64>{
     host_only(scope,0)?;
     turn(|r|{

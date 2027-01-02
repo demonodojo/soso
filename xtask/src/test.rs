@@ -2720,7 +2720,21 @@ pub(crate) fn ssh_exec(
     entrada: &[u8],
     limite: Duration,
 ) -> Result<(i32, Vec<u8>), String> {
+    ssh_exec_con(key, ssh_port, &[], orden, entrada, limite)
+}
+
+/// Como [`ssh_exec`], con opciones propias: `ssh` se queda con el primer valor
+/// de cada una, así que ganan a las de aquí.
+fn ssh_exec_con(
+    key: &Path,
+    ssh_port: u16,
+    opciones: &[String],
+    orden: &str,
+    entrada: &[u8],
+    limite: Duration,
+) -> Result<(i32, Vec<u8>), String> {
     let mut hijo = Command::new("ssh")
+        .args(opciones.iter().flat_map(|o| ["-o", o.as_str()]))
         .args(["-T", "-i"])
         .arg(key)
         .args(["-p", &ssh_port.to_string()])
@@ -7467,6 +7481,8 @@ struct EncryptedRoot {
     private: PathBuf,
     /// Size of the encrypted volume, in blocks.
     volume: u64,
+    /// On the host, for the SSH server of a guest with a session.
+    ssh_port: u16,
 }
 /// The disks and the TPM state left by the provisioning script.
 struct Provisioned { out: PathBuf, payload: PathBuf, custody: PathBuf, state: PathBuf }
@@ -7484,7 +7500,8 @@ impl EncryptedRoot {
         let kernel = std::fs::read(root.join("target/boot-kernel.elf")).expect("boot ELF");
         let private = std::env::temp_dir().join(format!("soso-raiz-{}", std::process::id()));
         std::fs::create_dir(&private).expect("private directory");
-        Self { boot, kernel, dir, private, volume }
+        let ssh_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        Self { boot, kernel, dir, private, volume, ssh_port }
     }
 
     /// As the provisioning test computes it.
@@ -7518,7 +7535,9 @@ impl EncryptedRoot {
         qemu.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-display", "none"]);
         if session.is_some() {
             qemu.args(["-chardev", &format!("stdio,id=console,signal=off,logfile={}", serial.display())])
-                .args(["-serial", "chardev:console", "-monitor", "none"]).stdin(Stdio::piped());
+                .args(["-serial", "chardev:console", "-monitor", "none"]).stdin(Stdio::piped())
+                // The card of this machine by default, now with a way in.
+                .args(["-nic", &format!("user,model=e1000e,hostfwd=tcp:127.0.0.1:{}-:22", self.ssh_port)]);
         } else {
             qemu.args(["-serial", &format!("file:{}", serial.display())]);
         }
@@ -7658,7 +7677,8 @@ pub fn run_encrypted_root() {
 
 /// Type each command at the prompt of the shell and check its answer: what it
 /// must contain, or with a leading `!`, must not.
-fn serial_session(keyboard: &mut std::process::ChildStdin, serial: &Path, commands: &[(&str, &str)]) {
+fn serial_session(keyboard: &mut std::process::ChildStdin, serial: &Path, commands: &[(&str, &str)],
+    before_halt: &dyn Fn()) {
     const PROMPT: &str = "\n$ ";
     let log = || String::from_utf8_lossy(&std::fs::read(serial).unwrap_or_default()).replace('\r', "");
     let wait = |from: usize, what: &str, seconds: u64| -> String {
@@ -7685,8 +7705,75 @@ fn serial_session(keyboard: &mut std::process::ChildStdin, serial: &Path, comman
         };
         assert!(ok, "{command:?} should give {expected:?} and gave {answer:?}; log: {}", serial.display());
     }
+    before_halt();
     // The machine goes off at once: what is pending must be saved on the way.
     keyboard.write_all(b"halt\n").expect("type halt");
+}
+
+/// The SSH side of the encrypted init test: what the root holds for it and
+/// what each boot must answer.
+struct SshAccess { key: PathBuf, stranger: PathBuf, known_hosts: PathBuf, port: u16 }
+
+impl SshAccess {
+    /// Writes the keys, and returns the files that go in the root.
+    fn new(fixture: &EncryptedRoot) -> (Self, Vec<(&'static str, PathBuf)>) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = |name: &str| fixture.private.join(name);
+        let access = Self { key: file("client"), stranger: file("stranger"),
+            known_hosts: file("known_hosts"), port: fixture.ssh_port };
+        for key in [&access.key, &access.stranger] {
+            let status = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "soso-test", "-f"])
+                .arg(key).status().expect("ssh-keygen");
+            assert!(status.success(), "ssh-keygen failed");
+        }
+        // The server wants the 32 bytes that end the public key.
+        let public = std::fs::read_to_string(access.key.with_extension("pub")).unwrap();
+        let (mut bytes, mut bits, mut n) = (Vec::new(), 0u32, 0);
+        for c in public.split(' ').nth(1).expect("public key").bytes().filter(|&c| c != b'=') {
+            let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                .iter().position(|&x| x == c).expect("base64");
+            bits = bits << 6 | value as u32;
+            n += 6;
+            if n >= 8 { n -= 8; bytes.push((bits >> n) as u8); }
+        }
+        assert_eq!(bytes.len(), 51, "an ed25519 key");
+        std::fs::write(file("authorized_key"), &bytes[19..]).unwrap();
+        for name in ["ssh_host_key", "ssh_host_mldsa"] {
+            let mut seed = [0u8; 32];
+            std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut seed).unwrap();
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(file(name)).unwrap()
+                .write_all(&seed).unwrap();
+        }
+        let files = vec![("etc/authorized_key", file("authorized_key")),
+            ("etc/ssh_host_key", file("ssh_host_key")), ("etc/ssh_host_mldsa", file("ssh_host_mldsa"))];
+        (access, files)
+    }
+
+    /// The name of the server is learnt once, and then it cannot change.
+    fn run(&self, key: &Path, learn: bool, order: &str, input: &[u8]) -> (i32, Vec<u8>) {
+        let options = [format!("StrictHostKeyChecking={}", if learn { "accept-new" } else { "yes" }),
+            format!("UserKnownHostsFile={}", self.known_hosts.display()),
+            "GlobalKnownHostsFile=/dev/null".into(), "IdentitiesOnly=yes".into(),
+            "IdentityAgent=none".into(), "ConnectTimeout=60".into()];
+        ssh_exec_con(key, self.port, &options, order, input, Duration::from_secs(180))
+            .unwrap_or_else(|e| panic!("encrypted root over SSH: {e}"))
+    }
+
+    fn check(&self, first: bool) {
+        // Not text: it must come back as it went.
+        let sent: Vec<u8> = (0..9000u32).map(|n| (n % 251) as u8).collect();
+        if first {
+            let (code, out) = self.run(&self.key, true, "cat /etc/soso-release", b"");
+            assert!(code == 0 && String::from_utf8_lossy(&out).contains("version="), "{code} {out:?}");
+            assert_eq!(self.run(&self.key, false, "cat > /var/por-ssh", &sent), (0, vec![]));
+        }
+        let (code, out) = self.run(&self.key, false, "cat /var/por-ssh", b"");
+        assert!(code == 0 && out == sent, "{code}, {} bytes", out.len());
+        // A file of another user, and a stranger.
+        let (code, out) = self.run(&self.key, false, "cat /private", b"");
+        assert!(code != 0 && code != 255 && !String::from_utf8_lossy(&out).contains("another"), "{code} {out:?}");
+        assert_eq!(self.run(&self.stranger, false, "cat /etc/soso-release", b""), (255, vec![]));
+    }
 }
 
 /// The ordinary init, shell and tools of soso, from an encrypted root.
@@ -7710,9 +7797,12 @@ pub fn run_encrypted_init() {
         std::fs::copy(&program, bin.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
         files.push((path.as_str(), program));
     }
+    let keys = 3; // of SSH, one block each
     // Every block takes two; the third part is for the tree and for changes.
-    let blocks: u64 = files.iter().map(|(_, p)| std::fs::metadata(p).unwrap().len().div_ceil(4000)).sum();
+    let blocks: u64 = files.iter().map(|(_, p)| std::fs::metadata(p).unwrap().len().div_ceil(4000)).sum::<u64>() + keys;
     let fixture = EncryptedRoot::new("init", (3 * blocks + 64).next_multiple_of(64));
+    let (ssh, secrets) = SshAccess::new(&fixture);
+    files.extend(secrets);
     let dir = &fixture.dir;
     println!("encrypted volume: {} blocks, {blocks} of content", fixture.volume);
     let Provisioned { payload, custody, state, .. } = fixture.provision(&files);
@@ -7737,7 +7827,8 @@ pub fn run_encrypted_init() {
     ])];
     for (name, commands) in sessions {
         let output = fixture.launch(name, &fixture.boot, &state, &payload, &custody, 33,
-            Some(&|keyboard, serial| serial_session(keyboard, serial, commands)));
+            Some(&|keyboard, serial| serial_session(keyboard, serial, commands, &|| ssh.check(name == "first"))));
+        assert!(!output.contains("ausente, generando"), "{name}: SSH made up a key; logs: {}", dir.display());
         for marker in ["V12_SHIM_MEASURED", "V12_ENCRYPTED_ROOT_MOUNTED", "V12_ENCRYPTED_INIT_STARTED 1",
             "V12_CANDIDATE_SHELL_READY", "halt: apagando soso", "V12_ENCRYPTED_ROOT_PENDING false"] {
             assert!(output.contains(marker), "{name}: missing {marker}; logs: {}", dir.display());

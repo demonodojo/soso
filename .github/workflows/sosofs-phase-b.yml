@@ -167,7 +167,7 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add x86_64-unknown-none x86_64-unknown-uefi
       - name: QEMU and TPM emulator
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf swtpm tpm2-tools
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 gcc binutils ovmf swtpm tpm2-tools openssh-client
       - name: Ordinary init on the encrypted root
         env:
           SOSO_QEMU_ACCEL: tcg
