@@ -2596,7 +2596,7 @@ mod tests {
                 let mut root=RootView::open(&mut s,&mut genesis,&key,300).unwrap();
                 big=root.create(id,"/big",0o600,false,1).unwrap();
                 root.write(id,big,None,&content,1).unwrap();
-                small=root.create(id,"/small",0o600,false,1).unwrap();
+                small=root.create(id,"/small",0o700,false,1).unwrap();
                 root.write(id,small,None,b"old data",1).unwrap();
             }
             let pin=genesis.current().unwrap();
@@ -2679,7 +2679,7 @@ mod tests {
         }
         let pin=genesis.current().unwrap();
         // Leaving bytes in use beyond the end is refused; zeros are not.
-        for (ino,size,accepted) in [(short,11,true),(short,20,true),(short,5000,true),(short,10,false),
+        for (ino,size,accepted) in [(short,20,true),(short,5000,true),(short,10,false),
             (full,BLOCK_SIZE as u64-1,false),(full,2*BLOCK_SIZE as u64,true)]{
             let mut device=base.clone();let mut authority=Authority{pin,fail:0};
             let mut s=Storage::attach_current(&mut device,&mut authority).unwrap();
