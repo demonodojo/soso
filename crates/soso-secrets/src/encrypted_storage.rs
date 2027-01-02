@@ -278,7 +278,9 @@ pub fn provision_empty_catalog<D:BlockDevice,A:GenesisAuthority>(
     // A provisional adapter never escapes this function. Stage only the
     // planned records in the verified blank geometry.
     let mut storage=Storage{device,geometry,fenced:false,active:root,active_pin:pin,
-        root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+        root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
+        #[cfg(test)]
+        compare_plans:true};
     storage.stage_record(2,&tree_bytes)?;
     for (slot,bytes) in &bitmap_records{storage.stage_record(*slot,bytes)?;}
     storage.flush_records()?;
@@ -338,7 +340,9 @@ impl CatalogGenesisPlan{
         image.write_block(1,&fence).map_err(|_|Error::InvalidContext)?;
         {
             let mut storage=Storage{device:&mut image,geometry,fenced:false,active:root,active_pin:pin,
-                root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new()};
+                root_staged:false,sequence_admitted:false,staged:BTreeMap::new(),sidecars:BTreeMap::new(),
+        #[cfg(test)]
+        compare_plans:true};
             storage.stage_record(2,&tree)?;
             for (slot,bytes) in &bitmap{storage.stage_record(*slot,bytes)?;}
             storage.flush_records()?;
