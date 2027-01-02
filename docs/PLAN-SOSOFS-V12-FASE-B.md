@@ -2015,6 +2015,29 @@ Un tercio menos de lecturas. Los tiempos no son comparables: las dos últimas fi
 
 **Límites:** el coste sigue creciendo con el número de ficheros, por la lectura de los metadatos.
 
-**Validación:** en el CI sobre `ae3937020`, fase B 53276100506: `host`, `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host` y `experimental-kernel` verdes.
+**Validación:** en el CI sobre `ae3937020`, fase B 53276100506: `host`, `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
 
 **Pendiente:** planificar sólo lo que cambia; lo demás, como en la iteración anterior.
+
+
+## Checkpoint 2027-01-02 — septuagésima iteración, planificar sólo lo que cambia
+
+- Cada escritura cargaba el catálogo entero y abría todos los nodos del árbol dos veces, al planificar y al ejecutar. Ahora carga sólo los directorios, inodos y bloques que toca, y construye el árbol nuevo a partir de las diferencias. Las ramas sin cambios no se abren.
+- Un catálogo que cabe en una sola hoja y las operaciones sin conexión siguen con el planificador completo.
+- Antes de seleccionar la raíz nueva se siguen releyendo todos los metadatos y validando el espacio de nombres, así que un error del planificador no puede seleccionar un catálogo incorrecto. El formato en disco no cambia.
+- Pruebas de host: en todas las de la raíz montada, cada plan parcial se compara con el completo y deben salir los mismos nodos, en el mismo orden. Hay una prueba nueva con 120 y 400 ficheros, y otra que cuenta qué bloques se leen más de una vez.
+
+**Medidas (QEMU sin KVM, TPM emulado, volumen de 512 KiB):**
+
+| Versión | Lecturas de disco, primer arranque | Segundo | Tiempo de las 32 llamadas del primero |
+|---|---|---|---|
+| `ae3937020` | 4812 | 4756 | 3,4 s |
+| `7dfcfb5d9` | 3552 | 3530 | 3,0 s |
+
+Una cuarta parte menos de lecturas. El tiempo depende del servidor del CI y sólo orienta. Las órdenes al TPM, los avances NV y las escrituras no cambian.
+
+**Límites:** la relectura de metadatos antes de publicar sigue creciendo con el número de ficheros. Verificar también el árbol sólo donde cambia sería otro paso.
+
+**Validación:** en el CI sobre `7dfcfb5d9`, fase B 53276918608: `host` (148 pruebas), `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
+
+**Pendiente:** agrupar escrituras; lo demás, como en la iteración anterior.
