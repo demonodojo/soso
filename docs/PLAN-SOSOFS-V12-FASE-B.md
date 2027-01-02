@@ -2093,3 +2093,16 @@ Los tiempos dependen del servidor del CI y sólo orientan. Las escrituras y los 
 **Validación:** en el CI sobre `ca4035cbd`, fase B 53279597778: `host`, `encrypted-init-qemu`, `encrypted-root-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
 
 **Pendiente:** enlaces simbólicos, SSH y los ficheros propios del núcleo (logs, firmware, espacio libre) sobre la raíz cifrada; lo demás, como en la iteración anterior.
+
+
+## Checkpoint 2027-01-02 — septuagésima tercera iteración, enlaces simbólicos
+
+- La raíz cifrada sigue enlaces simbólicos en cualquier parte de una ruta, hasta 40 y con los permisos de quien pregunta. Ni `..` ni un destino absoluto salen de ella.
+- El enlace y su destino se crean en la misma transacción, suelta o agrupada. El formato en disco no cambia: ya los preveía.
+- `readlink`, `lstat`, borrar y renombrar actúan sobre el enlace. `O_NOFOLLOW` lo rechaza y `O_EXCL` no mira detrás de él. Cambiar permisos, dueño, fecha o tamaño llega al destino.
+- Las vistas sin conexión y por capas siguen rechazándolos.
+- Pruebas: una de host con bucles, enlaces rotos, permisos, el destino más largo y reapertura, en los dos formatos y con y sin agrupar; enlaces en la comparación al azar; y comprobaciones desde ring 3, incluido ejecutar un programa a través de uno.
+
+**Validación:** en el CI sobre `af29a200d`, fase B 53280043953: `host` (152 pruebas), `encrypted-root-qemu`, `encrypted-init-qemu`, `swtpm-restart`, `measured-boot-qemu`, `ota-confirmation-host`, `encrypted-ram-qemu` y `experimental-kernel` verdes.
+
+**Pendiente:** SSH y los ficheros propios del núcleo (logs, firmware, espacio libre) sobre la raíz cifrada; lo demás, como en la iteración anterior.
